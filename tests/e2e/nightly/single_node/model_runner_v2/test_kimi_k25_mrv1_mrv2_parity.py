@@ -10,8 +10,10 @@ raw responses under ``KIMI_K25_PARITY_DIR``; the pytest cases then compare the
 two snapshots.  **This file does not start a server and does not collect data**;
 the complete weight fingerprint, download / serve commands and the manual
 collection procedure are in ``REPRODUCE-kimi-k25-mrv.md`` next to this file.
-A missing snapshot is a hard ``pytest.fail``, never a skip, so an unpopulated
-CI job cannot pass as "all green but nothing tested".
+A missing snapshot is a hard ``pytest.fail``, never a skip: **if this file is
+wired into a CI job or run manually**, an unpopulated snapshot directory fails
+instead of being silently skipped. This describes the test's own behaviour; the
+test is not registered in any nightly / weekly matrix and no CI job runs it.
 
 Accuracy gate: greedy token strings must match exactly and the logprob of the
 selected token must stay within ``LOGPROB_ABS_TOL``.  Non-greedy sampling with a
@@ -210,7 +212,8 @@ def test_kimi_k25_non_greedy_diagnostic() -> None:
     """Record fixed-seed sampling agreement as diagnostic data, not a gate.
 
     MRV1 and MRV2 use different RNG implementations, so a mismatch here is
-    expected and must not fail CI.  The numbers belong in the accuracy report.
+    expected and is deliberately not asserted as a gate.  The numbers belong in
+    the accuracy report; they are diagnostic only, whether run by hand or in CI.
     """
     mrv1, mrv2 = _snapshot("mrv1"), _snapshot("mrv2")
     report: dict[str, Any] = {}
