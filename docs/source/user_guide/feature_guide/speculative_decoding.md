@@ -979,6 +979,93 @@ vllm serve Qwen/Qwen3.6-35B-A3B \
     method and window, draft checkpoint if used, prefix-caching settings,
     state dtypes, and convolution layout.
 
+##### Fused Mode B ReplaySSM (GDN on Ascend A2/A3)
+
+For Gated DeltaNet (GDN) models (Qwen3.5, Qwen3.6, Qwen3-Next, and Qwen4) on
+Ascend Atlas A2 and Atlas A3, Fused Mode B ReplaySSM replaces the separate
+RecoverSSM verify and full-state commit steps with a single Ascend C kernel
+(`FusedCurrentGatedDeltaRuleReplayssm`) backed by one persistent checkpoint
+state slot and a compact 2-bank per-token delta window:
+
+- **Fused prev-commit and read-only verify (`1R + 1W`)**: Each verification
+  step materializes the previous step's accepted prefix into the checkpoint
+  state in place, verifies the current candidate window using 1D Gram-matrix
+  replay, and writes new rank-1 deltas into the alternate bank.
+- **In-kernel preprocessing and zero-copy strided QKV**: Consumes strided QKV
+  views directly and fuses Q/K L2 normalization, softplus gating, and beta
+  sigmoid inside the kernel for both FP32 and BF16 SSM states.
+- **Reduced cache footprint and `O(1)` deferred commit**: Omits the per-block
+  FP32 RecoverSSM replay cache page (keeping the 2-page `(conv, ssm)` layout)
+  and updates only shared cross-layer `(prev_accepted, prev_bank)` device
+  metadata during post-sample commit inside ACLGraph. Pending deltas are
+  flushed into the checkpoint state automatically before resumed prefill or
+  non-speculative decode.
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3.6-35B-A3B",
+    tensor_parallel_size=4,
+    dtype="bfloat16",
+    max_model_len=4096,
+    enable_prefix_caching=False,
+    mamba_cache_mode="none",
+    mamba_ssm_cache_dtype="float32",
+    use_replayssm=True,
+    speculative_config={
+        "method": "mtp",
+        "num_speculative_tokens": 3,
+    },
+    additional_config={
+        "replayssm_config": {
+            "fused_modeb": True,
+        },
+    },
+)
+sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3.6-35B-A3B \
+  --tensor-parallel-size 4 \
+  --dtype bfloat16 \
+  --max-model-len 4096 \
+  --no-enable-prefix-caching \
+  --mamba-ssm-cache-dtype float32 \
+  --use-replayssm \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --additional-config '{"replayssm_config":{"fused_modeb":true}}'
+```
+
+**Configuration options and constraints**
+
+- `additional_config.replayssm_config.fused_modeb` (`bool`, default `false`):
+  Set to `true` alongside `--use-replayssm` and `--no-enable-prefix-caching` to
+  enable Fused Mode B ReplaySSM on GDN speculative decoding. See
+  [replayssm_config](../configuration/additional_config.md#replayssm_config).
+- `additional_config.replayssm_config.max_compact_slots` (`int | null`, default
+  `null`): Optional upper bound (`>= 1`) on active compact 2-bank delta-window
+  slots per layer. When omitted, defaults to
+  `min(num_kv_blocks - 1, max(max_num_seqs * 4 + 32, 256))`.
+- **Hardware and model scope**: Supported on Ascend Atlas A2 (`ascend910b`) and
+  Atlas A3 (`ascend910_93`) for GDN speculative decoding with
+  `1 <= num_speculative_tokens <= 31` (`num_speculative_tokens + 1 <= 32`),
+  key/value head dimensions `<= 512`, BF16 activations, BF16 convolution state,
+  BF16 or FP32 SSM state, `PP=PCP=DCP=1`, integral GQA, and stochastic rounding
+  disabled.
+- **Prefix caching and P/D transfer**: When `--enable-prefix-caching` is
+  enabled, Fused Mode B is skipped and GDN speculative decoding falls back to
+  standard RecoverSSM. Disaggregated P/D KV transfer connectors
+  (`--kv-transfer-config`) are not supported with `fused_modeb=true` and are
+  rejected during startup validation.
+
 #### Dynamic Speculative Decoding
 
 Add `num_speculative_tokens_per_batch_size` to `speculative_config`.
