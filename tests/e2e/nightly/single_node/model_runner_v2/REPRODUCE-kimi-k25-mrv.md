@@ -143,10 +143,11 @@ python3 tests/e2e/nightly/single_node/model_runner_v2/test_kimi_k25_mrv1_mrv2_pa
 pytest -sv tests/e2e/nightly/single_node/model_runner_v2/test_kimi_k25_mrv1_mrv2_parity.py
 ```
 
-快照缺失时测试 **`pytest.fail`（不是 skip）**，所以 CI 里不会出现「全绿但什么都没测」。
+快照缺失时测试 **`pytest.fail`（不是 skip）**：**若该用例被接入 CI 或被手动执行**，
+缺快照会直接失败，不会出现「全部通过但什么都没测」；这里说的是用例自身的行为，不代表当前有 CI 在跑它。
 本分支未在 `.github/workflows/configs/nightly_config.yaml` / `weekly_config.yaml` 注册条目，
 保持 add-only、不碰共享 CI 矩阵；**它是手工 / 快照驱动的可复现回归用例，不是 nightly 调度项**，
-需要专用 16 卡 A3 节点。要在 CI 跑，需先由 job 按上面命令起服务并完成两侧采集。
+当前不由本分支的 CI 执行，需要专用 16 卡 A3 节点。要在 CI 跑，需先由 job 按上面命令起服务并完成两侧采集。
 
 ## 7. 判定口径
 
