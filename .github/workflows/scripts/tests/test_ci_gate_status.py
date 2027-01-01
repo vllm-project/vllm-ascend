@@ -1017,7 +1017,38 @@ class TestWriteStatusCommitStatus:
         )
         # No legacy check runs on the commit: only the status lookup follows.
         assert [method for method, _, _, _ in calls] == ["POST", "GET"]
-        assert calls[1][1].endswith("/repos/o/r/commits/abc/check-runs?check_name=ci-gate&per_page=100")
+        assert calls[1][1].endswith(
+            "/repos/o/r/commits/abc/check-runs?check_name=ci-gate&filter=all&per_page=100&page=1"
+        )
+
+    def test_find_gate_check_runs_paginates_with_filter_all(self, monkeypatch):
+        urls: list[str] = []
+
+        def make_run(run_id: int) -> dict:
+            return {
+                "id": run_id,
+                "name": "ci-gate",
+                "app": {"slug": "github-actions"},
+                "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                "status": "queued",
+            }
+
+        pages = {1: [make_run(i) for i in range(1, 101)], 2: [make_run(101)]}
+
+        def fake_gh(url, token, body=None, method="GET"):
+            urls.append(url)
+            return {"check_runs": pages.get(int(url.rsplit("page=", 1)[1]), [])}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        runs = cgs.find_gate_check_runs("o/r", "abc", "tok")
+        assert len(runs) == 101
+        assert [cr["id"] for cr in runs[:2]] == [101, 100]
+        assert urls == [
+            "https://api.github.com/repos/o/r/commits/abc/check-runs"
+            "?check_name=ci-gate&filter=all&per_page=100&page=1",
+            "https://api.github.com/repos/o/r/commits/abc/check-runs"
+            "?check_name=ci-gate&filter=all&per_page=100&page=2",
+        ]
 
     def test_completes_legacy_non_terminal_check_runs_with_the_verdict(self, monkeypatch):
         calls: list[tuple[str, str, dict | None]] = []

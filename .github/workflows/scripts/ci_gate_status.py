@@ -645,20 +645,28 @@ def find_gate_check_runs(repo: str, sha: str, token: str) -> list[dict]:
     statuses) and to drain their non-terminal runs in ``write_status``.
     New evaluations never create check runs.
     """
-    data = (
-        gh_request(
-            f"{API_ROOT}/repos/{repo}/commits/{sha}/check-runs?check_name={GATE_CONTEXT}&per_page=100",
-            token,
+    runs: list[dict] = []
+    page = 1
+    while True:
+        data = (
+            gh_request(
+                f"{API_ROOT}/repos/{repo}/commits/{sha}/check-runs"
+                f"?check_name={GATE_CONTEXT}&filter=all&per_page=100&page={page}",
+                token,
+            )
+            or {}
         )
-        or {}
-    )
-    runs = [
-        cr
-        for cr in (data.get("check_runs") or [])
-        if cr.get("name") == GATE_CONTEXT
-        and (cr.get("app") or {}).get("slug") == "github-actions"
-        and cr.get("external_id") == GATE_CHECK_EXTERNAL_ID
-    ]
+        batch = data.get("check_runs") or []
+        runs.extend(
+            cr
+            for cr in batch
+            if cr.get("name") == GATE_CONTEXT
+            and (cr.get("app") or {}).get("slug") == "github-actions"
+            and cr.get("external_id") == GATE_CHECK_EXTERNAL_ID
+        )
+        if len(batch) < 100:
+            break
+        page += 1
     runs.sort(key=lambda cr: int(cr.get("id") or 0), reverse=True)
     return runs
 
