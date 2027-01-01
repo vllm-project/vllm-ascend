@@ -1090,7 +1090,11 @@ class TestWriteStatusCommitStatus:
             "https://api.github.com/repos/o/r/check-runs/502",
             "https://api.github.com/repos/o/r/check-runs/501",
         ]
-        assert all(body["conclusion"] == "failure" for method, _, body in calls if method == "PATCH")
+        assert all(
+            body["status"] == "completed" and body["conclusion"] == "failure"
+            for method, _, body in calls
+            if method == "PATCH"
+        )
 
     def test_pending_verdict_keeps_legacy_check_runs_queued(self, monkeypatch):
         calls: list[tuple[str, str, dict | None]] = []
