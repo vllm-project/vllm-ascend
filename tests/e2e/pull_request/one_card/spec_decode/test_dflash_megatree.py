@@ -26,6 +26,7 @@ def _fa3_custom_mask_available() -> bool:
     except (ImportError, AttributeError):
         return False
 
+
 TARGET_MODEL = "Qwen/Qwen3.8-27B"
 DRAFT_MODEL = "z-lab/Qwen3.8-27B-DFlash2"
 
@@ -83,8 +84,7 @@ ACCEPTANCE_RTOL = 0.15
 
 @pytest.mark.skipif(
     not _fa3_custom_mask_available(),
-    reason="flash-attn-npu lacks fa3_custom_mask (needs v0.7.0+); "
-           "the CI image pins an older version",
+    reason="flash-attn-npu lacks fa3_custom_mask (needs v0.7.0+); the CI image pins an older version",
 )
 @pytest.mark.e2e_coverage(
     arch="mamba_ssm",
