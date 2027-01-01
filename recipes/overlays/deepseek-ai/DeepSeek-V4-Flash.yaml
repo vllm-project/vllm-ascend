@@ -53,7 +53,6 @@ variants:
       OMP_PROC_BIND: 'false'
       OMP_NUM_THREADS: '10'
       TASK_QUEUE_ENABLE: '1'
-      LD_PRELOAD: /usr/lib/aarch64-linux-gnu/libjemalloc.so.2:$LD_PRELOAD
       ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
       VLLM_PREFIX_CACHE_RETENTION_INTERVAL: '4096'
     hardware_overrides:
