@@ -7,7 +7,7 @@ if [ "${ENABLE_COVERAGE:-}" = "true" ]; then
 fi
 
 # Set to true temporarily to run all selected targets before reporting failure.
-continue_on_error=true
+continue_on_error=false
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -42,11 +42,6 @@ targets=("$@")
 if [ "${mode}" != "with-device" ] && [ "${mode}" != "without-device" ]; then
   echo "Invalid mode: ${mode}"
   exit 1
-fi
-
-# January 2 diagnosis: collect independent CPU cases despite collection errors.
-if [ "${mode}" = "without-device" ]; then
-  export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:-} --continue-on-collection-errors"
 fi
 
 test_results=()
