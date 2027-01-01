@@ -77,8 +77,8 @@ RUNNER_KWARGS: dict[str, Any] = dict(
 
 # The serving recipe's measured acceptance length. The band keeps head room
 # until the first A5 CI run calibrates the value (see the PR description).
-ACCEPTANCE_LENGTH = 9.5
-ACCEPTANCE_RTOL = 0.15
+ACCEPTANCE_LENGTH = 11.24
+ACCEPTANCE_RTOL = 0.1
 
 
 @pytest.mark.skipif(
@@ -111,7 +111,7 @@ def test_dflash_megatree_acceptance(monkeypatch: pytest.MonkeyPatch) -> None:
             "additional_config": {"tree_spec_config": {"budget": TREE_BUDGET, "candidate_size": 64}},
         },
         example_prompts=PROMPTS,
-        max_tokens=256,
+        max_tokens=1024,
         is_moe=False,
         enable_thinking=False,
         expected_output_substrings=[f"\\boxed{{{answer}}}" for answer in EXPECTED_BOXED_ANSWERS],
