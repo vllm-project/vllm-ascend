@@ -1,0 +1,7 @@
+pr: 28174
+entries:
+  - category: feature
+    text: >-
+      Dense HCCL transfers can now reuse a load plan across target model weight updates.
+      Set `use_load_plan=True` on the trainer and start the rollout server with
+      `VLLM_RELOAD_MODE=direct`. This option is disabled by default.

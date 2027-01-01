@@ -32,8 +32,10 @@ attend_c8_v2(query, cache, block_table, block_size, selected, seq_len, sink, sca
 supports_banded_window(query, sink, window)
 attend_c8_window(query, cache, block_table, block_size, seq_len, sink, scale, *, window, allow_wide_queries=False)
 build_mla_logits(scores, candidates, sink, scale)
-attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, projection_weights=None)
+attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, block_size, projection_weights=None)
 ```
+
+Expanded-window prefill uses the runtime KV page size to compute the starting page and KV span. It requires a positive page size and whole physical pages. The attention window stays at 512 tokens, including the current token.
 
 The table groups parameters shared by the interfaces above; a parameter belongs only to the signatures that declare it. Private JIT arguments are implementation details, not additional host API parameters.
 
@@ -94,10 +96,10 @@ Ascend 950DT/CANN 9.3.0.P253, torch/torch-npu 2.13 and Triton-Ascend 3.6.
 Selected token IDs were compared exactly. Matched model checks are pending;
 these operator results do not establish an end-to-end accuracy score.
 
-The existing [C8 attention NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_c8_sparse_attention.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. The IndexPool results above do not qualify the other attention entries.
+The existing [C8 attention NPU test](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_c8_sparse_attention.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. The IndexPool results above do not qualify the other attention entries.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_c8_sparse_attention.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_c8_sparse_attention.py
 ```
 
 Host/model regression entry:

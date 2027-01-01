@@ -85,11 +85,11 @@ for the text controls. Run each hardware test separately on idle devices.
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q tests/ut/distributed/{ec_transfer,kv_transfer} \
   tests/ut/examples/disaggregated_encoder tests/ut/tools/test_epd_bench.py \
-  tests/ut/patch/platform/test_{patch_ec_renderer,hbm_connector_recovery}.py
+  tests/ut/patch/platform/test_hbm_connector_recovery.py
 ASCEND_RT_VISIBLE_DEVICES=0,1 python -m pytest -sv tests/e2e/pull_request/two_card/epd
 ASCEND_RT_VISIBLE_DEVICES=0,1,2 python -m pytest -sv tests/e2e/pull_request/four_card/epd
 ASCEND_RT_VISIBLE_DEVICES=0 python -m pytest -sv \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_batch_invariant_ops.py -k bf16_projection
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_batch_invariant_ops.py -k bf16_projection
 ```
 
 ## Regression results

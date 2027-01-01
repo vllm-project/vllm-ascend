@@ -1,0 +1,4 @@
+pr: 23998
+entries:
+  - category: feature
+    text: Added Mooncake MemFabric Pull and layerwise Push for Qwen3.8-Flash-Next W4A8-MXFP with HiSparse Decode and BF16 KV on Ascend 950DT (A5). Use matching TP sizes and PCP=1, DCP=1 on both sides. To use Push with pipeline-parallel Prefill, set `use_layerwise` to `true` on both sides.

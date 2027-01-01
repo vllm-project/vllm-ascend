@@ -313,9 +313,16 @@ def verify_kv_handoffs(prefill_log: Path, decode_log: Path) -> dict:
 
 
 def ec_cache_key(mm_hash: str) -> str:
-    """Map a logged media ID to the directory used by ECExampleConnector."""
+    """Map a logged media ID to the v2 ECExampleConnector cache key."""
     digest = hashlib.sha256(mm_hash.encode("utf-8", "surrogatepass")).hexdigest()
     return f"id-{digest}"
+
+
+def ec_file_key(path: Path) -> str:
+    """Normalize vLLM 0.36's raw directory names to the v2 keys used for comparison."""
+    if path.name == "encoder_cache.safetensors":
+        return ec_cache_key(path.parent.name)
+    return path.parent.name
 
 
 def ec_file_bytes(files: set[Path]) -> int | None:
@@ -396,7 +403,7 @@ def replay(output: Path, cold_logs: Path | None = None) -> None:
                 reads = re.findall(
                     r"Success load encoder cache for hash (\S+)", consumer.read().decode(errors="replace")
                 )
-            keys = sorted(path.parent.name for path in fresh)
+            keys = sorted(map(ec_file_key, fresh))
             assert len(keys) == len(set(keys)) == PROMPTS and keys == sorted(map(ec_cache_key, reads)), (
                 name,
                 keys,

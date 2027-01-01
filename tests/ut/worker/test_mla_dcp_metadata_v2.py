@@ -196,6 +196,6 @@ def test_v2_dcp_metadata_requires_explicit_or_context_parallel_config(monkeypatc
             max_seq_len=16,
             block_tables=[],
             slot_mappings=torch.zeros((0, 1), dtype=torch.int64),
-            kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
+            kv_cache_config=KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[]),
             dcp_local_seq_lens=lengths,
         )

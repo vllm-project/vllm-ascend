@@ -23,9 +23,6 @@ from vllm.model_executor.models.qwen3_dflash import (
 from vllm.model_executor.models.qwen3_dflash2 import (
     DFlashGroupedConv as UpstreamDFlashGroupedConv,
 )
-from vllm.model_executor.models.qwen3_dflash2 import (
-    dflash2_grouped_conv,
-)
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
@@ -35,6 +32,7 @@ from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla
 from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.triton.spec_decode.dflash2_grouped_conv import ascend_dflash2_grouped_conv
 from vllm_ascend.ops.vocab_parallel_embedding import (
     VocabParallelMode,
     gather_lm_head_hidden_states,
@@ -47,7 +45,9 @@ _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
 
 class DFlashGroupedConv(UpstreamDFlashGroupedConv):
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
-        return dflash2_grouped_conv(hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size)
+        return ascend_dflash2_grouped_conv(
+            hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size
+        )
 
 
 def _resolve_dflash_query_width(speculative_config: Any) -> int:
@@ -450,11 +450,13 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             raise ValueError("DFlash2 with a QuaRot target requires auxiliary hidden states.")
         align_draft_weights(self, self.model.fc, vllm_config)
 
-    def compute_candidates(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def compute_candidates(
+        self, hidden_states: torch.Tensor, *, top_k: int | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if not isinstance(self.lm_head.quant_method, UnquantizedEmbeddingMethod):
             raise ValueError("DFlash2 requires an unquantized target LM head for candidate TopK.")
 
-        selector = self.model.candidate_selector
+        candidate_count = self.model.candidate_selector.top_k if top_k is None else top_k
         num_rows = hidden_states.shape[0]
         hidden_states = _maybe_gather_lm_head_hidden_states(
             hidden_states, self.lm_head, self.lmhead_tp_candidate_capacity
@@ -463,7 +465,7 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         num_pad = self.lm_head.shard_indices.num_org_vocab_padding
         if num_pad > 0:
             logits[..., -num_pad:] = -float("inf")
-        values, ids = torch.topk(logits, selector.top_k, dim=-1)
+        values, ids = torch.topk(logits, candidate_count, dim=-1)
         ids = ids.to(torch.int64) + self.lm_head.shard_indices.org_vocab_start_index
 
         values, ids = _gather_lm_head_candidates(values, ids, self.lm_head, num_rows)

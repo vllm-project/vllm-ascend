@@ -303,9 +303,10 @@ def _run_sfa_kernel(
     seq_lens_tensor: torch.Tensor,
     scale: float,
 ) -> torch.Tensor:
-    """Call kernel via MagicMock self (only ``scale`` needed)."""
+    """Exercise the standard SFA kernel without model-specific hooks."""
     fake_self = MagicMock()
     fake_self.scale = scale
+    fake_self.prefill_sfa_hook = None
     # An unset attribute on a MagicMock is truthy, which would select the
     # TurboQuant branch below.
     fake_self.enable_sparse_sfa_turboquant = False

@@ -59,7 +59,7 @@ It does not forward requests between the proxy and PD.
 
 ## Requirements
 
-- Install compatible vLLM, vLLM Ascend, CANN, and Mooncake builds. See [Install Mooncake](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#install-mooncake)
+- Install compatible vLLM, vLLM Ascend, CANN, and Mooncake builds. See [Mooncake Component Preparation](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#4-mooncake-component-preparation)
   for installation guidance.
 - Each producer must use TP=1, PP=1, and DP=1. Scale encoding by starting
   independent producer instances.
@@ -68,7 +68,7 @@ It does not forward requests between the proxy and PD.
   memory-utilization fractions for your model and hardware.
 - Ensure HTTP services, EC control addresses, and Mooncake transport endpoints
   are reachable from their peers. For cross-node and container setup, follow
-  [Verify Multi-Node Communication Environment](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#verify-multi-node-communication-environment)
+  [Network Preparation and Verification](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#2-network-preparation-and-verification)
   and the container instructions in that guide.
 
 For cross-Encoder caching:
@@ -110,14 +110,14 @@ Before serving:
    `ASCEND_RT_VISIBLE_DEVICES` must use the device identifiers accepted by that
    installation; do not assume host physical IDs equal process-local IDs.
 2. For RoCE, check each selected device's IP, link, and peer reachability with
-   `hccn_tool` and the [Verify Multi-Node Communication Environment](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#verify-multi-node-communication-environment).
+   `hccn_tool` and the [Network Preparation and Verification](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#2-network-preparation-and-verification).
 3. For HCCS/FabricMem, verify the fabric domain, device visibility, permissions,
    and the A3 communication checks. A missing RoCE IP does not by itself rule
    out HCCS/FabricMem. Conversely, topology output showing HCCS does not verify
    Host-memory allocation or mapping.
 4. Mount the devices, driver libraries, configuration files such as
    `/etc/hccn.conf`, and network resources required by the chosen path, following
-   the [container guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#run-with-docker).
+   the [Container Environment Preparation](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#3-container-environment-preparation).
    Keep the driver, userspace libraries, and Mooncake build compatible.
 
 The connector leaves `HCCL_INTRA_PCIE_ENABLE`, `HCCL_INTRA_ROCE_ENABLE`,
@@ -452,7 +452,7 @@ python "$VLLM_ROOT/examples/disaggregated/disaggregated_encoder/disagg_epd_proxy
 `--ec-consumer-zmq-addrs` supplies the PD EC control addresses that the proxy
 passes to the Encoder. It is an argument of that script, not a `vllm serve`
 option. See the upstream
-[ECMooncakeConnector usage guide](https://github.com/vllm-project/vllm/blob/main/docs/features/mooncake_ec_connector_usage.md).
+[ECMooncakeConnector usage guide](https://github.com/vllm-project/vllm/blob/main/docs/features/disagg_encoder.md#ecmooncakeconnector).
 
 The EC address must match PD's `ec_ip` and `ec_port`. Static
 `--ec-consumer-zmq-addrs` supports **E + PD** with
@@ -485,7 +485,7 @@ EOF
 Store reuse is an optional producer-side feature. Configure it only on the
 Encoders; PD keeps its EC consumer configuration. For independently managed
 capacity, prefer [standalone Store mode](#standalone-store-mode), following the
-[Upstream cross-Encoder cache guide](https://github.com/vllm-project/vllm/blob/main/docs/features/cross_encoder_cache.md).
+[Upstream cross-Encoder cache guide](https://github.com/vllm-project/vllm/blob/main/docs/features/disagg_encoder.md#cross-encoder-output-reuse).
 The embedded example below keeps storage in the Encoder processes.
 
 ### Start a RAM Store
@@ -759,7 +759,7 @@ implement this guide's Mooncake EC routing contract.
 ## Related guides
 
 - [Upstream ECMooncakeConnector documentation PR #59196](https://github.com/vllm-project/vllm/pull/59196)
-- [Upstream cross-Encoder cache guide](https://github.com/vllm-project/vllm/blob/main/docs/features/cross_encoder_cache.md)
+- [Upstream cross-Encoder cache guide](https://github.com/vllm-project/vllm/blob/main/docs/features/disagg_encoder.md#cross-encoder-output-reuse)
 - [Ascend encoder-cache offload](encoder_cache_offload.md) for shared CPU-memory caching with `ECCPUConnector`
 - [Mooncake PD disaggregation on one node](../../tutorials/features/pd_disaggregation_mooncake_single_node.md)
 - [Mooncake PD disaggregation across nodes](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md)

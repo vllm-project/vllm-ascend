@@ -4,21 +4,29 @@
 
 import json
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
-from vllm.distributed.ec_transfer.ec_connector.example_connector import ECExampleConnector
 
 from examples.disaggregated_encoder import replay_pull as replay
 from examples.disaggregated_encoder.disagg_epd_proxy import ProxyStats
+from vllm_ascend.utils import vllm_version_is
+
+if TYPE_CHECKING or not vllm_version_is("0.36.0"):
+    from vllm.distributed.ec_transfer.ec_connector.example.connector import ECExampleConnector
+else:
+    from vllm.distributed.ec_transfer.ec_connector.example_connector import ECExampleConnector
 
 
 def test_ec_cache_key_matches_connector(tmp_path):
     connector = object.__new__(ECExampleConnector)
     connector._storage_path = str(tmp_path)
     mm_hash = "content:abc123"
-    folder = connector._generate_foldername_debug(mm_hash, create_folder=False)
-    assert folder == str(tmp_path / replay.ec_cache_key(mm_hash))
+    path = Path(connector._generate_filename_debug(mm_hash, create_folder=False))
+    assert path.parent.parent == tmp_path.resolve()
+    assert replay.ec_file_key(path) == replay.ec_cache_key(mm_hash)
 
 
 @pytest.fixture

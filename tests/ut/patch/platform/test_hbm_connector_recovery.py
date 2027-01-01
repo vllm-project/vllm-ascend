@@ -70,7 +70,7 @@ def test_pool_close_releases_shared_engine_and_rebinds():
     backend = NS(
         store=calls.store,
         _store_init_lock=threading.Lock(),
-        _device_regions={100: 20},
+        _registered_regions={100: 20},
         _released_regions={100},
     )
     calls.store.close.return_value = None
@@ -104,7 +104,7 @@ def test_pool_close_releases_shared_engine_and_rebinds():
         )
         if name.startswith("release"):
             regions = method([pool, pd], 1)
-            assert not backend._device_regions and not backend._released_regions
+            assert not backend._registered_regions and not backend._released_regions
         else:
             method(NS(), [pool, pd], regions)
     assert backend.store.engine is manager.transfer_engine
@@ -178,6 +178,7 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
             remote_layer_index_pairs={},
             get_and_clear_finished_requests=Mock(),
             get_and_clear_invalid_block_ids=Mock(),
+            transform_executor=None,
         )
     )
     metadata = make_dataclass("Metadata", [("te_rpc_port", int)], frozen=path == V2)(123)
@@ -287,9 +288,12 @@ def test_failed_pull_invalidates_only_its_snapshot_without_retry(ft, refreshed):
         remote_metadata={"peer": cached},
         remote_metadata_lock=threading.Lock(),
         _append_spec_transfer_addresses=Mock(return_value=post_read),
+        transform_executor=None,
     )
     metadata = NS(
-        layer_dcp_sizes=[1], metadata_by_pcp_rank={0: NS(metadata_by_tp_rank={0: NS(local_ip="host", te_rpc_port=123)})}
+        layer_dcp_sizes=[1],
+        kv_transforms={},
+        metadata_by_pcp_rank={0: NS(metadata_by_tp_rank={0: NS(local_ip="host", te_rpc_port=123)})},
     )
     with pytest.raises(RuntimeError, match="KV transfer failed"):
         execute(recv, 0, 0, 0, 1, 1, 1, metadata, {0: {(0, 0): [("R", [1], [2])]}}, snapshot)

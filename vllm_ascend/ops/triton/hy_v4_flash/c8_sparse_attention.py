@@ -169,38 +169,43 @@ def _read_c8_rows(
     else:
         position = tl.load(positions + i, in_bounds, -1)
         live = in_bounds & (position >= 0)
-    table_offset = (position // PAGE_SIZE) * TABLE_COLUMN_STRIDE
-    if TABLE_ROW_STRIDE:
-        table_offset += (i // POSITIONS_PER_REQUEST) * TABLE_ROW_STRIDE
-    page = tl.load(block_table + table_offset, live, 0).to(tl.int64)
-    slot = page * PAGE_SIZE + position % PAGE_SIZE
-    lane = tl.arange(0, LATENT)
-    bits = tl.load(cache + slot[:, None] * ROW_BYTES + lane[None, :], live[:, None], 0)
-    groups = tl.arange(0, LATENT // SCALE_TILE)
-    scale = tl.load(
-        scale_cache + slot[:, None] * (ROW_BYTES // 4) + (LATENT + 2 * ROPE) // 4 + groups[None, :],
-        live[:, None],
-        0.0,
-    )
-    # Read each scale once and broadcast it in the vector buffer to its 128 values.
-    value = _decode_e4m3fn(bits).reshape((ROWS, LATENT // SCALE_TILE, SCALE_TILE))
-    latent = (value * scale[:, :, None]).reshape((ROWS, LATENT))
-    if value_output is not None:
-        latent = latent.to(output.dtype.element_ty)
-    output_live = in_bounds
-    dst_row = i
+    # Hot FlashMLA slots have no history to import. Mixed tiles keep the row masks.
+    needs_copy = True
     if output_slots is not None:
-        dst_row = tl.load(output_slots + i, live, -1)
-        output_live = live & (dst_row >= 0)
-    dst = dst_row[:, None] * (LATENT + ROPE)
-    tl.store(output + dst + lane[None, :], latent, output_live[:, None])
-    if value_output is not None:
-        tl.store(value_output + i[:, None] * LATENT + lane[None, :], latent, in_bounds[:, None])
-    r = tl.arange(0, ROPE)
-    rope = tl.load(rope_cache + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + r[None, :], live[:, None], 0.0)
-    if value_output is None:
-        rope = rope.to(tl.float32)
-    tl.store(output + dst + LATENT + r[None, :], rope, output_live[:, None])
+        needs_copy = tl.sum(live.to(tl.int32), 0) > 0
+    if needs_copy:
+        table_offset = (position // PAGE_SIZE) * TABLE_COLUMN_STRIDE
+        if TABLE_ROW_STRIDE:
+            table_offset += (i // POSITIONS_PER_REQUEST) * TABLE_ROW_STRIDE
+        page = tl.load(block_table + table_offset, live, 0).to(tl.int64)
+        slot = page * PAGE_SIZE + position % PAGE_SIZE
+        lane = tl.arange(0, LATENT)
+        bits = tl.load(cache + slot[:, None] * ROW_BYTES + lane[None, :], live[:, None], 0)
+        groups = tl.arange(0, LATENT // SCALE_TILE)
+        scale = tl.load(
+            scale_cache + slot[:, None] * (ROW_BYTES // 4) + (LATENT + 2 * ROPE) // 4 + groups[None, :],
+            live[:, None],
+            0.0,
+        )
+        # Read each scale once and broadcast it in the vector buffer to its 128 values.
+        value = _decode_e4m3fn(bits).reshape((ROWS, LATENT // SCALE_TILE, SCALE_TILE))
+        latent = (value * scale[:, :, None]).reshape((ROWS, LATENT))
+        if value_output is not None:
+            latent = latent.to(output.dtype.element_ty)
+        output_live = in_bounds
+        dst_row = i
+        if output_slots is not None:
+            dst_row = tl.load(output_slots + i, live, -1)
+            output_live = live & (dst_row >= 0)
+        dst = dst_row[:, None] * (LATENT + ROPE)
+        tl.store(output + dst + lane[None, :], latent, output_live[:, None])
+        if value_output is not None:
+            tl.store(value_output + i[:, None] * LATENT + lane[None, :], latent, in_bounds[:, None])
+        r = tl.arange(0, ROPE)
+        rope = tl.load(rope_cache + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + r[None, :], live[:, None], 0.0)
+        if value_output is None:
+            rope = rope.to(tl.float32)
+        tl.store(output + dst + LATENT + r[None, :], rope, output_live[:, None])
 
 
 def copy_c8_rows_to_bf16(cache, block_table, block_size, positions, output_slots, output):
@@ -586,7 +591,8 @@ def attend_compact_c8(query, packed, selected, sink, scale, *, fuse_metadata=Fal
         indices = torch.arange(width, device=query.device, dtype=torch.int32)
         indices = indices.view(1, 1, 1, width).expand(queries, 1, 1, width).contiguous()
         if preserve_gaps:
-            used_lengths = torch.where(lengths > 0, width, 1)
+            # Two Python integer branches in torch.where would promote lengths to int64.
+            used_lengths.masked_fill_(lengths > 0, width)
             indices = indices.masked_fill(selected[:, None, None] < 0, -1)
     # The sparse Decode route retains physical slot indices across holes. For
     # sliding windows the valid candidates are contiguous and lengths trim the tail.

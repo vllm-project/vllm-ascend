@@ -19,7 +19,7 @@ from vllm.assets.image import ImageAsset
 from vllm.multimodal.utils import encode_image_url
 from vllm.utils.network_utils import get_open_port
 
-from examples.disaggregated_encoder.replay_pull import ec_cache_key
+from examples.disaggregated_encoder.replay_pull import ec_cache_key, ec_file_key
 from tests.e2e.conftest import DisaggEpdProxy, RemoteEPDServer
 
 MODEL = "Qwen/Qwen2.5-VL-7B-Instruct"
@@ -183,7 +183,7 @@ def metrics(port: int) -> str:
 
 
 def ec_hashes(storage: str) -> set[str]:
-    return {path.parent.name for path in Path(storage).rglob("*.safetensors")}
+    return {ec_file_key(path) for path in Path(storage).rglob("*.safetensors")}
 
 
 def images() -> list[str]:

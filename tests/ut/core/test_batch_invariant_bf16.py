@@ -52,6 +52,7 @@ class TestBatchInvariantBf16:
             batch_invariant,
             addmm_batch_invariant=triton_addmm,
             bmm_batch_invariant=MagicMock(),
+            mean_batch_invariant=MagicMock(),
             softmax_batch_invariant=MagicMock(),
             _batch_invariant_LIB=None,
             create=True,

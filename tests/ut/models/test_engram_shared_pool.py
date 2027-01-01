@@ -580,7 +580,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     exec(compile(tree, str(path), "exec"), ns)
     torch.testing.assert_close(model_obj.engram_rotation, rotation)
     assert model_obj.engram_hash == "hash" and model_obj.decoder_replay_layers is replay
-    assert context == {"model.decoder_replay": replay}
+    assert context == {}
     assert len(embedding_options) == 1
     options = embedding_options[0]
     assert options.get("local_vmm", False) is False

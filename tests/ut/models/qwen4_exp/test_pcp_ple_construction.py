@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import CompilationMode
 
 from vllm_ascend.attention import gdn
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -29,8 +30,9 @@ from vllm_ascend.ops import head_parallel
 def test_head_parallel_group_uses_global_model_config(
     tp, pcp, hc_sp, moe_sp, has_gdn, local_gdn, build_group, device_type, monkeypatch
 ):
-    build_group = build_group and device_type == AscendDeviceType.A3
+    build_group = build_group and device_type in (AscendDeviceType.A2, AscendDeviceType.A3)
     config = SimpleNamespace(
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp,
             prefill_context_parallel_size=pcp,
@@ -100,7 +102,7 @@ def test_ple_construction_and_registration(monkeypatch, dp, pcp, expected):
             tensor_parallel_size=1,
             decode_context_parallel_size=1,
         ),
-        compilation_config=SimpleNamespace(static_forward_context=registry),
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE, static_forward_context=registry),
     )
     prefix = "model.layers.2.ple"
 
