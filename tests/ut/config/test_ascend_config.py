@@ -63,7 +63,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.feature_validation import _validate_parallel_config
 from vllm_ascend.logger import _LOG_DIR, _LOG_MAX_BYTES, _LOG_MAX_COUNT
-from vllm_ascend.platform import _fix_upstream_eplb_config
+from vllm_ascend.platform import _fix_upstream_eplb_config, _setup_compile_backend, _update_compilation_modes
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
 
 
@@ -1288,6 +1288,30 @@ class TestAscendConfig(TestBase):
                 self.assertEqual(ascend_compilation_config.enable_npugraph_ex, not breakable)
                 self.assertTrue(ascend_compilation_config.enable_static_kernel)
                 self.assertTrue(ascend_compilation_config.enable_super_kernel)
+
+    @_clean_up_ascend_config
+    @patch.dict(os.environ, {"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"})
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_worker_rebuilds_compilation_config_without_cudagraphs(self, mock_check_and_update_config):
+        driver = VllmConfig()
+        driver.model_config.is_encoder_decoder = False
+        driver.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+        driver.additional_config = {
+            "ascend_compilation_config": {"enable_static_kernel": True, "fuse_norm_quant": False}
+        }
+        ascend_config = init_ascend_config(driver)
+        _update_compilation_modes(driver, ascend_config)
+        with patch.object(driver, "_set_cudagraph_sizes"):
+            _setup_compile_backend(driver, compile_backend="test_backend")
+
+        # A spawned worker rebuilds the typed config from the driver's serialized options.
+        worker = VllmConfig()
+        worker.additional_config = deepcopy(driver.additional_config)
+        flags = init_ascend_config(worker).ascend_compilation_config
+        self.assertFalse(flags.enable_npugraph_ex)
+        self.assertFalse(flags.enable_static_kernel)
+        self.assertFalse(flags.enable_super_kernel)
+        self.assertFalse(flags.fuse_norm_quant)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
