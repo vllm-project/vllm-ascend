@@ -294,7 +294,7 @@ jobs:
           # GitHub's bash runs with `-e -o pipefail`.
           grep -vE '^(torch|torch-npu|torchvision|torchaudio|triton-ascend|memfabric_hybrid|memcache_hybrid)[=<>!]' \
             requirements.txt > /tmp/requirements-runtime.txt || true
-          UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r /tmp/requirements-runtime.txt
+          UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r /tmp/requirements-runtime.txt "numba>=0.68"
           uv pip install -e . --no-deps
 
       - name: Install aisbench

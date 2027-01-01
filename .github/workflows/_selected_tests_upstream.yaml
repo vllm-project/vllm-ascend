@@ -191,7 +191,7 @@ jobs:
               CSRC_CACHE_HIT: ${{ steps.cache-csrc.outputs.cache-hit }}
             run: |
               export MAX_JOBS=$(( ${{ matrix.num_npus }} * 23 ))
-              UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r requirements-dev.txt
+              UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r requirements-dev.txt "numba>=0.68"
               # Preserve CI availability during the transition by compiling on
               # the NPU only when the CPU-produced cache is unavailable.
               if [ "$CSRC_CACHE_HIT" = "true" ]; then

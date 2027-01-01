@@ -345,7 +345,7 @@ jobs:
             export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/"
           fi
           pip install uc-manager
-          UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r requirements-dev.txt
+          UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r requirements-dev.txt "numba>=0.68"
           UV_EXTRA_INDEX_URL="" uv pip install --index-url https://pypi.org/simple 'mooncake-transfer-engine-npu===0.3.14.post1'
           # Reinstall triton-ascend last so its files win over upstream triton in the shared triton/ dir.
           UV_EXTRA_INDEX_URL="" uv pip install --index-url https://pypi.org/simple --force-reinstall --no-deps 'triton-ascend==3.6.0.post4'
@@ -489,7 +489,7 @@ jobs:
           COMPILE_CUSTOM_KERNELS: 0
         run: |
           set -euo pipefail
-          UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r requirements-dev.txt
+          UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r requirements-dev.txt "numba>=0.68"
           UV_EXTRA_INDEX_URL="" uv pip install --index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261210
           uv pip install -e .
 
