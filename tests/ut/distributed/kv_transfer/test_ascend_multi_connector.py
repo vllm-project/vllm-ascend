@@ -744,8 +744,12 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_offload.config import OffloadAccessMode
 
+    from vllm_ascend.utils import vllm_version_is
+
     offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
     offloading_scheduler.access_mode = OffloadAccessMode.READWRITE
+    if not vllm_version_is("0.36.0"):
+        offloading_scheduler._possible_peer_loads = []
     recorded_block_ids: set[int] = set()
     # vLLM #68860 renamed the write set on the verified vLLM main pin.
     offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
@@ -756,7 +760,7 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     connector._connectors = [chosen, sibling]
     connector._range_load = False
     connector._requests_to_connector = {"req-0": 0}
-    request = SimpleNamespace(request_id="req-0")
+    request = SimpleNamespace(request_id="req-0", num_computed_tokens=0)
     from vllm.v1.kv_offload.base import ReqContext
 
     status = SimpleNamespace(
@@ -785,6 +789,9 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 16)
     # The null block (block_id == 0) is filtered out by the upstream scheduler.
     assert recorded_block_ids == {7, 8, 12}
+    if not vllm_version_is("0.36.0"):
+        assert len(offloading_scheduler._possible_peer_loads) == 1
+        assert offloading_scheduler._possible_peer_loads[0].state is status
 
 
 @pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
