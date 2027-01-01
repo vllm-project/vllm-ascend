@@ -175,15 +175,9 @@ private:
         inQueueX_.EnQue(xLocal);
         xLocal = inQueueX_.DeQue<X_T>();
 #if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
-        // xLocal is read by the scalar unit below, which the queue's
-        // MTE2->V wait does not cover.
-        vllm_ascend::SetWaitFlag<AscendC::HardEvent::MTE2_S>();
-        // Cache the raw X vector in scalar storage for the dot product in
-        // Compute(); re-reading it from UB in the inner loop is the dominant
-        // cost on 310P.
-        for (int32_t i = 0; i < static_cast<int32_t>(maxLoRARank_); i++) {
-            xScalar_[i] = xLocal.GetValue(i);
-        }
+        // Keep one rank vector in UB and reuse it for every weight row.
+        Adds(dupBufferX_.Get<float>(), xLocal, 0.0f, maxLoRARank_);
+        AscendC::PipeBarrier<PIPE_V>();
 #else
         AscendC::LocalTensor<float> xDup = dupBufferX_.Get<float>();
 
@@ -260,31 +254,11 @@ private:
         AscendC::LocalTensor<float> wTmpTensor = tmpBufferW_.Get<float>();
 
 #if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
-        // Atlas 310P runs this on the AI Vector Core, where the explicit
-        // mask + per-repeat-stride form below (mixed half->float cast plus
-        // BlockReduceSum/PairReduceSum) does not reproduce the A2 layout.
-        // Convert the whole weight tile on the vector unit once, then reduce
-        // each rank-length row with an unrolled scalar dot product whose
-        // summation order matches the naive definition.
-        int32_t tileElements = blockReduceRepeatCount * NUM_ELEMENTS_PER_REPEAT;
-        int32_t rank = static_cast<int32_t>(maxLoRARank_);
-        int32_t groups = tileElements / rank;
-        Cast(wTmpTensor, wLocal, AscendC::RoundMode::CAST_NONE, tileElements);
+        const int32_t elements = blockReduceRepeatCount * NUM_ELEMENTS_PER_REPEAT;
+        Cast(wTmpTensor, wLocal, AscendC::RoundMode::CAST_NONE, elements);
         AscendC::PipeBarrier<PIPE_V>();
         inQueueW_.FreeTensor(wLocal);
-        // The scalar unit must not read the converted tile before the vector
-        // unit has produced it.
-        vllm_ascend::SetWaitFlag<AscendC::HardEvent::V_S>();
-        if (rank == static_cast<int32_t>(LORA_RANK_8)) {
-            ComputeRank<static_cast<int32_t>(LORA_RANK_8)>(progress, groups, wTmpTensor);
-        } else if (rank == static_cast<int32_t>(LORA_RANK_16)) {
-            ComputeRank<static_cast<int32_t>(LORA_RANK_16)>(progress, groups, wTmpTensor);
-        } else {
-            ComputeRankDynamic(progress, groups, rank, wTmpTensor);
-        }
-        // The scalar writes above must reach the vector unit before
-        // ScaleOutput() adds the incoming Y.
-        vllm_ascend::SetWaitFlag<AscendC::HardEvent::S_V>();
+        ExpandRows310P(yLocal[progress], elements, wTmpTensor);
 #else
         AscendC::LocalTensor<float> xDup = dupBufferX_.Get<float>();
 
@@ -328,35 +302,23 @@ private:
     }
 
 #if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
-    // Reduce one converted weight tile. RANK is a compile-time constant, so the
-    // inner loop unrolls and the cached X values stay in scalar registers.
-    template <int32_t RANK>
-    __aicore__ inline void ComputeRank(int32_t progress, int32_t groups,
-                                       AscendC::LocalTensor<float> wTmpTensor)
+    // Reduce one FP32 weight row per repeat, reusing the same input vector.
+    __aicore__ inline void ExpandRows310P(AscendC::LocalTensor<float> out, int32_t elements,
+                                         AscendC::LocalTensor<float> weights)
     {
-        AscendC::LocalTensor<float> yLocal = tmpBufferY_.Get<float>();
-        for (int32_t g = 0; g < groups; g++) {
-            int32_t base = g * RANK;
-            float acc = 0.0f;
-            for (int32_t r = 0; r < RANK; r++) {
-                acc += xScalar_[r] * wTmpTensor.GetValue(base + r);
-            }
-            yLocal.SetValue(progress + g, acc);
-        }
-    }
-    // Large ranks keep a runtime loop: fully unrolling 32/64 rows grows the
-    // live range of the cached X values and spills them on 310P.
-    __aicore__ inline void ComputeRankDynamic(int32_t progress, int32_t groups, int32_t rank,
-                                              AscendC::LocalTensor<float> wTmpTensor)
-    {
-        AscendC::LocalTensor<float> yLocal = tmpBufferY_.Get<float>();
-        for (int32_t g = 0; g < groups; g++) {
-            int32_t base = g * rank;
-            float acc = 0.0f;
-            for (int32_t r = 0; r < rank; r++) {
-                acc += xScalar_[r] * wTmpTensor.GetValue(base + r);
-            }
-            yLocal.SetValue(progress + g, acc);
+        auto x = dupBufferX_.Get<float>();
+        const int32_t rank = static_cast<int32_t>(maxLoRARank_);
+        constexpr int32_t rowsPerChunk = 128;
+        const uint8_t stride = rank / (32 / sizeof(float));
+        const AscendC::BinaryRepeatParams params = {1, 1, 1, stride, 0, stride};
+        const int32_t rows = elements / rank;
+        for (int32_t row = 0; row < rows; row += rowsPerChunk) {
+            const uint8_t count = rows - row < rowsPerChunk ? rows - row : rowsPerChunk;
+            auto tile = weights[row * rank];
+            AscendC::Mul(tile, x, tile, rank, count, params);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::WholeReduceSum(out[row], tile, rank, count, 1, 1, stride);
+            AscendC::PipeBarrier<PIPE_V>();
         }
     }
 #endif
@@ -391,9 +353,6 @@ private:
     uint32_t numOutputElementsPerInputTile_;
     uint32_t numStreamInPerOutputTile_;
     uint64_t yOffset_;
-    // 310P scalar path: X cached once per token (max supported rank is 64).
-    float xScalar_[64];
-
     // The block stride is set to 1, and 8 blocks in the same repeat are processed continuously.
     // The repeat stride is 8, so the vector unit reads 8 consecutive blocks in the first repeat,
     // reads next 8 consecutive blocks in the second repeat.

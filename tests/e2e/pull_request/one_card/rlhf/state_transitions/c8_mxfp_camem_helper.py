@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import multiprocessing
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -36,12 +35,11 @@ def _make_c8_state_in_camem():
     """Allocate weights-pool v_cache_scale and kv_cache-pool paged views via CaMemAllocator."""
     import torch_npu  # noqa: F401
 
-    from vllm_ascend.attention.attention_c8_mxfp import (
-        AscendC8MXFPAttentionBackendImpl,
-        mxfp_paged_cache_views,
-    )
+    from vllm_ascend.attention.attention_c8_mxfp import mxfp_paged_cache_views
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
     from vllm_ascend.device_allocator.camem import CaMemAllocator
-    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+    from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import AscendC8MXFPKVCacheAttentionMethod
 
     torch.npu.set_device(0)
     device = torch.device("npu:0")
@@ -50,12 +48,12 @@ def _make_c8_state_in_camem():
     initial_scale_npu = (torch.arange(_NUM_KV_HEADS * _V_DIM, dtype=torch.int32) % 100 + 80).to(
         dtype=torch.uint8, device=device
     )
-    with allocator.use_memory_pool(tag="weights"):
-        v_cache_scale = torch.nn.Parameter(
-            torch.empty((_NUM_KV_HEADS * _V_DIM,), dtype=torch.uint8, device=device),
-            requires_grad=False,
-        )
-        v_cache_scale.data.copy_(initial_scale_npu)
+    layer = torch.nn.Module()
+    layer.impl = object.__new__(AscendAttentionBackendImpl)
+    layer.num_kv_heads, layer.head_size_v = _NUM_KV_HEADS, _V_DIM
+    with allocator.use_memory_pool(tag="weights"), torch.device(device):
+        AscendC8MXFPKVCacheAttentionMethod({}, "attn").create_weights(layer)
+        layer.v_cache_scale.copy_(initial_scale_npu)
     del initial_scale_npu
 
     pitch = _NUM_KV_HEADS * _BLOCK_SIZE * (_K_DIM + _V_DIM + (_K_DIM + _V_DIM) // 32)
@@ -71,22 +69,14 @@ def _make_c8_state_in_camem():
         _BLOCK_SIZE,
         page_stride_bytes=pitch,
     )
-    layer = SimpleNamespace(
-        v_cache_scale=v_cache_scale,
-        impl=object.__new__(AscendC8MXFPAttentionBackendImpl),
-        kv_cache=views,
-    )
-    runner = object.__new__(NPUModelRunner)
-    runner.kv_cache_config = SimpleNamespace(num_blocks=_NUM_PAGES)
-    runner.compilation_config = SimpleNamespace(static_forward_context={"attn": layer})
-    runner._fill_c8_mxfp_v_scale_caches()
+    bind_kv_cache_to_layers({"attn": views}, {"attn": layer})
     torch.npu.synchronize()
-    return device, allocator, raw, layer, runner
+    return device, allocator, raw, layer
 
 
 def run_partial_kv_wake_while_weights_unmapped() -> None:
     """Unmap both pools, wake only kv_cache while weights stay unmapped, and verify restoration."""
-    _device, allocator, _raw, layer, runner = _make_c8_state_in_camem()
+    _device, allocator, _raw, layer = _make_c8_state_in_camem()
     v_scale_cache = layer.kv_cache[3]
     initial_v_scale_cpu = v_scale_cache.detach().cpu().clone()
     assert int(torch.count_nonzero(initial_v_scale_cpu)) == initial_v_scale_cpu.numel()
@@ -96,7 +86,7 @@ def run_partial_kv_wake_while_weights_unmapped() -> None:
     v_scale_cache.zero_()
     torch.npu.synchronize()
 
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
     torch.npu.synchronize()
     assert torch.equal(v_scale_cache.detach().cpu(), initial_v_scale_cpu)
 
@@ -106,7 +96,7 @@ def run_partial_kv_wake_while_weights_unmapped() -> None:
 
 def run_level2_discard_and_refresh() -> None:
     """Discard weights via level-2 sleep, verify restore before reload, then verify refresh."""
-    device, allocator, _raw, layer, runner = _make_c8_state_in_camem()
+    device, allocator, _raw, layer = _make_c8_state_in_camem()
     v_scale_cache = layer.kv_cache[3]
     initial_v_scale_cpu = v_scale_cache.detach().cpu().clone()
     scale_ptr = layer.v_cache_scale.untyped_storage().data_ptr()
@@ -117,28 +107,31 @@ def run_level2_discard_and_refresh() -> None:
     v_scale_cache.zero_()
     torch.npu.synchronize()
 
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
     torch.npu.synchronize()
     assert torch.equal(v_scale_cache.detach().cpu(), initial_v_scale_cpu)
 
-    # Refresh while live v_cache_scale is still zeroed must preserve the valid CPU snapshot.
-    runner.refresh_c8_mxfp_v_scale_cpu_copies()
+    # A partial update leaves the discarded scale zeroed. Check both wake-up
+    # from the CPU snapshot and subsequent page reuse from the live scale.
+    layer.mxfp_v_scale.refresh(kv_resident=False)
     v_scale_cache.zero_()
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
+    v_scale_cache[0].zero_()
+    layer.mxfp_v_scale.refill_pages(torch.tensor([0], dtype=torch.long, device=device))
     torch.npu.synchronize()
     assert torch.equal(v_scale_cache.detach().cpu(), initial_v_scale_cpu)
 
     # After reloading updated non-zero scales, refresh updates the CPU snapshot for the next KV wake.
     updated_scale = (torch.arange(_NUM_KV_HEADS * _V_DIM, dtype=torch.int32) % 100 + 100).to(torch.uint8)
     layer.v_cache_scale.data.copy_(updated_scale.to(device))
-    runner.refresh_c8_mxfp_v_scale_cpu_copies()
+    layer.mxfp_v_scale.refresh(kv_resident=False)
 
     allocator.discard(("kv_cache",))
     allocator.wake_up(tags=["kv_cache"])
     v_scale_cache.zero_()
     torch.npu.synchronize()
 
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
     torch.npu.synchronize()
     expected = updated_scale.view(_NUM_KV_HEADS, _V_DIM // 16, 1, 16, 1).expand_as(initial_v_scale_cpu)
     assert torch.equal(v_scale_cache.detach().cpu(), expected)

@@ -41,7 +41,7 @@ private:
     // 记录GM_ADDR的结构体
     GMAddrParams gmAddrParams;
     // 前处理GMMA8W4PreProcess类
-    GMMA8W4PreProcess preProcess;
+    GMMA8W4PreProcess<mmType::AT::format> preProcess;
     // 中间处理GMMA8W4MidProcess类
     GMMA8W4MidProcess<mmType> midProcess;
     // 后处理GMMA8W4PostProcess类
@@ -113,18 +113,21 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Process()
 
         preProcess.Process(workspaceSplitConfig, workspaceSplitLoopIdx + 1, pipe);
         if ASCEND_IS_AIV {
+            PipeBarrier<PIPE_ALL>();
             pipe->Reset();
-            SyncAll<true>();
         }
         postProcess.Process(tempWorkspaceSplitConfig, workspaceSplitLoopIdx - 1, pipe);
         // 3.第n-1次后处理需要保留第n次的切分数据
         tempWorkspaceSplitConfig = workspaceSplitConfig;
         // reset
         if ASCEND_IS_AIV {
+            PipeBarrier<PIPE_ALL>();
             pipe->Reset();
         }
-        SyncAll<false>();
-        // 3.前一次后处理 && 后一次MM 并行
+        // Mid reads X[i%2] and writes C[i%2]. Pre writes the opposite X half,
+        // while Post reads the opposite C half. Local barriers protect UB reuse.
+        // The next loop-head SyncAll protects workspace reuse, and the final
+        // SyncAll makes the last Matmul result visible to Post.
     }
     // reset
     if ASCEND_IS_AIV {
@@ -183,7 +186,8 @@ GMMSwigluQuantPipelineSchedule<mmType>::UpdateWorkSpaceSplitConfig(WorkSpaceSpli
         if (workspaceSplitConfig.rightMatrixExpertEndIndex == 0) {
             nextTaskNumTmp = groupListGM.GetValue(0);
         } else {
-            for (uint32_t i = 0; i < workspaceSplitConfig.rightMatrixExpertEndIndex; i++) {
+            for (uint32_t i = 0; i <= workspaceSplitConfig.rightMatrixExpertEndIndex && i < gmmSwigluQuantV2->groupListLen;
+                 i++) {
                 nextTaskNumTmp += groupListGM.GetValue(i);
             }
         }

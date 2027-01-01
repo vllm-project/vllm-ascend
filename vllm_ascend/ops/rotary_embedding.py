@@ -17,6 +17,7 @@
 
 import math
 import os
+from contextlib import contextmanager
 
 import torch
 import torch_npu
@@ -24,6 +25,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tp_group
 from vllm.forward_context import is_forward_context_available
 from vllm.logger import logger
+from vllm.model_executor.layers import rotary_embedding as upstream_rope
 from vllm.model_executor.layers.rotary_embedding import (
     DeepseekScalingRotaryEmbedding,
     Gemma4RotaryEmbedding,
@@ -42,7 +44,7 @@ from vllm_ascend.utils import enable_sp, has_rope, is_vl_model
 if HAS_TRITON:
     from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
 
-    from vllm_ascend.ops.triton.rope import rope_forward_triton
+    from vllm_ascend.ops.triton.rope import rope_forward_triton, rope_forward_triton_siso
 
 # Currently, rope ops used on npu requires detached cos && sin as inputs.
 # However, RotaryEmbedding in vllm use cos_sin_cache as a whole variable.
@@ -90,6 +92,48 @@ def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, devi
             rope_dim = int(model_config.hf_text_config.rotary_dim)
         _cos = torch.ones(1, max_num_batched_tokens, 1, rope_dim, dtype=dtype, device=device)
         _sin = torch.zeros(1, max_num_batched_tokens, 1, rope_dim, dtype=dtype, device=device)
+
+
+def apply_mla_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    B, N, D = x.shape
+    S = 1
+    x = x.view(B, N, S, D)
+    x = torch_npu.npu_interleave_rope(x, cos, sin)
+    return x.view(B, N, D)
+
+
+def apply_indexer_rope(
+    states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rope_dim: int, *, is_neox_style: bool
+) -> torch.Tensor:
+    """Rotate indexer queries and keys with the same output layout."""
+    if rope_dim == 0:
+        return states
+    if HAS_TRITON:
+        return rope_forward_triton_siso(states, cos, sin, rope_dim=rope_dim, is_neox_style=is_neox_style)
+
+    rotary, tail = states.split([rope_dim, states.shape[-1] - rope_dim], dim=-1)
+    rotary = rotary.unsqueeze(2)
+    cos = cos.view(-1, 1, 1, rope_dim)
+    sin = sin.view(-1, 1, 1, rope_dim)
+    if is_neox_style:
+        rotary = torch_npu.npu_rotary_mul(rotary, cos, sin)
+    else:
+        rotary = torch_npu.npu_interleave_rope(rotary, cos, sin)
+        # The NPU operator emits split halves. Keep the same interleaved
+        # cache layout as the Triton path.
+        rotary = torch.stack(rotary.chunk(2, dim=-1), dim=-1).flatten(-2)
+    return torch.cat([rotary.squeeze(2), tail], dim=-1)
+
+
+def gather_mla_rope(cos_sin_cache: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather positions from a model-owned cache in MLA's cos/sin layout."""
+    cos, sin = cos_sin_cache.index_select(0, positions).chunk(2, dim=-1)
+    return cos.repeat(1, 2)[:, None, None, :], sin.repeat(1, 2)[:, None, None, :]
+
+
+def get_mla_rotary_buffers() -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the persistent MLA output buffers initialized by the runner."""
+    return _cos_mla, _sin_mla
 
 
 def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
@@ -150,6 +194,63 @@ def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
     _cos_mla[:num_tokens, ...] = cos
     _sin_mla[:num_tokens, ...] = sin
     return _cos_mla[:num_tokens, ...], _sin_mla[:num_tokens, ...]
+
+
+_STATIC_ROPE_CACHES = ("_cos_sin_cache", "_cos_cache", "_sin_cache", "_cos_sin_flat")
+
+
+def clear_rope_caches() -> None:
+    """Drop references to cached RoPE modules and their static buffers."""
+    upstream_rope._ROPE_DICT.clear()
+    for name in _STATIC_ROPE_CACHES:
+        globals()[name] = None
+
+
+@contextmanager
+def rope_cache_construction():
+    """Start with empty RoPE caches and restore the previous references on failure."""
+    instances = upstream_rope._ROPE_DICT
+    previous_instances = dict(instances)
+    previous_caches = {name: globals()[name] for name in _STATIC_ROPE_CACHES}
+    clear_rope_caches()
+    try:
+        yield
+    except BaseException:
+        instances.clear()
+        instances.update(previous_instances)
+        globals().update(previous_caches)
+        raise
+
+
+def rebind_rope_caches(model: torch.nn.Module) -> None:
+    """Publish the first RoPE module's buffers after IPC replaces them."""
+    global _cos_sin_cache, _cos_cache, _sin_cache, _cos_sin_flat
+
+    for module in model.modules():
+        if isinstance(module, (AscendRotaryEmbedding, AscendYaRNRotaryEmbedding, AscendGemma4RotaryEmbedding)):
+            _cos_sin_cache = module.cos_sin_cache
+            if not isinstance(module, AscendRotaryEmbedding):
+                # YaRN and Gemma4 publish only the main table at construction;
+                # IPC replaces that buffer but cannot update its global alias.
+                return
+            cos = module._rope_derived_cos_cache
+            sin = module._rope_derived_sin_cache
+            _cos_cache, _sin_cache = cos, sin
+            width = cos.shape[-1]
+            if (
+                cos.untyped_storage().data_ptr() == sin.untyped_storage().data_ptr()
+                and cos.stride() == sin.stride() == (2 * width, 1)
+                and sin.storage_offset() == cos.storage_offset() + width
+            ):
+                # Restore the daemon's interleaved view without allocating.
+                flat = cos.as_strided((cos.shape[0] * 2, width), (width, 1))
+            else:
+                # Defensive path for a producer that published the two views
+                # in separate storages; own the rebuilt cache as a buffer.
+                flat = torch.stack((cos, sin), dim=1).flatten(0, 1)
+                module.register_buffer("_rope_preload_interleaved_cache", flat, persistent=False)
+            _cos_sin_flat = flat
+            return
 
 
 def _record_cos_sin_cache(cos_sin_cache):
@@ -215,6 +316,50 @@ def _record_cos_and_sin_cache_interleaved(owner: "torch.nn.Module", cos_sin_cach
     # shares the same storage, so the sleep-mode wake backup that restores
     # those buffers in place covers it as well.
     _cos_sin_flat = repeated.view(-1, repeated.shape[-1])
+
+
+def refresh_cos_and_sin_cache_interleaved(owner: "torch.nn.Module", cos_sin_cache) -> None:
+    """Re-derive the published cos/sin pair after a reload rebuilt *cos_sin_cache*.
+
+    Registration above is first-wins on purpose, so a layer that builds its own
+    rotary module cannot displace the table the model published. A weight reload
+    is the one case that has to overwrite it, and only for a table that is
+    itself derived from the weights: Mistral Large 4's LeRoPE cache, which
+    ``load_weights`` rebuilds. Every other model derives its table from the
+    config, so a reload cannot make it stale and this path is not needed.
+
+    The derived tables are refreshed **in place**. ``_cos_cache`` and
+    ``_sin_cache`` are registered as the owner's buffers and are views over the
+    one storage ``_cos_sin_flat`` spans, and those addresses are baked into
+    captured ACL graphs; rebinding them would leave replay reading the previous
+    allocation while the pointers stay valid, so nothing would crash and the
+    rotation would silently use the pre-reload table. Writing through the two
+    views covers every row of that storage — row 2i through ``_cos_cache[i]``,
+    row 2i + 1 through ``_sin_cache[i]`` — so the flat view follows along
+    without being rebuilt.
+    """
+    global _cos_sin_cache
+    if _cos_cache is None or _sin_cache is None:
+        _record_cos_sin_cache(cos_sin_cache)
+        _record_cos_and_sin_cache_interleaved(owner, cos_sin_cache)
+        return
+    hidden_dim = cos_sin_cache.shape[-1] // 2
+    repeated = cos_sin_cache.view(-1, 2, hidden_dim).repeat(1, 1, 2)
+    cos_cache, sin_cache = repeated.chunk(2, dim=1)
+    cos_cache = cos_cache.squeeze(1)
+    sin_cache = sin_cache.squeeze(1)
+    if cos_cache.shape != _cos_cache.shape or sin_cache.shape != _sin_cache.shape:
+        raise ValueError(
+            "The rebuilt rotary cache has a different shape than the published "
+            f"one ({tuple(cos_cache.shape)} against {tuple(_cos_cache.shape)}). "
+            "The published tables cannot be refreshed in place, and captured "
+            "graphs hold their addresses."
+        )
+    # Unlike the derived pair, this one is dereferenced on every lookup rather
+    # than captured, so rebinding the reference is what keeps it current.
+    _cos_sin_cache = cos_sin_cache
+    _cos_cache.copy_(cos_cache)
+    _sin_cache.copy_(sin_cache)
 
 
 def update_cos_sin(positions):
@@ -460,8 +605,19 @@ class AscendGemma4RotaryEmbedding(Gemma4RotaryEmbedding):
         base: float,
         is_neox_style: bool,
         dtype: torch.dtype,
+        scaling_factor: float = 1.0,
     ) -> None:
-        super().__init__(head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype)
+        # v0.36.0 added `scaling_factor` to the upstream proportional RoPE; both
+        # the release lane and vLLM main forward it, so drop the old 0.35 branch.
+        super().__init__(
+            head_size,
+            rotary_dim,
+            max_position_embeddings,
+            base,
+            is_neox_style,
+            dtype,
+            scaling_factor=scaling_factor,
+        )
         vllm_config = get_current_vllm_config()
         self.use_mtp = vllm_config.speculative_config and vllm_config.speculative_config.method == "mtp"
         _record_cos_sin_cache(self.cos_sin_cache)

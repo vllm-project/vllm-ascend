@@ -1420,7 +1420,8 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
             patch("vllm.v1.worker.gpu.kv_connector.get_forward_context", return_value=SimpleNamespace()),
             patch("torch.npu.Event", side_effect=lambda: MagicMock()),
         ):
-            runner = ActiveKVConnector(self.worker.vllm_config, {})
+            self.worker.vllm_config.kv_transfer_config.enable_kv_checksum = False
+            runner = ActiveKVConnector(self.worker.vllm_config, MagicMock(), {}, MagicMock())
             for step in range(2):
                 metadata = MooncakeLayerwiseConnectorMetadata()
                 metadata.requests["req"] = SimpleNamespace(local_block_ids=[[3]], remote_block_ids=[[5]])

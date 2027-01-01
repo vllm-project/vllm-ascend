@@ -8,9 +8,15 @@ GBSA_COMPRESS_RATIO = 4
 GBSA_RESIDUAL_TOKENS = GBSA_COMPRESS_RATIO - 1
 GBSA_PAGE_SIZE = 128
 
-# MXFP8 stores one E8M0 key scale per group of channels.
+# MXFP8 and MXFP4 store one E8M0 key scale per group of channels.
 MXFP8_HEAD_DIM = 256
-MXFP8_GROUP_SIZE = 32
+MX_GROUP_SIZE = 32
+MXFP4_VALUES_PER_BYTE = 2
+# GBSA keeps adjacent E8M0 scale bytes together in the innermost dimension.
+MX_SCALE_PACK_SIZE = 2
+INDEXER_HEAD_DIM = 128
+INDEXER_MXFP4_KEY_BYTES = INDEXER_HEAD_DIM // MXFP4_VALUES_PER_BYTE
+INDEXER_MXFP4_SCALE_BYTES = INDEXER_HEAD_DIM // MX_GROUP_SIZE
 
 
 def resolve_qsa_kv_layout(key_cache: torch.Tensor) -> tuple[int, str]:

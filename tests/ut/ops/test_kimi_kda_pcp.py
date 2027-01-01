@@ -3,10 +3,13 @@
 
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
+from vllm.model_executor.parameter import BlockQuantScaleParameter
 
 from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionMetadataBuilder,
@@ -103,9 +106,52 @@ def test_kda_input_projection_preserves_upstream_padding_and_replication(loader,
         torch.testing.assert_close(projection.weight[-padding:], torch.zeros(padding, 8))
 
 
-@pytest.mark.parametrize(("head_dim", "padding"), [(4, 10), (14, 0)])
 @pytest.mark.parametrize("loader", ["weight_loader", "weight_loader_v2"])
-def test_pcp_projection_allocates_padding_once(head_dim, padding, loader):
+def test_kda_input_projection_replicates_small_block_scales(loader):
+    tp = SimpleNamespace(world_size=2, rank_in_group=1)
+    pcp = SimpleNamespace(world_size=4, rank_in_group=3)
+    block_size = 128
+    with parallel_groups(tp, pcp):
+        projection = KimiKDAInputParallelLinear(
+            block_size, [1024] * 4 + [block_size, 96], 8, padding_size=116, bias=False
+        )
+        load_weight = getattr(projection, loader)
+        projection.weight_block_size = (block_size, block_size)
+        projection.weight_scale = BlockQuantScaleParameter(
+            data=torch.zeros(6, 1, 1, 1), input_dim=2, output_dim=0, weight_loader=load_weight
+        )
+        projection.update_param_tp_status()
+
+    scale = projection.weight_scale
+    q_scale = torch.arange(8, dtype=torch.float32).reshape(8, 1, 1, 1)
+    beta_scale = torch.full((1, 1, 1, 1), 0.5)
+    load_weight(scale, q_scale, 0)
+    load_weight(scale, beta_scale, 5)
+    torch.testing.assert_close(scale[:1], q_scale[7:8])
+    torch.testing.assert_close(scale[5:], beta_scale)
+    assert projection.tp_rank == scale.tp_rank == 7
+
+    # Upstream Kimi uses rank 0's slice for any block count below the group size.
+    small_scale = q_scale[1:3]
+    load_weight(scale, small_scale, 0)
+    torch.testing.assert_close(scale[:1], small_scale[:1])
+    assert projection.tp_rank == scale.tp_rank == 7
+
+    beta_weight = torch.arange(96, dtype=projection.weight.dtype)[:, None].expand(-1, block_size)
+    load_weight(projection.weight, beta_weight, 5)
+    torch.testing.assert_close(projection.weight[5 * block_size : 5 * block_size + 12], beta_weight[84:])
+
+
+def test_replicated_projection_rejects_mismatched_parallel_size():
+    tp = SimpleNamespace(world_size=2, rank_in_group=0)
+    pcp = SimpleNamespace(world_size=2, rank_in_group=0)
+    with parallel_groups(tp, pcp), pytest.raises(ValueError, match="does not match projection group size 4"):
+        KimiKDAInputParallelLinear(8, [32] * 4 + [4, 8], 8, bias=False)
+
+
+@pytest.mark.parametrize(("head_dim", "quant_algo", "padding"), [(4, None, 10), (14, None, 0), (4, "FP8_PB_WO", 90)])
+@pytest.mark.parametrize("loader", ["weight_loader", "weight_loader_v2"])
+def test_pcp_projection_allocates_padding_once(head_dim, quant_algo, padding, loader):
     layer = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
     torch.nn.Module.__init__(layer)
     layer.num_heads = 8
@@ -114,6 +160,12 @@ def test_pcp_projection_allocates_padding_once(head_dim, padding, loader):
     layer.hidden_size = 8
     layer.conv_size = 4
     layer.quant_config = None
+    if quant_algo is not None:
+        layer.quant_config = Mock(spec=ModelOptMixedPrecisionConfig)
+        layer.quant_config.online_quantization_config = None
+        layer.quant_config._resolve_quant_algo.return_value = quant_algo
+        # Exercise the real allocation and loaders on CPU with the model's FP8 alignment.
+        layer.quant_config.get_quant_method.side_effect = lambda *_args, **_kwargs: UnquantizedLinearMethod()
     config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=2, prefill_context_parallel_size=2))
     tp = SimpleNamespace(world_size=2, rank_in_group=1)
     pcp = SimpleNamespace(world_size=2, rank_in_group=1)

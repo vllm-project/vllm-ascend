@@ -102,3 +102,20 @@ def gather(cache, segments, output):
         parts.quantized_data,
         parts.sf_data,
     )
+
+
+@memoize
+def _index_loader(rows, batch):
+    return load_paged_kv_cache_tl(cache_common.FP4_INDEX_KV_FORMAT, rows, index_batch_size=batch)
+
+
+def gather_index(cache, segments, total):
+    """Load FP4 index keys and packed UE8M0 scales without dequantizing them."""
+    fmt = cache_common.FP4_INDEX_KV_FORMAT
+    rows, parts = split_kv_cache(cache, fmt)
+    keys = cache.new_empty((total, fmt.quantized_bytes), dtype=torch.int8)
+    scales = cache.new_empty((total,), dtype=torch.int32)
+    # DeepInfer can merge four adjacent 64-row segments in a single transfer.
+    batch = 4 if rows == 64 and total >= 16384 else 1
+    _index_loader(rows, batch)(segments, keys, scales, parts.quantized_data, parts.sf_data.view(torch.int32))
+    return keys, scales.view(torch.int16).view(total, 2).t().contiguous().t()

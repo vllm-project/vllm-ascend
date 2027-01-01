@@ -23,19 +23,15 @@ from vllm_ascend.core.recompute_scheduler import (
     DyntraLBRecomputeScheduler,
     RecomputeScheduler,
 )
-from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
 
 
-@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler, BalanceScheduler])
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
 @pytest.mark.parametrize("chunk_budget", [16, 64])
 def test_async_kv_load_transfers_parked_reservation(monkeypatch, scheduler_cls, chunk_budget):
     block_size = 16
     config = make_dyntra_test_config(block_size=block_size)
     config.kv_transfer_config = None
     scheduler = create_dyntra_lb_scheduler(config, scheduler_cls=scheduler_cls)
-    if isinstance(scheduler, BalanceScheduler):
-        scheduler._balance_enabled = True
-        scheduler.balance_queue = [torch.tensor([0], dtype=torch.int)]
     connector = MagicMock(spec=KVConnectorBase_V1)
     connector.get_num_new_matched_tokens.return_value = (block_size, True)
     scheduler.connector = connector
@@ -73,17 +69,12 @@ def test_async_kv_load_transfers_parked_reservation(monkeypatch, scheduler_cls, 
 
 @pytest.mark.parametrize(
     "scheduler_cls",
-    [DyntraLBScheduler, AsyncDyntraLBScheduler, BalanceScheduler],
+    [DyntraLBScheduler, AsyncDyntraLBScheduler],
 )
 @pytest.mark.parametrize("with_connector", [False, True])
 def test_boundary_state_is_drained_consumed_and_not_dispatched(monkeypatch, scheduler_cls, with_connector):
     """Hand off main snapshots locally; preserve release connector metadata."""
     scheduler = create_dyntra_lb_scheduler(make_dyntra_test_config(), scheduler_cls=scheduler_cls)
-    if isinstance(scheduler, BalanceScheduler):
-        # Exercise the local schedule implementation, not its super fallback.
-        scheduler._balance_enabled = True
-        scheduler.balance_queue = [torch.tensor([0], dtype=torch.int)]
-
     scheduler.connector = object() if with_connector else None
     scheduler.ec_connector = None
     scheduler.requests = {"cached": object(), "boundary": object()}
@@ -162,6 +153,7 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
             for index, dtype in enumerate([torch.float16, torch.float32])
         ],
     )
+    kv_cache_config.needs_kv_cache_zeroing = kv_cache_config.has_mixed_precision_kv_cache
     scheduler = scheduler_cls(
         vllm_config=config,
         kv_cache_config=kv_cache_config,
@@ -171,7 +163,7 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
     assert scheduler.needs_kv_cache_zeroing
     connector = MagicMock(spec=KVConnectorBase_V1)
     connector.get_num_new_matched_tokens.return_value = (2 * block_size, async_load)
-    connector.get_loaded_kv_cache_group_ids.return_value = loaded_groups
+    connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = loaded_groups
     scheduler.connector = connector
     request = create_request(1, num_tokens=4 * block_size, block_size=block_size)
     scheduler.add_request(request)
@@ -191,10 +183,11 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
         assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         assert request in scheduler.kv_holding_waiting
         assert request.request_id not in output.num_scheduled_tokens
-        connector.get_loaded_kv_cache_group_ids.assert_called_once_with(request)
+        connector.get_loaded_kv_cache_group_ids_for_prefix.assert_called_once_with(request, 2 * block_size)
     else:
         assert request.request_id in output.num_scheduled_tokens
         connector.get_loaded_kv_cache_group_ids.assert_not_called()
+        connector.get_loaded_kv_cache_group_ids_for_prefix.assert_not_called()
 
     # A later local allocation must still be zeroed, even for a transferred group.
     connector.get_num_new_matched_tokens.return_value = (0, False)

@@ -22,7 +22,6 @@ from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
 from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import vllm_version_is
 
 
 class _FakeNpuPlatform:
@@ -34,30 +33,15 @@ class _FakeNpuPlatform:
 
 @contextmanager
 def _npu_parallel_config_platform():
-    if not vllm_version_is("0.34.0"):
-        with patch.object(parallel_module, "current_platform", NPUPlatform()):
-            yield
-        return
-    proxy = parallel_module.current_platform
-    assert isinstance(proxy, patch_eplb._CudaAlikeEplbPlatformProxy)
-    original_platform = proxy._platform
-    proxy._platform = _FakeNpuPlatform()
-    try:
+    with patch.object(parallel_module, "current_platform", NPUPlatform()):
         yield
-    finally:
-        proxy._platform = original_platform
+    return
 
 
 @contextmanager
 def _without_any_hixl_binding():
-    """Make both the official package and the ctypes fallback unavailable."""
-    with (
-        patch.dict("sys.modules", {"hixl": None}),
-        patch(
-            "vllm_ascend.distributed.eplb.hixl_compat.ensure_available",
-            side_effect=RuntimeError("No CANN HIXL libraries found"),
-        ),
-    ):
+    """Make the official hixl package unavailable."""
+    with patch.dict("sys.modules", {"hixl": None}):
         yield
 
 
@@ -91,27 +75,14 @@ def test_parallel_and_vllm_config_keep_upstream_validation():
 
 
 def test_eplb_policy_config_supports_stair_and_default():
-    if not vllm_version_is("0.34.0"):
-        for name, expected in ((None, "stair"), ("stair", "stair"), ("default", "default")):
-            config = EPLBConfig(policy=name, communicator="hixl")
-            assert config.policy == name
-            NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=config))
-            assert config.policy == expected
-        with pytest.raises(ValueError, match="Unknown Ascend EPLB policy"):
-            NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=EPLBConfig(policy="other")))
-        return
-
-    assert EPLBConfig().policy == "stair"
-    assert EPLBConfig(policy="stair", use_async=True).policy == "stair"
-    assert EPLBConfig(policy="default").policy == "default"
-
-    with pytest.raises(ValueError, match="Input should be 'default' or 'stair'"):
-        EPLBConfig(policy="other")
-    with pytest.raises(ValueError, match="torch_nccl communicator is incompatible"):
-        EPLBConfig(policy="stair", communicator="torch_nccl")
-
-    patch_eplb._patch_eplb_policy_config()
-    assert EPLBConfig().policy == "stair"
+    for name, expected in ((None, "stair"), ("stair", "stair"), ("default", "default")):
+        config = EPLBConfig(policy=name, communicator="hixl")
+        assert config.policy == name
+        NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=config))
+        assert config.policy == expected
+    with pytest.raises(ValueError, match="Unknown Ascend EPLB policy"):
+        NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=EPLBConfig(policy="other")))
+    return
 
 
 def test_eplb_communicator_config_supports_hixl():
@@ -119,14 +90,11 @@ def test_eplb_communicator_config_supports_hixl():
     assert EPLBConfig(communicator="hixl").communicator == "hixl"
     assert EPLBConfig(communicator="torch_gloo").communicator == "torch_gloo"
 
-    if not vllm_version_is("0.34.0"):
-        for name in ("torch_nccl", "torch_xccl", "symm_mem"):
-            config = EPLBConfig(communicator=name)
-            with pytest.raises(ValueError, match="requires the torch_gloo or hixl communicator"):
-                NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=config))
-        return
-    patch_eplb._patch_eplb_communicator_config()
-    assert EPLBConfig(communicator="hixl").communicator == "hixl"
+    for name in ("torch_nccl", "torch_xccl", "symm_mem"):
+        config = EPLBConfig(communicator=name)
+        with pytest.raises(ValueError, match="requires the torch_gloo or hixl communicator"):
+            NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=config))
+    return
 
 
 def _resolver_fixtures(communicator=None, auto_selected=False, additional_config=None):
@@ -152,20 +120,19 @@ def _resolver_fixtures(communicator=None, auto_selected=False, additional_config
 
 
 def test_resolve_ascend_communicator_selects_hixl_when_group_agrees():
-    for binding in ("official", "ctypes"):
-        for provisional in (None, "torch_gloo", "hixl"):
-            parallel_config, ascend_eplb_config, vllm_config = _resolver_fixtures(
-                communicator=provisional, auto_selected=True
-            )
-            with (
-                patch.object(patch_eplb, "_group_hixl_binding_consensus", return_value=binding),
-                patch("vllm_ascend.patch.platform.patch_eplb.get_current_vllm_config", return_value=vllm_config),
-            ):
-                stair_config = patch_eplb.resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
+    for provisional in (None, "torch_gloo", "hixl"):
+        parallel_config, ascend_eplb_config, vllm_config = _resolver_fixtures(
+            communicator=provisional, auto_selected=True
+        )
+        with (
+            patch.object(patch_eplb, "_group_hixl_binding_consensus", return_value="official"),
+            patch("vllm_ascend.patch.platform.patch_eplb.get_current_vllm_config", return_value=vllm_config),
+        ):
+            stair_config = patch_eplb.resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
 
-            assert parallel_config.eplb_config.communicator == "hixl"
-            assert stair_config is ascend_eplb_config.stair_config
-            assert vllm_config.additional_config == {}
+        assert parallel_config.eplb_config.communicator == "hixl"
+        assert stair_config is ascend_eplb_config.stair_config
+        assert vllm_config.additional_config == {}
 
 
 def test_resolve_ascend_communicator_falls_back_to_gloo_and_clamps_unset_limits():
@@ -199,7 +166,7 @@ def test_resolve_ascend_communicator_keeps_explicit_limits_on_gloo_fallback():
         },
     )
     with (
-        patch.object(patch_eplb, "_group_hixl_binding_consensus", return_value="mixed"),
+        patch.object(patch_eplb, "_group_hixl_binding_consensus", return_value="none"),
         patch("vllm_ascend.patch.platform.patch_eplb.get_current_vllm_config", return_value=vllm_config),
         patch.object(patch_eplb.logger, "warning") as warning,
     ):
@@ -247,9 +214,7 @@ def test_group_hixl_binding_consensus_combines_rank_bindings(monkeypatch):
         return patch_eplb._group_hixl_binding_consensus()
 
     assert consensus_with_rank_bindings(["official", "official", "official"]) == "official"
-    assert consensus_with_rank_bindings(["ctypes", "ctypes", "ctypes"]) == "ctypes"
-    assert consensus_with_rank_bindings(["official", "ctypes"]) == "mixed"
-    assert consensus_with_rank_bindings(["ctypes", "none"]) == "none"
+    assert consensus_with_rank_bindings(["official", "none"]) == "none"
 
 
 def test_group_hixl_binding_consensus_degrades_when_probe_fails(monkeypatch):
@@ -262,17 +227,14 @@ def test_group_hixl_binding_consensus_degrades_when_probe_fails(monkeypatch):
 def test_parallel_config_platform_patch_is_idempotent():
     proxy = parallel_module.current_platform
 
-    if vllm_version_is("0.34.0"):
-        patch_eplb._patch_parallel_config()
-    else:
-        assert NPUPlatform.supports_eplb()
-        config = SimpleNamespace(eplb_config=EPLBConfig(policy=None))
-        with patch.object(patch_eplb, "_probe_local_hixl_binding", return_value=("official", None)) as probe:
-            NPUPlatform.check_and_update_eplb_config(config)
-            NPUPlatform.check_and_update_eplb_config(config)
-        probe.assert_called_once_with()
-        assert config.eplb_config.communicator == "hixl"
-        assert not isinstance(proxy, patch_eplb._CudaAlikeEplbPlatformProxy)
+    assert NPUPlatform.supports_eplb()
+    config = SimpleNamespace(eplb_config=EPLBConfig(policy=None))
+    with patch.object(patch_eplb, "_probe_local_hixl_binding", return_value=("official", None)) as probe:
+        NPUPlatform.check_and_update_eplb_config(config)
+        NPUPlatform.check_and_update_eplb_config(config)
+    probe.assert_called_once_with()
+    assert config.eplb_config.communicator == "hixl"
+    assert not isinstance(proxy, patch_eplb._CudaAlikeEplbPlatformProxy)
 
     assert parallel_module.current_platform is proxy
 
@@ -643,11 +605,15 @@ def test_async_worker_stages_each_layer_into_the_buffer_of_its_layout(monkeypatc
     def original_worker(state, cuda_stream, is_profile=False):
         raise AssertionError("Ascend state must use the patched worker")
 
-    patch_eplb._wrap_async_worker(original_worker)(state=state, cuda_stream=MagicMock())
+    stream = MagicMock()
+    patch_eplb._wrap_async_worker(original_worker)(state=state, cuda_stream=stream)
 
     staged = patch_eplb._async_worker.transfer_layer.call_args_list
     assert [call.kwargs["expert_weights_buffer"] is shared for call in staged] == [True, False, True]
     assert staged[1].kwargs["expert_weights_buffer"] is packed
+    assert stream.record_event.call_count == len(layers)
+    assert stream.record_event.return_value.synchronize.call_count == len(layers)
+    stream.synchronize.assert_not_called()
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -829,21 +795,23 @@ def test_hixl_worker_consumption_events_are_scoped_to_model_cycle_and_layer(monk
         raise AssertionError("Ascend state must use the patched worker")
 
     worker = patch_eplb._wrap_async_worker(original_worker)
+    stream = MagicMock()
     if fail_transfer:
         with pytest.raises(RuntimeError, match="layer transfer failed") as error:
-            worker(state, MagicMock())
+            worker(state, stream)
         assert session._error is error.value is failure
         assert not session._usable
         assert transfers == [("draft", 0), ("draft", 1)]
     else:
-        worker(state, MagicMock())
+        worker(state, stream)
         assert transfers == [(name, layer) for _ in range(2) for name in communicators for layer in range(2)]
         session.close()
+    stream.synchronize.assert_not_called()
     assert all(communicator._consumed_event is None for communicator in communicators.values())
     assert all(model_state.pending_result is None for model_state in model_states.values())
 
 
-@pytest.mark.parametrize("failure_stage", ["context", "synchronize"])
+@pytest.mark.parametrize("failure_stage", ["context", "record", "synchronize"])
 def test_hixl_async_failure_outside_execute_exits_rpc_and_retains_shared_storage(monkeypatch, failure_stage):
     session, communicators, engine = _shared_models(monkeypatch)
     session.initialize(communicators)
@@ -854,7 +822,11 @@ def test_hixl_async_failure_outside_execute_exits_rpc_and_retains_shared_storage
         session._acl_context = object()
         monkeypatch.setattr(sys.modules["acl"].rt, "set_context", lambda _context: 1)
     else:
-        stream.synchronize.side_effect = RuntimeError("NPU synchronization failed")
+        if failure_stage == "record":
+            stream.record_event.side_effect = RuntimeError("NPU synchronization failed")
+        else:
+            stream.record_event.return_value.synchronize.side_effect = RuntimeError("NPU synchronization failed")
+        monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", MagicMock(side_effect=AssertionError))
     old_mapping = torch.tensor([[0, 1], [0, 1]])
     new_mapping = torch.tensor([[1, 0], [0, 1]])
     model_state = SimpleNamespace(
@@ -891,14 +863,17 @@ def test_hixl_async_failure_outside_execute_exits_rpc_and_retains_shared_storage
     assert session._error is failure.value
     assert not session._usable
     assert model_state.pending_result is None
-    assert transfer.call_count == int(failure_stage == "synchronize")
+    assert transfer.call_count == int(failure_stage != "context")
+    if failure_stage != "context":
+        stream.record_event.assert_called_once_with()
+    stream.synchronize.assert_not_called()
     for communicator in communicators.values():
         with pytest.raises(RuntimeError, match="HIXL EPLB session is closed or failed"):
             communicator.set_stream(stream)
     rpc = SimpleNamespace(rank=0, worker=SimpleNamespace(step=state.step), handle_output=MagicMock())
     payload: tuple[str, tuple[()], dict[str, object], None] = ("step", (), {}, None)
     with pytest.raises(SystemExit, match="worker must terminate") as fatal:
-        WorkerProc._execute_worker_rpc(rpc, payload if vllm_version_is("0.34.0") else (1, *payload))
+        WorkerProc._execute_worker_rpc(rpc, (1, *payload))
     assert fatal.value.__cause__ is failure.value
     rpc.handle_output.assert_not_called()
     assert session._storage_refs == storage_refs

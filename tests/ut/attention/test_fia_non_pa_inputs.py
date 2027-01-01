@@ -24,7 +24,7 @@ def _make_impl(impl_cls=AscendAttentionBackendImpl):
     impl.head_size = 4
     impl.scale = 0.5
     impl.attn_type = AttentionType.DECODER
-    impl.use_bnsd_kv_cache = False
+    impl.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout="LBNHC"))
     impl.key_cache = None
     impl.value_cache = None
     impl.sliding_window = None
@@ -95,7 +95,7 @@ def test_non_pa_params_preserve_current_kv_inputs(contiguous, cross_attention):
 )
 def test_pa_params_preserve_cache_storage_and_stride(use_bnsd, state):
     impl = _make_impl()
-    impl.use_bnsd_kv_cache = use_bnsd
+    impl.vllm_config.cache_config.kv_cache_layout = "LBHNC" if use_bnsd else "LBNHC"
     shape = (2, 2, 1, 3, 4) if use_bnsd else (2, 2, 3, 1, 4)
     backing = torch.arange(48, dtype=torch.float32).view(shape)
     impl.key_cache, impl.value_cache = backing[:, 0], backing[:, 1]
@@ -109,6 +109,40 @@ def test_pa_params_preserve_cache_storage_and_stride(use_bnsd, state):
         assert not actual.is_contiguous()
         assert actual.data_ptr() == original.data_ptr()
         assert actual.storage_offset() == original.storage_offset()
+        assert actual.stride(0) == original.stride(0)
+        torch.testing.assert_close(actual.reshape(original.shape), original)
+
+
+@pytest.mark.parametrize(
+    "window, heads, dtype, packed, has_sinks, expected_ndim",
+    [
+        (4096, 1, torch.bfloat16, True, False, 3),
+        (1024, 1, torch.float16, True, False, 3),
+        (None, 1, torch.bfloat16, True, False, 4),
+        (4096, 2, torch.bfloat16, True, False, 4),
+        (4096, 1, torch.int8, True, False, 4),
+        (4096, 1, torch.bfloat16, False, False, 4),
+        (4096, 1, torch.bfloat16, True, True, 4),
+    ],
+)
+def test_fia_hnd_sliding_window_views(window, heads, dtype, packed, has_sinks, expected_ndim):
+    impl = _make_impl()
+    impl.vllm_config.cache_config.kv_cache_layout = "LBHNC"
+    impl.sliding_window = window
+    impl.num_kv_heads = heads
+    impl.sinks = torch.zeros(impl.num_heads) if has_sinks else None
+    backing = torch.arange(2 * 2 * heads * 3 * 4).to(dtype).view(2, 2, heads, 3, 4)
+    impl.key_cache, impl.value_cache = backing.unbind(1 if packed else 0)
+    metadata = _make_metadata(AscendAttentionState.SpecDecoding)
+    metadata.causal = False
+
+    key, value, block_size, _, _ = impl._get_fia_params(None, None, metadata)
+
+    assert block_size == 3
+    for actual, original in ((key, impl.key_cache), (value, impl.value_cache)):
+        assert original.shape == (2, heads, 3, 4)
+        assert actual.shape == ((2, 3, 4) if expected_ndim == 3 else original.shape)
+        assert actual.data_ptr() == original.data_ptr()
         assert actual.stride(0) == original.stride(0)
         torch.testing.assert_close(actual.reshape(original.shape), original)
 
@@ -135,15 +169,17 @@ def test_forward_non_pa_branches_receive_contiguous_kv(branch, contiguous, cross
         patch.object(attn_module, "_EXTRA_CTX", SimpleNamespace(capturing=False)),
         patch.object(attn_module.envs_vllm, "VLLM_BATCH_INVARIANT", False),
         patch.object(attn_module, "get_current_hardware_profile", return_value=Mock(supports=lambda _: False)),
-        patch.object(attn_module.torch_npu, "npu_fused_infer_attention_score", create=True) as direct_fia,
-        patch.object(attn_module.DeviceOperator, "npu_fused_infer_attention_score") as device_fia,
+        patch.object(
+            attn_module.torch_npu,
+            "npu_fused_infer_attention_score",
+            create=True,
+            return_value=(torch.ones_like(query), None),
+        ) as fia,
     ):
-        selected_fia = device_fia if branch == "causal" else direct_fia
-        selected_fia.return_value = (torch.ones_like(query), None)
         result = impl.forward_fused_infer_attention(query, key, value, metadata, output)
 
-    selected_fia.assert_called_once()
-    kwargs = selected_fia.call_args.kwargs
+    fia.assert_called_once()
+    kwargs = fia.call_args.kwargs
     if branch == "non_causal":
         assert kwargs["sparse_mode"] == 0
         assert "atten_mask" not in kwargs
@@ -177,10 +213,12 @@ def test_non_causal_fia_mask_params(window, expected_mode, expected_tokens):
         builder_cls.assert_called_once()
 
 
+@pytest.mark.parametrize("window", [None, 2048])
 @pytest.mark.parametrize("v2", [False, True])
 @pytest.mark.parametrize("use_pa", [False, True])
-def test_graph_workspace_and_task_preserve_fia_layout_contract(v2, use_pa):
+def test_graph_workspace_and_task_preserve_fia_layout_contract(v2, use_pa, window):
     impl = _make_impl()
+    impl.sliding_window = window
     metadata = _make_metadata(AscendAttentionState.DecodeOnly if use_pa else AscendAttentionState.PrefillNoCache)
     query = torch.zeros(3, 2, 4)
     key, value = _strided_kv(), _strided_kv()
@@ -211,6 +249,7 @@ def test_graph_workspace_and_task_preserve_fia_layout_contract(v2, use_pa):
     expected_key = impl.key_cache.view(2, 3, 4) if use_pa else key
     expected_value = impl.value_cache.view(2, 3, 4) if use_pa else value
     for kwargs in (workspace_kwargs, task_kwargs):
+        assert kwargs["pre_tokens"] == (2047 if window else attn_module.SWA_INT_MAX)
         assert kwargs["block_table"] is (metadata.block_tables if use_pa else None)
         for name, original in (("key", expected_key), ("value", expected_value)):
             assert kwargs[name].is_contiguous() == (not use_pa)
@@ -235,11 +274,13 @@ def test_graph_workspace_and_task_preserve_fia_layout_contract(v2, use_pa):
 
 @pytest.fixture(params=["BLHNC", "LBNHC"])
 def c8_paged_cache(request, monkeypatch):
+    config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout=request.param, block_size=256))
+    monkeypatch.setattr(attn_module, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", request.param)
     shape = attn_module.AscendAttentionBackend.get_kv_cache_shape(4, 128, 8, 128, "int8")
     impl = _make_impl(AscendC8AttentionBackendImpl)
+    impl.vllm_config = config
     impl.enable_c8_quant = True
-    impl.use_bnsd_kv_cache = request.param == "BLHNC"
     impl.num_heads = impl.num_kv_heads = 8
     impl.head_size = 128
     # NZ storage is identical for both outer shapes. Mark each physical page
@@ -255,7 +296,7 @@ def c8_paged_cache(request, monkeypatch):
 def test_c8_paged_write_uses_cache_geometry(c8_paged_cache):
     impl, _ = c8_paged_cache
     impl.kv_sharing_target_layer_name = None
-    impl.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=256))
+    impl.vllm_config.cache_config.block_size = 256
     metadata = _make_metadata()
     metadata.slot_mapping = torch.arange(3)
     query = torch.zeros(3, 8, 128)

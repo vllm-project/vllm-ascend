@@ -8,11 +8,12 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.config.vllm import set_current_vllm_config
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 import vllm_ascend.ops.vocab_parallel_embedding as vocab_module
-from vllm_ascend.models import quarot_utils, qwen3_dflash2
+from vllm_ascend.models import quarot_utils, qwen3_dflash, qwen3_dflash2
 from vllm_ascend.models.kimi_k3.kimi_k3_dspark import AscendK3DSparkForCausalLM
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
@@ -22,12 +23,11 @@ from vllm_ascend.worker.v2.spec_decode.dspark import speculator as shared
 @pytest.mark.parametrize("fail", [False, True])
 def test_post_process_receives_target_config_after_loading(monkeypatch, fail):
     events: list[tuple[str, object]] = []
-    config = SimpleNamespace(
-        quant_config=object(),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
-    )
+    config = SimpleNamespace(quant_config=object())
     spec = shared.AscendDSparkSpeculator.__new__(shared.AscendDSparkSpeculator)
     spec.vllm_config = config
+    spec.draft_model_config = SimpleNamespace(hf_config=SimpleNamespace())
+    spec.context_kv_only = False
     target = object()
     draft = SimpleNamespace(
         post_process=lambda received: events.append(("post_process", received)),
@@ -56,6 +56,7 @@ def test_post_process_receives_target_config_after_loading(monkeypatch, fail):
     [
         (AscendQwen3DSparkForCausalLM, "fc", 2),
         (AscendK3DSparkForCausalLM, "context_proj", 2),
+        (qwen3_dflash.AscendDFlashQwen3ForCausalLM, "fc", 5),
         (DFlash2Qwen3ForCausalLM, "fc", 6),
     ],
 )
@@ -75,6 +76,7 @@ def test_post_process_aligns_weights_without_modifying_target(
     torch.nn.Module.__init__(draft)
     draft.model = torch.nn.Module()
     projection = torch.nn.Linear(2 * num_aux_layers, 2, bias=False, dtype=torch.float64)
+    projection.quant_method = MagicMock(spec=UnquantizedLinearMethod)
     # Distinct, exactly representable weights keep this basis check independent
     # of the helper's intentional float32 conversion and random cancellation.
     with torch.no_grad():
@@ -92,8 +94,8 @@ def test_post_process_aligns_weights_without_modifying_target(
         model_config=SimpleNamespace(model="/target", hf_text_config=SimpleNamespace(vocab_size=4, hidden_size=2))
     )
     rotation = torch.tensor([[0.0, -1.0], [1.0, 0.0]], dtype=torch.float64)
-    monkeypatch.setattr(quarot_utils, "get_rotation_path", lambda received: "/rotation" if rotated else None)
-    monkeypatch.setattr(qwen3_dflash2, "get_rotation_path", lambda received: "/rotation" if rotated else None)
+    for module in (quarot_utils, qwen3_dflash, qwen3_dflash2):
+        monkeypatch.setattr(module, "get_rotation_path", lambda received: "/rotation" if rotated else None)
     monkeypatch.setattr(quarot_utils, "get_pp_group", lambda: SimpleNamespace(world_size=pp_size))
     loader = MagicMock(return_value=rotation)
     monkeypatch.setattr(quarot_utils, "get_rotation_matrix", loader)
@@ -106,13 +108,13 @@ def test_post_process_aligns_weights_without_modifying_target(
         created.append(layer)
         return layer
 
-    def load_layer(layer, path, names, matrix, label):
-        source = target_embed_before if "embed_tokens" in label else target_head_before
+    def load_layer(layer, path, names, matrix):
+        source = target_embed_before if names == quarot_utils.TARGET_EMBED_WEIGHT_NAMES else target_head_before
         layer.weight.copy_(source @ matrix.T if matrix is not None else source)
 
     monkeypatch.setattr(quarot_utils, "VocabParallelEmbedding", make_layer)
     monkeypatch.setattr(quarot_utils, "ParallelLMHead", make_layer)
-    monkeypatch.setattr(quarot_utils, "load_quarot_target_layer", load_layer)
+    monkeypatch.setattr(quarot_utils, "load_target_vocab_shard", load_layer)
     draft.post_process(config)
     assert projection.weight is original_parameter
 
@@ -126,8 +128,9 @@ def test_post_process_aligns_weights_without_modifying_target(
     else:
         loader.assert_not_called()
         torch.testing.assert_close(projection.weight, original_projection)
-    # DFlash2 only invokes weight alignment for rotated targets.
-    reload_embed = rotated or (pp_size > 1 and model_cls is not DFlash2Qwen3ForCausalLM)
+    # Both DFlash variants only invoke weight alignment for rotated targets.
+    is_dflash = model_cls in (qwen3_dflash.AscendDFlashQwen3ForCausalLM, DFlash2Qwen3ForCausalLM)
+    reload_embed = rotated or (pp_size > 1 and not is_dflash)
     assert len(created) == int(not own_embed and reload_embed) + int(not own_head and rotated)
     for layer in created:
         layer.quant_method.process_weights_after_loading.assert_called_once_with(layer)
@@ -214,6 +217,7 @@ def test_dspark_dense_logits_keep_dp_rows_with_shared_lmhead_exchange(monkeypatc
     draft.lm_head.parallel_mode = vocab_module.VocabParallelMode.FINE_GRAINED
     draft.logits_processor = processor
     spec = shared.AscendDSparkSpeculator.__new__(shared.AscendDSparkSpeculator)
+    spec.context_kv_only = False
     spec.max_num_reqs, spec.num_speculative_steps = 2, 3
     spec._lmhead_tp_wrap_draft_logits(draft)
 

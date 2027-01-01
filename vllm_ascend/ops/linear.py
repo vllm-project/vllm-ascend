@@ -25,6 +25,8 @@ AscendMergedColumnParallelLinear, AscendMergedColumnParallelLinear,
 AscendRowParallelLinear and AscendColumnParallelLinear.
 """
 
+from typing import TYPE_CHECKING
+
 import torch
 import torch.nn as nn
 from torch.nn.parameter import Parameter
@@ -42,7 +44,7 @@ from vllm.model_executor.layers.linear import (  # noqa
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter, set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
@@ -55,11 +57,18 @@ from vllm_ascend.ops.linear_op import (
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
+    _should_trans_nz,
     is_internal_npu_format,
     maybe_trans_nz,
     vllm_version_is,
 )
 from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
+
+if TYPE_CHECKING:
+    from vllm.config import ParallelGroup
+
+if not vllm_version_is("0.36.0"):
+    from vllm.distributed import get_tp_group_override
 
 
 def unquantized_gemm(
@@ -128,20 +137,23 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         super().process_weights_after_loading(layer)
+        if is_weights_pre_processed():
+            return
+        skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
         # TransposeBatchMatMulWeightNz consumes the same logical 3D layout as
         # its ND variant. Finish the reshape before creating private storage;
         # a subsequent contiguous() would otherwise materialize ND again.
         # This also covers dummy loading, where weight_loader never runs.
         if _should_reshape_wo_a_to_3d(layer.prefix, layer.weight.data.dtype) and layer.weight.data.ndim == 2:
             weight = layer.weight.data.view(layer.n_local_groups, layer.o_lora_rank, -1).transpose(2, 1).contiguous()
-            if vllm_version_is("0.34.0"):
+            if not skip_weight_nz_conversion and _should_trans_nz(weight):
+                # NZ packing uses the storage's base shape. A 3D view of the 2D checkpoint loses the group axis.
                 layer.weight.data = weight
             else:
-                # Direct reload restores the 2D view on the storage captured by ACLGraph.
+                # ND direct reload must preserve the address captured by ACLGraph.
                 replace_parameter(layer, "weight", weight)
 
         keep_nd_weight = _should_keep_nd_for_compatibility_weight(layer.weight.data)
-        skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
         # must use fp32 to avoid accuracy degradation in dsv4.
         if getattr(layer, "precast_fp32_weight", False):
             weight_fp32 = layer.weight.data.to(torch.float32)
@@ -225,7 +237,13 @@ class AscendQKVParallelLinear(QKVParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         v_head_size: int | None = None,
+        parallel_group: "ParallelGroup | None" = None,
     ):
+        if not vllm_version_is("0.36.0") and parallel_group is not None and not disable_tp:
+            # Llama and Qwen3 pass Q_PROJ even for regular TP. A smaller QKV
+            # group requires upstream FlashAttention's replicated-query layout.
+            if get_tp_group_override(parallel_group) is not None:
+                raise ValueError("-tp.q_proj is not supported by Ascend QKV attention.")
         self.v_head_size = v_head_size if v_head_size is not None else head_size
         self.custom_op, _, tp_size = get_parallel_op(disable_tp, prefix, self, "column")
         # TODO(realliujiaxu): Replace the initialization code below with super().__init__ after
@@ -303,8 +321,6 @@ class AscendMergedColumnParallelLinear(MergedColumnParallelLinear):
         disable_tp: bool = False,
         padding_size: int = 0,
     ):
-        if vllm_version_is("0.34.0") and padding_size:
-            raise ValueError("Merged-linear output padding requires the verified vLLM main revision")
         # #66784's inherited weight loaders read this even without padding.
         self.padding_size = padding_size
         self.custom_op, self.tp_rank, self.tp_size = get_parallel_op(disable_tp, prefix, self, "column")

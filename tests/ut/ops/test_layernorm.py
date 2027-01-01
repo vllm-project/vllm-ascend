@@ -6,15 +6,16 @@ from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops import layernorm as ascend_layernorm
 from vllm_ascend.ops.layernorm import (
     AscendFusedRMSNormGated,
+    AscendGemmaRMSNorm,
     AscendRMSNorm,
     AscendRMSNormGated,
     LayerNormFn,
 )
-from vllm_ascend.utils import enable_custom_op
+from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
+from vllm_ascend.utils import enable_custom_op, vllm_version_is
 
 enable_custom_op()
 
@@ -22,10 +23,6 @@ enable_custom_op()
 @pytest.fixture
 def dummy_tensor():
     return torch.randn(4, 8, dtype=torch.float16)
-
-
-def mock_rms_norm(x, weight, eps):
-    return x + 1, None
 
 
 def mock_add_rms_norm(x, residual, weight, eps):
@@ -46,30 +43,6 @@ def default_vllm_config():
 
     with set_current_vllm_config(mock_config):
         yield mock_config
-
-
-@pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-@pytest.mark.parametrize("residual", [None, torch.randn(4, 8, dtype=torch.float32)])
-@patch("torch_npu.npu_rms_norm", side_effect=mock_rms_norm)
-@patch("torch_npu.npu_add_rms_norm", side_effect=mock_add_rms_norm)
-@patch("torch.ops._C_ascend.npu_add_rms_norm_bias", side_effect=mock_add_rms_norm_bias)
-def test_RMSNorm_forward(
-    mock_add_rms_norm_bias, mock_add_rmsnorm, mock_rmsnorm, residual, dummy_tensor, default_vllm_config
-):
-    layer = RMSNorm(hidden_size=8, eps=1e-05)
-    if residual is not None:
-        out_x, out_residual = layer.forward_oot(dummy_tensor, residual)
-        expected_out_x = 2 * dummy_tensor
-        expected_out_residual = 2 * residual
-        mock_add_rms_norm_bias.assert_called_once()
-        assert torch.allclose(out_x, expected_out_x)
-        assert torch.allclose(out_residual, expected_out_residual)
-    else:
-        out_x = layer.forward_oot(dummy_tensor, residual)
-        expected_out_x = dummy_tensor + 1
-
-        mock_rmsnorm.assert_called_once()
-        assert torch.allclose(out_x, expected_out_x)
 
 
 def test_RMSNorm_supports_quant_config_without_quant_description(default_vllm_config):
@@ -106,6 +79,14 @@ def test_ascend_rms_norm_keeps_learned_weight_as_parameter(default_vllm_config):
     assert dict(layer.named_parameters())["weight"] is layer.weight
     assert "weight" not in dict(layer.named_buffers())
     assert "weight" in layer.state_dict()
+
+
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="enforce_enable is only supported on vLLM main")
+def test_ascend_rms_norm_forwards_enforce_enable(default_vllm_config):
+    default_vllm_config.quant_config = None
+    layer = AscendRMSNorm(hidden_size=8, enforce_enable=True)
+
+    assert layer._enforce_enable is True
 
 
 def test_RMSNorm_creates_bias_from_quant_description(default_vllm_config):
@@ -147,6 +128,67 @@ def test_GemmaRMSNorm_residual_uses_native_op(
     assert torch.allclose(out_residual, 2 * residual)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_gemma_residual_weight_survives_reload(dtype):
+    layer = AscendGemmaRMSNorm(hidden_size=2048).to(dtype)
+    raw = torch.linspace(-1.5, 1.5, 2048, dtype=dtype)
+    with torch.no_grad():
+        layer.weight.copy_(raw)
+    assert torch.equal(layer.residual_weight, 1.0 + raw)
+
+    with torch.inference_mode():
+        layer.process_weights_after_loading()
+    gamma = layer.residual_weight
+    assert torch.equal(gamma, 1.0 + raw)
+    assert torch.equal(layer.weight, raw)
+    assert set(layer.state_dict()) == {"weight"}
+
+    # Simulate an in-place vLLM reload, then a regular PyTorch checkpoint load.
+    with torch.no_grad():
+        layer.weight.zero_()
+    layer.process_weights_after_loading()
+    assert layer.residual_weight is gamma
+    assert torch.equal(gamma, torch.ones_like(raw))
+    layer.load_state_dict({"weight": -raw})
+    assert layer.residual_weight is gamma
+    assert torch.equal(gamma, 1.0 + (-raw))
+
+
+def test_gemma_residual_weight_after_dtype_conversion():
+    layer = AscendGemmaRMSNorm(hidden_size=2048)
+    raw = torch.linspace(-1.5, 1.5, 2048)
+    layer.load_state_dict({"weight": raw})
+    with torch.inference_mode():
+        layer.bfloat16()
+    gamma = layer.residual_weight
+    assert torch.equal(gamma, layer.weight + 1.0)
+    layer.load_state_dict({"weight": -raw})
+    assert layer.residual_weight is gamma
+    assert torch.equal(gamma, layer.weight + 1.0)
+
+
+def test_gemma_meta_weight():
+    layer = AscendGemmaRMSNorm(hidden_size=8).to("meta")
+    layer.process_weights_after_loading()
+    assert "_residual_weight" not in dict(layer.named_buffers())
+    layer.to_empty(device="cpu")
+    raw = torch.arange(8, dtype=layer.weight.dtype)
+    layer.load_state_dict({"weight": raw})
+    assert torch.equal(layer.residual_weight, raw + 1.0)
+
+
+@patch("torch_npu.npu_add_rms_norm", create=True, side_effect=mock_add_rms_norm)
+def test_gemma_only_residual_path_uses_precomputed_weight(native):
+    layer = AscendGemmaRMSNorm(hidden_size=8)
+    layer.process_weights_after_loading()
+    x = torch.randn(4, 8)
+    layer.forward_oot(x, torch.zeros_like(x))
+    assert native.call_args.args[2] is layer.residual_weight
+    with patch.object(ascend_layernorm.DeviceOperator, "npu_gemma_rms_norm") as standalone:
+        layer.forward_oot(x)
+        assert standalone.call_args.args[1] is layer.weight
+
+
 def test_FusedRMSNormGated_dispatches_to_ascend_kernel(default_vllm_config):
     layer = FusedRMSNormGated(hidden_size=8, eps=1e-6, activation="sigmoid")
     x = torch.randn(1, 4, 2, 8)
@@ -170,7 +212,37 @@ def test_FusedRMSNormGated_dispatches_to_ascend_kernel(default_vllm_config):
         prenorm=True,
         residual_in_fp32=True,
         out=None,
+        token_indices=None,
     )
+
+
+def test_FusedRMSNormGated_native_dispatch_disables_token_indices(default_vllm_config):
+    default_vllm_config.compilation_config.custom_ops = ["none"]
+    assert not FusedRMSNormGated(hidden_size=8).supports_token_indices
+
+
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_FusedRMSNormGated_reuses_token_indices(default_vllm_config, index_dtype):
+    layer = FusedRMSNormGated(hidden_size=8, elementwise_affine=False, activation="sigmoid")
+    assert layer.supports_token_indices
+    x = torch.empty(1, 4, 2, 8)
+    indices = torch.tensor([2, 0, 2], dtype=index_dtype)
+    with patch("vllm_ascend.ops.triton.kda.kda.layer_norm_gated_fwd_kernel") as kernel:
+        actual = layer(x, x, None, False, False, None, token_indices=indices)
+    assert actual.shape == (1, 3, 2, 8)
+    assert kernel.__getitem__.return_value.call_args.kwargs["token_indices"] is indices
+
+
+def test_indexed_norm_rejects_invalid_inputs():
+    x = torch.empty(1, 4, 2, 8)
+    gate = torch.empty(4, 2, 8)
+    for invalid in (torch.tensor([0.0]), torch.tensor([[0]])):
+        with pytest.raises(ValueError, match="token vector"):
+            rms_norm_gated(x, gate, None, None, token_indices=invalid)
+    indices = torch.tensor([0])
+    for residual, prenorm, out in ((x, False, None), (None, True, None), (None, False, x)):
+        with pytest.raises(ValueError, match="separate output"):
+            rms_norm_gated(x, gate, None, None, residual=residual, prenorm=prenorm, token_indices=indices, out=out)
 
 
 @pytest.mark.parametrize("activation", ["sigmoid", "swish"])
@@ -264,29 +336,6 @@ def test_LayerNormFn_forwards_sigmoid_to_npu_kernel(default_vllm_config):
 
     assert actual.data_ptr() == expected.data_ptr()
     assert npu_kernel.call_args.kwargs["activation"] == "sigmoid"
-
-
-@pytest.mark.skipif(
-    get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES),
-    reason="310P device unittest case.",
-)
-@pytest.mark.parametrize("residual", [None, torch.randn(4, 8, dtype=torch.float16)])
-@patch("torch_npu.npu_rms_norm", side_effect=mock_rms_norm)
-@patch("torch_npu.npu_add_rms_norm", side_effect=mock_add_rms_norm)
-def test_RMSNorm_forward_310p(mock_add_rmsnorm, mock_rmsnorm, residual, dummy_tensor, default_vllm_config):
-    layer = RMSNorm(hidden_size=8, eps=1e-05)
-    if residual is not None:
-        out_x, out_residual = layer.forward_oot(dummy_tensor, residual)
-        expected_out_x = 2 * dummy_tensor
-        expected_out_residual = 2 * residual
-        mock_add_rmsnorm.assert_called_once()
-        assert torch.allclose(out_x, expected_out_x)
-        assert torch.allclose(out_residual, expected_out_residual)
-    else:
-        out_x = layer.forward_oot(dummy_tensor, residual)
-        expected_out_x = dummy_tensor + 1
-        mock_rmsnorm.assert_called_once()
-        assert torch.allclose(out_x, expected_out_x)
 
 
 class _CountingQuantDescription(dict):

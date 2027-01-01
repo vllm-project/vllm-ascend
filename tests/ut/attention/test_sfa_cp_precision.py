@@ -11,6 +11,7 @@ import torch
 from vllm_ascend.attention.context_parallel.sfa_cp import (
     AscendSFADCPImpl,
     AscendSFADCPMetadata,
+    DCPContext,
     DCPGatherContext,
 )
 from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
@@ -228,17 +229,14 @@ def test_sfa_custom_op_passes_optional_lse_to_combine():
     )
 
 
-@pytest.mark.parametrize("pcp_enabled", [False, True])
 @pytest.mark.parametrize("dcp_size", [4, 16])
 @pytest.mark.parametrize("total_heads", [64, 128])
-def test_replicated_pcp_query_heads_and_output_merge(pcp_enabled, dcp_size, total_heads, query_prep):
-    # The base class is also used by the MTP draft with logical PCP=1.
+def test_replicated_pcp_query_heads_and_output_merge(dcp_size, total_heads, query_prep):
     # Physical PCP=4 must not duplicate its TP-local query heads.
     from vllm_ascend.attention.context_parallel import sfa_cp
 
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl._sharded_indexer = False
-    impl.pcp_enabled = pcp_enabled
     impl.dcp_size = dcp_size
     impl.dcp_group = SimpleNamespace(world_size=dcp_size, unique_name="dcp:0")
     pcp = SimpleNamespace(world_size=4, unique_name="pcp:0")
@@ -346,14 +344,12 @@ def test_nope_dcp_query_gather_accepts_absent_or_empty_rope(pcp_size, missing_ro
     assert empty_rope.shape == (*actual.shape[:-1], 0)
 
 
-@pytest.mark.parametrize("pcp_enabled", [False, True])
 @pytest.mark.parametrize("prefill", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int8])
 @pytest.mark.parametrize("padded", [False, True], ids=["valid", "poison_padding"])
-def test_nope_dcp_executes_single_cache_attention_with_existing_device_helper(pcp_enabled, prefill, dtype, padded):
+def test_nope_dcp_executes_single_cache_attention_with_existing_device_helper(prefill, dtype, padded):
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
-    impl._sharded_indexer = False
-    impl.pcp_enabled = pcp_enabled
+    impl.enable_sparse_sfa_c8 = dtype == torch.int8
     impl.qk_rope_head_dim = 0
     impl.enable_sparse_sfa_turboquant = False
     impl.scale = 0.25
@@ -370,22 +366,36 @@ def test_nope_dcp_executes_single_cache_attention_with_existing_device_helper(pc
     gathered = cache.view(4, 128, 1, 8) if prefill else query
     handle = Mock()
     handle.wait.side_effect = lambda: events.append("wait")
-    metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.num_prefills = int(prefill)
-    metadata.pcp_has_global_prefill = False
-    metadata.block_size = 128
-    metadata.cum_query_lens = lengths
-    metadata.dcp_context = SimpleNamespace(
+    slots = torch.arange(2)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    context = DCPContext(
         gather_context=DCPGatherContext(
             gathered=gathered,
             handle=handle,
             restore_perm=None,
             split_sizes=(8,) if prefill else (8, 0),
         ),
-        kv_gather_block_table=torch.tensor([[0, 1]], dtype=torch.int32),
+        kv_gather_block_table=table if prefill else None,
         kv_gather_block_ids=torch.arange(2) if prefill else None,
-        block_table=torch.tensor([[0, 1]], dtype=torch.int32),
+        slot_mapping=slots,
+        block_table=table,
         seq_lens=lengths,
+    )
+    metadata = AscendSFADCPMetadata(
+        num_actual_tokens=1 if padded else 2,
+        num_input_tokens=2,
+        num_prefills=int(prefill),
+        slot_mapping=slots,
+        block_size=128,
+        block_table=table,
+        seq_lens=lengths,
+        seq_lens_cpu=lengths,
+        cum_query_lens=lengths,
+        query_start_loc=torch.cat((lengths.new_zeros(1), lengths)),
+        smla_valid_mask=torch.tensor([[True], [not padded]]) if dtype == torch.bfloat16 else None,
+        sin=None,
+        cos=None,
+        dcp_context=context,
     )
     impl.dcp_group = SimpleNamespace(all_gather=Mock(return_value=indices))
     expected = torch.ones_like(query)
@@ -409,11 +419,16 @@ def test_nope_dcp_executes_single_cache_attention_with_existing_device_helper(pc
             assert kwargs["query_rope"] is None
         return kernel_output, softmax_max, softmax_sum
 
-    def merge_output(output, lse, *, softmax_sum):
+    def merge_output(output, lse, *, softmax_sum=None):
         events.append("merge")
         torch.testing.assert_close(output, expected)
-        assert torch.isfinite(lse).all()
-        assert torch.isfinite(softmax_sum).all()
+        if dtype == torch.int8:
+            assert torch.isfinite(lse).all()
+            assert torch.isfinite(softmax_sum).all()
+        else:
+            assert softmax_sum is None  # The BF16 NoPE path passes the combined LSE.
+            assert lse[: metadata.num_actual_tokens].eq(0).all()
+            assert lse[metadata.num_actual_tokens :].isneginf().all()
         return output
 
     op_name = "npu_kv_quant_sparse_flash_attention_vllm" if dtype == torch.int8 else "npu_sparse_flash_attention"

@@ -555,8 +555,9 @@ def ple_conv_prefill(
     query_start_loc: torch.Tensor | None = None,
     has_initial_states: torch.Tensor | None = None,
     token_indices: torch.Tensor | None = None,
+    write_back: bool = True,
 ) -> None:
-    """Update state and write activated convolution into residual.
+    """Write activated convolution into residual and optionally update state.
     A non-None outer_residual enables both fused residual additions.
     """
     BLOCK_C = PLE_BLOCK_C
@@ -608,6 +609,9 @@ def ple_conv_prefill(
         NULL_STATE_ID=NULL_BLOCK_ID,
         num_warps=PLE_NUM_WARPS,
     )
+    if not write_back:
+        return
+
     _ple_conv_writeback_kernel[(num_reqs, triton.cdiv(C, BLOCK_C))](
         inputs,
         conv_state,

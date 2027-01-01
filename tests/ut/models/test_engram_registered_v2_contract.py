@@ -4,23 +4,25 @@
 
 import importlib
 import inspect
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm import ModelRegistry
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend import models
 from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
-from vllm_ascend.worker.v2.model_states import init_asecnd_model_state
+from vllm_ascend.worker.v2 import model_states
 
 
 @pytest.fixture
 def registered_wrapper():
     registry = {}
     with patch.object(
-        models.ModelRegistry,
+        ModelRegistry,
         "register_model",
         side_effect=lambda name, target: registry.update({name: target}),
     ):
@@ -48,10 +50,16 @@ def test_registered_wrapper_accepts_v2_preparation_keywords(registered_wrapper, 
     assert keyword in inspect.signature(registered_wrapper.prepare_engram_inputs).parameters
 
 
-def test_registry_to_runner_selects_engram_state(registered_wrapper):
+def test_registry_to_runner_selects_engram_state(registered_wrapper, monkeypatch):
     config, encoder_cache, device = Mock(), Mock(), torch.device("cpu")
+    # Engram must work even when the optional diffusion model is unavailable.
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.models.diffusion_gemma", None)
+    with patch.object(model_states, "get_model_cls", return_value=type(registered_wrapper)):
+        assert model_states.get_runner_model_state_cls(config) is model_states.ModelState
+    registered_wrapper.language_model.get_model_state_cls.assert_not_called()
+
     with patch.object(EngramModelState, "__init__", return_value=None) as initialize:
-        state = init_asecnd_model_state(config, registered_wrapper, encoder_cache, device)
+        state = model_states.init_asecnd_model_state(config, registered_wrapper, encoder_cache, device)
     assert isinstance(state, EngramModelState)
     initialize.assert_called_once_with(config, registered_wrapper, encoder_cache, device)
     registered_wrapper.language_model.get_model_state_cls.assert_called_once_with()

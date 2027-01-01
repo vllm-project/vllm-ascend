@@ -28,7 +28,7 @@ from __future__ import annotations
 import sys
 import types
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -43,14 +43,13 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_npu_ipc_consumer,
     packed_npu_ipc_producer,
 )
-from vllm_ascend.utils import vllm_version_is
 
 _MODULE = "vllm_ascend.distributed.weight_transfer.packed_tensor"
 _ALIGNED_CAPACITY = 16
 
 
 def _hccl_stream_count(producer, num_buffers):
-    return num_buffers if producer or vllm_version_is("0.34.0") else num_buffers + 1
+    return num_buffers if producer else num_buffers + 1
 
 
 # ---------------------------------------------------------------------------
@@ -136,6 +135,7 @@ def _stub_torch_npu():
             patch.object(torch, "npu", fake_npu, create=True),
             patch.object(torch, "empty", _fake_empty),
             patch.object(torch.accelerator, "current_device_index", return_value=0),
+            patch.object(torch.accelerator, "device_index", side_effect=lambda index: nullcontext()),
             patch.object(torch.accelerator, "current_stream", side_effect=lambda *args, **kwargs: active),
             patch.object(torch, "Event", MagicMock()),
             patch.object(torch.Tensor, "record_stream", return_value=None),
@@ -223,9 +223,7 @@ def test_packed_broadcast_producer_splits_when_exceeding_buffer():
     )
 
     first, second = (tensor for _, tensor in tensors)
-    expected = (
-        [first, second] if vllm_version_is("0.34.0") else [first[:8], torch.cat([first[8:], second[:4]]), second[4:]]
-    )
+    expected = [first[:8], torch.cat([first[8:], second[:4]]), second[4:]]
     assert len(payloads) == len(expected)
     for payload, values in zip(payloads, expected, strict=True):
         assert torch.equal(payload.view(torch.float32), values)
@@ -310,6 +308,37 @@ def test_packed_broadcast_consumer_multiple_tensors_one_buffer():
     assert torch.equal(received[1][1].cpu(), b)
 
 
+def test_packed_consumer_borrows_only_aligned_planned_inputs():
+    """Fallback loaders may keep tensors even after the receive slot is overwritten."""
+    packed = torch.arange(17, dtype=torch.uint8)
+    inputs = {"direct": packed[:4], "fallback": packed[4:8], "skip": packed[8:12], "unaligned": packed[13:]}
+    plan = MagicMock()
+    plan.get_dest.side_effect = {
+        "direct": [object()],
+        "fallback": None,
+        "skip": [],
+        "unaligned": [object()],
+    }.__getitem__
+    retained = []
+
+    def unpack(iterator, group, src, callback, *args, **kwargs):
+        callback([(name, inputs[name]) for name, _ in iterator])
+        packed.zero_()
+
+    def load(weights):
+        for name, tensor in weights:
+            assert (tensor.data_ptr() == inputs[name].data_ptr()) == (name in {"direct", "skip"})
+            assert torch.equal(tensor.view(torch.uint8), inputs[name])
+            if name == "fallback":
+                retained.append(tensor)
+
+    with patch(f"{_MODULE}.upstream.packed_nccl_broadcast_consumer", side_effect=unpack):
+        packed_broadcast_consumer(
+            iter((name, ([1], torch.float32)) for name in inputs), _make_group_mock(), 0, load, load_plan=plan
+        )
+    assert torch.equal(retained[0].view(torch.uint8), torch.arange(4, 8, dtype=torch.uint8))
+
+
 def test_packed_broadcast_consumer_empty_iterator():
     """Consumer with an empty iterator triggers no broadcasts."""
     group = _make_group_mock()
@@ -344,8 +373,7 @@ def test_packed_broadcast_consumer_handles_multiple_dtypes():
     f16 = torch.tensor([1.5, 2.5], dtype=torch.float16)
     f32 = torch.tensor([3.0, 4.0], dtype=torch.float32)
     prefix = f16.view(torch.uint8)
-    if not vllm_version_is("0.34.0"):
-        prefix = torch.nn.functional.pad(prefix, (0, _ALIGNED_CAPACITY - prefix.numel()))
+    prefix = torch.nn.functional.pad(prefix, (0, _ALIGNED_CAPACITY - prefix.numel()))
     packed = torch.cat([prefix, f32.view(torch.uint8)])
     group = _make_group_mock()
     group.broadcast = MagicMock(side_effect=lambda t, **kw: t.copy_(packed))
@@ -690,8 +718,7 @@ def test_packed_broadcast_consumer_unpacks_multiple_dtypes_in_one_buffer():
     f16 = torch.tensor([1.5, 2.5], dtype=torch.float16)
     i32 = torch.tensor([10, 20, 30], dtype=torch.int32)
     prefix = f16.view(torch.uint8)
-    if not vllm_version_is("0.34.0"):
-        prefix = torch.nn.functional.pad(prefix, (0, _ALIGNED_CAPACITY - prefix.numel()))
+    prefix = torch.nn.functional.pad(prefix, (0, _ALIGNED_CAPACITY - prefix.numel()))
     packed = torch.cat([prefix, i32.view(torch.uint8)])
     group = _make_group_mock()
     group.broadcast = MagicMock(side_effect=lambda t, **kw: t.copy_(packed))
@@ -984,7 +1011,7 @@ def _assert_packed_roundtrip(backend, tensors, buffer_size):
     return chunk_count
 
 
-@pytest.mark.parametrize("buffer_size", [1, 8, 128] if vllm_version_is("0.34.0") else [16, 32, 128])
+@pytest.mark.parametrize("buffer_size", [16, 32, 128])
 def test_packed_broadcast_roundtrip_mixed_scalar_empty_and_unaligned(buffer_size):
     tensors = [
         ("byte", torch.tensor([7], dtype=torch.uint8)),
@@ -997,7 +1024,7 @@ def test_packed_broadcast_roundtrip_mixed_scalar_empty_and_unaligned(buffer_size
 
 def test_packed_broadcast_roundtrip_with_split_tensor_and_slot_reuse():
     tensors = [("matrix", torch.arange(48, dtype=torch.float32).reshape(6, 8))]
-    assert _assert_packed_roundtrip("hccl", tensors, 32) == (1 if vllm_version_is("0.34.0") else 6)
+    assert _assert_packed_roundtrip("hccl", tensors, 32) == 6
 
 
 @pytest.mark.parametrize("empty_only", [False, True])
@@ -1291,10 +1318,7 @@ def test_packed_producer_passes_packing_stream_to_broadcast(num_buffers):
         nonlocal packed_items
         # Another slot can pack while the previous transfer is still pending.
         # A single slot must finish its own transfer before it can be reused.
-        if vllm_version_is("0.34.0"):
-            assert bool(pending) == (packed_items > 0 and num_buffers > 1)
-        else:
-            assert not active  # Native producer prepares on the caller stream.
+        assert not active  # Native producer prepares on the caller stream.
         packed_items += 1
         return item[1]
 
@@ -1302,16 +1326,20 @@ def test_packed_producer_passes_packing_stream_to_broadcast(num_buffers):
     with (
         patch.object(torch.npu, "Stream", side_effect=streams),
         patch.object(torch.npu, "stream", side_effect=StreamContext) as context,
+        patch.object(torch.accelerator, "current_stream") as caller,
         patch.object(torch.npu, "current_stream", side_effect=lambda device=None: active[-1] if active else streams[0]),
     ):
-        width = 1 if vllm_version_is("0.34.0") else 4
-        capacity = 1 if vllm_version_is("0.34.0") else _ALIGNED_CAPACITY
+        width = 4
+        capacity = _ALIGNED_CAPACITY
         weights = ((f"w{i}", torch.ones(width)) for i in range(7))
         packed_broadcast_producer(weights, group, 0, prepare, capacity, num_buffers)
     expected = [streams[i % num_buffers] for i in range(7)]
     assert [call.kwargs["stream"] for call in group.broadcast.call_args_list] == expected
     contexts = [call.args[0] for call in context.call_args_list]
-    assert contexts[:7] == expected if vllm_version_is("0.34.0") else contexts[1::2] == expected
+    # The producer enters the caller stream directly for packing.
+    assert caller.return_value.__enter__.call_count == len(expected)
+    assert caller.return_value.__exit__.call_count == len(expected)
+    assert contexts == expected
     assert active == []
     assert pending == []
     assert packed_items == 7
@@ -1412,9 +1440,7 @@ def test_packed_roundtrip_odd_bf16_followed_by_unaligned_int64(backend):
     assert _assert_packed_roundtrip(backend, tensors, 32) == 1
 
 
-@pytest.mark.parametrize(
-    "buffer_size", [4, 32] if vllm_version_is("0.34.0") else [32, 48], ids=["full-chunk", "final-chunk"]
-)
+@pytest.mark.parametrize("buffer_size", [32, 48], ids=["full-chunk", "final-chunk"])
 def test_packed_consumer_does_not_retry_receive_when_loader_raises_stop_iteration(buffer_size):
     failure = StopIteration("loader failed")
     loaded = []

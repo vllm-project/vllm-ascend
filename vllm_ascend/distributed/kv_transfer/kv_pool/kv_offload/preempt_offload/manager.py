@@ -5,7 +5,7 @@
 import contextlib
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
@@ -17,31 +17,46 @@ from vllm.v1.core.kv_cache_coordinator import (
     KVCacheCoordinator,
     get_kv_cache_coordinator,
 )
-from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size, resolve_kv_cache_block_sizes
+from vllm.v1.core.kv_cache_utils import is_mamba_group, resolve_dcp_kv_block_size, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import (
-    MambaSpec,
-)
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
 
-from vllm_ascend.core.kv_cache_compat import (
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.metadata import (
     MambaConvLoadMeta,
     PreemptOffloadMetadata,
     PreemptOffloadWorkerMetadata,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId, KVCacheBlock
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+
+
+# TODO: Remove the block pool adapter once all supported vLLM releases expose
+# hash metadata and reference counting by block ID (vllm-project/vllm-ascend#28316).
+class _LegacyBlockHashInfo(NamedTuple):
+    block_hash: "BlockHashWithGroupId | None"
+    num_tokens: int | None
+
+
+class _LegacyBlockAccess:
+    def __init__(self, pool: BlockPool) -> None:
+        self._pool = pool
+
+    def get_block_hash_info(self, block_id: int) -> _LegacyBlockHashInfo:
+        block = self._pool.blocks[block_id]
+        return _LegacyBlockHashInfo(block.block_hash, block.block_hash_num_tokens)
+
+    def touch_block_ids(self, block_ids: Iterable[int]) -> None:
+        self._pool.touch([self._pool.blocks[bid] for bid in block_ids])
+
+    def free_block_ids(self, block_ids: Iterable[int]) -> None:
+        self._pool.free_blocks(self._pool.blocks[bid] for bid in block_ids)
 
 
 @dataclass
@@ -102,7 +117,7 @@ class PreemptOffloadScheduler:
         logger.info(
             "PreemptOffloadScheduler: allocating %d CPU blocks (%.2f GB) for preempt offload, prefix caching=%s",
             self.num_cpu_blocks,
-            sum(t.size for t in self.cpu_kv_cache_config.kv_cache_tensors) / (1024**3),
+            (self.num_cpu_blocks * kv_cache_config.max_stage_bytes_per_block) / (1024**3),
             self.enable_offload_prefix_caching,
         )
 
@@ -113,11 +128,7 @@ class PreemptOffloadScheduler:
             kv_cache_config=self.cpu_kv_cache_config,
             max_model_len=vllm_config.model_config.max_model_len,
             max_in_flight_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
-            **(
-                {"use_eagle": False, "pcp_world_size": 1}
-                if vllm_version_is("0.34.0")
-                else {"num_hash_lookahead_tokens": vllm_config.num_hash_lookahead_tokens}
-            ),
+            num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             enable_caching=self.enable_offload_prefix_caching,
             enable_kv_cache_events=self.enable_kv_cache_events,
             dcp_world_size=dcp_world_size,
@@ -125,7 +136,7 @@ class PreemptOffloadScheduler:
             hash_block_size=hash_block_size,
         )
         self.cpu_block_pool: BlockPool = self.cpu_coordinator.block_pool
-        self._gpu_block_pool: BlockPool | None = None
+        self._kv_cache_manager: KVCacheManager | _LegacyBlockAccess | None = None
 
         self._preempted_req_states: dict[str, PreemptedRequestState] = {}
         self._preempt_store_event_to_reqs: dict[int, list[str]] = {}
@@ -143,27 +154,11 @@ class PreemptOffloadScheduler:
 
     @staticmethod
     def _get_group_is_sliding_window(kv_cache_config: "KVCacheConfig") -> list[bool]:
-        group_is_sliding_window: list[bool] = []
-        for group in kv_cache_config.kv_cache_groups:
-            if isinstance(get_group_layout(group), UniformTypeKVCacheSpecs):
-                group_is_sliding_window.append(
-                    any(isinstance(spec, SlidingWindowSpec) for spec in get_group_layout(group).kv_cache_specs.values())
-                )
-            else:
-                group_is_sliding_window.append(isinstance(get_group_layout(group), SlidingWindowSpec))
-        return group_is_sliding_window
+        return [issubclass(group.manager_cls, SlidingWindowManager) for group in kv_cache_config.kv_cache_groups]
 
     @staticmethod
     def _get_group_is_mamba(kv_cache_config: "KVCacheConfig") -> list[bool]:
-        group_is_mamba: list[bool] = []
-        for group in kv_cache_config.kv_cache_groups:
-            if isinstance(get_group_layout(group), UniformTypeKVCacheSpecs):
-                group_is_mamba.append(
-                    any(isinstance(spec, MambaSpec) for spec in get_group_layout(group).kv_cache_specs.values())
-                )
-            else:
-                group_is_mamba.append(isinstance(get_group_layout(group), MambaSpec))
-        return group_is_mamba
+        return [is_mamba_group(group) for group in kv_cache_config.kv_cache_groups]
 
     @staticmethod
     def _get_group_has_mamba_conv(kv_cache_config: "KVCacheConfig") -> list[bool]:
@@ -172,15 +167,9 @@ class PreemptOffloadScheduler:
             MambaAttentionBackendEnum.SHORT_CONV,
             MambaAttentionBackendEnum.GDN_ATTN,
         }
-        if vllm_version_is("0.34.0"):
-            conv_backends.add(MambaAttentionBackendEnum.MAMBA1)
         group_has_mamba_conv: list[bool] = []
         for group in kv_cache_config.kv_cache_groups:
-            specs = (
-                get_group_layout(group).kv_cache_specs.values()
-                if isinstance(get_group_layout(group), UniformTypeKVCacheSpecs)
-                else (get_group_layout(group),)
-            )
+            specs = group.kv_cache_specs.values()
             group_has_mamba_conv.append(
                 any(isinstance(spec, MambaSpec) and spec.mamba_type in conv_backends for spec in specs)
             )
@@ -195,17 +184,17 @@ class PreemptOffloadScheduler:
         from vllm.v1.kv_cache_interface import KVCacheConfig as KVCacheConfigCls
         from vllm.v1.kv_cache_interface import KVCacheTensor
 
-        assert gpu_config.kv_cache_tensors
         gpu_kv_cache_tensors = []
         for t in gpu_config.kv_cache_tensors:
             if get_kv_cache_tensor_layers(t):
                 gpu_kv_cache_tensors.append(t)
-        gpu_total_bytes = sum(t.size for t in gpu_kv_cache_tensors)
         num_gpu_blocks = gpu_config.num_blocks
         if cpu_capacity_bytes is None:
             num_cpu_blocks = max(1, int(offload_host_memory_ratio * num_gpu_blocks))
         else:
-            num_cpu_blocks = max(1, num_gpu_blocks * cpu_capacity_bytes // gpu_total_bytes)
+            from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
+
+            num_cpu_blocks = num_offload_blocks(gpu_config, cpu_capacity_bytes)
         cpu_tensors = [
             KVCacheTensor(
                 size=t.size // num_gpu_blocks * num_cpu_blocks,
@@ -237,8 +226,12 @@ class PreemptOffloadScheduler:
             ) + aligned_group_block_ids
         return aligned_group_block_ids[:logical_num_blocks]
 
-    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
-        self._gpu_block_pool = gpu_block_pool
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        required_methods = ("get_block_hash_info", "touch_block_ids", "free_block_ids")
+        if all(callable(getattr(kv_cache_manager, name, None)) for name in required_methods):
+            self._kv_cache_manager = kv_cache_manager
+        else:
+            self._kv_cache_manager = _LegacyBlockAccess(kv_cache_manager.block_pool)
 
     def has_preempted_request(self, req_id: str) -> bool:
         return req_id in self._preempted_req_states
@@ -306,65 +299,53 @@ class PreemptOffloadScheduler:
         block_ids_by_group: tuple[list[int], ...],
         num_computed_tokens: int,
     ) -> bool:
-        if num_computed_tokens <= 0 or self._gpu_block_pool is None:
+        if num_computed_tokens <= 0 or self._kv_cache_manager is None:
             return False
 
         kv_cache_groups = self.cpu_kv_cache_config.kv_cache_groups
-        group_gpu_blocks: list[list[KVCacheBlock | None]] = []
-        group_gpu_hashes: list[list[BlockHashWithGroupId | None]] = []
+        group_gpu_blocks: list[list[tuple[int, BlockHashWithGroupId | None, int | None]]] = []
         missing_hashes: set[BlockHashWithGroupId] = set()
         num_unhashed = 0
-        num_mamba_blocks = 0
 
         for g, group_gpu_ids in enumerate(block_ids_by_group):
-            gpu_blocks: list[KVCacheBlock | None] = []
-            effective_hashes: list[BlockHashWithGroupId | None] = []
+            num_hashable_blocks = 0
             if self._group_is_mamba[g]:
-                # For Mamba cache, only the last `1 + num_spec_tokens` blocks need to offload
-                offload_start_idx = len(group_gpu_ids) - self.num_spec_tokens - 1
-                for block_idx, block_id in enumerate(group_gpu_ids):
-                    if block_idx >= offload_start_idx:
-                        num_mamba_blocks += 1
-                        gpu_block = self._gpu_block_pool.blocks[block_id]
-                        gpu_blocks.append(gpu_block)
-                        effective_hashes.append(None)
+                # Only the running state and speculative tail need private copies.
+                aligned_group_gpu_ids = group_gpu_ids[-(self.num_spec_tokens + 1) :]
             else:
-                group_layout = get_group_layout(kv_cache_groups[g])
-                group_block_size = resolve_dcp_kv_block_size(group_layout, self.dcp_world_size)
-                is_circular = is_circular_kv_cache_spec(group_layout)
+                group = kv_cache_groups[g]
+                group_block_size = resolve_dcp_kv_block_size(group, self.dcp_world_size)
+                is_circular = issubclass(group.manager_cls, CircularBufferManager)
                 # A ring owns one private block, independent of token position.
                 if is_circular and (len(group_gpu_ids) != 1 or group_gpu_ids[0] <= 0):
                     raise RuntimeError(f"Invalid circular cache blocks for {req_id}: {group_gpu_ids}")
                 logical_num_blocks = 1 if is_circular else cdiv(num_computed_tokens, group_block_size)
                 aligned_group_gpu_ids = self._align_group_block_ids(g, group_gpu_ids, logical_num_blocks)
+                if self.enable_offload_prefix_caching and not is_circular:
+                    num_hashable_blocks = num_computed_tokens // group_block_size
 
-                for block_idx, block_id in enumerate(aligned_group_gpu_ids):
-                    if block_id <= 0:
-                        gpu_blocks.append(None)
-                        effective_hashes.append(None)
-                        continue
+            gpu_blocks: list[tuple[int, BlockHashWithGroupId | None, int | None]] = []
+            for block_idx, block_id in enumerate(aligned_group_gpu_ids):
+                if block_id <= 0:
+                    gpu_blocks.append((0, None, None))
+                    continue
 
-                    gpu_block = self._gpu_block_pool.blocks[block_id]
-                    block_is_computed = (block_idx + 1) * group_block_size <= num_computed_tokens
-                    block_hash = (
-                        gpu_block.block_hash
-                        if block_is_computed and self.enable_offload_prefix_caching and not is_circular
-                        else None
-                    )
-                    gpu_blocks.append(gpu_block)
-                    effective_hashes.append(block_hash)
-                    if block_hash is None:
-                        num_unhashed += 1
-                    elif (
-                        self.cpu_block_pool.cached_block_hash_to_block.get_one_block(block_hash) is None
-                        and block_hash not in self._pending_hash_blocks
-                    ):
-                        missing_hashes.add(block_hash)
+                info = self._kv_cache_manager.get_block_hash_info(block_id) if block_idx < num_hashable_blocks else None
+                if info is None or info.block_hash is None:
+                    gpu_blocks.append((block_id, None, None))
+                    num_unhashed += 1
+                    continue
+
+                gpu_blocks.append((block_id, info.block_hash, info.num_tokens))
+                if (
+                    self.cpu_block_pool.cached_block_hash_to_block.get_one_block(info.block_hash) is None
+                    and info.block_hash not in self._pending_hash_blocks
+                ):
+                    missing_hashes.add(info.block_hash)
             group_gpu_blocks.append(gpu_blocks)
-            group_gpu_hashes.append(effective_hashes)
 
-        num_needed = num_unhashed + len(missing_hashes) + num_mamba_blocks
-        if not any(any(gpu_block is not None for gpu_block in group) for group in group_gpu_blocks):
+        num_needed = num_unhashed + len(missing_hashes)
+        if not any(block_id > 0 for group in group_gpu_blocks for block_id, _, _ in group):
             return False
         if num_needed > self.cpu_block_pool.get_num_free_blocks():
             logger.warning(
@@ -381,10 +362,10 @@ class PreemptOffloadScheduler:
         store_cpu_block_ids: list[int] = []
         waiting_for_store = False
 
-        for gpu_blocks, effective_hashes in zip(group_gpu_blocks, group_gpu_hashes):
+        for gpu_blocks in group_gpu_blocks:
             group_cpu_ids: list[int] = []
-            for gpu_block, block_hash in zip(gpu_blocks, effective_hashes):
-                if gpu_block is None:
+            for block_id, block_hash, num_tokens in gpu_blocks:
+                if block_id <= 0:
                     group_cpu_ids.append(0)
                     continue
 
@@ -401,14 +382,14 @@ class PreemptOffloadScheduler:
                             waiting_for_store = True
                         else:
                             cpu_block = next(cpu_block_iter)
-                            cpu_block._block_hash = block_hash
+                            cpu_block.set_block_hash(block_hash, num_tokens)
                             self._pending_hash_blocks[block_hash] = cpu_block
-                            store_gpu_block_ids.append(gpu_block.block_id)
+                            store_gpu_block_ids.append(block_id)
                             store_cpu_block_ids.append(cpu_block.block_id)
                             waiting_for_store = True
                 else:
                     cpu_block = next(cpu_block_iter)
-                    store_gpu_block_ids.append(gpu_block.block_id)
+                    store_gpu_block_ids.append(block_id)
                     store_cpu_block_ids.append(cpu_block.block_id)
                     waiting_for_store = True
 
@@ -480,7 +461,7 @@ class PreemptOffloadScheduler:
         cpu_block_ids: list[int] = []
         mamba_conv_loads: list[MambaConvLoadMeta] = []
         for g, group_cpu_ids in enumerate(state.cpu_block_ids):
-            group_layout = get_group_layout(self.cpu_kv_cache_config.kv_cache_groups[g])
+            group = self.cpu_kv_cache_config.kv_cache_groups[g]
             if self._group_is_mamba[g]:
                 accept_token_idx = self.num_spec_tokens - (state.num_computed_tokens - request.num_tokens + 1)
                 group_gpu_ids = block_ids_by_group[g]
@@ -505,7 +486,7 @@ class PreemptOffloadScheduler:
                 # separate accepted-token shift. If postprocess_mamba already
                 # crossed a cache boundary, only the residual in-block shift
                 # remains to be applied during resume.
-                mamba_block_size = group_layout.block_size
+                mamba_block_size = group.block_size
                 num_tokens_running_state = request.num_tokens - 1 - accept_token_idx
                 accepted_state_position = request.num_tokens - 1
                 aligned_accepted_state_position = (accepted_state_position // mamba_block_size) * mamba_block_size
@@ -527,7 +508,7 @@ class PreemptOffloadScheduler:
                         source_offset=conv_source_offset,
                     )
                 )
-            elif is_circular_kv_cache_spec(group_layout):
+            elif issubclass(group.manager_cls, CircularBufferManager):
                 # Reuse the ordinary block transfer, but always restore slot 0.
                 group_gpu_ids = block_ids_by_group[g]
                 if len(group_cpu_ids) != 1 or len(group_gpu_ids) != 1 or group_cpu_ids[0] <= 0 or group_gpu_ids[0] <= 0:
@@ -538,7 +519,7 @@ class PreemptOffloadScheduler:
                 cpu_block_ids.append(group_cpu_ids[0])
                 gpu_block_ids.append(group_gpu_ids[0])
             else:
-                group_block_size = resolve_dcp_kv_block_size(group_layout, self.dcp_world_size)
+                group_block_size = resolve_dcp_kv_block_size(group, self.dcp_world_size)
                 start_block = load_start_tokens // group_block_size
                 end_block = min(
                     len(group_cpu_ids),
@@ -586,8 +567,8 @@ class PreemptOffloadScheduler:
                 f"cpu_blocks={len(cpu_block_ids)}"
             )
 
-        assert self._gpu_block_pool is not None
-        self._gpu_block_pool.touch([self._gpu_block_pool.blocks[block_id] for block_id in gpu_block_ids])
+        assert self._kv_cache_manager is not None
+        self._kv_cache_manager.touch_block_ids(gpu_block_ids)
         state.load_transfer_meta = TransferMeta(gpu_block_ids, cpu_block_ids)
         state.load_mamba_conv_meta = mamba_conv_loads
         logger.info(
@@ -741,10 +722,8 @@ class PreemptOffloadScheduler:
                     self._preempt_load_event_to_reqs.pop(state.load_event, None)
 
         if state.load_transfer_meta is not None:
-            assert self._gpu_block_pool is not None
-            self._gpu_block_pool.free_blocks(
-                self._gpu_block_pool.blocks[block_id] for block_id in state.load_transfer_meta.gpu_block_ids
-            )
+            assert self._kv_cache_manager is not None
+            self._kv_cache_manager.free_block_ids(state.load_transfer_meta.gpu_block_ids)
         self._cleanup_preempt_cache_request(req_id)
 
     def _cleanup_preempt_cache_request(self, req_id: str) -> None:
