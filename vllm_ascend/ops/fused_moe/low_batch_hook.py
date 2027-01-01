@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import Any, Protocol, TypeGuard, runtime_checkable
 
 _ASCEND_HOOK_MARKER = "_ascend_routed_experts_low_batch_hook"
@@ -30,6 +31,27 @@ _SUPPORTED_NATIVE_KWARGS = frozenset({"pertoken_scale", "mc2_mask", "mega_gate",
 
 def _is_strict_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _normalize_quant_scheme(quant_type: Any) -> str:
+    """Normalize string, Enum (including int-valued ``QuantType``), or value-holder quant tags."""
+    if isinstance(quant_type, Enum):
+        return str(quant_type.value if isinstance(quant_type.value, str) else quant_type.name).lower()
+    val = getattr(quant_type, "value", quant_type)
+    if isinstance(val, Enum):
+        return str(val.value if isinstance(val.value, str) else val.name).lower()
+    return str(val).lower()
+
+
+def _extract_3d_int_shape(tensor: Any) -> tuple[int, int, int] | None:
+    """Return a validated 3D strict-int shape tuple, or ``None`` if non-sequence/symbolic/bool."""
+    shape = getattr(tensor, "shape", None)
+    if not isinstance(shape, (tuple, list)) or len(shape) != 3:
+        return None
+    d0, d1, d2 = shape
+    if not (_is_strict_int(d0) and _is_strict_int(d1) and _is_strict_int(d2)):
+        return None
+    return (d0, d1, d2)
 
 
 @dataclass(frozen=True)
@@ -148,6 +170,78 @@ def _module_weights_ready_for_low_batch(module: Any) -> bool:
     return not (_is_npu_non_nd_tensor(w13) or _is_npu_non_nd_tensor(w2))
 
 
+def _resolve_materialized_geometry(module: Any, base_geom: MoELayerGeometry) -> MoELayerGeometry | None:
+    """Re-verify materialized weight shapes, layout, dtype, and quant metadata before packing.
+
+    Handles post-discovery layout transitions such as unquantized ``process_weights_after_loading()``
+    transposing meta-discovered ENK weights to EKN while keeping ND storage. Returns ``None``
+    (fail-closed) when materialized tensors are missing, meta, split, non-ND, shape-mismatched,
+    or contradict an explicit ``module.weight_layout``.
+    """
+    if not _module_weights_ready_for_low_batch(module):
+        return None
+    w13 = getattr(module, "w13_weight", None)
+    w2 = getattr(module, "w2_weight", None)
+    w13_shape = _extract_3d_int_shape(w13)
+    w2_shape = _extract_3d_int_shape(w2)
+    if w13_shape is None or w2_shape is None:
+        return None
+    if w13_shape[0] != base_geom.num_local_experts or w2_shape[0] != base_geom.num_local_experts:
+        return None
+
+    is_enk = w13_shape[1:] == (base_geom.n1, base_geom.k1) and w2_shape[1:] == (base_geom.n2, base_geom.k2)
+    is_ekn = w13_shape[1:] == (base_geom.k1, base_geom.n1) and w2_shape[1:] == (base_geom.k2, base_geom.n2)
+    if not is_enk and not is_ekn:
+        return None
+
+    raw_layout = getattr(module, "weight_layout", None)
+    if raw_layout is not None:
+        if raw_layout not in ("enk", "ekn", "auto"):
+            return None
+        if (raw_layout == "enk" and not is_enk) or (raw_layout == "ekn" and not is_ekn):
+            return None
+
+    if is_enk and not is_ekn:
+        resolved_layout = "enk"
+    elif is_ekn and not is_enk:
+        resolved_layout = "ekn"
+    elif raw_layout in ("enk", "ekn"):
+        resolved_layout = raw_layout
+    else:
+        resolved_layout = base_geom.weight_layout
+
+    w13_dtype_raw = getattr(w13, "dtype", None)
+    w2_dtype_raw = getattr(w2, "dtype", None)
+    if w13_dtype_raw is not None and w2_dtype_raw is not None and w13_dtype_raw != w2_dtype_raw:
+        return None
+    raw_dtype = w13_dtype_raw if w13_dtype_raw is not None else w2_dtype_raw
+    w_dtype = str(raw_dtype).replace("torch.", "") if raw_dtype is not None else base_geom.weight_dtype
+
+    quant_type = getattr(module, "quant_type", None)
+    quant_scheme = _normalize_quant_scheme(quant_type) if quant_type is not None else base_geom.quant_scheme
+
+    if (
+        resolved_layout == base_geom.weight_layout
+        and w_dtype == base_geom.weight_dtype
+        and quant_scheme == base_geom.quant_scheme
+    ):
+        return base_geom
+    return replace(
+        base_geom,
+        weight_layout=resolved_layout,
+        weight_dtype=w_dtype,
+        quant_scheme=quant_scheme,
+    )
+
+
+@dataclass(frozen=True)
+class _StagedLowBatchWeights:
+    """Internal atomic staging container pairing packed weights with their verified geometry."""
+
+    prepared_weights: Any
+    geom: MoELayerGeometry
+
+
 def _extract_contiguous_ep_range(module: Any, num_local_experts: int) -> tuple[int, int] | None:
     """Resolve contiguous ``[ep_start, ep_end)`` expert placement, rejecting masks and EPLB remaps."""
     explicit_start = getattr(module, "ep_start", None)
@@ -257,17 +351,19 @@ def infer_ascend_moe_geometry(layer_name: str, module: Any) -> MoELayerGeometry 
         return None
     layout = raw_layout if raw_layout is not None else "auto"
     if layout == "auto":
-        if w13 is not None and w2 is not None and hasattr(w13, "shape") and hasattr(w2, "shape"):
-            is_enk = tuple(w13.shape[1:]) == (n1, k1) and tuple(w2.shape[1:]) == (n2, k2)
-            is_ekn = tuple(w13.shape[1:]) == (k1, n1) and tuple(w2.shape[1:]) == (k2, n2)
+        w13_s = _extract_3d_int_shape(w13)
+        w2_s = _extract_3d_int_shape(w2)
+        if w13_s is not None and w2_s is not None:
+            is_enk = w13_s[1:] == (n1, k1) and w2_s[1:] == (n2, k2)
+            is_ekn = w13_s[1:] == (k1, n1) and w2_s[1:] == (k2, n2)
             if is_enk and not is_ekn:
                 layout = "enk"
             elif is_ekn and not is_enk:
                 layout = "ekn"
 
     w_dtype = str(getattr(w13, "dtype", getattr(module, "params_dtype", "bfloat16"))).replace("torch.", "")
-    quant_type = getattr(module, "quant_type", "none")
-    quant_scheme = str(getattr(quant_type, "value", quant_type)).lower()
+    quant_type = getattr(module, "quant_type", None)
+    quant_scheme = _normalize_quant_scheme(quant_type) if quant_type is not None else "none"
 
     return MoELayerGeometry(
         layer_name=layer_name,
@@ -333,12 +429,21 @@ class AscendRoutedExpertsHookHandle:
 
     def stage_weights(self) -> Any:
         """Prepare backend weights without mutating active state (for atomic multi-layer refit)."""
-        if not self.backend.supports_layer(self.geom) or not _module_weights_ready_for_low_batch(self.module):
+        effective_geom = _resolve_materialized_geometry(self.module, self.geom)
+        if effective_geom is None or not self.backend.supports_layer(effective_geom):
             return None
-        return self.backend.prepare_layer_weights(self.module, self.geom)
+        prepared = self.backend.prepare_layer_weights(self.module, effective_geom)
+        if prepared is None:
+            return None
+        return _StagedLowBatchWeights(prepared_weights=prepared, geom=effective_geom)
 
     def commit_staged_weights(self, staged: Any) -> bool:
-        """Commit previously staged weights into active low-batch dispatch."""
+        """Commit previously staged weights (and verified geometry) into active low-batch dispatch."""
+        if isinstance(staged, _StagedLowBatchWeights):
+            self.geom = staged.geom
+            self.prepared_weights = staged.prepared_weights
+            self.stats.refit_repacks += 1
+            return True
         self.prepared_weights = staged
         if staged is not None:
             self.stats.refit_repacks += 1

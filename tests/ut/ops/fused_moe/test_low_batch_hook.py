@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import sys
+from enum import Enum
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -15,6 +16,14 @@ from vllm_ascend.ops.fused_moe.low_batch_hook import (
     install_ascend_routed_experts_hook,
 )
 from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
+
+
+class _IntQuantType(Enum):
+    """Mirrors ``vllm_ascend.quantization.quant_type.QuantType`` int-valued Enum."""
+
+    NONE = 0
+    W8A8 = 1
+    W8A8MXFP = 3
 
 
 class _FakeRoutedExperts(torch.nn.Module):
@@ -31,6 +40,7 @@ class _FakeRoutedExperts(torch.nn.Module):
         expert_map: torch.Tensor | None = None,
         is_act_and_mul: bool = True,
         meta_weights: bool = False,
+        quant_type: object = _IntQuantType.NONE,
     ) -> None:
         super().__init__()
         self.local_num_experts = num_local_experts
@@ -38,7 +48,7 @@ class _FakeRoutedExperts(torch.nn.Module):
         self.intermediate_size_per_partition = intermediate_size
         self.top_k = top_k
         self.params_dtype = torch.bfloat16
-        self.quant_type = SimpleNamespace(value="none")
+        self.quant_type = quant_type
         self.moe_config = SimpleNamespace(ep_rank=0, is_act_and_mul=is_act_and_mul)
         self._expert_map = expert_map
         self.router = SimpleNamespace(eplb_state=None, capture_fn=None)
@@ -79,11 +89,20 @@ class _FakeRoutedExperts(torch.nn.Module):
 class _DummyLowBatchBackend:
     """Deterministic low-batch backend implementing ``LowBatchMoEBackend``."""
 
-    def __init__(self, *, max_m: int = 8, scale: float = 3.0, mutate_inputs: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        max_m: int = 8,
+        scale: float = 3.0,
+        mutate_inputs: bool = False,
+        supported_layouts: tuple[str, ...] = ("auto", "enk", "ekn"),
+    ) -> None:
         self._max_m = max_m
         self._scale = scale
         self._mutate_inputs = mutate_inputs
+        self._supported_layouts = supported_layouts
         self.prepare_calls = 0
+        self.last_prepared_geom: MoELayerGeometry | None = None
 
     @property
     def name(self) -> str:
@@ -94,11 +113,12 @@ class _DummyLowBatchBackend:
         return self._max_m
 
     def supports_layer(self, geom: MoELayerGeometry) -> bool:
-        return geom.quant_scheme == "none"
+        return geom.quant_scheme == "none" and geom.weight_layout in self._supported_layouts
 
     def prepare_layer_weights(self, layer_module, geom: MoELayerGeometry):
         self.prepare_calls += 1
-        return {"scale": self._scale, "version": self.prepare_calls}
+        self.last_prepared_geom = geom
+        return {"scale": self._scale, "version": self.prepare_calls, "layout": geom.weight_layout}
 
     def forward(self, hidden_states, topk_ids, topk_weights, prepared_weights, *, out=None):
         if self._mutate_inputs:
@@ -250,9 +270,11 @@ def test_fail_closed_on_mismatched_topk_hidden_size_and_unknown_none_kwarg():
 
 
 def test_deferred_dummy_load_refit_lifecycle_and_uninstall_safety():
-    mod = _FakeRoutedExperts(meta_weights=True)
+    # Discovery on meta tensors records ENK (w2: (8, 32, 16)), while unquantized
+    # process_weights_after_loading() later transposes materialized ND weights to EKN (w2: (8, 16, 32)).
+    mod = _FakeRoutedExperts(layout="enk", meta_weights=True)
     geom = infer_ascend_moe_geometry("layers.0.moe", mod)
-    assert geom is not None
+    assert geom is not None and geom.weight_layout == "enk"
     backend = _DummyLowBatchBackend(max_m=8, scale=5.0)
     handle = install_ascend_routed_experts_hook(mod, geom, backend, defer_weight_prepare=True)
 
@@ -264,10 +286,17 @@ def test_deferred_dummy_load_refit_lifecycle_and_uninstall_safety():
     assert torch.equal(mod.apply_routed_experts(x, w, ids).routed_out, x * 2.0)
     assert handle.refresh_weights() is False  # Still meta weights.
 
-    # Materialize weights and activate via refresh_weights().
-    mod.w13_weight = torch.empty((8, 32, 32))
-    mod.w2_weight = torch.empty((8, 16, 32))
-    assert handle.refresh_weights() is True
+    # Materialize weights transposed to EKN (w2 switches from (8, 32, 16) -> (8, 16, 32)).
+    mod.w13_weight = torch.empty((8, 32, 32), dtype=torch.bfloat16)
+    mod.w2_weight = torch.empty((8, 16, 32), dtype=torch.bfloat16)
+
+    # Staging resolves the updated EKN geometry without mutating handle.geom before commit.
+    staged = handle.stage_weights()
+    assert staged is not None
+    assert backend.last_prepared_geom is not None and backend.last_prepared_geom.weight_layout == "ekn"
+    assert handle.geom.weight_layout == "enk"
+    assert handle.commit_staged_weights(staged) is True
+    assert handle.geom.weight_layout == "ekn"
     assert torch.equal(mod.apply_routed_experts(x, w, ids).routed_out, x * 5.0)
 
     # Fail-closed reset clears prepared weights back to native path.
@@ -286,6 +315,64 @@ def test_deferred_dummy_load_refit_lifecycle_and_uninstall_safety():
     assert not handle.enabled and mod.apply_routed_experts is not orig_wrapped
 
 
+def test_post_discovery_layout_transition_rejects_enk_only_backend_and_shape_mismatches():
+    """ENK-only backend must fail closed if materialized weights transpose ENK -> EKN."""
+    mod = _FakeRoutedExperts(layout="enk", meta_weights=True)
+    geom = infer_ascend_moe_geometry("layers.0.moe", mod)
+    assert geom is not None and geom.weight_layout == "enk" and geom.quant_scheme == "none"
+    enk_only = _DummyLowBatchBackend(max_m=8, scale=5.0, supported_layouts=("enk",))
+    handle = install_ascend_routed_experts_hook(mod, geom, enk_only, defer_weight_prepare=True)
+
+    # Materialize weights transposed to EKN (w2 switches from (8, 32, 16) to (8, 16, 32)).
+    mod.w13_weight = torch.empty((8, 32, 32), dtype=torch.bfloat16)
+    mod.w2_weight = torch.empty((8, 16, 32), dtype=torch.bfloat16)
+    assert handle.refresh_weights() is False
+    assert handle.prepared_weights is None and enk_only.prepare_calls == 0
+
+    x = torch.ones(2, 32)
+    res = mod.apply_routed_experts(x, torch.ones(2, 2), torch.zeros(2, 2, dtype=torch.int32))
+    assert torch.equal(res.routed_out, x * 2.0)
+    assert mod.native_calls == 1 and handle.stats.backend_hits == 0
+
+    # Swapping back to ENK allows the ENK-only backend to activate cleanly.
+    mod.w2_weight = torch.empty((8, 32, 16), dtype=torch.bfloat16)
+    assert handle.refresh_weights() is True
+    assert handle.geom.weight_layout == "enk" and enk_only.prepare_calls == 1
+
+    # Post-load int-Enum quant_type transition (NONE -> W8A8MXFP) must fail closed for none-only backend.
+    mod.quant_type = _IntQuantType.W8A8MXFP
+    assert handle.refresh_weights() is False and handle.prepared_weights is None
+
+    # quant_type=None must preserve base_geom.quant_scheme (never fail open from "w8a8" to "none").
+    handle.uninstall()
+    mod_q = _FakeRoutedExperts(layout="ekn", quant_type=_IntQuantType.W8A8)
+    geom_q = infer_ascend_moe_geometry("layers.1.moe", mod_q)
+    assert geom_q is not None and geom_q.quant_scheme == "w8a8"
+    mod_q.quant_type = None
+    none_only = _DummyLowBatchBackend(max_m=8, scale=5.0)
+    h_q = install_ascend_routed_experts_hook(mod_q, geom_q, none_only, defer_weight_prepare=True)
+    assert h_q.refresh_weights() is False and none_only.prepare_calls == 0
+
+    # Fail closed on mismatched w13/w2 dtypes, unexpected shapes, non-int/bool shape dims;
+    # direct commit_staged_weights(raw_obj) remains backward-compatible for external callers.
+    any_layout = _DummyLowBatchBackend(max_m=8, scale=5.0)
+    mod.quant_type = _IntQuantType.NONE
+    handle2 = install_ascend_routed_experts_hook(mod, geom, any_layout, defer_weight_prepare=True)
+    mod.w13_weight = torch.empty((8, 32, 32), dtype=torch.bfloat16)
+    mod.w2_weight = torch.empty((8, 16, 32), dtype=torch.float16)
+    assert handle2.refresh_weights() is False and any_layout.prepare_calls == 0
+
+    mod.w2_weight = torch.empty((8, 24, 32), dtype=torch.bfloat16)
+    assert handle2.refresh_weights() is False and any_layout.prepare_calls == 0
+
+    mod.w2_weight = SimpleNamespace(shape=(8, True, 32), dtype=torch.bfloat16, is_meta=False)  # type: ignore[assignment]
+    assert handle2.refresh_weights() is False and any_layout.prepare_calls == 0
+
+    raw_payload = {"scale": 7.0, "version": 99}
+    assert handle2.commit_staged_weights(raw_payload) is True
+    assert handle2.prepared_weights is raw_payload
+
+
 def test_post_discovery_fractal_nz_and_split_weight_list_fail_closed(monkeypatch):
     """Post-load conversion to FRACTAL_NZ or w13_weight_list must fail closed during refresh_weights()."""
     mod = _FakeRoutedExperts(meta_weights=True)
@@ -295,8 +382,12 @@ def test_post_discovery_fractal_nz_and_split_weight_list_fail_closed(monkeypatch
     handle = install_ascend_routed_experts_hook(mod, geom, backend, defer_weight_prepare=True)
 
     # Case 1: process_weights_after_loading casts materialized NPU weights to FRACTAL_NZ (format 29).
-    mod.w13_weight = SimpleNamespace(device=SimpleNamespace(type="npu"), is_meta=False)  # type: ignore[assignment]
-    mod.w2_weight = SimpleNamespace(device=SimpleNamespace(type="npu"), is_meta=False)  # type: ignore[assignment]
+    mod.w13_weight = SimpleNamespace(  # type: ignore[assignment]
+        device=SimpleNamespace(type="npu"), shape=(8, 32, 32), dtype=torch.bfloat16, is_meta=False
+    )
+    mod.w2_weight = SimpleNamespace(  # type: ignore[assignment]
+        device=SimpleNamespace(type="npu"), shape=(8, 16, 32), dtype=torch.bfloat16, is_meta=False
+    )
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(get_npu_format=MagicMock(return_value=29)))
     assert handle.refresh_weights() is False
     assert handle.prepared_weights is None and backend.prepare_calls == 0
