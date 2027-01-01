@@ -7,14 +7,15 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from threading import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.multiprocessing.reductions import reduce_tensor
 from vllm.distributed.weight_transfer import packed_tensor as upstream
 from vllm.logger import logger
 
-from vllm_ascend.utils import vllm_version_is
+if TYPE_CHECKING:
+    from vllm.model_executor.model_loader.reload.plan import LoadPlan
 
 DEFAULT_PACKED_BUFFER_SIZE_BYTES = upstream.DEFAULT_PACKED_BUFFER_SIZE_BYTES
 DEFAULT_PACKED_NUM_BUFFERS = upstream.DEFAULT_PACKED_NUM_BUFFERS
@@ -204,12 +205,13 @@ def packed_broadcast_consumer(
     post_unpack_func: Callable[[list[tuple[str, torch.Tensor]]], None],
     buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
+    *,
+    load_plan: "LoadPlan | None" = None,
 ) -> None:
     """Consume packed tensors and unpack them into a list of tensors.
 
-    Unpacking clones one actual chunk's payload in addition to the receive
-    buffer and loader copies. A HCCL chunk may exceed buffer_size_bytes; peak
-    memory also depends on in-flight slots and tensors retained by the loader.
+    Upstream reassembles split tensors before the callback. Peak memory also
+    depends on in-flight slots and tensors retained by the loader.
 
     Transfers must be serialized per device on every rank.
     Additional reader streams must arrange their own readiness and storage tracking.
@@ -219,12 +221,14 @@ def packed_broadcast_consumer(
         group: Process group (PyHcclCommunicator)
         src: Source rank (0 in current implementation)
         post_unpack_func: Function to apply to each list of (name, tensor) after
-                         unpacking. Tensors own independent storage and may be
-                         retained or modified without aliasing the packed buffer.
+                         unpacking. By default tensors own independent storage.
         buffer_size_bytes: Size in bytes for each packed tensor buffer.
                           Both producer and consumer must use the same value.
         num_buffers: Number of buffers for double/triple buffering.
                     Both producer and consumer must use the same value.
+        load_plan: Only pass with the matching upstream load_planned callback.
+                   Direct inputs can then borrow storage on the unpack stream
+                   until the callback returns. Fallbacks still own their storage.
     """
     if buffer_size_bytes <= 0 or num_buffers <= 0:
         raise ValueError(
@@ -233,7 +237,6 @@ def packed_broadcast_consumer(
         )
 
     # Byte metadata avoids upstream dtype views at unaligned offsets.
-    # Clone each byte slice before restoring its dtype and shape.
     expected: list[tuple[list[int], torch.dtype]] = []
     previous_load: Any = None
 
@@ -247,11 +250,13 @@ def packed_broadcast_consumer(
             stream.wait_event(previous_load)
         restored = []
         for (name, raw), (shape, dtype) in zip(tensors, expected):
-            tensor = raw.clone().view(dtype).reshape(shape)
-            # Retained clones may be read on later slot or caller streams.
-            for reader in reader_streams:
-                tensor.record_stream(reader)
-            restored.append((name, tensor))
+            # Upstream orders slot reuse after load_planned's copies. Only
+            # fallback loaders can retain inputs. An empty dest skips the name.
+            if load_plan is None or load_plan.get_dest(name) is None or raw.storage_offset() % dtype.itemsize:
+                raw = raw.clone()
+                for reader in reader_streams:
+                    raw.record_stream(reader)
+            restored.append((name, raw.view(dtype).reshape(shape)))
         del expected[: len(tensors)]
         try:
             post_unpack_func(restored)
@@ -268,7 +273,7 @@ def packed_broadcast_consumer(
             expected.append((shape, dtype))
             yield name, ([math.prod(shape) * dtype.itemsize], torch.uint8)
 
-    stream_count = num_buffers if vllm_version_is("0.34.0") else num_buffers + 1
+    stream_count = num_buffers + 1
     with _hccl_group(group, stream_count) as transport:
         reader_streams = [*transport.streams, torch.npu.current_stream()]
         upstream.packed_nccl_broadcast_consumer(
@@ -280,11 +285,10 @@ def packed_broadcast_consumer(
             num_buffers,
             device=f"npu:{torch.npu.current_device()}",
         )
-        if not vllm_version_is("0.34.0"):
-            # Native vLLM drains the unpack stream. Drain the HCCL slots too
-            # before another transfer can reuse the cached receive streams.
-            for stream in transport.streams[:-1]:
-                stream.synchronize()
+        # Native vLLM drains the unpack stream. Drain the HCCL slots too
+        # before another transfer can reuse the cached receive streams.
+        for stream in transport.streams[:-1]:
+            stream.synchronize()
 
 
 @dataclass(slots=True)

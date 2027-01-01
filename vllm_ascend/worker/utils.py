@@ -17,12 +17,6 @@ from vllm.v1.worker.utils import (
     select_common_block_size,
 )
 
-from vllm_ascend.core.kv_cache_compat import (
-    EncoderOnlyAttentionSpec,
-    UniformTypeKVCacheSpecs,
-)
-from vllm_ascend.utils import vllm_version_is
-
 
 def copy_kv_cache_blocks_inplace(
     kv_caches: Iterable[torch.Tensor | Sequence[torch.Tensor | None] | None],
@@ -317,16 +311,8 @@ def prepare_ascend_kernel_block_sizes(
     )
     kernel_block_sizes = []
     for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
-        if vllm_version_is("0.34.0"):
-            spec = group.kv_cache_spec
-            if isinstance(spec, UniformTypeKVCacheSpecs):
-                spec = next(iter(spec.kv_cache_specs.values()))
-            if isinstance(spec, EncoderOnlyAttentionSpec):
-                continue
-            manager_block_size = group.kv_cache_spec.block_size
-        else:
-            spec = next(iter(group.kv_cache_specs.values()), None)
-            manager_block_size = group.block_size
+        spec = next(iter(group.kv_cache_specs.values()), None)
+        manager_block_size = group.block_size
         if group_id in per_attention_groups:
             kernel_block_sizes.append(manager_block_size)
             continue
@@ -347,11 +333,7 @@ def prepare_ascend_kernel_block_sizes(
                 manager_block_size,
                 [attn_group.backend for attn_group in attn_groups[group_id]],
                 [attn_group.kv_cache_spec for attn_group in attn_groups[group_id]],
-                **(
-                    {}
-                    if vllm_version_is("0.34.0")
-                    else {"layer_names": [attn_group.layer_names for attn_group in attn_groups[group_id]]}
-                ),
+                layer_names=[attn_group.layer_names for attn_group in attn_groups[group_id]],
             )
         kernel_block_sizes.append(kernel_block_size)
     return kernel_block_sizes

@@ -24,6 +24,7 @@ import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from vllm_ascend.models.deepseek_v41 import model as model_mod
@@ -292,7 +293,6 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
     )
     monkeypatch.setattr(graph_mod, "set_current_vllm_config", lambda *args: nullcontext())
     monkeypatch.setattr(graph_mod, "_get_graph_update_backend", lambda *args: object())
-    monkeypatch.setattr(graph_mod, "use_updatable_graph", lambda *args: updatable)
     monkeypatch.setattr(context_mod.current_platform, "set_additional_forward_context", lambda **kwargs: {})
 
     def replay(*args):
@@ -301,11 +301,17 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
             raise RuntimeError("replay")
 
     manager._updatable_graph_replay = replay
-    manager._graph_relay = replay
     assert not is_forward_context_available()
-    desc = SimpleNamespace(num_tokens=8, cg_mode=CUDAGraphMode.FULL)
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=8,
+        num_reqs=8,
+    )
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()] if updatable else [])}
+    monkeypatch.setattr(graph_mod.ModelCudaGraphManager, "run_fullgraph", replay)
     if failure is None:
         manager.run_fullgraph(desc)
+
     else:
         with pytest.raises(RuntimeError, match=failure):
             manager.run_fullgraph(desc)
@@ -331,9 +337,110 @@ def test_full_replay_skips_forward_context_when_no_pending_engram(monkeypatch):
     manager.vllm_config = SimpleNamespace()
     monkeypatch.setattr(graph_mod, "set_current_vllm_config", lambda *args: nullcontext())
     monkeypatch.setattr(graph_mod, "_get_graph_update_backend", lambda *args: object())
-    monkeypatch.setattr(graph_mod, "use_updatable_graph", lambda *args: True)
     monkeypatch.setattr(graph_mod, "set_forward_context", Mock(side_effect=AssertionError("unexpected context")))
     manager._updatable_graph_replay = Mock()
-    manager.run_fullgraph(SimpleNamespace(num_tokens=32, cg_mode=CUDAGraphMode.FULL))
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=8)
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()])}
+    manager.run_fullgraph(desc)
     prepare_engram.assert_not_called()
     manager._updatable_graph_replay.assert_called_once()
+
+
+def test_pw_replay_refreshes_pending_engram_before_replay(monkeypatch):
+    from vllm_ascend.worker.v2 import aclgraph_utils as graph_mod
+
+    calls = []
+    metadata = Mock()
+
+    def prepare_engram():
+        calls.append("lookup")
+        return {"engram_lookups": {"layer": "fresh"}}
+
+    manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
+    manager.use_breakable_cg = True
+    manager.model_runner = SimpleNamespace(
+        model_state=SimpleNamespace(
+            prepare_engram=prepare_engram,
+            has_pending_engram=True,
+            device_metadata=metadata,
+        )
+    )
+
+    def replay(_self, model, model_inputs):
+        calls.append("replay")
+        assert model_inputs["engram_lookups"] == {"layer": "fresh"}
+        return "result"
+
+    monkeypatch.setattr(graph_mod.ModelCudaGraphManager, "run_pw_graph", replay)
+    # The PIECEWISE caller already owns the ForwardContext; do not recreate it.
+    monkeypatch.setattr(graph_mod, "set_forward_context", Mock(side_effect=AssertionError("unexpected context")))
+    model_inputs = {"engram_lookups": {"layer": "stale"}}
+
+    assert manager.run_pw_graph(object(), model_inputs) == "result"
+    assert calls == ["lookup", "replay"]
+    assert model_inputs == {"engram_lookups": {"layer": "fresh"}}
+    metadata.finish.assert_called_once_with()
+
+
+@pytest.mark.parametrize("use_breakable,pending", [(True, False), (False, True)])
+def test_pw_replay_skips_engram_refresh_when_not_applicable(monkeypatch, use_breakable, pending):
+    from vllm_ascend.worker.v2 import aclgraph_utils as graph_mod
+
+    prepare_engram = Mock()
+    metadata = Mock()
+    manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
+    manager.use_breakable_cg = use_breakable
+    manager.model_runner = SimpleNamespace(
+        model_state=SimpleNamespace(
+            prepare_engram=prepare_engram,
+            has_pending_engram=pending,
+            device_metadata=metadata,
+        )
+    )
+    monkeypatch.setattr(graph_mod.ModelCudaGraphManager, "run_pw_graph", lambda _self, model, inputs: "result")
+    model_inputs = {"engram_lookups": {"layer": "stale"}}
+
+    assert manager.run_pw_graph(object(), model_inputs) == "result"
+    prepare_engram.assert_not_called()
+    assert model_inputs == {"engram_lookups": {"layer": "stale"}}
+    if use_breakable:
+        metadata.finish.assert_called_once_with()
+    else:
+        metadata.finish.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["lookup", "replay"])
+def test_pw_replay_finishes_metadata_on_failure(monkeypatch, failure):
+    from vllm_ascend.worker.v2 import aclgraph_utils as graph_mod
+
+    calls = []
+    metadata = Mock()
+
+    def prepare_engram():
+        calls.append("lookup")
+        if failure == "lookup":
+            raise RuntimeError("lookup")
+        return {"engram_lookups": {"layer": "fresh"}}
+
+    def replay(_self, model, model_inputs):
+        calls.append("replay")
+        if failure == "replay":
+            raise RuntimeError("replay")
+        return "result"
+
+    manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
+    manager.use_breakable_cg = True
+    manager.model_runner = SimpleNamespace(
+        model_state=SimpleNamespace(
+            prepare_engram=prepare_engram,
+            has_pending_engram=True,
+            device_metadata=metadata,
+        )
+    )
+    monkeypatch.setattr(graph_mod.ModelCudaGraphManager, "run_pw_graph", replay)
+
+    with pytest.raises(RuntimeError, match=failure):
+        manager.run_pw_graph(object(), {"engram_lookups": {"layer": "stale"}})
+
+    assert calls == (["lookup"] if failure == "lookup" else ["lookup", "replay"])
+    metadata.finish.assert_called_once_with()

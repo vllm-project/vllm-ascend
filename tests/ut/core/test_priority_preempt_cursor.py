@@ -39,13 +39,11 @@ from tests.ut.distributed.kv_transfer.kv_connector_utils import (
 )
 from vllm_ascend.core.dyntra_lb_scheduler import DyntraLBScheduler
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
-from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
-from vllm_ascend.utils import vllm_version_is
 
 # The Ascend copies of upstream's ``Scheduler.schedule()`` that preempt running
 # requests. All of them must remove the preemption victim by index and move the
 # loop cursor back with it.
-SCHEDULER_CLASSES = (DyntraLBScheduler, BalanceScheduler)
+SCHEDULER_CLASSES = (DyntraLBScheduler,)
 
 
 def _fake_model_info():
@@ -95,11 +93,6 @@ def _make_config(
         )
     vllm_config.kv_transfer_config = None
     vllm_config.scheduler_config.policy = "priority"
-    # BalanceScheduler only runs its own (copied) schedule() when balance
-    # scheduling is enabled; otherwise it delegates to the upstream scheduler.
-    if scheduler_cls is BalanceScheduler:
-        vllm_config.additional_config = {"enable_balance_scheduling": True}
-
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
@@ -120,7 +113,7 @@ def _make_config(
     scheduler = scheduler_cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
-        **{"log_stats" if vllm_version_is("0.34.0") else "collect_stats": True},
+        collect_stats=True,
         block_size=block_size,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )

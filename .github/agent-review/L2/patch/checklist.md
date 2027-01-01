@@ -20,10 +20,18 @@ apply globally before workers start, worker patches apply per worker.
   `torch.distributed.all_reduce` globally) need an explicit justification
   in the catalog why-field; flag patches that grew targets without one.
 - `L2-patch#deprecated-channel` [Default: SHOULD-FIX]: A patch enabled via a deprecated env var
-  (e.g. balance scheduling's `VLLM_ASCEND_BALANCE_SCHEDULING`) must keep
-  additional_config as the primary switch and mark the env var deprecated;
+  must keep additional_config as the primary switch and mark the env var deprecated;
   new patches must not add env-var-only switches.
 - `L2-patch#behavior-audit` [Default: SHOULD-FIX]: Patches silently change upstream behavior for
   ALL users of the plugin, not only the opt-in feature. A patch that alters
   semantics without a feature switch (config/env) needs explicit
   justification in the PR.
+- `L2-patch#sunset-issue` [Default: MUST-FIX]: Every new monkey patch,
+  including new overrides in existing patch files, must have a dedicated
+  sunset issue as required by
+  [Patch Tracker #26187](https://github.com/vllm-project/vllm-ascend/issues/26187).
+  The corresponding `Future Plan` entry in
+  `vllm_ascend/patch/__init__.py` must include a link to the dedicated
+  sunset issue. An upstream PR or a textual removal plan alone is
+  insufficient. Contributors must also link their sunset issue back to
+  #26187 for centralized tracking.

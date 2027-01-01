@@ -243,10 +243,12 @@ class IncompleteNonStreamResponseError(RuntimeError):
     complete JSON document (empty, sentinel-only or truncated body)."""
 
     code = "decode_backend_incomplete"
+    message = "Decode backend returned an incomplete response"
 
 
 class InvalidDecodeUsageError(RuntimeError):
     code = "decode_backend_invalid_usage"
+    message = "Decode backend returned invalid usage"
 
 
 def _decode_completion_tokens(usage: object) -> int | None:
@@ -1038,7 +1040,12 @@ async def _handle_completions(api: str, request: Request):
                     # an empty 200 when the response never started, so surface it.
                     raise
                 error_code = e.code if isinstance(e, (RecomputeUnsupportedError, InvalidDecodeUsageError)) else "500"
-                yield encode_response({"error": {"message": str(e), "type": "server_error", "code": error_code}}, True)
+                # The exception text stays server-side (logged above); the
+                # client gets a static message so no internal detail leaks out.
+                yield encode_response(
+                    {"error": {"message": "Streaming generation failed", "type": "server_error", "code": error_code}},
+                    True,
+                )
                 yield b"data: [DONE]\n\n"
             finally:
                 # After streaming done, release tokens
@@ -1067,12 +1074,14 @@ async def _handle_completions(api: str, request: Request):
         print(f"Error occurred in disagg prefill proxy server - {api} endpoint")
         print(e)
         print("".join(traceback.format_exception(*exc_info)))
+        # e.code is a proxy-defined constant string; exception messages stay
+        # server-side (already printed above) so no internal detail leaks out.
         if isinstance(e, RecomputeUnsupportedError):
             return JSONResponse(
                 status_code=503,
                 content={
                     "error": {
-                        "message": str(e),
+                        "message": "Recompute is not supported for this request",
                         "type": "server_error",
                         "code": e.code,
                     }
@@ -1083,7 +1092,7 @@ async def _handle_completions(api: str, request: Request):
                 status_code=502,
                 content={
                     "error": {
-                        "message": str(e),
+                        "message": e.message,
                         "type": "upstream_error",
                         "code": e.code,
                     }
@@ -1224,7 +1233,9 @@ async def metaserver(request: Request):
         await asyncio.shield(dispatch_task)
     except Exception as error:
         logger.exception("Post metaserver failed for parent request %s", parent_request_id)
-        raise HTTPException(status_code=502, detail=str(error)) from error
+        # The exception text stays server-side (logged above); the client gets
+        # a static detail so no internal backend detail leaks out.
+        raise HTTPException(status_code=502, detail="Prefill dispatch failed") from error
     return {"status": "ok"}
 
 

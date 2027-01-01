@@ -30,12 +30,6 @@ from vllm.forward_context import get_forward_context
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.compilation.acl_graph import (
-    get_draft_graph_params,
-    get_draft_graph_prefill_params,
-    get_graph_params,
-    weak_ref_workspaces,
-)
 
 
 class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
@@ -83,12 +77,6 @@ class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
             ):
                 replay.__self__.super_kernel_optimize()
             entry.capture = capture
-
-        if is_full_capture:
-            # Keep the same workspace lifetime contract as ACLGraphWrapper.
-            weak_ref_workspaces(get_graph_params())
-            weak_ref_workspaces(get_draft_graph_params())
-            weak_ref_workspaces(get_draft_graph_prefill_params())
 
         return output
 

@@ -1,12 +1,12 @@
 # Disaggregated-prefill
 
-This document introduces the disaggregated-prefill feature, which forwards prefill to P nodes and decode to D nodes and exchanges KV cache between them through the Mooncake connector modes, to optimize TTFT and TPOT for PD disaggregation deployment on A2 and A3 hardware.
+This document introduces the disaggregated-prefill feature, which forwards prefill to P nodes and decode to D nodes and exchanges KV cache between them through the Mooncake connector modes, to optimize TTFT and TPOT for disaggregated-prefill deployment on A2 and A3 hardware.
 
 ## Why disaggregated-prefill?
 
 This feature addresses the need to optimize the **Time Per Output Token (TPOT)** and **Time To First Token (TTFT)** in large-scale inference tasks. The motivation is two-fold:
 
-1. **Adjusting Parallel Strategy and Instance Count for P and D Nodes**  
+1. **Adjusting Parallel Strategy and Instance Count for P and D Nodes**
    Using the disaggregated-prefill strategy, this feature allows the system to flexibly adjust the parallelization strategy (e.g., data parallelism (DP), tensor parallelism (TP), and expert parallelism (EP)) and the instance count for both P (Prefiller) and D (Decoder) nodes. This leads to better system performance tuning, particularly for **TTFT** and **TPOT**.
 
 2. **Optimizing TPOT**
@@ -19,10 +19,10 @@ This feature addresses the need to optimize the **Time Per Output Token (TPOT)**
 vLLM Ascend supports the following KV cache transfer modes:
 
 - **MooncakeConnector**: D nodes pull KV cache from P nodes.
-- **MooncakeLayerwiseConnector**: P nodes push KV cache to D nodes in a layered manner.  
+- **MooncakeLayerwiseConnector**: P nodes push KV cache to D nodes in a layered manner.
 - **MooncakeD2RHConnectorV1**: D nodes pull KV cache into local host memory before loading it into device memory.
 
-For step-by-step deployment and configuration, refer to the following guide:  
+For step-by-step deployment and configuration, refer to the following guide:
 [PD disaggregation multi-node deployment guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/features/pd_disaggregation_mooncake_multi_node.html)
 
 ---
@@ -41,18 +41,18 @@ Our design diagram is shown below, illustrating the pull and push schemes respec
 
 #### Mooncake Connector
 
-1. The request is sent to the Proxy's `_handle_completions` endpoint.
-2. The Proxy calls `select_prefiller` to choose a P node and forwards the request, configuring `kv_transfer_params` with `do_remote_decode=True`, `max_completion_tokens=1`, and `min_tokens=1`.
-3. After the P node's scheduler finishes prefill, `update_from_output` invokes the schedule connector's `request_finished` to defer KV cache release, constructs `kv_transfer_params` with `do_remote_prefill=True`, and returns to the Proxy.
-4. The Proxy calls `select_decoder` to choose a D node and forwards the request.
+1. The request is sent to the proxy's `_handle_completions` endpoint.
+2. The proxy calls `select_prefiller` to choose a P node and forwards the request, configuring `kv_transfer_params` with `do_remote_decode=True`, `max_completion_tokens=1`, and `min_tokens=1`.
+3. After the P node's scheduler finishes prefill, `update_from_output` invokes the schedule connector's `request_finished` to defer KV cache release, constructs `kv_transfer_params` with `do_remote_prefill=True`, and returns to the proxy.
+4. The proxy calls `select_decoder` to choose a D node and forwards the request.
 5. On the D node, the scheduler marks the request as `RequestStatus.WAITING_FOR_REMOTE_KVS`, pre-allocates KV cache, calls `kv_connector_no_forward` to pull the remote KV cache, then notifies the P node to release KV cache and proceeds with decoding to return the result.
 
 #### Mooncake Layerwise Connector
 
-1. The request is sent to the Proxy's `_handle_completions` endpoint.
-2. The Proxy calls `select_decoder` to choose a D node and forwards the request, configuring `kv_transfer_params` with `do_remote_prefill=True` and setting the `metaserver` endpoint.
+1. The request is sent to the proxy's `_handle_completions` endpoint.
+2. The proxy calls `select_decoder` to choose a D node and forwards the request, configuring `kv_transfer_params` with `do_remote_prefill=True` and setting the `metaserver` endpoint.
 3. On the D node, the scheduler uses `kv_transfer_params` to mark the request as `RequestStatus.WAITING_FOR_REMOTE_KVS`, pre-allocates KV cache, then calls `kv_connector_no_forward` to send a request to the metaserver and waits for the KV cache transfer to complete.
-4. The Proxy's `metaserver` endpoint receives the request, calls `select_prefiller` to choose a P node, and forwards it with `kv_transfer_params` set to `do_remote_decode=True`, `max_completion_tokens=1`, and `min_tokens=1`.
+4. The proxy's `metaserver` endpoint receives the request, calls `select_prefiller` to choose a P node, and forwards it with `kv_transfer_params` set to `do_remote_decode=True`, `max_completion_tokens=1`, and `min_tokens=1`.
 5. During processing, the P node's scheduler pushes KV cache layer-wise; once all layers pushing is complete, it releases the request and notifies the D node to begin decoding.
 6. The D node performs decoding and returns the result.
 
@@ -83,6 +83,15 @@ Explicit `MooncakePushConnector` and `MooncakePullConnector` names remain
 supported and always select their respective modes. When using `MultiConnector`,
 set `use_layerwise` in the Mooncake child's `kv_connector_extra_config`.
 
+Set `kv_connector_extra_config.kv_transform` to `c8_to_tq4`, `bf16_to_tq4` or
+`bf16_to_c8` on both sides to convert SFA packed pages between the producer and
+decoder cache formats. It applies to both V2 modes: pull converts on the
+decoder and push converts on the producer. The selected mode is exchanged per
+layer; a layer whose layout does not match the selected mode fails instead of
+falling back to a same-format copy, and indexer or same-format layers keep
+their normal transfer path. With `MultiConnector`, set the key in the Mooncake
+child's `kv_connector_extra_config`; a value on the parent is ignored.
+
 Use
 `examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py`
 as the proxy. This experimental path supports PCP/TP routing and PP layer
@@ -95,8 +104,8 @@ replica selection.
 The proxy sends the request to D first. After allocating blocks, D's scheduler
 submits an immutable destination snapshot to a background HTTP event loop,
 which posts to the proxy's `/v1/metaserver`. The scheduler continues scheduling
-without waiting for HTTP. The proxy forwards the destination parameters to P;
-no Mooncake bootstrap server or worker Ready handshake is used.
+without waiting for HTTP. The proxy forwards the destination parameters to P.
+No Mooncake bootstrap server or worker Ready handshake is used.
 
 While P has outstanding transfers, its scheduler sets `has_sync_kv_loads=True`
 so that `start_load_kv()` prepares request state before forward and layer hooks.
@@ -150,8 +159,8 @@ their own group's caches; final flushing and DONE submission happen in
 
 The existing metaserver responds after P finishes. Consequently, outstanding
 HTTP requests occupy pool threads for that duration. A multi-prompt request
-must fit within both D's concurrent allocation capacity and the HTTP pool;
-otherwise waiting sibling notifications can exhaust the pool. Connection
+must fit within both D's concurrent allocation capacity and the HTTP pool.
+Otherwise waiting sibling notifications can exhaust the pool. Connection
 establishment failures are retried up to three attempts; response failures are
 not replayed because P may already have been dispatched. Background HTTP
 failures are collected in a later scheduling step and sent to D workers. A
@@ -224,7 +233,7 @@ Receive completion drains all pending Host copies before Decode uses the KV.
 
 - Use ModelRunner V2 and a direct `MooncakeConnectorV2` on both nodes.
 - Enable `sparse_kv_offload_config` only on Decode and keep `use_fused_overlap=false`.
-- Use Atlas A3; **950 DT&950PR products are not supported**.
+- Use Atlas A3; **950DT&950PR products are not supported**.
 - Route the same original prompt to both nodes and discard Prefill's first output token.
 
 See [Mooncake V2 with SFA KV Offload](../../user_guide/feature_guide/mooncake_sfa_v2.md)

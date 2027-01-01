@@ -9,7 +9,9 @@ import torch
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.attention.context_parallel.common_cp import DCPMetadataBuilderMixin
+from vllm_ascend.attention.context_parallel.generic_dcp import _validate_initial_dcp_kv_interleave
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     build_sfa_dcp_replicated_block_table,
@@ -17,14 +19,14 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 )
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
-from vllm_ascend.platform import _validate_initial_dcp_kv_interleave
-from vllm_ascend.utils import enable_sfa_dcp_sharded_indexer, vllm_version_is
+from vllm_ascend.utils import enable_sfa_dcp_sharded_indexer
 
 
 def _config(max_len, interleave):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=8,
+            max_dcp_size=8,
             prefill_context_parallel_size=1,
             pcp_shard_decode_requests=False,
             tensor_parallel_size=8,
@@ -49,18 +51,22 @@ def _create_attention_group(spec, config, indexer):
     def init_base(self, *args, **kwargs):
         self.dcp_size = 8
         self.kernel_block_size = 128
+        self.nope = False
 
     with (
         patch.object(DCPMetadataBuilderMixin, "__init__", init_base),
         patch("vllm_ascend.attention.context_parallel.sfa_cp.is_dcp_enabled", return_value=True),
         patch("vllm_ascend.attention.indexer.enable_sfa_dcp_replicated_indexer", return_value=True),
         patch("vllm_ascend.attention.indexer.enable_sfa_dcp_sharded_indexer", return_value=False),
+        patch(
+            "vllm_ascend.attention.indexer.get_ascend_config",
+            return_value=SimpleNamespace(ascend_fusion_config=AscendFusionConfig()),
+        ),
     ):
         kwargs = {}
-        if not vllm_version_is("0.34.0"):
-            from vllm.v1.kv_cache_interface import KVCacheGroup
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
-            kwargs["kv_cache_group"] = KVCacheGroup.from_layers(make_layer_cache_configs({"layer": spec}))
+        kwargs["kv_cache_group"] = KVCacheGroup.from_layers(make_layer_cache_configs({"layer": spec}))
         group.create_metadata_builders(config, torch.device("cpu"), kernel_block_size=128, **kwargs)
     return group
 

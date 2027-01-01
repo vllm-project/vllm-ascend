@@ -108,19 +108,23 @@ class TestAscendEPLBController(unittest.TestCase):
                 )
                 draft_config = SimpleNamespace(model="draft", is_moe=True)
                 speculative_config = SimpleNamespace(draft_model_config=draft_config)
-                if not vllm_version_is("0.34.0"):
-                    from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
+                from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
 
-                    speculative_config.speculator_config = object.__new__(EagleSpeculatorConfig)
+                speculative_config.speculator_config = object.__new__(EagleSpeculatorConfig)
                 with patch("vllm.v1.worker.gpu.eplb_utils.get_mixture_of_experts_model", return_value=speculator.model):
                     added = controller.maybe_register_speculator(speculator, speculative_config, False)
                 self.assertEqual(added, enabled)
                 self.assertEqual(controller._has_registered_models, enabled)
                 if enabled:
                     # vLLM main names the draft entry for the EPLB step log.
-                    controller.state.add_model.assert_called_once_with(
-                        speculator.model, draft_config, model_name="draft (draft)"
-                    )
+                    if vllm_version_is("0.36.0"):
+                        controller.state.add_model.assert_called_once_with(
+                            speculator.model, draft_config, model_name="draft (draft)"
+                        )
+                    else:
+                        controller.state.add_model.assert_called_once_with(
+                            speculator.model, draft_config, model_name="draft (draft)", is_draft=True
+                        )
                     speculator.set_eplb_state.assert_called_once_with(controller.state)
                 else:
                     controller.state.add_model.assert_not_called()
@@ -279,10 +283,9 @@ class TestAscendEPLBController(unittest.TestCase):
         )
         draft_config = SimpleNamespace(model="draft", compute_hash=lambda: "draft", is_moe=True)
         speculative_config = SimpleNamespace(draft_model_config=draft_config, method="mtp")
-        if not vllm_version_is("0.34.0"):
-            from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+        from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
 
-            speculative_config.speculator_config = object.__new__(MTPSpeculatorConfig)
+        speculative_config.speculator_config = object.__new__(MTPSpeculatorConfig)
 
         with patch(
             "vllm.v1.worker.gpu.eplb_utils.get_mixture_of_experts_model",

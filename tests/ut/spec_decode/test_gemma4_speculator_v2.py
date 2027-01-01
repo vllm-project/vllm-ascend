@@ -24,7 +24,7 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.worker.v2 import spec_decode as v2_spec_decode
 from vllm_ascend.worker.v2.spec_decode.gemma4.speculator import (
     AscendGemma4Speculator,
@@ -92,44 +92,6 @@ def test_gemma4_speculator_mro():
     assert AscendGemma4Speculator._share_embeddings is Gemma4Speculator._share_embeddings
 
 
-def test_sync_kv_sharing_target_to_impl():
-    speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
-    synced_impl = SimpleNamespace(kv_sharing_target_layer_name=None)
-    untouched_impl = SimpleNamespace(kv_sharing_target_layer_name=None)
-    draft_model = SimpleNamespace(
-        model=SimpleNamespace(
-            layers=[
-                SimpleNamespace(
-                    self_attn=SimpleNamespace(
-                        attn=SimpleNamespace(
-                            impl=synced_impl,
-                            kv_sharing_target_layer_name="target.attn",
-                        )
-                    )
-                ),
-                SimpleNamespace(
-                    self_attn=SimpleNamespace(
-                        attn=SimpleNamespace(
-                            impl=untouched_impl,
-                            kv_sharing_target_layer_name=None,
-                        )
-                    )
-                ),
-            ]
-        )
-    )
-
-    speculator._sync_kv_sharing_target_to_impl(draft_model)
-
-    assert synced_impl.kv_sharing_target_layer_name == "target.attn"
-    assert untouched_impl.kv_sharing_target_layer_name is None
-
-
-def test_sync_kv_sharing_target_to_impl_without_layers():
-    speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
-    speculator._sync_kv_sharing_target_to_impl(SimpleNamespace(model=SimpleNamespace(layers=[])))
-
-
 def test_prefill_rebinds_prefill_nocache_state():
     speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
     original = {
@@ -153,3 +115,140 @@ def test_prefill_keeps_cache_reading_states():
         speculator._prefill(2, 8, original, None)
 
     assert parent_prefill.call_args[0][2] is original
+
+
+def test_prefill_handles_mixed_fia_and_fa3_metadata():
+    speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
+    fa3_meta = SimpleNamespace()
+    original = {
+        "fia_sliding": SimpleNamespace(attn_state=AscendAttentionState.PrefillNoCache),
+        "fa3_full": fa3_meta,
+    }
+    with patch.object(AscendTargetDependentARSpeculator, "_prefill") as parent_prefill:
+        speculator._prefill(2, 8, original, None)
+
+    passed = parent_prefill.call_args[0][2]
+    assert passed is not original
+    assert passed["fia_sliding"].attn_state is AscendAttentionState.PrefillCacheHit
+    assert original["fia_sliding"].attn_state is AscendAttentionState.PrefillNoCache
+    assert not hasattr(passed["fa3_full"], "attn_state")
+
+
+def test_mixed_draft_updates_only_fia_and_reuses_target_lengths():
+    class _FiaSubclass(AscendAttentionBackend):
+        pass
+
+    speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
+    speculator.attn_architecture = "FA3"
+    speculator.attn_groups = [
+        [SimpleNamespace(backend=object, layer_names=["full"])],
+        [SimpleNamespace(backend=_FiaSubclass, layer_names=["swa"])],
+    ]
+    speculator.draft_attn_layer_names = {"full", "swa"}
+    speculator.use_dcp = False
+    speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
+    # Target CPU lengths still include rejected draft tokens, whereas draft input_buffers.seq_lens
+    # holds the rejection-adjusted lengths consumed by FA3.
+    speculator._get_seq_lens_cpu = MagicMock(return_value=torch.tensor([10, 20, 7], dtype=torch.int32))
+    speculator.input_buffers = SimpleNamespace(seq_lens=torch.tensor([8, 19, 0], dtype=torch.int32))
+    with patch.object(AscendTargetDependentARSpeculator, "set_attn"):
+        speculator.set_attn()
+    assert speculator.attn_architecture == "GQA"
+
+    fia = SimpleNamespace(
+        actual_seq_lengths_q=[2, 5],
+        seq_lens_list=[10, 20],
+        seq_lens_cpu=torch.zeros(3, dtype=torch.int32),
+        block_tables=torch.arange(6).reshape(3, 2),
+    )
+    metadata = {"full": SimpleNamespace(), "swa": fia}
+    prefill = speculator.build_fia_params(2, metadata, True)
+    assert [(p["layer_name"], p["actual_seq_lengths"]) for p in prefill] == [("swa", [2, 5])]
+
+    with patch.object(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), create=True):
+        speculator._update_decode_attn_metadata(metadata, step=2, num_reqs=2)
+    assert fia.seq_lens_cpu.tolist() == [8, 19, 0]
+    assert fia.seq_lens_list == [8, 19, 0]
+    assert not hasattr(metadata["full"], "seq_lens_cpu")
+    decode = speculator.build_fia_params(3, metadata, False)
+    assert [(p["layer_name"], p["actual_seq_lengths_kv"]) for p in decode] == [("swa", [8, 19, 0])] * 2
+    assert all(p["block_table"] is fia.block_tables for p in decode)
+
+
+def test_all_fia_draft_reuses_fixed_target_lengths():
+    speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
+    speculator.attn_architecture = "GQA"
+    speculator.attn_groups = [
+        [SimpleNamespace(backend=AscendAttentionBackend, layer_names=["full", "swa"])],
+    ]
+    speculator.draft_attn_layer_names = {"full", "swa"}
+    speculator.use_dcp = False
+    speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
+    speculator._get_seq_lens_cpu = MagicMock(return_value=torch.tensor([10, 20, 7], dtype=torch.int32))
+    speculator.input_buffers = SimpleNamespace(seq_lens=torch.tensor([9, 18, 0], dtype=torch.int32))
+    with patch.object(AscendTargetDependentARSpeculator, "set_attn"):
+        speculator.set_attn()
+
+    full = SimpleNamespace(
+        actual_seq_lengths_q=[1, 2, 3],
+        seq_lens_list=[10, 20, 0],
+        seq_lens_cpu=torch.zeros(3, dtype=torch.int32),
+        block_tables=torch.arange(6).reshape(3, 2),
+    )
+    swa = SimpleNamespace(
+        actual_seq_lengths_q=[1, 2, 3],
+        seq_lens_list=[10, 20, 0],
+        seq_lens_cpu=torch.zeros(3, dtype=torch.int32),
+        block_tables=torch.arange(6, 12).reshape(3, 2),
+    )
+    metadata = {"full": full, "swa": swa}
+    with patch.object(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), create=True):
+        speculator._update_decode_attn_metadata(metadata, step=2, num_reqs=2)
+    assert full.seq_lens_cpu.tolist() == [9, 18, 0]
+    assert swa.seq_lens_cpu.tolist() == [9, 18, 0]
+    decode = speculator.build_fia_params(3, metadata, False)
+    assert [(p["layer_name"], p["actual_seq_lengths_kv"]) for p in decode] == [
+        ("full", [9, 18, 0]),
+        ("swa", [9, 18, 0]),
+    ] * 2
+
+
+def test_decode_metadata_update_skips_d2h_during_capture():
+    speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
+    speculator.attn_architecture = "GQA"
+    speculator.attn_groups = [
+        [SimpleNamespace(backend=AscendAttentionBackend, layer_names=["swa"])],
+    ]
+    speculator.draft_attn_layer_names = {"swa"}
+    speculator.use_dcp = False
+    speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
+    speculator._get_seq_lens_cpu = MagicMock(return_value=torch.tensor([10, 20, 7], dtype=torch.int32))
+    speculator.input_buffers = SimpleNamespace(seq_lens=torch.tensor([8, 19, 0], dtype=torch.int32))
+    with patch.object(AscendTargetDependentARSpeculator, "set_attn"):
+        speculator.set_attn()
+
+    swa = SimpleNamespace(
+        actual_seq_lengths_q=[1, 2, 3],
+        seq_lens_list=[0, 0, 0],
+        seq_lens_cpu=torch.zeros(3, dtype=torch.int32),
+        block_tables=torch.arange(6).reshape(3, 2),
+    )
+    with (
+        patch.object(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: True), create=True),
+        patch("vllm_ascend.worker.v2.spec_decode.gemma4.speculator.prepare_draft_fia_lengths") as mock_prepare,
+    ):
+        speculator._update_decode_attn_metadata({"swa": swa}, step=2, num_reqs=2)
+
+    mock_prepare.assert_not_called()
+    assert swa.seq_lens_cpu.tolist() == [10, 20, 0]
+    assert swa.seq_lens_list == [10, 20, 0]
+
+    # A bare mocked torch.npu on CPU-only runners must not trigger the capture branch.
+    with patch.object(torch, "npu", MagicMock(), create=True):
+        speculator._update_decode_attn_metadata({"swa": swa}, step=2, num_reqs=2)
+
+    assert swa.seq_lens_cpu.tolist() == [8, 19, 0]
+    assert swa.seq_lens_list == [8, 19, 0]

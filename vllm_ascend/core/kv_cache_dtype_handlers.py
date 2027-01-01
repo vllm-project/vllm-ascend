@@ -17,6 +17,8 @@ import torch
 from vllm.config.cache import register_kv_cache_dtype
 from vllm.v1.kv_cache_interface import KVQuantMode
 
+INT8_SWA_BF16 = "int8_swa_bf16"
+
 
 @register_kv_cache_dtype("fp8")
 class Fp8AscendHandler:
@@ -56,6 +58,13 @@ class Int8AscendHandler:
         return KVQuantMode.CUSTOM
 
 
+@register_kv_cache_dtype(INT8_SWA_BF16)
+class Int8SwaBf16AscendHandler(Int8AscendHandler):
+    """V4.1 stores long KV in INT8 and resolves sliding-window layers to BF16."""
+
+    name = INT8_SWA_BF16
+
+
 @register_kv_cache_dtype("mxfp8")
 class Mxfp8AscendHandler:
     """C8-MXFP KV cache payload stored as ``torch.float8_e4m3fn``.
@@ -69,6 +78,19 @@ class Mxfp8AscendHandler:
 
     def torch_dtype(self) -> torch.dtype:
         return torch.float8_e4m3fn
+
+    def quant_mode(self):
+        return KVQuantMode.CUSTOM
+
+
+@register_kv_cache_dtype("mxfp4")
+class Mxfp4AscendHandler:
+    """QSA E2M1 K/V caches store two values in each uint8 payload element."""
+
+    name = "mxfp4"
+
+    def torch_dtype(self) -> torch.dtype:
+        return torch.uint8
 
     def quant_mode(self):
         return KVQuantMode.CUSTOM

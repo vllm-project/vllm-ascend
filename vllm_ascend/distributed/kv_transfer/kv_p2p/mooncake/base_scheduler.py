@@ -16,7 +16,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_path
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
 from zmq.constants import SocketOption, SocketType
@@ -26,12 +28,6 @@ from vllm_ascend.ascend_config import (
     get_ascend_config,
     init_ascend_config,
 )
-from vllm_ascend.core.kv_cache_compat import (
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakePCPTransferMetadata,
     MooncakePPTransferMetadata,
@@ -40,11 +36,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    get_global_kv_cache_groups,
+    get_group_distinct_specs,
     get_spec_dcp_size,
     truncate_request_for_prefill,
     zmq_ctx,
 )
-from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -254,6 +251,8 @@ class MooncakeMetadataThread(threading.Thread):
                             worker_metadata.block_shapes[local_layer_index],
                             worker_metadata.block_size_scales[local_layer_index],
                             worker_metadata.indexer_replication_sizes[local_layer_index],
+                            layer_name in worker_metadata.nhd_layers,
+                            worker_metadata.kv_transforms.get(layer_name),
                         )
                         previous_signature = layer_signature_by_name.get(layer_name)
                         if previous_signature is not None and previous_signature != layer_signature:
@@ -267,6 +266,8 @@ class MooncakeMetadataThread(threading.Thread):
                                 "block_shapes",
                                 "block_size_scales",
                                 "indexer_replication_sizes",
+                                "nhd_layers",
+                                "kv_transforms",
                             )
                             mismatched_layer_fields = [
                                 field_name
@@ -292,8 +293,11 @@ class MooncakeMetadataThread(threading.Thread):
             block_shapes: list[list[tuple[int, ...]]] = []
             block_size_scales: list[list[int]] = []
             indexer_replication_sizes: list[int] = []
+            kv_transforms: dict[str, str] = {}
             for layer_name in layer_names:
                 worker_metadata, local_layer_index = layer_source_by_name[layer_name]
+                if layer_name in worker_metadata.kv_transforms:
+                    kv_transforms[layer_name] = worker_metadata.kv_transforms[layer_name]
                 layer_dcp_sizes.append(worker_metadata.layer_dcp_sizes[local_layer_index])
                 layer_block_sizes.append(worker_metadata.layer_block_sizes[local_layer_index])
                 group_indices.append(worker_metadata.group_indices[local_layer_index])
@@ -329,6 +333,8 @@ class MooncakeMetadataThread(threading.Thread):
 
             merged[pp_rank] = MooncakePPTransferMetadata(
                 hisparse_host_layers=reference.hisparse_host_layers,
+                nhd_layers=tuple(name for name in layer_names if name in layer_source_by_name[name][0].nhd_layers),
+                kv_transforms=kv_transforms,
                 block_size=reference.block_size,
                 cp_kv_cache_interleave_size=reference.cp_kv_cache_interleave_size,
                 num_blocks=reference.num_blocks,
@@ -441,11 +447,12 @@ class MooncakeBaseConnectorScheduler:
             self.kv_transfer_config.kv_port + self.max_device_id + vllm_config.parallel_config.data_parallel_index
         )
 
-        self.kv_cache_groups = kv_cache_config.kv_cache_groups
-        self.group_block_size = [get_group_layout(group).block_size for group in self.kv_cache_groups]
-        self.group_unique_specs = [self._get_group_unique_specs(group) for group in self.kv_cache_groups]
+        self.kv_cache_groups = list(get_global_kv_cache_groups(kv_cache_config))
+        self.group_block_size = [group.block_size for group in self.kv_cache_groups]
         if self.ascend_config.kvpp_config.size > 1 and any(
-            get_spec_dcp_size(spec, self.dcp_size) > 1 for specs in self.group_unique_specs for spec in specs
+            get_spec_dcp_size(spec, self.dcp_size, is_circular=issubclass(group.manager_cls, CircularBufferManager)) > 1
+            for group in self.kv_cache_groups
+            for spec in get_group_distinct_specs(group)
         ):
             raise ValueError("Mooncake KVPP cannot be combined with per-layer sequence sharding")
         self.need_truncate = self._needs_prefill_token_truncation()
@@ -456,11 +463,14 @@ class MooncakeBaseConnectorScheduler:
     def _log_mamba_request_allocation(self, request_id: str, blocks: "KVCacheBlocks") -> None:
         if self._logged_mamba_allocation:
             return
-        for group_id, group_specs in enumerate(self.group_unique_specs):
-            for spec in group_specs:
+        for group_id, group in enumerate(self.kv_cache_groups):
+            params = group.manager_config.params
+            if not isinstance(params, MambaManager.Params):
+                continue
+            for spec in get_group_distinct_specs(group):
                 if not isinstance(spec, MambaSpec):
                     continue
-                block_ids = [block.block_id for block in blocks.blocks[group_id] if not block.is_null]
+                block_ids = [block_id for block_id in blocks.get_block_ids()[group_id] if block_id != NULL_BLOCK_ID]
                 logger.info(
                     "Mamba request allocation: engine=%s request=%s group=%s "
                     "num_speculative_blocks=%s allocated_blocks=%s block_ids=%s "
@@ -468,7 +478,7 @@ class MooncakeBaseConnectorScheduler:
                     self.engine_id,
                     request_id,
                     group_id,
-                    spec.num_speculative_blocks,
+                    params.num_speculative_blocks,
                     len(block_ids),
                     block_ids,
                     spec.page_size_bytes,
@@ -483,72 +493,54 @@ class MooncakeBaseConnectorScheduler:
         hf_config = getattr(self.vllm_config.model_config, "hf_config", None)
         compress_ratios = getattr(hf_config, "compress_ratios", None)
         uses_compressed_cache = isinstance(compress_ratios, (list, tuple, dict))
-        has_state_group = any(
-            isinstance(spec, MambaSpec) for group_specs in self.group_unique_specs for spec in group_specs
-        )
-        if vllm_version_is("0.34.0"):
-            has_sliding_window_group = any(
-                isinstance(spec, SlidingWindowSpec) for group_specs in self.group_unique_specs for spec in group_specs
-            )
-        else:
-            has_sliding_window_group = any(group.sliding_window_reach > 0 for group in self.kv_cache_groups)
+        has_state_group = any(issubclass(group.manager_cls, MambaManager) for group in self.kv_cache_groups)
+        has_sliding_window_group = any(group.sliding_window_reach > 0 for group in self.kv_cache_groups)
         # D replays the final prompt token. P must retain SWA pages for that
         # same position rather than retire them for the next token's window.
         return uses_compressed_cache or has_state_group or has_sliding_window_group
-
-    @staticmethod
-    def _get_group_unique_specs(group: Any) -> list[Any]:
-        if not isinstance(get_group_layout(group), UniformTypeKVCacheSpecs):
-            return [get_group_layout(group)]
-
-        specs = []
-        for layer_name in group.layer_names:
-            layer_spec = get_group_layout(group).kv_cache_specs[layer_name]
-            if layer_spec not in specs:
-                specs.append(layer_spec)
-        return specs
 
     def _get_transfer_block_ids(self, block_ids: BlockIds, prompt_len: int) -> BlockIds:
         """Return transfer blocks clipped to the specified token endpoint.
 
         SWA groups retain only their window suffix, including null slots and an
         unaligned boundary page. Circular groups keep their single state page.
-        Mamba groups only remove speculative tail blocks.
+        Checkpoint-enabled Mamba groups publish only the terminal state.
+        Other Mamba groups remove speculative tail blocks.
         """
         if not block_ids:
             return block_ids
 
-        assert len(block_ids) == len(self.group_unique_specs), "Number of KV cache groups must match"
+        assert len(block_ids) == len(self.kv_cache_groups), "Number of KV cache groups must match"
 
         transfer_block_ids: list[list[int]] = []
-        for blocks, block_size, group_specs in zip(
-            block_ids,
-            self.group_block_size,
-            self.group_unique_specs,
-        ):
-            if all(is_circular_kv_cache_spec(spec) for spec in group_specs):
+        for blocks, group in zip(block_ids, self.kv_cache_groups):
+            params = group.manager_config.params
+            if issubclass(group.manager_cls, CircularBufferManager):
                 # Circular caches own one request-lifetime ring block. It is
                 # state, not a prompt-aligned attention-block sequence.
                 transfer_block_ids.append(blocks)
-            elif any(isinstance(spec, MambaSpec) for spec in group_specs):
+            elif isinstance(params, MambaManager.Params):
                 # RecoverSSM stores its whole verify window in one state page,
                 # so draft tokens do not imply extra checkpoint blocks.
-                num_speculative_blocks = max(
-                    spec.num_speculative_blocks for spec in group_specs if isinstance(spec, MambaSpec)
-                )
-                transfer_block_ids.append(blocks[:-num_speculative_blocks] if num_speculative_blocks else blocks)
+                num_speculative_blocks = params.num_speculative_blocks
+                if params.enable_prefix_caching and params.num_prefill_checkpoint_blocks > 0:
+                    # Keep only the terminal state page. Prefix hits can leave
+                    # earlier columns local or detached. The decoder consumes
+                    # the final published page for each Mamba state group.
+                    state_blocks = blocks[:-num_speculative_blocks] if num_speculative_blocks else blocks
+                    transfer_block_ids.append(state_blocks[-1:])
+                else:
+                    transfer_block_ids.append(blocks[:-num_speculative_blocks] if num_speculative_blocks else blocks)
             else:
                 # Indexer CP shards storage within a logical block. Only
                 # ordinary DCP multiplies the scheduler block's token span.
-                cp_size = self.dcp_size if any(spec.dcp_sharded for spec in group_specs) else 1
-                num_prompt_blocks = cdiv(prompt_len, block_size * cp_size)
-                end = min(len(blocks), num_prompt_blocks)
+                block_size = group.block_size * (self.dcp_size if group.dcp_sharded else 1)
+                end = min(len(blocks), cdiv(prompt_len, block_size))
                 start = 0
-                if all(isinstance(spec, SlidingWindowSpec) for spec in group_specs):
-                    # Cover every layer's window and replay history in a uniform
-                    # group, plus one CP cycle for an unaligned boundary page.
-                    window = max(spec.sliding_window + spec.extra_retained_tokens for spec in group_specs)
-                    keep = cdiv(window, block_size * cp_size) + 1
+                if isinstance(params, SlidingWindowManager.Params):
+                    # Include replay history and one extra page for an unaligned boundary.
+                    window = params.sliding_window + params.extra_retained_tokens
+                    keep = cdiv(window, block_size) + 1
                     start = max(0, end - keep)
                 transfer_block_ids.append(blocks[start:end])
         return tuple(transfer_block_ids)

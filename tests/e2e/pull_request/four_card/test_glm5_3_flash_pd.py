@@ -15,7 +15,12 @@ import requests
 from vllm.utils.network_utils import get_ip, get_open_port
 
 from tests.e2e.common.glm53flash_comm_res import comm_resource_signature, prepare_comm_resources
-from tests.e2e.common.glm53flash_pd_checks import check_checkpoint, check_completion, check_state_pulls
+from tests.e2e.common.glm53flash_pd_checks import (
+    check_checkpoint,
+    check_completion,
+    check_state_pulls,
+    read_state_records,
+)
 from tests.e2e.common.multi_node.utils import get_net_interface
 from tests.e2e.conftest import RemotePDServer, wait_until_npu_memory_free
 
@@ -308,6 +313,12 @@ def test_glm53flash_pcp2_dp2(eager, prefix_caching, hixl_log_envs, resolve_flash
                 assert worker["graph_mode"] == ("NONE" if url == p_url or eager else "FULL_DECODE_ONLY")
         rpc(d_url, "flash_pd_probe")
 
+        def collect_records():
+            # The RPC waits for every DP engine but only returns the first
+            # engine's response. Read both snapshots once all writers finish.
+            rpc(d_url, "flash_pd_records")
+            return read_state_records(hixl_log_envs[1]["ASCEND_PROCESS_LOG_PATH"])
+
         def generate(length, dp_rank=0):
             prompt = [10 + i % 1000 for i in range(length)]
             prefill = complete(
@@ -326,13 +337,13 @@ def test_glm53flash_pcp2_dp2(eager, prefix_caching, hixl_log_envs, resolve_flash
 
         for rank in (0, 1):
             generate(128, rank)
-        check_state_pulls(rpc(d_url, "flash_pd_records"))
+        check_state_pulls(collect_records())
         with ThreadPoolExecutor(max_workers=3) as pool:
             futures = [
                 pool.submit(generate, length, index % 2) for index, length in enumerate([127, 129, 511, 512, 513])
             ]
             for future in futures:
                 future.result()
-        records = rpc(d_url, "flash_pd_records")
+        records = collect_records()
         assert all(worker["copies"] for worker in records), "Both decode DP ranks must receive remote state"
         check_state_pulls(records)

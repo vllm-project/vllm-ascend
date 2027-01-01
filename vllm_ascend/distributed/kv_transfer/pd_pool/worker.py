@@ -38,7 +38,8 @@ class PoolPDWorker:
         def add_keys(layout, keys):
             shards = getattr(layout, "store_tp", 1)
             divisor = shards if writing else max(self.pool.tp_size, shards)
-            plans.extend(list(keys) * (self.handoff_store_tp // divisor))
+            store_tp = self.handoff_store_tp if request.store_tp is None else request.store_tp
+            plans.extend(list(keys) * (store_tp // divisor))
 
         # Async receive reserves only the remotely computed prompt prefix.
         # The final prompt token is recomputed locally; if it is alone in a
@@ -57,7 +58,7 @@ class PoolPDWorker:
                 add_keys(layout, (layout.snapshot_key(None, request.prompt_digest, cache_end),))
             else:
                 plans.extend(layout.snapshot(blocks[0], request.prompt_digest, cache_end))
-        for gid, layout, draft in self.transfer.prefix_layouts():
+        for gid, layout, draft in self.transfer.prefix_layouts(request.store_tp):
             if writing and layout.replicated and layout.writer_rank != 0:
                 continue
             complete, remainder = divmod(cache_end, layout.chunk_size)
@@ -155,7 +156,10 @@ class PoolPDWorker:
     def start_load(self, metadata):
         self.transfer.start_load(metadata.pool)
         for request in metadata.releases:
-            self._release_handoff(request)
+            try:
+                self._release_handoff(request)
+            except Exception:
+                logger.exception("Pool PD release failed for %s; leaving cleanup to TTL", request.request_id)
         for request in metadata.receives:
             rid = request.request_id
             try:
@@ -170,8 +174,7 @@ class PoolPDWorker:
             self.results.finished_recving.add(rid)
 
     def _restore(self, request):
-        if request.load_error:
-            raise ValueError(request.load_error)
+        self._validate_handoff(request)
         plans = self._plans(request, tail_only=False, writing=False)
         if plans:
             addresses, sizes = [], []
@@ -200,7 +203,16 @@ class PoolPDWorker:
             sum(plan.size for plan in plans),
         )
 
+    def _validate_handoff(self, request):
+        if request.load_error:
+            raise ValueError(request.load_error)
+        if request.handoff_schema is not None:
+            expected = self.transfer.describe_groups(request.store_tp)["handoff_schema"]
+            if request.handoff_schema != expected:
+                raise ValueError("Incompatible pool PD cache schema for producer Store TP")
+
     def _release_handoff(self, request):
+        self._validate_handoff(request)
         if request.handoff_id:
             keys = self._plans(request, tail_only=False, writing=False, keys_only=True)
             self.handoff_releases.release(request, keys)

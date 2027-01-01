@@ -281,17 +281,13 @@ republish an unchanged snapshot. Restore and save transport failures are
 availability failures and remain fail-open. A missing or unparsable manifest,
 or a manifest object that fails schema or artifact validation, is a MISS and is
 rebuilt. Conflicts that could corrupt shared artifact publication or
-synchronization fail the build. A JSON manifest with a non-object top level
-currently raises during validation; it is not covered by the MISS fallback.
+synchronization fail the build. Invalid UTF-8 and non-object entry manifests
+also trigger a rebuild.
 
-Workflow code and tested source are intentionally separate. Persistent action
-references use `uses: $/.github/actions/csrc-l1-restore` and
-`uses: $/.github/actions/csrc-l1-save`, where `$/.github` resolves the action
-implementation from the workflow revision. The caller's repository and
-`source_ref` may therefore be a fork or historical snapshot without selecting
-an incompatible action implementation. Caller inputs still describe the
-tested checkout: `source-root`, cache directory, architecture, SOC, toolchain
-image, and optional csrc hash.
+Container jobs stage local actions with `stage_ci_actions.sh` under the shared
+runner temporary directory. The restore action takes a source root, cache
+directory, architecture, SoC, optional toolchain image and optional csrc hash.
+The source root selects the build cache engine and tracked inputs.
 
 ## Entry and artifact lifecycle
 
@@ -362,7 +358,7 @@ entry. OBS restore and save failures remain performance degradations.
 | Snapshot environment cannot be fingerprinted | Skip L1 restore and continue with the ordinary build. |
 | Snapshot restore fails | Continue with an empty local L1. |
 | Entry is absent, unparsable, or has an object manifest that fails validation | Compile and replace it. |
-| Manifest is valid JSON with a non-object top level | Currently raises during validation; this is an outstanding cache-engine defect. |
+| Entry manifest has invalid UTF-8 or a non-object top level | Compile and replace it. |
 | Entry lock is unavailable | Bypass the entry and compile. |
 | Local entry save fails | Warn and keep the successful build output. |
 | Snapshot save fails | Keep the successful build or verified L0 artifact. |

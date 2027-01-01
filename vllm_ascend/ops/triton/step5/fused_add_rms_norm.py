@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused Step5 residual add and RMSNorm with BF16 output on Ascend A5."""
+"""Fused residual add and RMSNorm with explicit residual/output dtypes."""
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -20,12 +20,22 @@ def _fused_add_rms_norm_cast_kernel(
     HAS_RESIDUAL: tl.constexpr,
     ZERO_CENTERED: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    ROUND_RESIDUAL: tl.constexpr = False,
+    X_ROW_STRIDE: tl.constexpr = 0,
+    X_COL_STRIDE: tl.constexpr = 1,
+    RESIDUAL_ROW_STRIDE: tl.constexpr = 0,
+    RESIDUAL_COL_STRIDE: tl.constexpr = 1,
+    ROUNDED_WIDTH: tl.constexpr = 0,
+    ROUNDED_EPS: tl.constexpr = 0.0,
 ):
+    if ROUND_RESIDUAL:
+        hidden_size = ROUNDED_WIDTH
+        eps = ROUNDED_EPS
     core_id = tl.program_id(0)
     core_num = tl.num_programs(0)
     rows_per_core = tl.cdiv(total_rows, core_num)
-    start_row = core_id * rows_per_core
-    end_row = tl.minimum(start_row + rows_per_core, total_rows)
+    start_row = 0 if ROUND_RESIDUAL else core_id * rows_per_core
+    end_row = 1 if ROUND_RESIDUAL else tl.minimum(start_row + rows_per_core, total_rows)
 
     offset_d = tl.arange(0, BLOCK_N)
     mask_d = offset_d < hidden_size
@@ -34,20 +44,29 @@ def _fused_add_rms_norm_cast_kernel(
         weight = weight + 1.0
 
     # Retain the singleton row dimension so the RMS reduction returns a [1] tensor.
-    # A 1D reduction lowered to scalar extraction and rebroadcast on Ascend 950DT,
-    # increasing device latency, especially when a core processed multiple rows.
-    mask = mask_d[None, :]
-    for row in tl.range(start_row, end_row):
-        offset = row * hidden_size + offset_d[None, :]
-        values = tl.load(x_ptr + offset, mask=mask, other=0.0).to(tl.float32)
+    # Step5 keeps its faster singleton-row reduction. The rounded entry retains
+    # HY4's 1D reduction order, including on contiguous input, to preserve rounding.
+    cols = offset_d if ROUND_RESIDUAL else offset_d[None, :]
+    mask = mask_d if ROUND_RESIDUAL else mask_d[None, :]
+    for index in tl.range(start_row, end_row):
+        row = core_id if ROUND_RESIDUAL else index
+        offset = row * hidden_size + cols
+        x_offset = row * X_ROW_STRIDE + cols * X_COL_STRIDE if ROUND_RESIDUAL else offset
+        values = tl.load(x_ptr + x_offset, mask=mask, other=0.0).to(tl.float32)
         if HAS_RESIDUAL:
-            residual = tl.load(residual_ptr + offset, mask=mask, other=0.0)
+            residual_offset = row * RESIDUAL_ROW_STRIDE + cols * RESIDUAL_COL_STRIDE if ROUND_RESIDUAL else offset
+            residual = tl.load(residual_ptr + residual_offset, mask=mask, other=0.0)
             values = values + residual
+            if ROUND_RESIDUAL:
+                values = values.to(x_ptr.dtype.element_ty).to(tl.float32)
             tl.store(residual_out_ptr + offset, values, mask=mask)
 
-        variance = tl.sum(values * values, axis=1) / hidden_size
+        variance = tl.sum(values * values, axis=0 if ROUND_RESIDUAL else 1) / hidden_size
         rstd = tl.rsqrt(variance + eps)
-        out = values * rstd[:, None] * weight[None, :]
+        if ROUND_RESIDUAL:
+            out = values * rstd * weight
+        else:
+            out = values * rstd[:, None] * weight[None, :]
         tl.store(out_ptr + offset, out, mask=mask)
 
 
@@ -105,5 +124,44 @@ def fused_add_rms_norm_cast(
         HAS_RESIDUAL=residual is not None,
         ZERO_CENTERED=zero_centered,
         BLOCK_N=block_n,
+    )
+    return out, residual_out
+
+
+def rounded_add_rms_norm(
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize the dtype-rounded sum of strided [T,H] inputs out of place.
+
+    Both outputs use x.dtype. The norm weight is a contiguous [H] vector;
+    inputs remain read-only. The Step5 entry retains its FP32 residual mode.
+    """
+    if x.shape != residual.shape or x.ndim != 2:
+        raise ValueError("Rounded add/RMSNorm requires matching [T,H] inputs")
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    residual_out = torch.empty_like(out)
+    rows, hidden_size = x.shape
+    if not rows:
+        return out, residual_out
+    _fused_add_rms_norm_cast_kernel[(rows,)](
+        x,
+        residual,
+        out,
+        residual_out,
+        weight,
+        eps,
+        rows,
+        hidden_size,
+        HAS_RESIDUAL=True,
+        ZERO_CENTERED=False,
+        BLOCK_N=triton.next_power_of_2(hidden_size),
+        ROUND_RESIDUAL=True,
+        X_ROW_STRIDE=x.stride(0),
+        X_COL_STRIDE=x.stride(1),
+        RESIDUAL_ROW_STRIDE=residual.stride(0),
+        RESIDUAL_COL_STRIDE=residual.stride(1),
+        ROUNDED_WIDTH=hidden_size,
+        ROUNDED_EPS=eps,
+        enable_fp_fusion=False,
     )
     return out, residual_out

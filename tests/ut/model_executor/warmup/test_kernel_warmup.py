@@ -118,6 +118,7 @@ def _make_dspark_builder(*, device_metadata=True):
     builder.model_config.hf_config.sliding_window = 4096
     builder.speculative_config.num_speculative_tokens = 3
     group = MagicMock()
+    group.metadata_builders = [builder]
     group.get_metadata_builder.return_value = builder
     group.kv_cache_group_id = 0
     return group, builder
@@ -134,7 +135,9 @@ def test_dspark_walker_v2_speculator_path_registers_nested_groups(mock_register)
     worker, _ = _make_worker()
     group, _ = _make_dspark_builder()
     nested_group, _ = _make_dspark_builder()
-    worker.model_runner.speculator = SimpleNamespace(attn_groups=[[group], nested_group])
+    worker.model_runner.speculator = SimpleNamespace(
+        attn_groups=[[group, SimpleNamespace(metadata_builders=[])], nested_group]
+    )
     block_table = MagicMock()
     block_table.get_device_tensor.return_value.shape = [0, 1024]
     worker.model_runner.input_batch = SimpleNamespace(block_table=[block_table])
@@ -147,14 +150,160 @@ def test_dspark_walker_v2_speculator_path_registers_nested_groups(mock_register)
 
 @patch("vllm_ascend.ops.triton.dspark_swa_indices.register_dspark_swa_indices_warmup")
 @patch.object(kw, "HAS_TRITON", True)
-def test_dspark_walker_skips_eager_builders(mock_register):
-    """Eager-path builders compile lazily at first call; no pre-capture key."""
-    worker, _ = _make_worker()
-    group, _ = _make_dspark_builder(device_metadata=False)
+@pytest.mark.parametrize("context_only", [False, True], ids=["eager", "context-only"])
+def test_dspark_walker_skips_unused_warmup(mock_register, context_only):
+    worker, _ = _make_worker(speculative_config=SimpleNamespace(prefill_context_kv_only=context_only))
+    group, _ = _make_dspark_builder(device_metadata=context_only)
     worker.model_runner.speculator = SimpleNamespace(attn_groups=[group])
 
     assert kw._register_dspark_swa_indices_warmup(worker) == 0
     mock_register.assert_not_called()
+    if context_only:
+        group.get_metadata_builder.assert_not_called()
+
+
+def _make_rows_group(ratio):
+    spec = SimpleNamespace(tokens_per_state=ratio, num_states=128 // ratio)
+    builder = SimpleNamespace(_uses_a5_packed_cache=True, kv_cache_spec=spec)
+    return SimpleNamespace(backend=SimpleNamespace(metadata_role="Indexer"), get_metadata_builder=lambda _: builder)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@patch.object(kw, "HAS_TRITON", True)
+def test_paged_mqa_rows_respects_jit_warmup(enabled):
+    from vllm_ascend.ops.triton.paged_mqa_rows import _ROWS, register_paged_mqa_rows_warmup
+
+    worker, registry = _make_worker(enable_jit_warmup=enabled)
+    runner = worker.model_runner
+    runner.vllm_config.scheduler_config.max_num_seqs = 16
+    runner.vllm_config.model_config.hf_text_config = SimpleNamespace(index_topk=512)
+    runner.attn_groups = [[_make_rows_group(1)], [_make_rows_group(2)]]
+    table = torch.empty((16, 8192), dtype=torch.int32)
+    runner.block_tables = SimpleNamespace(input_block_tables=[table, table])
+
+    def check_before_compile():
+        layouts = registry._registrations[_ROWS]
+        assert len(layouts) == 2
+        keys = {key for args, kwargs in layouts for key in _ROWS.get_warmup_keys(*args, **kwargs)}
+        assert len(keys) == 13
+
+    with (
+        patch("vllm_ascend.utils.use_deepselect_indexer", return_value=True),
+        patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0),
+        patch.object(registry, "warmup", side_effect=check_before_compile) as compile_kernels,
+    ):
+        register_paged_mqa_rows_warmup(runner)
+        assert _ROWS not in registry._registrations
+        kw.kernel_warmup(worker)
+    assert compile_kernels.call_count == int(enabled)
+    assert (_ROWS in registry._registrations) == enabled
+
+
+@pytest.mark.parametrize(
+    ("requests", "tokens", "decode", "block"), [(3, 7, False, 16), (17, 40, False, 32), (3, 40, True, 4)]
+)
+def test_paged_mqa_rows_shared_launcher(requests, tokens, decode, block):
+    from vllm_ascend.ops.triton.paged_mqa_rows import _ROWS, _paged_mqa_rows_kernel, build_mqa_rows
+
+    positions = torch.arange(tokens, dtype=torch.int64)
+    slots = torch.arange(tokens, dtype=torch.int64) if decode else None
+    lengths = torch.empty(tokens, dtype=torch.int32) if decode else None
+    metadata = SimpleNamespace(
+        num_reqs=requests,
+        query_start_loc=torch.arange(requests + 1, dtype=torch.int32),
+        cache_seq_lens=torch.ones(requests, dtype=torch.int32),
+        block_table=torch.empty((requests, 12), dtype=torch.int32)[:, :9],
+    )
+    kernel_fn = getattr(_paged_mqa_rows_kernel, "fn", _paged_mqa_rows_kernel)
+    names = inspect.signature(kernel_fn).parameters
+    with patch.object(_ROWS, "launch") as launch:
+        visible, owners, pages = build_mqa_rows(positions, slots, metadata, 32, lengths, 1, 128, row_offset=8)
+        (grid, runtime), _ = launch.call_args.args
+        key = _ROWS.dispatch(requests, 9, 12, 32, 1, 128, decode, decode)
+        _ROWS(**_ROWS.warmup_inputs(key))
+        (_, warm), _ = launch.call_args.args
+
+    runtime = dict(zip(names, runtime, strict=True))
+    warm = dict(zip(names, warm, strict=True))
+    assert grid == (min(tokens, 32),)
+    assert runtime["tokens"] == tokens and runtime["requests"] == requests and runtime["row_offset"] == 8
+    assert runtime["query_start_loc"] is metadata.query_start_loc
+    assert runtime["positions"] is positions
+    assert runtime["used"] is metadata.cache_seq_lens
+    assert runtime["request_pages"] is metadata.block_table
+    assert runtime["owners"] is owners and runtime["visible"] is visible and runtime["row_pages"] is pages
+    assert runtime["slots"] is (slots if decode else positions)
+    assert runtime["lengths"] is (lengths if decode else visible)
+    assert runtime["ReqBlock"] == block
+    for name in ("ReqBlock", "Pages", "PageBlock", "PageStride", "TopK", "HasSlots", "HasLengths", "Ratio", "PageRows"):
+        assert runtime[name] == warm[name]
+
+
+@pytest.mark.parametrize(
+    "runner", [SimpleNamespace(), SimpleNamespace(attn_groups=None), SimpleNamespace(attn_groups=[])]
+)
+def test_paged_mqa_rows_without_groups(runner):
+    from vllm_ascend.ops.triton.paged_mqa_rows import register_paged_mqa_rows_warmup
+
+    register_paged_mqa_rows_warmup(runner)
+
+
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        {},
+        {"block_tables": SimpleNamespace(input_block_tables=[])},
+        {"block_tables": SimpleNamespace(input_block_tables=[None])},
+    ],
+)
+def test_paged_mqa_rows_skips_missing_table(attrs):
+    from vllm_ascend.ops.triton import paged_mqa_rows as rows
+
+    worker, registry = _make_worker()
+    runner = worker.model_runner
+    runner.attn_groups = [[_make_rows_group(1)]]
+    vars(runner).update(attrs)
+    with (
+        registry.activate(),
+        patch("vllm_ascend.utils.use_deepselect_indexer", return_value=True),
+        patch.object(rows.logger, "warning_once") as warn,
+    ):
+        rows.register_paged_mqa_rows_warmup(runner)
+    warn.assert_called_once()
+    assert rows._ROWS not in registry._registrations
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_paged_mqa_rows_uses_index_group_layout_and_bounded_keys(enabled):
+    from vllm_ascend.ops.triton.paged_mqa_rows import _ROWS, register_paged_mqa_rows_warmup
+
+    worker, registry = _make_worker()
+    runner = worker.model_runner
+    runner.vllm_config.scheduler_config.max_num_seqs = 16
+    runner.vllm_config.model_config.hf_text_config = SimpleNamespace(index_topk=512)
+    table = torch.empty((16, 8240), dtype=torch.int32)[:, :8192]
+    runner.block_tables = SimpleNamespace(input_block_tables=[None, table, table])
+
+    # A missing table in group zero must not suppress later groups.
+    runner.attn_groups = [
+        [SimpleNamespace(backend=object()), _make_rows_group(1)],
+        [_make_rows_group(1), _make_rows_group(1)],
+        [_make_rows_group(2)],
+    ]
+    with registry.activate(), patch("vllm_ascend.utils.use_deepselect_indexer", return_value=enabled):
+        register_paged_mqa_rows_warmup(runner)
+    if not enabled:
+        assert _ROWS not in registry._registrations
+        return
+    keys = {key for args, kwargs in registry._registrations[_ROWS] for key in _ROWS.get_warmup_keys(*args, **kwargs)}
+    assert len(keys) == 13
+    assert {(key.pages, key.stride, key.topk) for key in keys} == {(8192, 8240, 512)}
+    assert {key.req_block for key in keys if key.slots} == {1, 2, 4, 8, 16}
+    assert {(key.req_block, key.ratio, key.lengths) for key in keys if not key.slots} == {
+        (16, 1, True),
+        (16, 1, False),
+        (16, 2, True),
+    }
 
 
 def test_v2_initialize_kv_cache_upstream_holds_registry_window():
