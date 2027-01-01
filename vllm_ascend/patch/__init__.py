@@ -67,11 +67,19 @@
 #        all Kimi K3.1 architecture aliases. Ascend also implements it for GLM-Next and Qwen GDN.
 #   How: Select the request-indexed KDA path from its text-config contract,
 #        validate its execution constraints and derive use_kda_recoverssm from
-#        use_replayssm. Other models and disabled configurations retain the
+#        use_replayssm. Qwen trees consume the flag before linear replay setup.
+#        Other models and disabled configurations retain the
 #        upstream validator.
 #   Related PR: No upstream platform-specific ReplaySSM selector exists yet.
 #   Future plan: Remove when upstream supports the Ascend KDA configuration contract.
 # --------------------------------
+# * worker/patch_qwen3_5.py (MRV2 tree RecoverSSM):
+#   Target: QwenGatedDeltaNetAttention.get_kv_cache_config.
+#   Why: reserve one checkpoint per request without shrinking the convolution history.
+#   How: replace the target tree manager's speculative block count only on the opt-in single-page path.
+#   Related PR: https://github.com/vllm-project/vllm-ascend/pull/23324
+#   Future plan: drop the override once upstream separates state pages from the verification width.
+#
 # * worker/patch_qwen3_5.py (RecoverSSM):
 #   Target: QwenGatedDeltaNetAttention descriptors/forward and Qwen3.5/Qwen3-Next text model descriptors.
 #   Why: Qwen GDN has scalar gates and grouped Q/K heads, unlike KDA.

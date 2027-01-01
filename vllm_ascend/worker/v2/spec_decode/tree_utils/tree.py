@@ -5,6 +5,10 @@ import numpy as np
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+
+from .recover import RecoverSSM
+
 
 # TODO(vllm-project/vllm#71940): [PATCH] Drop this kernel when SpecTreeInputs.apply works on Triton Ascend.
 @triton.jit
@@ -129,15 +133,23 @@ class AscendTreeState:
         self.history = torch.arange(width - 1, dtype=torch.int32, device=device).repeat(n, 1)
         self.initial = self.history[0].clone()
 
+        options = get_tree_spec_config(config)
+        self.recover = None
+        if options is not None and options.gdn_recoverssm:
+            self.recover = RecoverSSM(self.columns, single_page=True)
+
     def prepare_step(self, batch, counts, slot_mappings):
         # Only history is indexed by request. The sampler lends its path for one step.
         self.path = None
         self.slot_mappings = slot_mappings
         n = batch.num_reqs
         counts = counts[:n]
+        if self.recover is not None:
+            self.recover.reset()
         if not n or not np.any(counts >= 0):
             return
-        packed = torch.from_numpy(packed_rows(counts)).to(self.columns.device, non_blocking=True)
+        layout = packed_rows(counts)
+        packed = torch.from_numpy(layout).to(self.columns.device, non_blocking=True)
         _prepare_step_kernel[(n, int(np.diff(batch.query_start_loc_np[: n + 1]).max()))](
             batch.spec_tree_parents,
             batch.idx_mapping,
@@ -150,3 +162,5 @@ class AscendTreeState:
             self.slots,
             self.width,
         )
+        if self.recover is not None:
+            self.recover.prepare(self.columns, counts, layout)

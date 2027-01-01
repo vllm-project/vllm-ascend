@@ -8,6 +8,12 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.gdn import (
+    RECOVERSSM_HEAD_DIM,
+    RECOVERSSM_QK_NORM_EPS,
+    RECOVERSSM_SOFTPLUS_THRESHOLD,
+    RECOVERSSM_VALUE_TILE,
+)
 from vllm_ascend.ops.triton.triton_utils import (
     extract_slice,
     get_aicore_num,
@@ -27,16 +33,14 @@ except ImportError:
     # Older Triton-Ascend releases fall back to the general recurrence kernel.
     scope = None
 
-RECOVERSSM_HEAD_DIM = 128
 RECOVERSSM_MAX_WINDOW = 4
-RECOVERSSM_SOFTPLUS_THRESHOLD = 20.0
 _HEAD_DIM = tl.constexpr(RECOVERSSM_HEAD_DIM)
 _MIX_SCALE = tl.constexpr(RECOVERSSM_HEAD_DIM**-0.5)
 _MAX_WINDOW = tl.constexpr(RECOVERSSM_MAX_WINDOW)
 _REPLAY_VECTOR_WIDTH = 2 * _HEAD_DIM  # correction and key precede scalar decay
 _REPLAY_RECORD_WIDTH = _REPLAY_VECTOR_WIDTH + 1
 _REPLAY_HEAD_STRIDE = _MAX_WINDOW * _REPLAY_RECORD_WIDTH
-_QK_NORM_EPS = tl.constexpr(1e-6)
+_QK_NORM_EPS = tl.constexpr(RECOVERSSM_QK_NORM_EPS)
 _SOFTPLUS_THRESHOLD = tl.constexpr(RECOVERSSM_SOFTPLUS_THRESHOLD)
 
 # Ping-pong projection and Gram buffers. Pair each cross-core set with its wait.
@@ -46,7 +50,6 @@ _SLOT_RELEASED = tl.constexpr(5)
 _MIX_KEY_HEADS = (8, 16)
 
 # Keep enough A5 programs in flight when doubling the value tile to reduce repeated K loads.
-RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 

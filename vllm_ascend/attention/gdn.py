@@ -71,6 +71,7 @@ from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varl
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
+from vllm_ascend.ops.triton.spec_decode.tree.prepare import prepare_tree_verify
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import npu_stream_switch
 
@@ -1168,7 +1169,27 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.num_k_heads // self.tp_size,
                 self.num_spec + 1,
             )
-        if mixed_qkv_spec is not None:
+        tree_inputs = None
+        if (
+            tree is not None
+            and tree.recover is not None
+            and not is_mixed_batch
+            and mixed_qkv_spec is not None
+            and self.head_k_dim == self.head_v_dim
+        ):
+            tree_inputs = prepare_tree_verify(
+                mixed_qkv_spec,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                self.num_k_heads // self.tp_size,
+                self.num_v_heads // self.tp_size,
+                self.head_k_dim,
+            )
+        if tree_inputs is not None:
+            query_spec, key_spec, value_spec, _, _ = tree_inputs
+        elif mixed_qkv_spec is not None:
             query_spec, key_spec, value_spec = _rearrange_decode_qkv(
                 mixed_qkv_spec,
                 self.key_dim // self.tp_size,
@@ -1234,6 +1255,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
                         self.A_log, a_non_spec, b_non_spec, self.dt_bias
                     )
+        elif tree_inputs is not None:
+            g_spec, beta_spec = tree_inputs[3:]
         elif has_spec_decode or attn_metadata.num_decodes > 0:
             if fuse_recurrent:
                 g, beta = a.unsqueeze(0), b.unsqueeze(0)
@@ -1281,10 +1304,22 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             else:
                 assert g_spec is not None
                 assert beta_spec is not None
-                if not fuse_recurrent:
+                if not fuse_recurrent and tree_inputs is None:
                     query_spec = l2norm_fwd(query_spec)
                     key_spec = l2norm_fwd(key_spec)
-                if tree is not None:
+                if tree is not None and tree.recover is not None:
+                    core_attn_out_spec = tree.recover.verify(
+                        query_spec,
+                        key_spec,
+                        value_spec,
+                        g_spec,
+                        beta_spec,
+                        ssm_state,
+                        spec_causal_conv1d_meta.query_start_loc,
+                        spec_state_indices_tensor,
+                        layer_index=getattr(self, "tree_recover_index", None),
+                    )
+                elif tree is not None:
                     from vllm_ascend.ops.gdn_tree_triton import tree_recurrent
 
                     core_attn_out_spec = tree_recurrent(

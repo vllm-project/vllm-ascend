@@ -59,7 +59,12 @@ def is_gdn_model(config: "VllmConfig") -> bool:
 def _uses_gdn_recoverssm(vllm_config: "VllmConfig") -> bool:
     spec = vllm_config.speculative_config
     num_spec = spec.num_speculative_tokens if spec is not None else 0
-    return vllm_config.cache_config.use_replayssm and is_gdn_model(vllm_config) and (num_spec or 0) > 0
+    return (
+        vllm_config.cache_config.use_replayssm
+        and "tree_spec_config" not in (getattr(vllm_config, "additional_config", None) or {})
+        and is_gdn_model(vllm_config)
+        and (num_spec or 0) > 0
+    )
 
 
 _GDN_PD_CONNECTORS = frozenset({"MooncakeConnectorV2", "MooncakePullConnector"})
