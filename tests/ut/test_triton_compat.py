@@ -37,6 +37,13 @@ import vllm_ascend
         result = self.run_probe('assert not any(name.startswith("triton.") for name in sys.modules)')
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_unavailable_triton_runtime_skips_gluon_setup(self):
+        # The CPU test harness provides a triton.runtime mock without runtime.jit.
+        self.package("triton", "from .runtime.jit import jit")
+        (self.root / "triton" / "runtime.py").write_text("")
+        result = self.run_probe('assert "triton.experimental.gluon" not in sys.modules')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_missing_gluon_gets_legacy_stubs(self):
         for module in ("triton", "triton.experimental"):
             with self.subTest(module=module):
