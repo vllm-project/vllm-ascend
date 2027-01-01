@@ -111,7 +111,17 @@ def _supported_query(q, rope):
     )
 
 
-def _pack_query(q, rope):
+def _pack_query(q, rope, *, reuse_views=False):
+    if (
+        reuse_views
+        and q.shape[1:] == (_KERNEL_HEADS, 512)
+        and rope.shape == (*q.shape[:2], 64)
+        and q.dtype == rope.dtype
+        and q.stride() == rope.stride() == (_KERNEL_HEADS * 576, 576, 1)
+        and rope.storage_offset() == q.storage_offset() + 512
+        and q.untyped_storage() is rope.untyped_storage()
+    ):
+        return q.as_strided((*q.shape[:2], 576), q.stride())
     query = torch.cat((q, rope), dim=-1)
     # TODO: Drop TP8 head padding once the FP8 wheel accepts local head counts.
     # Heads are independent and the projection only consumes the local slice.
@@ -282,7 +292,7 @@ def try_qsfa(qsfa_kernel, q, rope, cache, slots, slots_are_mapped, scale, *, fus
     # query is a separate one-token request in the synthetic address space.
     lengths = indices.new_full((q.shape[0],), GLM54_INDEX_TOPK * _PAGE_SIZE)
     out, _ = qsfa_kernel(
-        _pack_query(q, rope),
+        _pack_query(q, rope, reuse_views=fuse_indices),
         kv,
         indices,
         pages,

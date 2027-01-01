@@ -6,6 +6,23 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
+def _resident_write_rows(slots, out, size, pitch, capacity, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    slot = tl.load(slots + i, mask=i < size, other=-1)
+    valid = (slot >= 0) & (slot < capacity)
+    row = tl.where(valid, slot, 0).to(tl.int32)
+    mapped = (row >> 7) * pitch + (row & 127)
+    tl.store(out + i, tl.where(valid, mapped, -1), mask=i < size)
+
+
+def resident_write_rows(slots: torch.Tensor, pitch: int, capacity: int) -> torch.Tensor:
+    """Map resident 128-token pages into the flat, pitched C8 storage."""
+    out = torch.empty(slots.numel(), dtype=torch.int32, device=slots.device)
+    _resident_write_rows[(triton.cdiv(slots.numel(), 128),)](slots, out, slots.numel(), pitch, capacity, 128)
+    return out
+
+
+@triton.jit
 def _qsfa_page_indices(slots, pages, indices, TOPK: tl.constexpr, PAGE: tl.constexpr):
     col = tl.arange(0, TOPK)
     pos = tl.program_id(0) * TOPK + col

@@ -23,10 +23,31 @@ from vllm_ascend.ops.triton.hisparse import (
     build_urma_descriptors,
     sync_cached_tokens,
 )
-from vllm_ascend.ops.triton.qsfa_page_indices import qsfa_page_indices
+from vllm_ascend.ops.triton.qsfa_page_indices import qsfa_page_indices, resident_write_rows
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 requires_950 = pytest.mark.skipif(not is_950(), reason="requires Ascend 950 (A5)")
+
+
+@pytest.mark.parametrize("size", [1, 6, 96, 128, 240, 513])
+@requires_950
+def test_resident_write_rows(size):
+    slots = torch.zeros(size, device="npu", dtype=torch.int64)
+    resident_write_rows(slots, 576, 512)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output = resident_write_rows(slots, 576, 512)
+    try:
+        for offset in (0, 128):
+            v = torch.tensor([0, 127, 128, 255, -1, 512, 511, 2**32]).repeat(size)[:size] + offset
+            expected = torch.where((v >= 0) & (v < 512), v // 128 * 576 + v % 128, -1).int()
+            slots.copy_(v)
+            graph.replay()
+            torch.testing.assert_close(output.cpu(), expected)
+            torch.testing.assert_close(resident_write_rows(slots, 576, 512).cpu(), expected)
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
 
 
 @pytest.mark.parametrize("capture", [False, True])

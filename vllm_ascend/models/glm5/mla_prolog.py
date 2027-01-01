@@ -7,6 +7,7 @@ import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 
+from vllm_ascend.hisparse.c8 import c8_storage_view, map_c8_physical_indices
 from vllm_ascend.models.glm5 import supports_prepacked_weights, tensor_signature
 
 KERNEL = "catlass_dsl/attention/mla_prolog_opt/Ascend950"
@@ -121,6 +122,35 @@ def _int32_slots(step, slots: torch.Tensor) -> torch.Tensor:
     return slots.reshape(-1).to(torch.int32).contiguous()
 
 
+def _resident_slots(slots, block, stride, capacity):
+    """Share the physical write indices across layers using the same resident slots."""
+    context = get_forward_context()
+    scope = getattr(context, "_glm53_mla_slots", None)
+    if scope is None:
+        scope = context._glm53_mla_slots = {}
+    # HiSparse supplies a per-forward snapshot via _prolog_slot_mapping.
+    # Capture the translation on the consuming stream so replay reads new slots.
+    key = (
+        slots.data_ptr(),
+        slots.numel(),
+        slots.device,
+        torch.npu.current_stream().npu_stream,
+        block,
+        stride,
+        capacity,
+    )
+    if key not in scope:
+        if slots.device.type == "npu" and block == 128 and slots.numel() > 0:
+            from vllm_ascend.ops.triton.qsfa_page_indices import resident_write_rows
+
+            physical = resident_write_rows(slots, stride, capacity)
+        else:
+            logical = slots.view(-1, 1).to(torch.int32)
+            physical = map_c8_physical_indices(logical, block, stride, capacity)
+        scope[key] = slots, physical.view(-1)
+    return scope[key][1]
+
+
 class Adapter:
     def __init__(self, op, role, packed, logical, graph):
         self.op, self.role, self.scales = op, role, packed
@@ -139,11 +169,30 @@ class Adapter:
         if (
             not t
             or kv.shape[1:] != (128, 1, 656)
-            or not kv.is_contiguous()
             or any(getattr(layer, name) is not orig for name, orig in zip(SCALE_NAMES, self.logical))
             or tuple(map(tensor_signature, self.logical)) != self.sources
         ):
             return native(**kwargs)
+        geometry = None
+        if not kv.is_contiguous():
+            # TODO: Drop this view when MLAProlog can scatter to a pitched C8 cache.
+            # Only HiSparse supplies logical resident slots for this layout.
+            if (
+                self.role != "D"
+                or getattr(layer, "ascend_hisparse_cache_handle", None) is None
+                or not is_forward_context_available()
+                or not kwargs["cache_index"].is_contiguous()
+                or kv.dtype != torch.float8_e4m3fn
+            ):
+                return native(**kwargs)
+            try:
+                flat, block, stride, capacity = c8_storage_view(kv.squeeze(2))
+            except ValueError:
+                return native(**kwargs)
+            # The operator indexes flat rows. Expose exactly the valid span,
+            # including interleaved gaps but no padding past the last page.
+            kv = flat.unsqueeze(1)
+            geometry = block, stride, capacity
         capturing = torch.npu.is_current_stream_capturing()
         if capturing and not self.graph:
             return native(**kwargs)
@@ -155,10 +204,21 @@ class Adapter:
             layer.q_a_layernorm.weight,
             layer.kv_a_layernorm.weight,
         )
+        if self.role != "P":
+            # DLPack rejects trainable parameters during full graph capture.
+            # Keep the original allocation and version counter for replay.
+            static = tuple(w.detach() if w.requires_grad else w for w in static)
         step = _step_metadata(layer)
-        # Only a prepared prefill QSFA can rejoin the two views without a
-        # copy. Decode Copy-SFA consumes separate contiguous inputs.
-        packed_query = self.role == "P" and getattr(step, "qsfa", None) is not None and layer.local_num_heads == 64
+        # Paged HiSparse followers can consume the same packed allocation as
+        # prefill. Keep native overlap, Copy-SFA and draft launches unchanged.
+        packed_query = (
+            (self.role == "P" and getattr(step, "qsfa", None) is not None)
+            or (
+                self.role == "D"
+                and getattr(layer, "_qsfa_op", None) is not None
+                and getattr(layer, "index_group_index", 0) > 0
+            )
+        ) and layer.local_num_heads == 64
         options = dict(
             eps_cq=kwargs["rmsnorm_epsilon_cq"],
             eps_ckv=kwargs["rmsnorm_epsilon_ckv"],
@@ -189,7 +249,9 @@ class Adapter:
             kwargs["rope_cos"].to(torch.bfloat16),
             kv,
             kr,
-            _int32_slots(step, kwargs["cache_index"]),
+            _resident_slots(kwargs["cache_index"], *geometry)
+            if geometry
+            else _int32_slots(step, kwargs["cache_index"]),
             kwargs["dequant_scale_x"],
             *self.scales,
         )

@@ -310,6 +310,69 @@ def test_mla_packs_only_for_prefill_qsfa(monkeypatch, mla_inputs, role, heads, p
         assert q is outputs[0] and rope is outputs[1]
 
 
+@pytest.mark.parametrize("index,packed", [(0, False), (1, True)])
+def test_mla_packed_hisparse_follower(monkeypatch, mla_inputs, index, packed):
+    layer, scales, kwargs = mla_inputs
+    layer.index_group_index, layer._qsfa_op = index, Mock()
+    layer.local_num_heads, layer.kv_lora_rank, layer.qk_rope_head_dim = 64, 512, 64
+    monkeypatch.setattr(mla, "_step_metadata", lambda _: None)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
+    query = torch.randn(3, 64, 576, dtype=torch.bfloat16)[1:]
+    split = (query, torch.empty(0)) if packed else (query[..., :512].clone(), query[..., 512:].clone())
+    op = Mock(return_value=(*split, kwargs["kv_cache"], kwargs["kr_cache"], None, None, None))
+    q, rope, *_ = mla.Adapter(op, "D", (), scales, False)(layer, Mock(), **kwargs)
+    assert op.call_args.kwargs["query_layout"] == int(packed)
+    actual = hisparse.catlass._pack_query(q, rope, reuse_views=True)
+    assert (actual.data_ptr() == query.data_ptr()) == packed
+    torch.testing.assert_close(actual, query)
+    # Separate tensors may have the same strides and relative offsets.
+    other = query.clone()[..., 512:]
+    actual = hisparse.catlass._pack_query(q, other, reuse_views=True)
+    assert actual.data_ptr() != query.data_ptr()
+    torch.testing.assert_close(actual, query)
+
+
+def test_mla_resident_writes_skip_gaps_and_refresh_slots(monkeypatch, mla_inputs):
+    layer, scales, kwargs = mla_inputs
+    layer.ascend_hisparse_cache_handle = object()
+    layer.q_a_layernorm.weight = torch.nn.Parameter(torch.ones(1))
+    contexts = [SimpleNamespace(attn_metadata=None)]
+    monkeypatch.setattr(mla, "get_forward_context", lambda: contexts[0])
+    monkeypatch.setattr(mla, "is_forward_context_available", lambda: True)
+    npu = SimpleNamespace(
+        is_current_stream_capturing=lambda: False, current_stream=lambda: SimpleNamespace(npu_stream=2)
+    )
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    storage = torch.zeros((714, 656), dtype=torch.uint8)
+    kv = storage[5:].view(mx.FP8).as_strided((2, 128, 1, 656), (576 * 656, 656, 656, 1))
+    slots = torch.tensor([0, 127, 128, 255, -1, 256])
+    kwargs.update(kv_cache=kv, cache_index=slots, token_x=torch.empty(6, 6144))
+    seen = []
+
+    def kernel(*args, **options):
+        cache, kr, ids = args[9:12]
+        assert not args[5].requires_grad and args[5].data_ptr() == layer.q_a_layernorm.weight.data_ptr()
+        assert cache.is_contiguous() and cache.data_ptr() == kv.data_ptr()
+        seen.append(ids)
+        cache.view(torch.uint8).view(-1, 656)[ids[ids >= 0].long()] = 1
+        return None, None, cache, kr, None, None, None
+
+    native = Mock()
+    adapter = mla.Adapter(kernel, "D", (), scales, False)
+    for _ in range(2):
+        adapter(layer, native, **kwargs)
+    assert seen[0] is seen[1]
+    assert seen[0].tolist() == [0, 127, 576, 703, -1, -1]
+    assert storage.any(dim=1).nonzero().flatten().tolist() == [5, 132, 581, 708]
+    contexts[0] = SimpleNamespace(attn_metadata=None)
+    slots.fill_(129)
+    adapter(layer, native, **kwargs)
+    assert seen[-1].tolist() == [577] * 6
+    native.assert_not_called()
+    for role in ("P", "MTP"):
+        assert mla.Adapter(kernel, role, (), scales, False)(layer, native, **kwargs) is native.return_value
+
+
 @pytest.mark.parametrize("stage", ["replaced_scale", "cold_capture", "launch"])
 def test_mla_only_falls_back_before_launch(stage, monkeypatch, mla_inputs):
     layer, scales, kwargs = mla_inputs
