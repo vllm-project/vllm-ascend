@@ -12,6 +12,7 @@ test_cases:
       - "--tensor-parallel-size"
       - "8"
       - "--enable-expert-parallel"
+      - "--language-model-only"
       - "--tokenizer-mode"
       - "mistral"
       - "--trust-remote-code"
@@ -26,13 +27,15 @@ test_cases:
       - "--max-model-len"
       - "134096"
       - "--max-num-batched-tokens"
-      - "4096"
+      - "8192"
       - "--max-num-seqs"
       - "8"
       - "--gpu-memory-utilization"
       - "0.92"
       - "--generation-config"
       - "vllm"
+      - "--kv-cache-dtype"
+      - "fp8"
       - "--attention-config"
       - '{"indexer_kv_dtype":"fp8"}'
       - "--compilation-config"
@@ -40,7 +43,7 @@ test_cases:
       - "--speculative-config"
       - '{"method":"dspark","num_speculative_tokens":3,"enforce_eager":false}'
       - "--additional-config"
-      - '{"enable_flashcomm1":false,"enable_shared_expert_dp":false,"multistream_overlap_shared_expert":true}'
+      - '{"enable_flashcomm1":true,"enable_shared_expert_dp":false,"multistream_overlap_shared_expert":true}'
     benchmarks:
       acc_aime2026:
         case_type: accuracy
