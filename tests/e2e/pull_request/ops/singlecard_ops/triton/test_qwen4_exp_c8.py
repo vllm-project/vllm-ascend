@@ -20,10 +20,12 @@ from vllm.v1.kv_cache_layout import KVCacheLayout  # noqa: E402
 from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
     INT8_C8_SCALE_MIN,
     QSAInt8C8Spec,
+    QSAKVCacheFormat,
     qsa_int8_c8_indexer_cache_views,
     quantize_qsa_rows,
 )
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_int8_c8_attention  # noqa: E402
+from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter  # noqa: E402
 from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2  # noqa: E402
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs  # noqa: E402
@@ -76,6 +78,88 @@ def _dense_ref(query, kc, vc, ks, table, lengths, v_scale):
 
 
 @_REQUIRES_INT8_C8
+@torch.inference_mode()
+def test_c8_adaptive_gbsa_padded_replay() -> None:
+    """Refresh the real AICPU schedule outside capture, then replay the same 256-row graph."""
+    init_device_properties_triton()
+    requests, rows, dim = 32, 256, 256
+    query = torch.randn(rows, 16, dim, dtype=torch.bfloat16, device="npu")
+    generator = torch.Generator(device="cpu").manual_seed(32)
+    keys, values = (
+        torch.randint(-32, 32, (requests, 128, 2, dim), dtype=torch.int8, device="cpu", generator=generator).npu()
+        for _ in range(2)
+    )
+    ks = torch.full((requests, 2, 128), 0.02, device="npu")
+    vs = torch.full((2, dim), 0.02, device="npu")
+    ps = torch.tensor([127.0], device="npu")
+    table = torch.arange(requests, dtype=torch.int32, device="npu").view(-1, 1)
+    layer = SimpleNamespace(
+        indexer=SimpleNamespace(token_topk=2048, compress_ratio=4), kv_cache=(keys,), num_heads=16, head_dim=dim
+    )
+    offsets = torch.empty(requests + 1, dtype=torch.int32, device="npu")
+    main = SimpleNamespace(
+        num_actual_tokens=rows,
+        max_query_len=8,
+        block_table=table,
+        qsa_graph_query_offsets=offsets,
+        qsa_av_query_bound=8,
+    )
+    owners = torch.empty(rows, dtype=torch.int32, device="npu")
+    positions = torch.empty_like(owners)
+    lengths = torch.empty(requests, dtype=torch.int32, device="npu")
+    raw = SimpleNamespace(token_to_req=owners, logical_positions=positions, seq_lens=lengths)
+    compact = torch.full((rows, 515), -1, dtype=torch.int32, device="npu")
+    adapter = Qwen4ExpPreparedInputAdapter([], max_num_tokens=rows)
+
+    def prepare(widths):
+        live = sum(widths)
+        offsets.copy_(torch.tensor([0, *widths]).cumsum(0, dtype=torch.int32))
+        lengths.copy_(torch.tensor([32 if w else 0 for w in widths], dtype=torch.int32))
+        owners.fill_(-1)[:live] = torch.repeat_interleave(torch.arange(requests), torch.tensor(widths)).int().npu()
+        pos = torch.cat([torch.arange(32 - w, 32) for w in widths]).int()
+        positions.fill_(-1)[:live] = pos.npu()
+        groups = torch.arange(8)
+        compact.fill_(-1)[:live, :8] = torch.where(groups < (pos[:, None] + 1) // 4, groups, -1).int().npu()
+        adapter._prepare_gbsa(
+            layer, main, raw, full_graph=True, kv_format=QSAKVCacheFormat.INT8_C8, prepared_this_step={}
+        )
+
+    def attend():
+        return qsa_int8_c8_attention(
+            query,
+            keys,
+            values,
+            compact,
+            table,
+            owners,
+            positions,
+            lengths,
+            torch.empty_like(query),
+            vs,
+            ps,
+            key_scales=ks,
+            attn_metadata=main,
+        )
+
+    prepare([8] * requests)
+    attend()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, capture_error_mode="thread_local", auto_dispatch_capture=True):
+        output = attend()
+    for widths in ([7] + [8] * 31, [8] * 31 + [7], [8] * 31 + [0], [8] * 32):
+        prepare(widths)
+        graph.replay()
+        torch.npu.synchronize()
+        live = sum(widths)
+        reference_table = table.cpu()[owners[:live].cpu().long()]
+        expected = _dense_ref(
+            query[:live], keys, values, ks, reference_table, (positions[:live].cpu() + 1).tolist(), vs.cpu()
+        )
+        torch.testing.assert_close(output[:live].float().cpu(), expected, rtol=2e-2, atol=2e-2)
+        assert output.cpu()[live:].count_nonzero() == 0
+
+
 @pytest.mark.parametrize("layout", ["LBNHC", "LBHNC"])
 @torch.inference_mode()
 def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
@@ -594,3 +678,4 @@ def test_mxfp8_indexer_prepare_and_state_commit(n: int, h: int) -> None:
     assert torch.equal(comp_act.view(torch.uint8), comp_ref.view(torch.uint8)) and torch.equal(scale_act, scale_ref)
     assert torch.equal(raw_act, raw_ref) and torch.equal(rope_act, rope_ref)
     assert torch.equal(qli_act[0].view(torch.uint8), qc.view(torch.uint8)) and torch.equal(qli_act[1], qs.squeeze(-1))
+

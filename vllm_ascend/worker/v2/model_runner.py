@@ -836,6 +836,14 @@ class NPUModelRunner(GPUModelRunner):
             else:
                 size = super().capture_model(profile_only=profile_only)
         if not profile_only:
+            if (
+                getattr(getattr(self, "speculative_config", None), "enable_adaptive_verification", False)
+                and self.speculative_config.method == "dflash"
+                and not vllm_version_is("0.35.0")
+            ):
+                validate = getattr(self.model_state, "validate_adaptive_calibration", None)
+                if validate is not None:
+                    validate(self)
             self._zero_null_block()
         return size
 
@@ -1058,6 +1066,17 @@ class NPUModelRunner(GPUModelRunner):
                         single_token_prompt if tail_mask is None else tail_mask | single_token_prompt
                     ),
                 )
+        if (
+            batch_state is not None
+            and batch_state.has_prefill
+            and getattr(self, "adaptive_verification", None) is not None
+            and not vllm_version_is("0.35.0")
+            and batch_state.num_draft_tokens_np is not None
+            and getattr(getattr(self, "speculative_config", None), "method", None) == "dflash"
+        ):
+            prepare = getattr(self.model_state, "prepare_adaptive_batch", None)
+            if prepare is not None:
+                batch_state, uniform_token_count = prepare(batch_state, uniform_token_count, self.adaptive_verification)
         if self._target_uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
             req_ids = batch_state.req_ids
@@ -1224,12 +1243,14 @@ class NPUModelRunner(GPUModelRunner):
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
             logger.debug(
                 "Adaptive verification budget: requests=%d, scheduled_drafts=%d, admitted_drafts=%d, "
-                "padded_tokens=%d, graph_mode=%s",
+                "padded_tokens=%d, graph_mode=%s, actual_tokens=%d, graph_reqs=%s",
                 num_reqs,
                 num_scheduled_draft_tokens,
                 total_num_draft_tokens,
                 num_tokens_after_padding,
                 batch_desc.cg_mode,
+                num_tokens,
+                batch_desc.num_reqs,
             )
 
             # Non-fia backends skip padding query boundary when using adaptive verification
@@ -1844,6 +1865,10 @@ class NPUModelRunner(GPUModelRunner):
         max_budget = min(len(scores), max(0, manager._max_total_logits - num_reqs * manager.num_bonus_tokens))
         accepted = np.concatenate(([0.0], np.cumsum(scores[:max_budget])))
         draft_cost, verify_cost = manager.cost_tables
+        kv_ms = 0.0
+        if getattr(manager, "kv_cost_ms_per_token", 0.0):
+            kv_tokens = manager.req_states.num_computed_tokens_np[slots] + non_draft
+            kv_ms = manager.kv_cost_ms_per_token * float(kv_tokens.sum())
         confidence_by_step = [
             float(confidence[valid[:, i], i].mean()) for i in range(confidence.shape[1]) if valid[:, i].any()
         ]
@@ -1855,7 +1880,7 @@ class NPUModelRunner(GPUModelRunner):
             max_budget,
             base_tokens,
             float(draft_cost[num_reqs]),
-            [float(verify_cost[base_tokens + n]) for n in (0, budget, max_budget)],
+            [float(verify_cost[base_tokens + n]) + kv_ms for n in (0, budget, max_budget)],
             [float(accepted[n]) for n in (budget, max_budget)],
             confidence_by_step,
         )
@@ -1959,3 +1984,4 @@ def early_num_computed_tokens_copy(model_runner):
     # Non-last PP stages receive rejections without owning a speculator.
     if issue_copy:
         model_runner._copy_num_computed_tokens_to_cpu()
+

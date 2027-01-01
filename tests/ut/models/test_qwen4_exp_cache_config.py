@@ -22,6 +22,9 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.qwen4_exp.cache_config import (
+    DRAFT,
+    QSA_RAW,
+    _classify_spec,
     _merge_mamba_state_groups,
     _merge_qsa_composite_groups,
     _prepare_qsa_composite_groups,
@@ -32,6 +35,13 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
+
+
+def test_qwen4_draft_circular_buffer_stays_qsa_raw():
+    """A target QSA circular buffer marked draft must not enter the DRAFT bank."""
+    spec = CircularBufferSpec(block_size=8, num_kv_heads=1, head_size=32, head_size_v=0, dtype=torch.bfloat16)
+    assert _classify_spec("model.layers.48.self_attn.indexer.raw_key_cache", spec, is_draft=True) == QSA_RAW
+    assert _classify_spec("draft.model.layers.48.self_attn.attn", spec, is_draft=True) != DRAFT
 
 
 def _groups() -> list[KVCacheGroupSpec]:
@@ -2051,3 +2061,4 @@ def test_qwen4_dspark_draft_groups_use_private_slots_and_preserve_qsa_owners() -
         get_qwen4_exp_pool_bytes_per_block(
             [*_groups(), KVCacheGroupSpec(["draft.ring"], ring_spec, is_eagle_group=True)]
         )
+

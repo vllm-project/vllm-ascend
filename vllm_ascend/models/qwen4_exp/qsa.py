@@ -1681,6 +1681,23 @@ def _resolve_union_config(
     return candidate_slots, gbsa_metadata_config
 
 
+def _adaptive_qsa_bound(config, cache_spec=None) -> int | None:
+    spec = getattr(config, "speculative_config", None)
+    if not getattr(spec, "enable_adaptive_verification", False) or spec.method != "dflash":
+        return None
+    parallel = config.parallel_config
+    if (
+        getattr(cache_spec, "is_draft", False)
+        or config.attention_config.hisparse_config is not None
+        or getattr(parallel, "pipeline_parallel_size", 1) != 1
+        or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+        or parallel.decode_context_parallel_size != 1
+    ):
+        return None
+    steps = getattr(config, "num_spec_tokens_for_verification", spec.num_speculative_tokens)
+    return steps + 1 if steps else None
+
+
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     supports_idle_dp_metadata = True
 
@@ -1692,6 +1709,10 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
     # FULL_DECODE_ONLY captures the standard GBSA path.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(cls, vllm_config, kv_cache_spec):
+        return _adaptive_qsa_bound(vllm_config, kv_cache_spec)
 
     def uses_quantized_cache(self) -> bool:
         return isinstance(self.kv_cache_spec, (QSAMXSpec, QSAInt8C8Spec))
@@ -1900,7 +1921,14 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         metadata.qsa_request_plan = None
         metadata.qsa_qli_decode = for_capture
         if pcp_context is None and (for_capture or full_graph_mode):
-            if for_capture:
+            bound = _adaptive_qsa_bound(self.vllm_config, self.kv_cache_spec)
+            if bound:
+                # DFlash verifies one base token plus the admitted draft prefix.
+                # The last device offset can be below the graph's row capacity.
+                metadata.max_query_len = bound
+                metadata.qsa_av_query_bound = bound
+                metadata.qsa_graph_query_offsets = common_attn_metadata.query_start_loc
+            elif for_capture:
                 metadata.qsa_graph_query_offsets = common_attn_metadata.query_start_loc
             else:
                 n = common_attn_metadata.num_reqs
@@ -2225,6 +2253,91 @@ class AscendQSAIndexerBackend(QSAIndexerBackend):
         return (shape,), (spec.dtype,)
 
 
+class AscendAVQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
+    """Use device boundaries even when the host observes a uniform batch."""
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(cls, vllm_config, kv_cache_spec):
+        return _adaptive_qsa_bound(vllm_config, kv_cache_spec)
+
+    def build_for_cudagraph_capture(self, common_attn_metadata):
+        return self._build_adaptive(common_attn_metadata, capture=True)
+
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        return self._build_adaptive(common_attn_metadata, capture=False)
+
+    def _build_adaptive(self, common, *, capture):
+        bound = _adaptive_qsa_bound(self.vllm_config, self.kv_cache_spec)
+        if bound is None:
+            raise ValueError("Unsupported adaptive QSA indexer configuration")
+        n = common.num_reqs
+        rows = common.num_actual_tokens
+        host = common.query_start_loc_cpu[: n + 1]
+        live = host.numel() - 1
+        total = int(host[-1])
+        if not 0 <= total <= rows or common.query_start_loc.numel() < n + 1:
+            raise ValueError("Invalid adaptive QSA graph capacity")
+        decodes = live
+        if not capture and live:
+            phases = common.is_prefilling
+            if phases is None or phases.device.type != "cpu" or phases.numel() < live:
+                raise ValueError("Adaptive QSA requires CPU request phases")
+            flags = phases[:live].tolist()
+            if True in flags:
+                decodes = flags.index(True)
+                if not all(flags[decodes:]):
+                    raise ValueError("Adaptive QSA requires a contiguous decode prefix")
+                if decodes == 0:
+                    return super().build(0, common)
+        decode_rows = int(host[decodes])
+        common = common.replace(query_start_loc=common.query_start_loc[: n + 1], query_start_loc_cpu=host)
+        work = self.k_work_metadata_buffer
+        if self._build_k_work:
+            work = work[: (rows + (self.compress_ratio - 1) * n) // self.compress_ratio]
+        owners, positions, visible, slots = qsa_indexer._build_qsa_metadata_torch(
+            common,
+            self.token_to_req_buffer,
+            self.logical_positions_buffer,
+            self.visible_blocks_buffer,
+            self.slot_mapping_buffer,
+            storage_block_size=self.storage_block_size,
+            compress_ratio=self.compress_ratio,
+            circular_buffer_size=self.kv_cache_spec.block_size if self.is_circular_buffer else 0,
+            k_work_metadata_buffer=work if self._build_k_work else None,
+            request_capacity=self.request_capacity if self._build_k_work else None,
+        )
+        metadata: Any = qsa_indexer.QSAIndexerMetadata(
+            block_table=common.block_table_tensor,
+            slot_mapping=slots,
+            seq_lens=common.seq_lens,
+            query_start_loc=common.query_start_loc,
+            token_to_req=owners,
+            logical_positions=positions,
+            visible_blocks=visible,
+            k_work_metadata=work,
+            common_slot_mapping=common.slot_mapping,
+            num_actual_tokens=rows,
+            num_decodes=decodes,
+            num_decode_tokens=decode_rows,
+            num_prefills=live - decodes,
+            num_prefill_tokens=total - decode_rows,
+            max_query_len=max(bound, common.max_query_len) if live > decodes else bound,
+            decode_query_len=bound,
+            max_seq_len=common.max_seq_len,
+            storage_block_size=self.storage_block_size,
+            compress_ratio=self.compress_ratio,
+        )
+        metadata.is_uniform_decode = False
+        metadata.qsa_av_query_bound = bound
+        return metadata
+
+
+class AscendAVQSAIndexerBackend(QSAIndexerBackend):
+    @staticmethod
+    def get_builder_cls() -> type[AscendAVQSAIndexerMetadataBuilder]:
+        return AscendAVQSAIndexerMetadataBuilder
+
+
 class AscendQSACompressedKeyBackend(AscendQSAIndexerBackend):
     selects_kernel_blocks_per_attention_group = True
 
@@ -2237,6 +2350,12 @@ class AscendQSACompressedKeyBackend(AscendQSAIndexerBackend):
         # HiSparse first negotiates a shared 128-token source page and then
         # selects the largest compatible page for the compressed indexer.
         return [QSA_INDEXER_KERNEL_BLOCK_SIZE, GBSA_PAGE_SIZE]
+
+
+class AscendAVQSACompressedKeyBackend(AscendQSACompressedKeyBackend):
+    @staticmethod
+    def get_builder_cls() -> type[AscendAVQSAIndexerMetadataBuilder]:
+        return AscendAVQSAIndexerMetadataBuilder
 
 
 def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
@@ -2272,6 +2391,13 @@ class _QSAIndexerCacheBinding:
 
 
 class AscendQSARawKeyCache(_QSAIndexerCacheBinding, QSARawKeyCache):
+    def __init__(self, *, vllm_config, **kwargs):
+        self.adaptive = _adaptive_qsa_bound(vllm_config) is not None
+        super().__init__(vllm_config=vllm_config, **kwargs)
+
+    def get_attn_backend(self):
+        return AscendAVQSAIndexerBackend if self.adaptive else super().get_attn_backend()
+
     def get_kv_cache_config(self, vllm_config):
         # Newer planners already include the ring in block-size alignment.
         if hasattr(self, "get_block_size_alignment"):
@@ -2302,6 +2428,7 @@ def _align_compressed_key_kv_cache_config(layer: Any, config: Any, vllm_config: 
 
 class AscendQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACompressedKeyCache):
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
+        self.adaptive = _adaptive_qsa_bound(vllm_config) is not None
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
         self._aligned_block_size: int | None = None
         super().__init__(vllm_config=vllm_config, **kwargs)
@@ -2312,7 +2439,9 @@ class AscendQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACompre
     def get_attn_backend(self) -> type[AttentionBackend]:
         block_size = self._aligned_block_size or self.cache_config.block_size
         if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
-            return AscendQSACompressedKeyBackend
+            return AscendAVQSACompressedKeyBackend if self.adaptive else AscendQSACompressedKeyBackend
+        if self.adaptive:
+            return AscendAVQSAIndexerBackend
         return super().get_attn_backend()
 
 
@@ -3572,3 +3701,4 @@ direct_register_custom_op(
 
 
 __all__ = ["AscendQSAIndexer", "AscendQwen4ExpQSAAttention"]
+
