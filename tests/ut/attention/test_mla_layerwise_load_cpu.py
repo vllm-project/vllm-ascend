@@ -170,7 +170,6 @@ def make_forward(path, batch, wait):
         fa_quant_layer=False,
         enable_mlapo=path == "fused",
         use_mla_rope=True,
-        enable_kv_nz=False,
         use_pcp=False,
         use_dcp=False,
         dcp_enabled=False,
@@ -397,7 +396,6 @@ def test_decode_attention_runs_for_speculative_and_regular_paths(speculative):
     }
     impl = SimpleNamespace(
         fa_quant_layer=False,
-        enable_kv_nz=False,
         kv_lora_rank=2,
         qk_rope_head_dim=2,
         num_heads=1,

@@ -197,7 +197,7 @@ class _ModuleOffloader(VllmModuleOffloader):
         self,
         mode: str,
         module: nn.Module,
-        copy_stream: torch.cuda.Stream,
+        copy_stream: torch.Stream,
         whitelist_param_names: list[str],
         layer_idx: int,
     ):

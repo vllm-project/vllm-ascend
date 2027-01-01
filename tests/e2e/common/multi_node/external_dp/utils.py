@@ -3,10 +3,12 @@ import json
 import logging
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -36,6 +38,15 @@ if TYPE_CHECKING:
 
 SENSITIVE_ENV_TOKENS = ("TOKEN", "SECRET", "PASSWORD", "ACCESS_KEY")
 LOG_TAIL_BYTES = 64 * 1024
+OPENSSL_LIBRARY_DIRS = (
+    "/usr/lib/aarch64-linux-gnu",
+    "/lib/aarch64-linux-gnu",
+    "/usr/lib64",
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib",
+    "/usr/local/lib",
+)
+OPENSSL_LIBRARY_VERSIONS = (".so.3", ".so.1.1")
 
 
 def format_server_cmd(cmd: list[str], env: dict[str, str] | None = None) -> str:
@@ -129,6 +140,32 @@ def terminate_process_tree(pid: int, timeout: int = 30, *, kill_group: bool = Fa
             psutil.wait_procs(targets, timeout=5)
 
 
+def _find_shared_library(search_dirs: list[Path], name: str) -> Path | None:
+    return next((directory / name for directory in search_dirs if (directory / name).exists()), None)
+
+
+def _create_openssl_shim() -> Path | None:
+    """Create a temporary shim exposing unversioned OpenSSL libraries when needed."""
+    search_dirs = [Path(path) for path in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if path]
+    search_dirs.extend(Path(path) for path in OPENSSL_LIBRARY_DIRS)
+    search_dirs = list(dict.fromkeys(search_dirs))
+    if _find_shared_library(search_dirs, "libcrypto.so") is not None:
+        return None
+    for version in OPENSSL_LIBRARY_VERSIONS:
+        crypto = _find_shared_library(search_dirs, f"libcrypto{version}")
+        if crypto is None:
+            continue
+        # UBSIO dlopens libcrypto.so, while some images only ship versioned OpenSSL libraries.
+        # TODO: Remove this shim once UBSIO resolves versioned OpenSSL libraries or the image ships libcrypto.so.
+        shim_dir = Path(tempfile.mkdtemp(prefix="mmc_openssl_"))
+        (shim_dir / "libcrypto.so").symlink_to(crypto.resolve())
+        ssl_lib = _find_shared_library(search_dirs, f"libssl{version}")
+        if ssl_lib is not None:
+            (shim_dir / "libssl.so").symlink_to(ssl_lib.resolve())
+        return shim_dir
+    return None
+
+
 @contextmanager
 def run_standalone_memcache(config_path: Path, timeout: int) -> Iterator[None]:
     ready = config_path.with_suffix(".ready")
@@ -148,21 +185,31 @@ if result != 0:
 Path(sys.argv[1]).touch()
 Event().wait()
 """
-    process = start_logged_process(
-        [sys.executable, "-c", script, str(ready)], {"MMC_LOCAL_CONFIG_PATH": str(config_path)}, log
-    )
+    shim_dir = _create_openssl_shim()
+    env = {"MMC_LOCAL_CONFIG_PATH": str(config_path)}
+    if shim_dir is not None:
+        library_path_parts = [str(shim_dir)]
+        inherited_library_path = os.environ.get("LD_LIBRARY_PATH", "")
+        if inherited_library_path:
+            library_path_parts.append(inherited_library_path)
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(library_path_parts)
     try:
-        deadline = time.monotonic() + timeout
-        while process.poll() is None and time.monotonic() < deadline:
-            if ready.is_file():
-                yield
-                return
-            time.sleep(0.1)
-        raise RuntimeError(f"Standalone MemCache did not become ready (exit code {process.poll()}). See {log}")
+        process = start_logged_process([sys.executable, "-c", script, str(ready)], env, log)
+        try:
+            deadline = time.monotonic() + timeout
+            while process.poll() is None and time.monotonic() < deadline:
+                if ready.is_file():
+                    yield
+                    return
+                time.sleep(0.1)
+            raise RuntimeError(f"Standalone MemCache did not become ready (exit code {process.poll()}). See {log}")
+        finally:
+            if process.poll() is None:
+                terminate_process_tree(process.pid, timeout=10)
+            process.wait(timeout=10)
     finally:
-        if process.poll() is None:
-            terminate_process_tree(process.pid, timeout=10)
-        process.wait(timeout=10)
+        if shim_dir is not None:
+            shutil.rmtree(shim_dir, ignore_errors=True)
 
 
 def is_http_ready(url: str, timeout: float = 5.0) -> bool:

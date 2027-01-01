@@ -239,6 +239,10 @@ class Glm5DSparkForCausalLM(AscendQwen3DSparkForCausalLM):
         # it does not make this checkpoint's full-attention layers causal.
         return [False] * len(self.model.layers)
 
+    def process_weights_after_loading(self) -> None:
+        # GLM MLA projects context KV per layer and needs no fused Qwen KV buffers.
+        pass
+
     def post_process(self, vllm_config: VllmConfig) -> None:
         align_draft_weights(self, self.model.context_proj, vllm_config)
 

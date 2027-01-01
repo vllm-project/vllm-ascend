@@ -1,0 +1,17 @@
+pr: 27832
+entries:
+  - category: bugfix
+    text: Fixed a startup error when loading a GLM-5.2 MLA DSpark draft model on Ascend.
+  - category: feature
+    text: >-
+      On Ascend A5, non-quantized FlashMLA now supports 1 to 128 query heads per call,
+      including the heads gathered for DCP history attention. This requires a CANN
+      ops-transformer build that supports this range.
+  - category: performance
+    text: >-
+      DSpark decoding with FlashMLA and DCP on Ascend A5 can now read sequence
+      lengths directly on the device. In reduced-model profiles at TP4/DCP4 and
+      concurrency 1, GLM-5.2 reduced device-to-host copies per decode rank by 20%
+      (105 to 84) and main-thread event waits from 21 to 0. Kimi-K3.1-Pro
+      eliminated all length copies and matching waits per decode rank (7 in
+      eager mode and 6 in graph mode).

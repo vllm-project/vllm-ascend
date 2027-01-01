@@ -161,8 +161,7 @@ def required_suites(labels: set[str], context_facts: dict | None) -> list[str]:
 
     Conservative on missing facts: without a context artifact the verdict
     cannot prove the PR avoids NPU paths, so ci-e2e is treated as
-    required. main2main supersedes the precise suite (the dual-vLLM
-    workflow runs the full suite).
+    required. main2main runs the full suite and supersedes the precise suite.
     """
     required = ["ci-basic"]
     facts = context_facts or {}
@@ -217,7 +216,7 @@ def suite_reason(context: str, suite: SuiteInput) -> str:
             " merge: a maintainer adds the 'ready-precise' label, then someone"
             " comments `/ci run`."
         )
-    return "'main2main' is set but the dual-vLLM suite has not run on this commit yet. Comment `/ci run` to request it."
+    return "'main2main' is set but the full suite has not run on this commit yet. Comment `/ci run` to request it."
 
 
 def build_verdict(gate: GateInput) -> GateVerdict:
@@ -372,7 +371,7 @@ def find_suite_runs(
 ) -> list[int]:
     """The PR CI workflow runs for this SHA, newest (highest ID) first.
 
-    Dispatched runs (e2e / main2main) carry the default branch's head_sha
+    Dispatched runs (basic / e2e / main2main) carry the default branch's head_sha
     in GitHub Actions, NOT the PR's head_sha, so ``actions/runs?head_sha=``
     never returns them. Their exact run IDs live in each suite status's
     ``target_url``. We combine those with ``pull_request`` runs matching
@@ -543,7 +542,7 @@ def verify_waiver(pull: dict, repo_url: str, token: str) -> tuple[bool, str]:
     """Re-verify the revert CI waiver against live API state.
 
     Requires ALL of: revert title, skip_ci label applied by a write+ user,
-    no protected .github/ paths touched, AND an active `/ci skip` command
+    AND an active `/ci skip` command
     from a write+ user (not superseded by `/ci skip revoke`).
     """
     title = (pull.get("title") or "").casefold()
@@ -555,9 +554,6 @@ def verify_waiver(pull: dict, repo_url: str, token: str) -> tuple[bool, str]:
         event = revert_waiver.active_label_event(repo_url, token, pull["number"])
         if not event or not revert_waiver.label_actor_has_write_access(repo_url, token, event):
             return False, "the skip_ci label was not applied by a write+ user."
-        _, protected_paths = revert_waiver.inspect_pr_paths(f"{repo_url}/pulls/{pull['number']}", token, pull)
-        if protected_paths:
-            return False, "the PR touches protected paths under .github/."
         if not has_active_skip_command(repo_url, token, pull["number"]):
             return False, "an active `/ci skip` approval comment from a write+ user is required."
     except (OSError, ValueError, KeyError, TypeError) as error:

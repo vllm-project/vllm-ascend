@@ -18,14 +18,13 @@
 import os
 from functools import lru_cache
 from importlib import import_module
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
 import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
@@ -49,6 +48,49 @@ _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
 
 
+class _IndexerKVFormat(NamedTuple):
+    dtype: torch.dtype
+    qli_quant_mode: int
+
+
+_INDEXER_KV_FORMATS = {
+    "fp8": _IndexerKVFormat(torch.float8_e4m3fn, 1),
+    "mxfp4": _IndexerKVFormat(torch.uint8, 5),
+    "int8": _IndexerKVFormat(torch.int8, 2),
+}
+
+
+def _pack_mxfp4_scale(scale: torch.Tensor) -> torch.Tensor:
+    """Present four E8M0 scale bytes as the operator's (D/64, 2) pairs."""
+    if tuple(scale.shape[-2:]) != (2, 2):
+        scale = scale.unflatten(-1, (2, 2))
+    return scale.view(torch.float8_e8m0fnu)
+
+
+def _write_index_key(quant_mode: str, key, slot_mapping, data_cache, scale_cache) -> None:
+    """Quantize index K rows and publish both cache planes via the packaged writer.
+
+    One cann_ops_transformer writer serves both formats: FP8 stores one FP32
+    scale per row (``round_scale=False`` keeps the per-token scale), MXFP4 one
+    E8M0 byte per 32 values. ``quant_mode`` is the string form accepted by the
+    public wrapper (``"mxfp4"`` / ``"fp8"``); the wrapper maps it to the
+    operator-level enum (fp8→1, mxfp4→3).
+    """
+    if not key.is_contiguous():
+        key = key.contiguous()
+    from cann_ops_transformer.ops import indexer_quant_cache
+
+    writer_kwargs = {"round_scale": False} if quant_mode == "fp8" else {}
+    indexer_quant_cache(
+        data_cache,
+        scale_cache,
+        key.reshape(-1, key.shape[-1]),
+        slot_mapping.reshape(-1).to(torch.int32),
+        quant_mode=quant_mode,
+        **writer_kwargs,
+    )
+
+
 if HAS_TRITON:
     from vllm_ascend.ops.triton.rms_norm import triton_q_rms  # noqa: F811
 else:
@@ -68,8 +110,69 @@ def _mistral_ssmax(query: torch.Tensor, ssmax: SSMaxInputs) -> torch.Tensor:
     return query * scale
 
 
+def _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre):
+    residual = hc_post(x, residual, mixes.post, mixes.comb)
+    if hc_pre is None:
+        # Keep the original FFN Post / next-layer Attention Pre execution order.
+        return (residual, None, mixes.post, mixes.comb, mixes.pre), None, None
+    hidden, post, comb, pre = hc_pre(residual, projection, scale, base, mixes.pre)
+    return (residual, norm(hidden), post, comb, pre), None, None
+
+
+def _prepare_fla_gdn_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor,
+    prebuilt_meta,
+):
+    """Prepare contiguous layout and compacted initial states for FLA GDN prefill."""
+    # The two-stage FLA checkpoint path packs once into BSND. Skip transpose
+    # probes when Q/K/V are already contiguous sequence-major tensors.
+    if q.shape[1] > 1 and q.shape[2] > 1 and q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
+        layout = "BSND"
+    else:
+        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
+        if all(x.is_contiguous() for x in head_first_qkv):
+            q, k, v = head_first_qkv
+            layout = "BNSD"
+        else:
+            q, k, v = (x.contiguous() for x in (q, k, v))
+            layout = "BSND"
+    if g.dtype != torch.float32:
+        g = g.float()
+    if beta.dtype != v.dtype:
+        beta = beta.to(v.dtype)
+    g = g.contiguous()
+    beta = beta.contiguous()
+    initial_state = initial_state.contiguous()
+
+    cu_seqlens = prebuilt_meta.cu_seqlens_host
+    keep_meta = prebuilt_meta.keep_meta
+    initial_state_kern = initial_state
+    if keep_meta is not None:
+        cu_seqlens = prebuilt_meta.cu_seqlens_kern
+        initial_state_kern = initial_state[keep_meta]
+    return q, k, v, g, beta, layout, cu_seqlens, keep_meta, initial_state, initial_state_kern
+
+
+def _restore_fla_final_state(
+    initial_state: torch.Tensor,
+    final_state: torch.Tensor,
+    keep_meta,
+) -> torch.Tensor:
+    if keep_meta is None:
+        return final_state
+    full_final_state = initial_state.clone()
+    full_final_state[keep_meta] = final_state
+    return full_final_state
+
+
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
+    _hc_post_pre_norm = None
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
@@ -247,6 +350,72 @@ class BaseDeviceAdaptor:
             topk,
         )
 
+    @classmethod
+    def megamhc(
+        cls,
+        x,
+        residual,
+        mixes,
+        projection,
+        scale,
+        base,
+        norm,
+        norm_eps,
+        hc_eps,
+        iterations,
+        *,
+        hc_post,
+        hc_pre=None,
+        return_fp32: bool = False,
+        is_disaggregated: bool = False,
+        deepgemm_enabled: bool = False,
+        can_pack_qkv=None,
+    ):
+        """Return mHC outputs, optional FP32 router input and optional packed QKV."""
+        # The A2/A3 kernel specializes the post-mix layout for DeepSeek V4.1 Flash.
+        if (
+            # TODO(#28480): Optimize HcPostPreNorm for disaggregated PD before enabling fusion here.
+            is_disaggregated
+            or x.shape[0] == 0
+            or residual.shape[1:] != (4, 5120)
+            or iterations < 1
+            or not (x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16)
+        ):
+            return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+
+        op = cls._hc_post_pre_norm
+        if op is None:
+            # Resolve lazily after device setup. Do not cache a missing registration.
+            from vllm_ascend.utils import enable_custom_op
+
+            if not enable_custom_op() or (op := getattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", None)) is None:
+                return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+            cls._hc_post_pre_norm = op
+
+        bias_loaded = getattr(norm, "bias_loaded", False)
+        hidden, fp32, residual, post, comb, pre = op(
+            x,
+            residual,
+            mixes.post,
+            mixes.comb,
+            mixes.pre,
+            projection,
+            scale,
+            base,
+            norm.weight,
+            hc_sinkhorn_iters=iterations,
+            hc_eps=hc_eps,
+            hc_norm_eps=norm_eps,
+            ffn_norm_eps=norm.variance_epsilon,
+            return_fp32=return_fp32 and not bias_loaded,
+        )
+        if bias_loaded:
+            # Match AscendRMSNorm: add the bias in BF16 before widening for routing.
+            hidden.add_(norm.bias)
+            if return_fp32:
+                fp32 = hidden.float()
+        return (residual, hidden, post, comb, pre), fp32, None
+
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
         """Return the packed-cache ABI implementation, or use standard caches."""
@@ -367,58 +536,6 @@ class BaseDeviceAdaptor:
             value_cache=value_cache,
             slot_mapping=slot_mapping.contiguous(),
             cache_mode="Norm",
-        )
-
-    @classmethod
-    def npu_fused_infer_attention_score(
-        cls,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attn_metadata: Any,
-        *,
-        key_cache: torch.Tensor | None,
-        value_cache: torch.Tensor | None,
-        current_key: torch.Tensor,
-        current_value: torch.Tensor,
-        num_heads: int,
-        num_key_value_heads: int,
-        head_size: int,
-        scale: float,
-        is_prefill_no_cache: bool,
-        **kwargs,
-    ):
-        # TODO: Remove this fallback when A2/A3 FIA TND supports Gemma4's
-        # 512-dim global attention heads. The FIA path slices/replaces
-        # query/key/value before this wrapper, so large-head prefill fallback
-        # must use the original current-token K/V.
-        if head_size == device_utils.FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE:
-            return device_utils.npu_large_head_prefill_attention(
-                query,
-                current_key,
-                current_value,
-                attn_metadata,
-                key_cache=key_cache,
-                value_cache=value_cache,
-                num_heads=num_heads,
-                num_kv_heads=num_key_value_heads,
-                head_size=head_size,
-                scale=scale,
-                is_prefill_no_cache=is_prefill_no_cache,
-            )
-
-        if kwargs.get("block_table") is None:
-            key = key.contiguous()
-            value = value.contiguous()
-
-        return torch_npu.npu_fused_infer_attention_score(
-            query=query,
-            key=key,
-            value=value,
-            num_key_value_heads=num_key_value_heads,
-            num_heads=num_heads,
-            scale=scale,
-            **kwargs,
         )
 
     @staticmethod
@@ -852,24 +969,58 @@ class BaseDeviceAdaptor:
     # ===== Indexer Quant + Scatter =====
 
     @staticmethod
-    def indexer_quantize_query(q):
+    def get_dsa_lightning_indexer_op():
+        """Return the quant-lightning-indexer operator for DeepSeek-V4."""
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2
+
+    @staticmethod
+    def get_dsa_lightning_indexer_metadata(**kwargs):
+        """Return metadata for the DeepSeek-V4 QLI operator."""
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(**kwargs)
+
+    @staticmethod
+    def get_dsa_lightning_indexer_metadata_buffer_size(device: torch.device) -> int:
+        """Return the persistent int32 buffer capacity for QLI metadata."""
+        return 1024
+
+    @staticmethod
+    def get_dsa_indexer_quant_mode(indexer_kv_format: str) -> int:
+        """Return the QLI quant_mode for the validated indexer cache format."""
+        return _INDEXER_KV_FORMATS[indexer_kv_format].qli_quant_mode
+
+    @staticmethod
+    def get_dsa_indexer_kv_dtype(indexer_kv_format: str) -> torch.dtype:
+        """Return the indexer KV cache storage dtype for the validated format."""
+        return _INDEXER_KV_FORMATS[indexer_kv_format].dtype
+
+    @staticmethod
+    def indexer_quantize_query(q, indexer_kv_format: str = "int8"):
         """Quantize indexer query for lightning_indexer.
         Non-A5: int8 quant with float16 scale."""
-        q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.int8)
+        quant_dtype = _INDEXER_KV_FORMATS[indexer_kv_format].dtype
+        q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=quant_dtype)
         q_scale = q_scale.to(torch.float16)
         return q_quant, q_scale
 
     @staticmethod
-    def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter(
+        q,
+        kv,
+        indexer_k_cache,
+        indexer_scale_cache,
+        indexer_full_cache,
+        slot_mapping,
+        indexer_kv_format: str = "int8",
+    ):
         """Quantize q and scatter kv into indexer cache.
         Non-A5: int8 quant + 2x scatter_nd_update_sk for k_cache and scale_cache."""
-        q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.int8)
-        q_scale = q_scale.to(torch.float16)
+        quant_dtype = _INDEXER_KV_FORMATS[indexer_kv_format].dtype
+        q, q_scale = BaseDeviceAdaptor.indexer_quantize_query(q, indexer_kv_format)
 
         kv_out = kv
         kv_scale_out = None
         if kv is not None:
-            kv_out, kv_scale_out = torch_npu.npu_dynamic_quant(kv, dst_type=torch.int8)
+            kv_out, kv_scale_out = torch_npu.npu_dynamic_quant(kv, dst_type=quant_dtype)
             kv_scale_out = kv_scale_out.unsqueeze(-1).to(torch.float16)
             if kv_scale_out.ndim < 4:
                 kv_scale_out = kv_scale_out.unsqueeze(-1)
@@ -879,13 +1030,22 @@ class BaseDeviceAdaptor:
         return q, q_scale, kv_out, kv_scale_out
 
     @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter_part1(
+        kv,
+        indexer_k_cache,
+        indexer_full_cache,
+        slot_mapping,
+        indexer_scale_cache=None,
+        indexer_kv_format: str = "int8",
+    ):
         """Part1 of multi-stream indexer scatter.
         Non-A5: quantize kv + scatter k_cache.
-        Returns (kv_quant, kv_scale) for use in Part3, or (None, None) if kv is None."""
+        Returns (kv_quant, kv_scale) for use in Part3, or (None, None) if kv is None.
+        ``indexer_scale_cache`` is accepted for a uniform A5 call; Non-A5 writes it in Part3."""
         if kv is None:
             return None, None
-        kv_out, kv_scale = torch_npu.npu_dynamic_quant(kv, dst_type=torch.int8)
+        quant_dtype = _INDEXER_KV_FORMATS[indexer_kv_format].dtype
+        kv_out, kv_scale = torch_npu.npu_dynamic_quant(kv, dst_type=quant_dtype)
         kv_scale = kv_scale.unsqueeze(-1)
         torch.ops._C_ascend.npu_scatter_nd_update_sk(indexer_k_cache, slot_mapping, kv_out)
         return kv_out, kv_scale
@@ -916,21 +1076,9 @@ class BaseDeviceAdaptor:
     # ===== Lightning Indexer Dtype Prep =====
 
     @staticmethod
-    def get_dsa_indexer_quant_mode() -> int:
-        """Non-A5: q/k are int8 with fp16 scales, so lightning indexer runs
-        in INT8 quant mode (QUANT_MODE_INT8 = 2 in
-        csrc/attention/quant_lightning_indexer_v2)."""
-        return 2
-
-    @staticmethod
     def prepare_dsa_indexer_weights(weights):
         """Non-A5: cast indexer weights to float16."""
         return weights.to(torch.float16)
-
-    @staticmethod
-    def prepare_dsa_indexer_query_scale(q_scale):
-        """Non-A5: q_scale already float16, pass through."""
-        return q_scale
 
     @staticmethod
     def prepare_dsa_indexer_key_scale(indexer_scale_cache):
@@ -1086,27 +1234,11 @@ class BaseDeviceAdaptor:
         """Run the A2/A3 Phase6 FLA NPU GDN prefill kernel."""
         # l2norm is done inside the kernel (use_qk_l2norm_in_kernel=True),
         # so the external l2norm_fwd calls are removed.
-        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
-        if all(x.is_contiguous() for x in head_first_qkv):
-            q, k, v = head_first_qkv
-            layout = "BNSD"
-        else:
-            q, k, v = (x.contiguous() for x in (q, k, v))
-            layout = "BSND"
-        g = g.to(torch.float32).contiguous()
         # fused_gdn_gating already emits sigmoid(beta), so beta is forwarded
         # as-is and the kernel must not apply the sigmoid a second time.
-        beta = beta.to(v.dtype).contiguous()
-        initial_state = initial_state.contiguous()
-
-        cu_seqlens = prebuilt_meta.cu_seqlens_host
-        chunk_indices = prebuilt_meta.chunk_indices_chunk64_host
-        keep_meta = prebuilt_meta.keep_meta
-        initial_state_kern = initial_state
-        if keep_meta is not None:
-            cu_seqlens = prebuilt_meta.cu_seqlens_kern
-            initial_state_kern = initial_state[keep_meta]
-
+        q, k, v, g, beta, layout, cu_seqlens, keep_meta, initial_state, initial_state_kern = _prepare_fla_gdn_inputs(
+            q, k, v, g, beta, initial_state, prebuilt_meta
+        )
         output, final_state, *_ = fused_fwd(
             q,
             k,
@@ -1117,7 +1249,7 @@ class BaseDeviceAdaptor:
             output_final_state=True,
             chunk_size=64,
             cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
+            chunk_indices=prebuilt_meta.chunk_indices_chunk64_host,
             scale=scale,
             layout=layout,
             use_exp2=False,
@@ -1127,11 +1259,7 @@ class BaseDeviceAdaptor:
             disable_recompute=disable_recompute,
             state_v_first=True,
         )
-        if keep_meta is not None:
-            full_final_state = initial_state.clone()
-            full_final_state[keep_meta] = final_state
-            final_state = full_final_state
-        return output, final_state
+        return output, _restore_fla_final_state(initial_state, final_state, keep_meta)
 
     @staticmethod
     def fused_gdn_gating(
@@ -1226,6 +1354,56 @@ class BaseDeviceAdaptor:
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
     native_dcp_indexer = True
+    _mega_mhc_ops = None
+
+    @classmethod
+    def megamhc(
+        cls,
+        x,
+        residual,
+        mixes,
+        projection,
+        scale,
+        base,
+        norm,
+        norm_eps,
+        hc_eps,
+        iterations,
+        *,
+        hc_post,
+        hc_pre=None,
+        return_fp32: bool = False,
+        is_disaggregated: bool = False,
+        deepgemm_enabled: bool = False,
+        can_pack_qkv=None,
+    ):
+        """Use DeepGEMM on A5, with optional packed QKV output."""
+        if not deepgemm_enabled or not (x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16):
+            return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+
+        if cls._mega_mhc_ops is None:
+            from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
+
+            cls._mega_mhc_ops = (mega_mhc, mega_mhc_qkv)
+        mega_mhc, mega_mhc_qkv = cls._mega_mhc_ops
+        args = (
+            x,
+            residual,
+            mixes.pre,
+            mixes.post,
+            mixes.comb,
+            projection,
+            scale,
+            base,
+            norm.weight,
+            norm_eps,
+            hc_eps,
+            iterations,
+        )
+        if can_pack_qkv is not None and can_pack_qkv(x):
+            residual, hidden, post, comb, pre, activation, qkv_scale = mega_mhc_qkv(*args)
+            return (residual, hidden, post, comb, pre), None, (activation, qkv_scale)
+        return mega_mhc(*args), None, None
 
     @staticmethod
     def mistral_mla_query(
@@ -1434,39 +1612,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             key_cache = key_cache.permute(0, 2, 1, 3)
             value_cache = value_cache.permute(0, 2, 1, 3)
         super().reshape_and_cache(key, value, key_cache, value_cache, slot_mapping)
-
-    @classmethod
-    def npu_fused_infer_attention_score(
-        cls,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attn_metadata: Any,
-        *,
-        key_cache: torch.Tensor | None,
-        value_cache: torch.Tensor | None,
-        current_key: torch.Tensor,
-        current_value: torch.Tensor,
-        num_heads: int,
-        num_key_value_heads: int,
-        head_size: int,
-        scale: float,
-        is_prefill_no_cache: bool,
-        **kwargs,
-    ):
-        if kwargs.get("block_table") is None:
-            key = key.contiguous()
-            value = value.contiguous()
-
-        return torch_npu.npu_fused_infer_attention_score(
-            query=query,
-            key=key,
-            value=value,
-            num_key_value_heads=num_key_value_heads,
-            num_heads=num_heads,
-            scale=scale,
-            **kwargs,
-        )
 
     @staticmethod
     def npu_moe_init_routing(
@@ -1782,87 +1927,101 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     # ===== Indexer Quant + Scatter =====
 
     @staticmethod
-    def indexer_quantize_query(q):
-        """Quantize indexer query. A5: fp8 quant, no extra scale conversion."""
-        q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
-        return q_quant, q_scale
+    def get_dsa_lightning_indexer_op():
+        _, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+        return quant_li_op
 
     @staticmethod
-    def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
-        """Quantize q (fp8) and scatter kv via fused indexer_compress_epilog_v2.
-        On A5, the fused op handles kv quantization, k_cache scatter, and
-        scale_cache scatter internally. q is quantized separately for use
-        by lightning_indexer."""
-        q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
-
-        kv_out = kv
-        kv_scale_out = None
-        if kv is not None:
-            torch.ops._C_ascend.indexer_compress_epilog_v2(
-                indexer_compress_cache=indexer_full_cache.view(torch.uint8),
-                x=kv,
-                slot_mapping=slot_mapping,
-                layout=2,
-            )
-
-        return q, q_scale, kv_out, kv_scale_out
+    def get_dsa_lightning_indexer_metadata(**kwargs):
+        kwargs.pop("device", None)
+        metadata_op, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+        return metadata_op(**kwargs)
 
     @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
+    def get_dsa_lightning_indexer_metadata_buffer_size(device: torch.device) -> int:
+        # Matches CANN quant_lightning_indexer_metadata._calculate_metadata_size:
+        # 8 int32 records per (AIC + AIV) core, rounded up to a 1024-int32 boundary.
+        properties = torch.npu.get_device_properties(device)
+        core_size = 8 * (properties.cube_core_num + properties.vector_core_num)
+        alignment = 1024
+        return max(alignment, ((core_size + alignment - 1) // alignment) * alignment)
+
+    @staticmethod
+    def indexer_quantize_query(q, indexer_kv_format: str = "fp8"):
+        """Quantize and prepare indexer query for QLI. A5: FP8 by default, packed MXFP4 when format is mxfp4."""
+        if indexer_kv_format == "mxfp4":
+            q_quant, q_scale = torch_npu.npu_dynamic_mx_quant(q, dst_type=torch_npu.float4_e2m1fn_x2)
+            return q_quant.view(torch.float4_e2m1fn_x2), _pack_mxfp4_scale(q_scale)
+        quant_dtype = _INDEXER_KV_FORMATS[indexer_kv_format].dtype
+        q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=quant_dtype)
+        return q_quant, q_scale.float()
+
+    @staticmethod
+    def indexer_quant_scatter(
+        q,
+        kv,
+        indexer_k_cache,
+        indexer_scale_cache,
+        indexer_full_cache,
+        slot_mapping,
+        indexer_kv_format: str = "fp8",
+    ):
+        """Quantize q and publish the KV rows into the packed indexer cache."""
+        q, q_scale = A5DeviceAdaptor.indexer_quantize_query(q, indexer_kv_format)
+        A5DeviceAdaptor.indexer_quant_scatter_part1(
+            kv,
+            indexer_k_cache,
+            indexer_full_cache,
+            slot_mapping,
+            indexer_scale_cache=indexer_scale_cache,
+            indexer_kv_format=indexer_kv_format,
+        )
+        return q, q_scale, kv, None
+
+    @staticmethod
+    def indexer_quant_scatter_part1(
+        kv,
+        indexer_k_cache,
+        indexer_full_cache,
+        slot_mapping,
+        indexer_scale_cache=None,
+        indexer_kv_format: str = "fp8",
+    ):
         """Part1 of multi-stream indexer scatter.
-        A5: fused indexer_compress_epilog_v2 handles both k_cache and scale_cache.
-        Returns (kv, None) to signal Part3 is a no-op."""
+
+        The packaged writer publishes data and scale together, so Part3 stays a no-op
+        and ``None`` is returned as the KV scale."""
         if kv is None:
             return None, None
-        torch.ops._C_ascend.indexer_compress_epilog_v2(
-            indexer_compress_cache=indexer_full_cache.view(torch.uint8),
-            x=kv,
-            slot_mapping=slot_mapping,
-            layout=2,
-        )
+        _write_index_key(indexer_kv_format, kv, slot_mapping, indexer_k_cache, indexer_scale_cache)
         return kv, None
 
     @staticmethod
     def dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping):
-        """Part3 of multi-stream indexer scatter.
-        A5: no-op — fused op in Part1 already handled scale_cache."""
+        """Part3 of multi-stream indexer scatter. A5: the Part1 writer already handled scale."""
         pass
 
     @staticmethod
     def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
-        """Warmup profiling for indexer quant+scatter.
-        A5: fused indexer_compress_epilog_v2 with dummy cache tensor."""
-        dummy_cache_shape = (1, 1, 1, hidden_states.shape[-1])
-        indexer_full_cache_dummy = torch.zeros(dummy_cache_shape, dtype=torch.uint8, device=hidden_states.device)
-        torch.ops._C_ascend.indexer_compress_epilog_v2(
-            indexer_compress_cache=indexer_full_cache_dummy,
-            x=hidden_states,
-            slot_mapping=slot_mapping,
-            layout=2,
+        """Warm up the packaged FP8 indexer cache writer with one dummy cache row."""
+        key = hidden_states.new_zeros((1, 1, 1, hidden_states.shape[-1]), dtype=torch.float8_e4m3fn)
+        scale = hidden_states.new_zeros((1, 1, 1, 1), dtype=torch.float32)
+        A5DeviceAdaptor.indexer_quant_scatter_part1(
+            hidden_states, key, None, torch.full_like(slot_mapping, -1), indexer_scale_cache=scale
         )
 
     # ===== Lightning Indexer Dtype Prep =====
 
     @staticmethod
-    def get_dsa_indexer_quant_mode() -> int:
-        """A5: q/k are fp8_e4m3fn with fp32 scales, so lightning indexer runs
-        in FP8 quant mode (QUANT_MODE_FP8 = 1 in
-        csrc/attention/quant_lightning_indexer_v2)."""
-        return 1
-
-    @staticmethod
     def prepare_dsa_indexer_weights(weights):
-        """A5: cast indexer weights to float32 (fp8 scale format needs float)."""
+        """A5: cast indexer weights to float32."""
         return weights.float()
 
     @staticmethod
-    def prepare_dsa_indexer_query_scale(q_scale):
-        """A5: cast query dequant scale to float32."""
-        return q_scale.float()
-
-    @staticmethod
     def prepare_dsa_indexer_key_scale(indexer_scale_cache):
-        """A5: cast key dequant scale to float32."""
+        """A5: FP32 per-token key scale for FP8, packed (D/64, 2) E8M0 for MXFP4."""
+        if indexer_scale_cache.dtype == torch.uint8:
+            return _pack_mxfp4_scale(indexer_scale_cache)
         return indexer_scale_cache.squeeze(-2).float()
 
     # ===== Q RMS Norm =====
@@ -2290,28 +2449,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the A5 arch35 FLA NPU GDN prefill kernel."""
         use_chunk32 = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
-        # Conv1d head-first output is exposed as BSND views by GDN. Recover
-        # its contiguous BNSD storage instead of copying all three tensors.
-        # A token slice in a mixed batch may break contiguity; retain BSND
-        # packing for that case. Gates and output remain sequence-major.
-        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
-        if all(x.is_contiguous() for x in head_first_qkv):
-            q, k, v = head_first_qkv
-            layout = "BNSD"
-        else:
-            q, k, v = (x.contiguous() for x in (q, k, v))
-            layout = "BSND"
-        g = g.to(torch.float32).contiguous()
-        beta = beta.to(v.dtype).contiguous()
-        initial_state = initial_state.contiguous()
-
-        cu_seqlens = prebuilt_meta.cu_seqlens_host
-        keep_meta = prebuilt_meta.keep_meta
-        initial_state_kern = initial_state
-        if keep_meta is not None:
-            cu_seqlens = prebuilt_meta.cu_seqlens_kern
-            initial_state_kern = initial_state[keep_meta]
-
+        q, k, v, g, beta, layout, cu_seqlens, keep_meta, initial_state, initial_state_kern = _prepare_fla_gdn_inputs(
+            q, k, v, g, beta, initial_state, prebuilt_meta
+        )
         chunk_size = 32 if use_chunk32 else 64
         # Both descriptors use compacted sequence IDs and are shared by layers.
         chunk_indices = (
@@ -2342,11 +2482,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             disable_recompute=disable_recompute,
             state_v_first=True,
         )
-        if keep_meta is not None:
-            full_final_state = initial_state.clone()
-            full_final_state[keep_meta] = final_state
-            final_state = full_final_state
-        return output, final_state
+        return output, _restore_fla_final_state(initial_state, final_state, keep_meta)
 
     @staticmethod
     def fused_gdn_gating(
@@ -2401,6 +2537,26 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
 
 class Ascend310PDeviceAdaptor(BaseDeviceAdaptor):
+    @classmethod
+    def megamhc(
+        cls,
+        x,
+        residual,
+        mixes,
+        projection,
+        scale,
+        base,
+        norm,
+        norm_eps,
+        hc_eps,
+        iterations,
+        *,
+        hc_post,
+        hc_pre=None,
+        **kwargs,
+    ):
+        return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+
     @classmethod
     def reshape_and_cache(
         cls,

@@ -290,23 +290,20 @@ Only merged PRs can be reverted. If the revert encounters merge conflicts (e.g. 
 
 ### /ci run
 
-Test the **latest** commit of this PR with the `PR CI` workflow. Pushing new
-commits does not start CI on its own (the commit then has no `ci-gate` status and the
-PR stays blocked), so use `/ci run` when the PR is ready.
+Test the **latest** commit of this PR with the `PR CI` workflow. For PRs targeting
+`main`, a push cancels the previous PR CI run without starting tests on the new
+commit. Comment `/ci run` when the PR is ready.
 
-Unlike `/ci rerun`, which only retries jobs that already failed inside an existing run,
-`/ci run` starts a fresh suite run against the current head commit. The suite scope
-follows the labels the PR currently carries: without any of them only the lightweight
-tier (`pre-commit` + `unit-test`, plus advisory `codeql`, skipped when `ci-basic` is already green on this commit)
-runs; `ready-precise` adds the precise NPU E2E;
-`main2main` dispatches the full dual-vLLM suite instead of the precise one. Each mode writes
-its own commit status, and the `ci-gate` bot aggregates them.
+One run covers the suites authorized by the current labels. With no test label,
+only the lightweight tier runs (`pre-commit`, `unit-test` and advisory `codeql`).
+`ready-precise` adds precise NPU E2E tests. `main2main` takes precedence and runs
+the full suite against both vLLM versions on `main`. The run reuses a passing `ci-basic`
+result for the same commit and reports each suite's status separately.
 
-`/ci run` refuses to double-start work for a commit, judged from the commit statuses
-and in-flight runs on the head commit:
+If another PR CI run is active on this PR, `/ci run` waits for it to finish before
+checking the commit and suite results.
 
-- If a PR CI run for the head commit is queued or in progress (or a required status is
-  pending), `/ci run` is a no-op.
+- If the PR head has changed, the request expires. Comment `/ci run` on the new commit.
 - If every suite authorized by the PR's **current** labels already **passed**, `/ci run`
   refuses — the commit is verified for that scope, so push a new commit if the code
   changed, or ask for a wider label (`ready-precise` / `main2main`) and
@@ -498,7 +495,7 @@ The authoritative decision is made by the gate evaluator (`.github/workflows/scr
 
 ### /ci skip
 
-Grant or revoke the CI waiver for an eligible `[Revert]` pull request. Replaces the old `skip_ci` label triggers: adding the label alone neither starts a workflow run nor grants the waiver — a maintainer (write access or above) must explicitly comment `/ci skip`. The gate re-verifies all conditions live (revert title, `skip_ci` label applied by a write+ user, no protected `.github/` paths touched, and an active `write+` `/ci skip` comment) before writing `ci-gate` as waived.
+Grant or revoke the CI waiver for an eligible `[Revert]` pull request. Replaces the old `skip_ci` label triggers: adding the label alone neither starts a workflow run nor grants the waiver — a maintainer (write access or above) must explicitly comment `/ci skip`. The gate re-verifies all conditions live (revert title, `skip_ci` label applied by a write+ user, and an active `write+` `/ci skip` comment) before writing `ci-gate` as waived.
 
 **Usage:**
 
@@ -520,7 +517,7 @@ Grant or revoke the CI waiver for an eligible `[Revert]` pull request. Replaces 
 Semantics:
 
 - Only users with **write** permission or above can use it (the `skip_ci` label itself must also be applied by a user with write access or higher).
-- An eligible revert PR is one whose title is `[Revert] ...` (or GitHub's auto-generated `Revert "..."` form), carries the `skip_ci` label, and does not touch protected `.github/` paths — a verified waiver lets the PR merge without any CI run, but a failed `/ci nightly` still blocks it.
+- An eligible revert PR is one whose title is `[Revert] ...` (or GitHub's auto-generated `Revert "..."` form) and carries the `skip_ci` label — a verified waiver lets the PR merge without any CI run, but a failed `/ci nightly` still blocks it.
 - The gate re-verifies every condition live before writing the `ci-gate` status: the command cannot grant a waiver the PR does not qualify for, and a later label removal or PR edit re-fails the gate on the next evaluation.
 - `/ci skip revoke` removes the `skip_ci` label and re-evaluates the gate, which then shows the regular CI requirement: comment `/ci run` to test the latest commit.
 

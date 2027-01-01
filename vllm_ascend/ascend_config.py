@@ -32,6 +32,7 @@ from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
+from vllm_ascend.attention.tree_attention.common_tree import TreeSpecConfig, get_tree_spec_config
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
@@ -768,11 +769,12 @@ class AscendConfig:
         {
             "refresh": false,
             "enable_cpu_binding": true,
+            "pcp_decode_balance_policy": "round_robin",
+            "pcp_decode_balance_flatten_guard_tau": 0.10,
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
-            "enable_kv_nz": false,
             "kv_pool_range_debug": false,
             "kv_pool_get_merge_layers": 1,
             "sfa_dcp_force_tmajor_restore": false,
@@ -840,7 +842,6 @@ class AscendConfig:
                 "mlp_tensor_parallel_size": 1
             },
             "scheduler_config": {
-                "enable_balance_scheduling": false,
                 "recompute_scheduler_enable": false,
                 "short_request_first_config": {
                     "enabled": false,
@@ -887,17 +888,26 @@ class AscendConfig:
     - ``refresh`` forces reconstruction of the cached singleton config.
     - Pure-derived fields computed automatically and not user-settable:
       ``pd_tp_ratio``, ``pd_head_ratio``, ``num_head_replica``.
-    - Deprecated top-level scheduler keys (``enable_balance_scheduling``,
-      ``recompute_scheduler_enable``, ``short_request_first_config``,
+    - Deprecated top-level scheduler keys (``recompute_scheduler_enable``,
+      ``short_request_first_config``,
       ``batch_job_sched_config``) still resolve,
       but emit deprecation warnings; prefer nesting under
       ``scheduler_config`` as shown above.
+    - ``enable_kv_nz`` is a deprecated no-op scheduled for removal in 27Q1
+      (2027 Q1); passing it emits a startup deprecation warning and is ignored.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    # MRV2 sharded decode policy; token/request capacities remain constraints.
+    pcp_decode_balance_policy: Literal["round_robin", "load_balance"] = "round_robin"
+    # load_balance keeps a layout only when its worst per-rank proxy work is
+    # within this fraction of the fleet mean (true flattening); rebalanced
+    # layouts that still leave a straggler far above average fall back to
+    # round-robin instead of taxing every rank for an unshaved peak.
+    pcp_decode_balance_flatten_guard_tau: float = Field(default=0.10, ge=0.0, allow_inf_nan=False, strict=True)
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
@@ -910,7 +920,6 @@ class AscendConfig:
     )
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
-    enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False
@@ -978,6 +987,7 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+    tree_spec_config: TreeSpecConfig | None = None
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
@@ -995,6 +1005,10 @@ class AscendConfig:
     enable_shared_expert_dp: bool = False
     # Kept for compatibility after vLLM removed the sequence-parallel compilation pass.
     enable_sp_by_pass: bool = False
+    # TODO(27Q1): Remove enable_kv_nz compatibility field and key strip in 2027 Q1
+    # once existing deployments stop passing it in additional_config. Internal MLA
+    # KV-cache NZ layout support has been removed; this field always stays False.
+    enable_kv_nz: bool = False
     enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
     enable_sparse_li_c8: bool = False
@@ -1258,20 +1272,6 @@ class AscendConfig:
                 prefill_tp_size = min(prefill_tp_size, num_kv_head)
                 decode_tp_size = min(decode_tp_size, num_kv_head)
                 self.pd_head_ratio = prefill_tp_size // decode_tp_size
-
-        # enable_kv_nz preconditions
-        if self.enable_kv_nz:
-            if vc.model_config is None:
-                raise RuntimeError("enable_kv_nz requires a valid model_config.")
-            from vllm_ascend.utils import model_uses_sfa_sparse
-
-            use_sparse = model_uses_sfa_sparse(vc.model_config)
-            if not vc.model_config.is_deepseek_mla or use_sparse:
-                raise RuntimeError("enable_kv_nz is only supported for mla currently.")
-            if vc.kv_transfer_config is None or not vc.kv_transfer_config.is_kv_consumer:
-                raise NotImplementedError(
-                    "enable_kv_nz is only supported in pd scenario and can only be used in D node."
-                )
 
         # Sparse C8 derivation. StoreKVBlock can be disabled by users, and is
         # otherwise enabled only for SFA + Lightning Indexer C8 on PD prefill
@@ -2119,7 +2119,6 @@ class SchedulerConfig:
     typed fields that pydantic coerces from nested dicts.
     """
 
-    enable_balance_scheduling: bool = False
     recompute_scheduler_enable: bool = False
     decoder_append_prefill_enable: bool = False
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
@@ -2157,9 +2156,6 @@ class SchedulerConfig:
             return default
 
         resolved = {
-            # Balance scheduling is configured only through additional_config;
-            # the legacy environment fallback has been removed.
-            "enable_balance_scheduling": _resolve("enable_balance_scheduling", False),
             "recompute_scheduler_enable": _resolve("recompute_scheduler_enable", False),
             # Let pydantic coerce the resolved dicts into typed sub-configs.
             "short_request_first_config": _resolve("short_request_first_config", {}),
@@ -2170,20 +2166,6 @@ class SchedulerConfig:
         # typos instead of the resolver silently dropping them.
         resolved.update({key: value for key, value in scheduler_config.items() if key not in resolved})
         return cls(**resolved)  # type: ignore[arg-type]
-
-    @model_validator(mode="after")
-    def _warn_balance_scheduling_deprecated(self) -> SchedulerConfig:
-        if self.enable_balance_scheduling:
-            logger.warning_once(
-                "Balance scheduling (scheduler_config.enable_balance_scheduling) is deprecated as of "
-                "vLLM Ascend v0.33.0 and will be removed in a future release. "
-                "It remains active while enabled. Set "
-                "additional_config.scheduler_config.enable_balance_scheduling=false (the default) "
-                "to use the normal scheduler path. See "
-                "https://github.com/vllm-project/vllm-ascend/issues/23229 for the sunset plan "
-                "and to share workloads that still require the global admission gate."
-            )
-        return self
 
 
 @config
@@ -2361,6 +2343,16 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
                 _prefill_value,
             )
 
+    # TODO(27Q1): Remove this deprecated no-op warning path and key strip in
+    # 2027 Q1 so extra="forbid" rejects additional_config.enable_kv_nz.
+    if "enable_kv_nz" in additional_config:
+        validate_additional_config_bool(additional_config["enable_kv_nz"], "additional_config.enable_kv_nz")
+        logger.warning_once(
+            "additional_config.enable_kv_nz is deprecated and will be removed in 27Q1 (2027 Q1). "
+            "Internal MLA KV-cache NZ layout support has been removed, so this option now has no effect "
+            "and is ignored. Please remove enable_kv_nz from additional_config."
+        )
+
     refresh = validate_additional_config_bool(additional_config.get("refresh", False), "additional_config.refresh")
     raw_rl_config = additional_config.get("rl_config", {})
     if isinstance(raw_rl_config, dict):
@@ -2424,6 +2416,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "scheduler_config",
         "sparse_kv_offload_config",
         "eplb_config",
+        "tree_spec_config",
         # Factory-injected: derived from additional_config.enable_kvpp + TP.
         "enable_kvpp",
         "kvpp_config",
@@ -2434,6 +2427,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         *_RUNTIME_CONFIG_STRIP_KEYS,
         # Ignore the retired sequence-parallel pass flag in older configs.
         "enable_sp_by_pass",
+        # TODO(27Q1): Remove this deprecated no-op key strip in 2027 Q1.
+        "enable_kv_nz",
         # pure-derived fields (derive_and_validate computes them; user input would residualize)
         # enable_sparse_li_c4 is selected by attention_config.indexer_kv_dtype
         # and the model's sparse-attention support,not additional config.
@@ -2450,7 +2445,6 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "_sparse_li_layer_filter_enabled",
         # SchedulerConfig-internal top-level legacy keys (resolved internally,
         # then replaced by the typed scheduler_config passed above).
-        "enable_balance_scheduling",
         "recompute_scheduler_enable",
         "short_request_first_config",
         "batch_job_sched_config",
@@ -2475,6 +2469,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         scheduler_config=sched,
         sparse_kv_offload_config=sparse_kv,
         eplb_config=eplb_config,
+        tree_spec_config=get_tree_spec_config(vllm_config),
         kvpp_config=kvpp_config,
         dump_config_path=dump_config_path,
         runtime_config_path=runtime_boot.path,
@@ -2494,6 +2489,9 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
     if is_draft:
         return new_config
+    # TODO(vllm-project/vllm#71940): [PATCH] Keep only MegaTree-specific checks once VllmConfig validates tree drafts.
+    if new_config.tree_spec_config is not None:
+        new_config.tree_spec_config.validate_runtime(vllm_config)
     if _is_ascend_config_initialized(new_config):
         _ASCEND_CONFIG = new_config
         _INIT_VLLM_CONFIG = vllm_config

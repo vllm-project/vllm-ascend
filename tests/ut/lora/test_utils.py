@@ -42,6 +42,7 @@ from vllm_ascend.lora.utils import (
     AscendLoRAValidation,
     AscendMergedColumnParallelLinearWithLoRA,
     AscendMergedQKVParallelLinearWithLoRA,
+    AscendReplicatedLinearWithLoRA,
     AscendRowParallelLinearWithLoRA,
     AscendUnshardedMergedSubclassWithLoRA,
     AscendVariableSliceWithLoRA,
@@ -155,7 +156,7 @@ def test_fused_subclasses_get_lora_wrapper(
                 )
                 return
             wrapper = lora_utils.from_layer(base, 1, config, targets)
-        assert type(wrapper) is expected_type
+        assert isinstance(wrapper, expected_type)
         assert wrapper.base_layer is base
         assert wrapper.output_slices == tuple(size // base.tp_size for size in base.output_sizes)
         for size, a, b in zip(wrapper.output_slices, wrapper.lora_a_stacked, wrapper.lora_b_stacked):
@@ -184,6 +185,7 @@ def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
             AscendColumnParallelLinearWithLoRA,
             AscendMergedColumnParallelLinearWithLoRA,
             AscendMergedQKVParallelLinearWithLoRA,
+            AscendReplicatedLinearWithLoRA,
             AscendFusedMoEWithLoRA,
             AscendFusedMoE3DWithLoRA,
         ]

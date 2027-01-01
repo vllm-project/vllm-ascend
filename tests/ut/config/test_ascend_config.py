@@ -1003,7 +1003,6 @@ class TestAscendConfig(TestBase):
         # No additional config given, check the default value here.
         ascend_config = init_ascend_config(test_vllm_config)
         self.assertFalse(ascend_config.multistream_overlap_shared_expert)
-        self.assertFalse(ascend_config.enable_kv_nz)
         self.assertEqual(ascend_config.weight_nz_mode, 1)
         # 0 = let the MegaMoe operator auto-compute the receive capacity.
         self.assertEqual(ascend_config.mega_moe_max_tokens, 0)
@@ -1122,7 +1121,6 @@ class TestAscendConfig(TestBase):
             "enable_force_eplb": True,
             "eplb_config": {"load_collection_phase": "decode"},
             "refresh": True,
-            "enable_kv_nz": False,
             "xlite_graph_config": {"enabled": False, "full_mode": True},
             "finegrained_tp_config": {"lmhead_tensor_parallel_size": "0"},
             "mega_moe_max_tokens": 32768,
@@ -1135,7 +1133,6 @@ class TestAscendConfig(TestBase):
 
         ascend_compilation_config = ascend_config.ascend_compilation_config
         self.assertFalse(ascend_compilation_config.fuse_norm_quant)
-        self.assertFalse(ascend_config.enable_kv_nz)
         self.assertTrue(ascend_compilation_config.enable_npugraph_ex)
         self.assertFalse(ascend_compilation_config.enable_static_kernel)
 
@@ -1246,7 +1243,6 @@ class TestAscendConfig(TestBase):
         test_vllm_config = VllmConfig()
         test_vllm_config.additional_config = {
             "scheduler_config": {
-                "enable_balance_scheduling": True,
                 "recompute_scheduler_enable": True,
                 "short_request_first_config": {"enabled": True, "threshold": 512},
             }
@@ -1254,7 +1250,6 @@ class TestAscendConfig(TestBase):
 
         scheduler_config = init_ascend_config(test_vllm_config).scheduler_config
 
-        self.assertTrue(scheduler_config.enable_balance_scheduling)
         self.assertTrue(scheduler_config.recompute_scheduler_enable)
         self.assertTrue(scheduler_config.short_request_first_config.enabled)
         self.assertEqual(scheduler_config.short_request_first_config.threshold, 512)
@@ -1794,64 +1789,19 @@ class TestSparseKVOffloadConfig(TestBase):
 
 class TestSchedulerConfig(TestBase):
     def test_defaults(self):
-        config = SchedulerConfig.from_additional_config({})
+        with patch("vllm_ascend.ascend_config.logger.warning_once") as warning:
+            config = SchedulerConfig.from_additional_config({})
 
-        self.assertFalse(config.enable_balance_scheduling)
+        warning.assert_not_called()
         self.assertFalse(config.recompute_scheduler_enable)
         self.assertFalse(config.decoder_append_prefill_enable)
         self.assertFalse(config.short_request_first_config.enabled)
         self.assertFalse(hasattr(config, "_additional_config"))
-        self.assertFalse(hasattr(config, "_balance_env_value"))
 
     def test_decoder_append_prefill_switch(self):
         config = SchedulerConfig.from_additional_config({"scheduler_config": {"decoder_append_prefill_enable": True}})
         self.assertTrue(config.decoder_append_prefill_enable)
         self.assertFalse(config.recompute_scheduler_enable)
-
-    def test_enabled_balance_scheduling_warns_without_disabling(self):
-        for additional_config in (
-            {"scheduler_config": {"enable_balance_scheduling": True}},
-            {"enable_balance_scheduling": True},
-            {"scheduler_config": {"enable_balance_scheduling": "true"}},
-            {
-                "scheduler_config": {"enable_balance_scheduling": True},
-                "enable_balance_scheduling": False,
-            },
-        ):
-            with self.subTest(additional_config=additional_config):
-                with patch("vllm_ascend.ascend_config.logger.warning_once") as warning:
-                    config = SchedulerConfig.from_additional_config(additional_config)
-
-                self.assertTrue(config.enable_balance_scheduling)
-                messages = [call.args[0] for call in warning.call_args_list if "Balance scheduling" in call.args[0]]
-                self.assertEqual(len(messages), 1)
-                self.assertIn("deprecated as of vLLM Ascend v0.33.0", messages[0])
-                self.assertIn("removed in a future release", messages[0])
-                self.assertIn("remains active while enabled", messages[0])
-                self.assertIn("additional_config.scheduler_config.enable_balance_scheduling=false", messages[0])
-                self.assertIn("https://github.com/vllm-project/vllm-ascend/issues/23229", messages[0])
-
-    def test_disabled_balance_scheduling_does_not_warn_about_feature_deprecation(self):
-        for additional_config in (
-            {},
-            {"scheduler_config": {"enable_balance_scheduling": False}},
-            {"enable_balance_scheduling": False},
-            {"scheduler_config": {"enable_balance_scheduling": "false"}},
-            {
-                "scheduler_config": {"enable_balance_scheduling": False},
-                "enable_balance_scheduling": True,
-            },
-            {
-                "scheduler_config": {"enable_balance_scheduling": "false"},
-                "enable_balance_scheduling": True,
-            },
-        ):
-            with self.subTest(additional_config=additional_config):
-                with patch("vllm_ascend.ascend_config.logger.warning_once") as warning:
-                    config = SchedulerConfig.from_additional_config(additional_config)
-
-                self.assertFalse(config.enable_balance_scheduling)
-                self.assertFalse(any("Balance scheduling" in call.args[0] for call in warning.call_args_list))
 
     @patch("vllm_ascend.ascend_config.logger.warning_once")
     def test_none_config_uses_defaults_and_legacy_fallback(self, mock_warning_once):
@@ -1894,7 +1844,6 @@ class TestSchedulerConfig(TestBase):
         config = SchedulerConfig.from_additional_config(
             {
                 "scheduler_config": {
-                    "enable_balance_scheduling": True,
                     "recompute_scheduler_enable": True,
                     "short_request_first_config": {
                         "enabled": True,
@@ -1905,7 +1854,6 @@ class TestSchedulerConfig(TestBase):
             },
         )
 
-        self.assertTrue(config.enable_balance_scheduling)
         self.assertTrue(config.recompute_scheduler_enable)
         self.assertTrue(config.short_request_first_config.enabled)
         self.assertEqual(config.short_request_first_config.threshold, 512)
@@ -1915,16 +1863,14 @@ class TestSchedulerConfig(TestBase):
     def test_legacy_top_level_config_warns_and_remains_supported(self, mock_warning_once):
         config = SchedulerConfig.from_additional_config(
             {
-                "enable_balance_scheduling": True,
                 "recompute_scheduler_enable": True,
                 "short_request_first_config": {"enabled": True},
             },
         )
 
-        self.assertTrue(config.enable_balance_scheduling)
         self.assertTrue(config.recompute_scheduler_enable)
         self.assertTrue(config.short_request_first_config.enabled)
-        self.assertEqual(mock_warning_once.call_count, 4)
+        self.assertEqual(mock_warning_once.call_count, 2)
 
     @patch("vllm_ascend.ascend_config.logger.warning_once")
     def test_nested_config_wins_and_legacy_fields_fill_missing_values(self, mock_warning_once):
@@ -1932,18 +1878,16 @@ class TestSchedulerConfig(TestBase):
             {
                 "scheduler_config": {
                     "recompute_scheduler_enable": True,
-                    "short_request_first_config": {"enabled": True},
                 },
                 "recompute_scheduler_enable": False,
-                "enable_balance_scheduling": True,
-                "short_request_first_config": {"enabled": False},
+                "short_request_first_config": {"enabled": True, "threshold": 512},
             },
         )
 
         self.assertTrue(config.recompute_scheduler_enable)
         self.assertTrue(config.short_request_first_config.enabled)
-        self.assertTrue(config.enable_balance_scheduling)
-        self.assertEqual(mock_warning_once.call_count, 4)
+        self.assertEqual(config.short_request_first_config.threshold, 512)
+        self.assertEqual(mock_warning_once.call_count, 2)
 
 
 class TestSubconfigPydanticTypeValidation(TestBase):
@@ -2902,9 +2846,11 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         self.assertFalse(config.is_sparse_li_c8_layer("model.layers.4.self_attn.indexer.k_cache"))
 
     @staticmethod
-    def _init_sparse_li_config(quant_description, *, indexer_kv_dtype="int8", native_int8_sparse=True, use_sparse=True):
+    def _init_sparse_li_config(
+        quant_description, *, indexer_kv_dtype="int8", device=AscendDeviceType.A3, use_sparse=True
+    ):
         """Derive a real AscendConfig from a delivered quant description."""
-        profile = get_hardware_profile(AscendDeviceType.A3 if native_int8_sparse else AscendDeviceType.A5)
+        profile = get_hardware_profile(device)
         vc = VllmConfig()
         vc.quant_config = SimpleNamespace(quant_description=quant_description)
         vc.attention_config.indexer_kv_dtype = indexer_kv_dtype
@@ -2921,15 +2867,17 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         # Without the native-int8-sparse capability (e.g. A5) a bare W8A8
         # projection must not select the C8 cache; an explicit indexer
         # quant_type still does.
-        config = self._init_sparse_li_config(description, native_int8_sparse=False)
+        config = self._init_sparse_li_config(description, device=AscendDeviceType.A5)
         self.assertFalse(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
         config = self._init_sparse_li_config(
-            {"model.layers.3.self_attn.indexer.quant_type": "INT8_DYNAMIC"}, native_int8_sparse=False
+            {"model.layers.3.self_attn.indexer.quant_type": "INT8_DYNAMIC"}, device=AscendDeviceType.A5
         )
         self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
-        # With the capability the bare projection selects the layer.
-        config = self._init_sparse_li_config(description)
-        self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
+        # A2 and A3 both select C8 for a bare W8A8 projection.
+        for device in (AscendDeviceType.A2, AscendDeviceType.A3):
+            with self.subTest(device=device):
+                config = self._init_sparse_li_config(description, device=device)
+                self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
 
     @_clean_up
     def test_delivered_int8_checkpoint_selects_all_dynamic_indexers(self):
@@ -3033,22 +2981,40 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             init_ascend_config(vc)
 
     @_clean_up
-    @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=False)
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_enable_kv_nz_uses_vllm_config_preconditions(self, mock_fix, mock_sparse):
-        vc = VllmConfig()
-        vc.model_config = SimpleNamespace(
-            is_moe=False,
-            is_deepseek_mla=True,
-            architectures=[],
-            enforce_eager=True,
-        )
-        vc.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
-        vc.additional_config = {"enable_kv_nz": "true"}
+    def test_enable_kv_nz_is_deprecated_noop_with_27q1_warning(self, mock_fix):
+        with patch("vllm_ascend.ascend_config.logger.warning_once") as mock_warning:
+            # Omitting enable_kv_nz must not emit a deprecation warning.
+            vc = VllmConfig()
+            vc.additional_config = {}
+            config = init_ascend_config(vc)
+            self.assertFalse(config.enable_kv_nz)
+            self.assertFalse(
+                any("enable_kv_nz" in str(call.args[0]) for call in mock_warning.call_args_list),
+                f"Unexpected enable_kv_nz warning: {mock_warning.call_args_list}",
+            )
 
-        config = init_ascend_config(vc)
+            # Passing enable_kv_nz is accepted as a no-op and warns of 27Q1 removal.
+            for value in (True, False, "true"):
+                with self.subTest(value=value):
+                    clear_ascend_config()
+                    mock_warning.reset_mock()
+                    vc = VllmConfig()
+                    vc.additional_config = {"enable_kv_nz": value}
+                    config = init_ascend_config(vc)
+                    self.assertFalse(config.enable_kv_nz)
+                    kv_nz_warnings = [
+                        str(call.args[0]) for call in mock_warning.call_args_list if "enable_kv_nz" in str(call.args[0])
+                    ]
+                    self.assertEqual(len(kv_nz_warnings), 1)
+                    self.assertIn("27Q1", kv_nz_warnings[0])
 
-        self.assertTrue(config.enable_kv_nz)
+            # Non-boolean values still fail fast.
+            clear_ascend_config()
+            vc = VllmConfig()
+            vc.additional_config = {"enable_kv_nz": "invalid"}
+            with self.assertRaisesRegex(ValueError, "additional_config.enable_kv_nz must be a boolean"):
+                init_ascend_config(vc)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

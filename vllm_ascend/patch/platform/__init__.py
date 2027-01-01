@@ -17,10 +17,10 @@
 
 import vllm_ascend.patch.platform.patch_deepseek_v41_encoding  # noqa
 import vllm_ascend.patch.platform.patch_distributed  # noqa
+import vllm_ascend.patch.platform.patch_glm54_config  # noqa
 import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
-import vllm_ascend.patch.platform.patch_qwen4_config  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PATCH):
@@ -28,7 +28,6 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PAT
 else:
     import vllm_ascend.patch.platform.patch_mamba_config_310  # noqa
 
-import vllm_ascend.patch.platform.patch_balance_schedule  # noqa
 import vllm_ascend.patch.platform.patch_engine_core  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_owner_map  # noqa
 import vllm_ascend.patch.platform.patch_metrics_level  # noqa
@@ -43,6 +42,8 @@ import vllm_ascend.patch.platform.patch_fused_moe  # noqa
 import vllm_ascend.patch.platform.patch_engram_config  # noqa
 
 import vllm_ascend.patch.platform.patch_example_connector  # noqa
+
+import vllm_ascend.patch.platform.patch_preload  # noqa: F401
 
 # ** File: platform/patch_kv_cache_owner_map.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -113,6 +114,6 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # behavior. Main uses upstream's recycling-aware admission calculation.
 # Upstream plan: remove this patch once v0.36.0 support ends.
 
-import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
+import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F401,E402
 
-import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402
+import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402

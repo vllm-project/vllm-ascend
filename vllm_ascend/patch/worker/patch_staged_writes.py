@@ -23,34 +23,36 @@
 # appended no blocks pays one wasted H2D copy per step.
 #
 # The equivalent Sampler flush guard is already upstream (vllm#62748) and
-# arrives through main2main, so it is not patched here.
+# arrives through main2main, so it is not patched here. Upstream #65880 added
+# the same dirty tracking to BlockTables on main; keep this patch only for
+# the 0.36.0 release tree.
 from vllm.v1.worker.gpu.block_table import BlockTables
 
-_orig_block_tables_init = BlockTables.__init__
-_orig_append_block_ids = BlockTables.append_block_ids
+from vllm_ascend.utils import vllm_version_is
 
+if vllm_version_is("0.36.0"):
+    _orig_block_tables_init = BlockTables.__init__
+    _orig_append_block_ids = BlockTables.append_block_ids
 
-def _block_tables_init(self, *args, **kwargs):
-    _orig_block_tables_init(self, *args, **kwargs)
-    self._num_blocks_dirty = False
-    orig_num_blocks_copy = self.num_blocks.copy_to_uva
-
-    def copy_to_uva(n=None):
-        if not self._num_blocks_dirty:
-            return self.num_blocks.gpu
-        copied = orig_num_blocks_copy(n)
-        # Clear only after a successful copy so a failed flush is retried on
-        # the next step instead of leaving the device buffer stale.
+    def _block_tables_init(self, *args, **kwargs):
+        _orig_block_tables_init(self, *args, **kwargs)
         self._num_blocks_dirty = False
-        return copied
+        orig_num_blocks_copy = self.num_blocks.copy_to_uva
 
-    self.num_blocks.copy_to_uva = copy_to_uva
+        def copy_to_uva(n=None):
+            if not self._num_blocks_dirty:
+                return self.num_blocks.gpu
+            copied = orig_num_blocks_copy(n)
+            # Clear only after a successful copy so a failed flush is retried on
+            # the next step instead of leaving the device buffer stale.
+            self._num_blocks_dirty = False
+            return copied
 
+        self.num_blocks.copy_to_uva = copy_to_uva
 
-def _append_block_ids(self, req_index, new_block_ids, overwrite):
-    _orig_append_block_ids(self, req_index, new_block_ids, overwrite)
-    self._num_blocks_dirty = True
+    def _append_block_ids(self, req_index, new_block_ids, overwrite):
+        _orig_append_block_ids(self, req_index, new_block_ids, overwrite)
+        self._num_blocks_dirty = True
 
-
-BlockTables.__init__ = _block_tables_init
-BlockTables.append_block_ids = _append_block_ids
+    BlockTables.__init__ = _block_tables_init
+    BlockTables.append_block_ids = _append_block_ids

@@ -1,0 +1,6 @@
+pr: 29278
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a dtype mismatch that could interrupt audio processing on Gemma 4 E2B and E4B when
+      using `--dtype float16` or `--dtype float32` with bfloat16 checkpoints.
