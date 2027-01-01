@@ -2,8 +2,7 @@
 
 > 本文件是 `test_kimi_k25_mrv1_mrv2_parity.py` 与
 > `tests/SIT/cases/models/configs/Kimi/Kimi-K2.5-W4A8-MRV{1,2}-A3.yaml` 的配套记录。
-> 所有数值均为 2027-01-01 在 A3 单机上实测，不是估算。结构参照姊妹任务
-> PR #22527 的 `REPRODUCE-kimi-k26-mrv.md`（未合并，仅作写法参照）。
+> 所有数值均为 2027-01-01 在 A3 单机上实测，不是估算。格式遵循仓库现有的 MRV 对比配置写法。
 
 ## 1. 镜像
 
@@ -12,7 +11,7 @@
 | tag | `quay.io/ascend/vllm-ascend:v0.30.0-a3` |
 | content digest | `sha256:e6c22b94f4ab3634ad20ae4ad28b73b79ef59a1e9eb0372454affd8c186e36a6` |
 | local image id | `77aea9096250` |
-| 说明 | `docker images --digests` 实测。与 PR #22527 的 REPRODUCE 所记为同一镜像（digest 与 image id 均相同），因此版本留痕可与姊妹任务交叉比对 |
+| 说明 | `docker images --digests` 实测，digest 与 image id 一并留痕，供版本复核 |
 
 ## 2. 组件版本（容器内实测）
 
@@ -56,10 +55,9 @@
 
 权重来自 ModelScope（**非 git 仓库**），因此用 **index 文件 sha256 + config sha256 +
 分片数 + 总字节数** 作为可复现的 revision 标识，替代 `master` 这类浮动引用。
-一个独立佐证：这里 `quant_model_weights.safetensors.index.json` 的 sha256 与
-PR #22527 为 `Eco-Tech/Kimi-K2.6-w4a8` 记录的 index sha256 完全相同，分片数与总字节也一致，
-说明两份 W4A8 量化包共用同一套权重映射（我们未对 126 个分片逐一计算 sha256，
-故不声称逐分片字节一致）。`model_type` 仍为 `kimi_k25`，与任务要求的 K2.5 一致。
+这组值只用于标识**架构与量化包的结构指纹**；我们未对 126 个分片逐一计算 sha256，
+故**不声称逐分片字节一致**，也不据此推断权重内容等价。`model_type` 仍为 `kimi_k25`，
+与任务要求的 K2.5 一致。
 
 ## 5. 并行与运行配置
 
@@ -129,7 +127,7 @@ exec vllm serve ${KIMI_MODEL_PATH:-Eco-Tech/Kimi-K2.5-W4A8} \
 ### 采集与测试入口（快照模式）
 
 **这个 pytest 文件不自动起服务、不自动采集**：它需要两个 runner 各自的原始响应快照，
-避免把 499 GiB 权重下载和 8 分钟冷启动塞进 nightly job。手工步骤：
+避免把 499 GiB 权重下载和 8 分钟冷启动塞进单次 job。手工步骤：
 
 ```bash
 cd /vllm-workspace/vllm-ascend
@@ -146,9 +144,9 @@ pytest -sv tests/e2e/nightly/single_node/model_runner_v2/test_kimi_k25_mrv1_mrv2
 ```
 
 快照缺失时测试 **`pytest.fail`（不是 skip）**，所以 CI 里不会出现「全绿但什么都没测」。
-本分支未在 `.github/workflows/configs/nightly_config.yaml` / `weekly_config.yaml` 注册条目
-（姊妹任务 PR #22527 同样未注册），保持 add-only、不碰共享 CI 矩阵；
-要在 CI 跑，需先由 job 按上面命令起服务并完成两侧采集。
+本分支未在 `.github/workflows/configs/nightly_config.yaml` / `weekly_config.yaml` 注册条目，
+保持 add-only、不碰共享 CI 矩阵；**它是手工 / 快照驱动的可复现回归用例，不是 nightly 调度项**，
+需要专用 16 卡 A3 节点。要在 CI 跑，需先由 job 按上面命令起服务并完成两侧采集。
 
 ## 7. 判定口径
 
@@ -156,7 +154,7 @@ pytest -sv tests/e2e/nightly/single_node/model_runner_v2/test_kimi_k25_mrv1_mrv2
 |---|---|
 | greedy token | 逐 token 字符串完全一致（硬门禁） |
 | greedy logprob | 选中 token `pytest.approx(abs=0.02)`，对齐仓库既有「按用例自定义容差」范式（`test_mtp_logprobs.py:91` 用 `abs=0.1`） |
-| fixed-seed non-greedy | **只作诊断数据，不作为门禁**：MRV1/MRV2 RNG 实现不同（#19701 / #20154 / 官方 2027-01-01 书面确认） |
+| fixed-seed non-greedy | **只作诊断数据，不作为门禁**：MRV1/MRV2 RNG 实现不同（#19701 / 官方 2027-01-01 书面确认） |
 | 性能 | 任务书第 3 条定性「不得有未解释回退」+ 解释/关联 issue 兜底，无官方数值阈值；`0.05` 只是内部排序默认值 |
 | 长上下文 | 32K 量级覆盖即可（官方书面确认不用 128K） |
 | 交付件 | 精度数据表、性能原始数据、结论、新增回归用例（任务书第 4 条）；数据与报告随任务广场验收材料/交付附件提交 |
@@ -164,6 +162,7 @@ pytest -sv tests/e2e/nightly/single_node/model_runner_v2/test_kimi_k25_mrv1_mrv2
 ### 回归用例覆盖边界
 
 本 pytest 的 6 条 prompt 只覆盖 **greedy parity + fixed-seed non-greedy 诊断 + 输出可解析性**，
-不含投机解码、量化路径对比、性能指标与 HBM 的自动化断言。完整证据（24 精度 case、
-16 性能 case × 3 轮 × 多批次、投机专项、per-case peak HBM、服务端 `/metrics` 差分、
-7 条稳定 TTFT 回退）在任务报告与统一 JSON artifact 中，不在这个 add-only 回归用例里。
+不含投机解码、量化路径对比、性能指标与 HBM 的自动化断言。它负责「有实体、能复现、能比对」，
+不是长期 CI 防线。完整证据（24 精度 case、16 性能 case × 3 轮 × 多批次、投机专项、
+per-case peak HBM、服务端 `/metrics` 差分、7 条稳定 TTFT 回退）在任务报告与统一 JSON
+artifact 中，不在这个 add-only 回归用例里。
