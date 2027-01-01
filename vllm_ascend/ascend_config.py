@@ -901,6 +901,8 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    # TODO: Revisit the default once packed GMM matches BF16 throughput with automatic KV cache allocation.
+    enable_mxfp4_expert_gmm: bool = False
     # MRV2 sharded decode policy; token/request capacities remain constraints.
     pcp_decode_balance_policy: Literal["round_robin", "load_balance"] = "round_robin"
     # load_balance keeps a layout only when its worst per-rank proxy work is
