@@ -317,7 +317,16 @@ class TreeConvKernel(AscendTritonJitKernel["TreeConvKernel.CompileKey"]):
         dtype: torch.dtype,
         dim_first: bool,
     ) -> TreeConvKernel.CompileKey:
-        return self.CompileKey(conv_dim, width, columns, slots, has_bias, with_activation, dtype, dim_first)
+        return self.CompileKey(
+            conv_dim=conv_dim,
+            width=width,
+            columns=columns,
+            slots=slots,
+            has_bias=has_bias,
+            with_activation=with_activation,
+            dtype=dtype,
+            dim_first=dim_first,
+        )
 
     def get_warmup_keys(
         self,
