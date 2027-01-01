@@ -25,6 +25,7 @@ from typing import Any, Protocol, TypeGuard, runtime_checkable
 
 _ASCEND_HOOK_MARKER = "_ascend_routed_experts_low_batch_hook"
 _ACL_FORMAT_ND = 2
+_SUPPORTED_NATIVE_KWARGS = frozenset({"pertoken_scale", "mc2_mask", "mega_gate", "prequantized_mx", "image_token_mask"})
 
 
 def _is_strict_int(value: Any) -> TypeGuard[int]:
@@ -379,13 +380,13 @@ def _can_dispatch_low_batch(
         return False, 0
     if topk_weights is None or topk_ids is None:
         return False, 0
-    if any(v is not None for v in kwargs.values()):
+    if not _SUPPORTED_NATIVE_KWARGS.issuperset(kwargs) or any(v is not None for v in kwargs.values()):
         return False, 0
 
     x_shape = getattr(hidden_states, "shape", None)
     ids_shape = getattr(topk_ids, "shape", None)
     w_shape = getattr(topk_weights, "shape", None)
-    if x_shape is None or len(x_shape) != 2:
+    if x_shape is None or len(x_shape) != 2 or int(x_shape[1]) != handle.geom.k1:
         return False, 0
     num_tokens = int(x_shape[0])
     if not (1 <= num_tokens <= handle.backend.max_supported_tokens):
@@ -398,6 +399,7 @@ def _can_dispatch_low_batch(
         or int(ids_shape[0]) != num_tokens
         or int(w_shape[0]) != num_tokens
         or int(ids_shape[1]) != int(w_shape[1])
+        or int(ids_shape[1]) != handle.geom.top_k
     ):
         return False, 0
 

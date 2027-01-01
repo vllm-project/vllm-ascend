@@ -226,6 +226,29 @@ def test_fail_closed_guards_route_to_native(mutator, call_kwargs, x_shape):
     assert mod.native_calls == 1 and handle.stats.backend_hits == 0 and handle.stats.native_fallbacks == 1
 
 
+def test_fail_closed_on_mismatched_topk_hidden_size_and_unknown_none_kwarg():
+    mod = _FakeRoutedExperts(hidden_size=32, top_k=2)
+    geom = infer_ascend_moe_geometry("layers.0.moe", mod)
+    assert geom is not None
+    handle = install_ascend_routed_experts_hook(mod, geom, _DummyLowBatchBackend(max_m=8))
+
+    # Mismatched runtime top_k (3 != geom.top_k == 2) falls back natively.
+    x = torch.ones(4, 32)
+    res_topk = mod.apply_routed_experts(x, torch.ones(4, 3), torch.zeros(4, 3, dtype=torch.int32))
+    assert torch.equal(res_topk.routed_out, x * 2.0)
+
+    # Mismatched hidden_size (16 != geom.k1 == 32) falls back natively.
+    x_bad = torch.ones(4, 16)
+    res_h = mod.apply_routed_experts(x_bad, torch.ones(4, 2), torch.zeros(4, 2, dtype=torch.int32))
+    assert torch.equal(res_h.routed_out, x_bad * 2.0)
+    assert handle.stats.backend_hits == 0 and handle.stats.native_fallbacks == 2
+
+    # Unrecognized kwarg with value None delegates to native apply_routed_experts (raising TypeError).
+    with pytest.raises(TypeError, match="unexpected_kwarg"):
+        mod.apply_routed_experts(x, torch.ones(4, 2), torch.zeros(4, 2, dtype=torch.int32), unexpected_kwarg=None)
+    assert handle.stats.backend_hits == 0 and handle.stats.native_fallbacks == 3
+
+
 def test_deferred_dummy_load_refit_lifecycle_and_uninstall_safety():
     mod = _FakeRoutedExperts(meta_weights=True)
     geom = infer_ascend_moe_geometry("layers.0.moe", mod)
