@@ -25,7 +25,7 @@ from vllm_ascend.ascend_forward_context import (
     select_draft_moe_comm_routes,
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
-from vllm_ascend.utils import is_drafter_moe_model
+from vllm_ascend.utils import is_drafter_moe_model, vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
     model_capture_wrapper,
@@ -87,7 +87,11 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
 
     def _exclude_alltoall_full_graphs(self, vllm_config: VllmConfig) -> None:
         full_mode = CUDAGraphMode.FULL
-        full_descs = self._capture_descs.get(full_mode, [])
+        if vllm_version_is("0.36.0"):
+            full_descs = self._capture_descs.get(full_mode, [])  # type: ignore[attr-defined]
+        else:
+            plan = self.prepare_capture()  # type: ignore[attr-defined]
+            full_descs = list(plan.capture_descs.get(full_mode, ()))
         if not full_descs or not is_drafter_moe_model(vllm_config):
             return
         draft_config = get_mrv2_draft_routing_config() or vllm_config
@@ -101,24 +105,38 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                 rejected.add(num_tokens)
         if not rejected:
             return
-        eligible = [desc for desc in full_descs if desc.num_tokens not in rejected]
-        if eligible:
-            self._capture_descs[full_mode] = eligible
-        else:
-            del self._capture_descs[full_mode]
+        if vllm_version_is("0.36.0"):
+            eligible = [desc for desc in full_descs if desc.num_tokens not in rejected]
+            if eligible:
+                self._capture_descs[full_mode] = eligible  # type: ignore[attr-defined]
+            else:
+                del self._capture_descs[full_mode]  # type: ignore[attr-defined]
 
-        # The uniform tables are indexed by request count. Truncate at the
-        # first AllToAll descriptor so lookup indices stay valid.
-        for table in self._decode_descs.values():
-            for index, desc in enumerate(table):
-                if desc.cg_mode == full_mode and desc.num_tokens in rejected:
-                    del table[index:]
-                    break
+            # The uniform tables are indexed by request count. Truncate at the
+            # first AllToAll descriptor so lookup indices stay valid.
+            for table in self._decode_descs.values():  # type: ignore[attr-defined]
+                for index, desc in enumerate(table):
+                    if desc.cg_mode == full_mode and desc.num_tokens in rejected:
+                        del table[index:]
+                        break
 
-        for candidates in self._candidates.values():
-            candidates[:] = [
-                desc for desc in candidates if desc.cg_mode != full_mode or desc.num_tokens not in rejected
-            ]
+            for candidates in self._candidates.values():  # type: ignore[attr-defined]
+                candidates[:] = [
+                    desc for desc in candidates if desc.cg_mode != full_mode or desc.num_tokens not in rejected
+                ]
+            return
+
+        descriptors = [
+            desc
+            for descs in plan.capture_descs.values()
+            for desc in descs
+            if desc.cg_mode != full_mode or desc.num_tokens not in rejected
+        ]
+        self.plan = type(plan)(  # type: ignore[attr-defined]
+            [desc for desc in descriptors if desc.uniform_token_count is not None],
+            [desc for desc in descriptors if desc.uniform_token_count is None],
+            self.lora_capture_cases,
+        )
 
     def capture(
         self,

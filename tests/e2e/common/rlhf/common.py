@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING
 
 import requests
 
+from vllm_ascend.utils import vllm_version_is
+
 if TYPE_CHECKING:
     from tests.e2e.conftest import RemoteOpenAIServer
 
@@ -193,10 +195,15 @@ def server(
     }
     base = _DUMMY_ARGS if dummy_weights else _BASE_ARGS
     nz_args = ["--additional-config", f'{{"weight_nz_mode": {weight_nz_mode}}}'] if weight_nz_mode is not None else []
+    api_server_module = (
+        "vllm.entrypoints.openai.api_server"
+        if vllm_version_is("0.36.0")
+        else "vllm.entrypoints.launchers.api_server.entry"
+    )
     cmd = [
         sys.executable,
         "-m",
-        "vllm.entrypoints.openai.api_server",
+        api_server_module,
         "--model",
         MODEL_NAME,
         "--port",

@@ -178,9 +178,20 @@ def test_prompt_tail_full_replay_drains_and_fences_before_pool_miss(monkeypatch)
         state.compute.submit(lambda: setattr(bindings[2], "slot_to_expert", (2,)))
         return desc
 
+    class _EmptyPlan:
+        def __init__(self, decode_descs, token_keyed_descs, lora_capture_cases):
+            self.capture_descs = {}
+
     graph = SimpleNamespace(
-        device=bindings[0].device, _capture_descs={}, _candidates={}, capture=lambda: None, run_fullgraph=replay
+        device=bindings[0].device,
+        _capture_descs={},
+        _candidates={},
+        plan=_EmptyPlan([], [], []),
+        lora_capture_cases=[0],
+        capture=lambda: None,
+        run_fullgraph=replay,
     )
+    graph.prepare_capture = lambda: graph.plan
     manager.prepare_graph_capture(graph, lambda: True)
     assert graph.run_fullgraph("prompt-tail") == "prompt-tail"
     assert bindings[2].slot_to_expert == (0,)  # Replay callback is still pending.

@@ -7,12 +7,14 @@ from typing import cast
 import numpy as np
 import pytest
 import torch
+import vllm.v1.worker.gpu.cudagraph_utils as cudagraph_utils
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExpertPool
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager, LayerOffloadBinding
+from vllm_ascend.utils import vllm_version_is
 
 
 def make_manager():
@@ -43,9 +45,13 @@ def make_graph(model, *, width=6):
     )
     graph._graphs_captured = True
     graph._lora_dispatch_map = {}
-    graph._capture_descs = {CUDAGraphMode.FULL: [captured]}
-    graph._decode_descs = {(width, 0, 1): [captured] * 3}
-    graph._candidates = {(n, 0): [captured] for n in range(1, 2 * width + 1)}
+    graph.lora_capture_cases = [0]
+    if vllm_version_is("0.36.0"):
+        graph._capture_descs = {CUDAGraphMode.FULL: [captured]}
+        graph._decode_descs = {(width, 0, 1): [captured] * 3}
+        graph._candidates = {(n, 0): [captured] for n in range(1, 2 * width + 1)}
+    else:
+        graph.plan = cudagraph_utils.CudaGraphPlan([captured], [], [0])  # type: ignore[attr-defined]
     expert_offload.prepare_graph_capture(graph, lambda: False)
     return graph
 
@@ -173,8 +179,11 @@ def test_pool_dispatch_forwards_lora_query_bound_and_microbatches(max_query_len,
         num_active_loras=3,
         num_ubatches=2,
     )
-    graph._decode_descs = {(6, 3, 2): [captured] * 3}
-    graph._candidates = {(6, 3): [captured]}
+    if vllm_version_is("0.36.0"):
+        graph._decode_descs = {(6, 3, 2): [captured] * 3}
+        graph._candidates = {(6, 3): [captured]}
+    else:
+        graph.plan = cudagraph_utils.CudaGraphPlan([captured], [], [0, 3])  # type: ignore[attr-defined]
     actual = graph.dispatch(1, 6, 6, 3, max_query_len=max_query_len, num_ubatches=2)
     assert actual.cg_mode == (CUDAGraphMode.FULL if want_full else CUDAGraphMode.NONE)
     assert actual.num_active_loras == 3

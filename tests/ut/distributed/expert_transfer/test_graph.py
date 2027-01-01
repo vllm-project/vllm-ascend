@@ -4,15 +4,26 @@ import subprocess
 import sys
 import textwrap
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
 import torch
+import vllm.v1.worker.gpu.cudagraph_utils as cudagraph_utils
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
 
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
 from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import ACL_MEMCPY_HOST_TO_DEVICE
+from vllm_ascend.utils import vllm_version_is
+
+
+class _Plan:
+    def __init__(self, decode_descs, token_keyed_descs, lora_capture_cases):
+        groups: dict[CUDAGraphMode, list[Any]] = {}
+        for desc in [*decode_descs, *token_keyed_descs]:
+            groups.setdefault(getattr(desc, "cg_mode", CUDAGraphMode.FULL), []).append(desc)
+        self.capture_descs = {mode: tuple(descs) for mode, descs in groups.items()}
 
 
 def test_graph_capacity_includes_speculative_and_padding_rows():
@@ -21,11 +32,20 @@ def test_graph_capacity_includes_speculative_and_padding_rows():
     for tokens, uniform, expected in ((4, 4, True), (8, 4, True), (16, 4, False), (4, None, False)):
         desc = SimpleNamespace(num_tokens=tokens, uniform_token_count=uniform)
         assert manager._supports_graph_descriptor(desc) is expected
-    descs = [SimpleNamespace(num_tokens=n, uniform_token_count=4) for n in (4, 8, 16)]
-    graph = SimpleNamespace(_capture_descs={"full": descs}, _candidates={(3, 0): [descs[-1]]})
-    manager.prepare_graph_capture(graph, lambda: False)
-    assert graph._capture_descs["full"] == descs[:2]
-    assert graph._candidates[(3, 0)] == []
+    descs = [
+        BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=n, num_reqs=n, uniform_token_count=4)
+        for n in (4, 8, 16)
+    ]
+    if vllm_version_is("0.36.0"):
+        graph = SimpleNamespace(_capture_descs={"full": descs}, _candidates={(3, 0): [descs[-1]]})
+        manager.prepare_graph_capture(graph, lambda: False)
+        assert graph._capture_descs["full"] == descs[:2]
+        assert graph._candidates[(3, 0)] == []
+    else:
+        graph = SimpleNamespace(plan=_Plan(descs, [], [0]), lora_capture_cases=[0])
+        graph.prepare_capture = lambda: graph.plan
+        manager.prepare_graph_capture(graph, lambda: False)
+        assert list(graph.plan.capture_descs[CUDAGraphMode.FULL]) == descs[:2]
 
 
 @pytest.mark.parametrize("uniform_token_count", [1, 4])
@@ -42,11 +62,17 @@ def test_decode_dispatch_respects_filtered_graph_capacity(uniform_token_count):
         for n in (1, 2, 4)
     }
     graph = object.__new__(CudaGraphManager)
-    graph._capture_descs = {CUDAGraphMode.FULL: list(descs.values())}
-    graph._candidates = {(n * uniform_token_count, 0): [descs[n if n < 3 else 4]] for n in range(1, 5)}
-    graph._decode_descs = {(uniform_token_count, 0, 1): [descs[1], descs[1], descs[2], descs[4], descs[4]]}
     graph._graphs_captured = True
     graph._lora_dispatch_map = {}
+    graph.lora_capture_cases = [0]
+    if vllm_version_is("0.36.0"):
+        graph._capture_descs = {CUDAGraphMode.FULL: list(descs.values())}
+        graph._candidates = {(n * uniform_token_count, 0): [descs[n if n < 3 else 4]] for n in range(1, 5)}
+        graph._decode_descs = {(uniform_token_count, 0, 1): [descs[1], descs[1], descs[2], descs[4], descs[4]]}
+    else:
+        graph.plan = cudagraph_utils.CudaGraphPlan(  # type: ignore[attr-defined]
+            [descs[1], descs[2], descs[4]], [], [0]
+        )
     manager.prepare_graph_capture(graph, lambda: False)
 
     for n in (1, 2, 3, 4):
@@ -73,8 +99,15 @@ def test_graph_replay_refreshes_experts_and_reuses_storage(expert_factory, manag
     desc = SimpleNamespace(num_tokens=1, uniform_token_count=1)
     capture = Mock(side_effect=lambda *a, **k: not manager.has_prefill)
     graph = SimpleNamespace(
-        device=binding.device, _capture_descs={"full": [desc]}, _candidates={}, capture=capture, run_fullgraph=Mock()
+        device=binding.device,
+        _capture_descs={"full": [desc]},
+        _candidates={},
+        plan=_Plan([desc], [], [0]),
+        lora_capture_cases=[0],
+        capture=capture,
+        run_fullgraph=Mock(),
     )
+    graph.prepare_capture = lambda: graph.plan
     manager.prepare_graph_capture(graph, lambda: True)
     assert graph.capture("model", progress_bar_desc="test") is True
     capture.assert_called_once_with("model", progress_bar_desc="test")
@@ -263,16 +296,17 @@ def test_lrc_graph_and_eager_share_history_and_victim_order(expert_factory, mana
     eager.host_store.convert_to_native_layout(eager.adapter, "cpu")
     graph.host_store.convert_to_native_layout(graph.adapter, "cpu")
     desc = SimpleNamespace(num_tokens=2, uniform_token_count=1)
-    graph_manager.prepare_graph_capture(
-        SimpleNamespace(
-            device=graph.device,
-            _capture_descs={"full": [desc]},
-            _candidates={},
-            capture=Mock(),
-            run_fullgraph=Mock(),
-        ),
-        lambda: True,
+    graph_stub = SimpleNamespace(
+        device=graph.device,
+        _capture_descs={"full": [desc]},
+        _candidates={},
+        plan=_Plan([desc], [], [0]),
+        lora_capture_cases=[0],
+        capture=Mock(),
+        run_fullgraph=Mock(),
     )
+    graph_stub.prepare_capture = lambda: graph_stub.plan
+    graph_manager.prepare_graph_capture(graph_stub, lambda: True)
     addresses = (graph.topk_weights_cpu.data_ptr(), graph.observation_tokens_cpu.data_ptr())
     # One real token plus one padding row, then a smaller descriptor and an eager call.
     for logical, scores, real, use_graph in (
