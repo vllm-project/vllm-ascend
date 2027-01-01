@@ -18,7 +18,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsMultiModal,
     SupportsPP,
 )
-from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.models.utils import is_pp_missing_parameter, maybe_prefix
 from vllm.models.deepseek_v4.common.mm_preprocess import (
     IMAGE_PLACEHOLDER,
     IMAGE_SENTINEL_BASE_ID,
@@ -253,6 +253,9 @@ class AscendDeepseekV4ForConditionalGeneration(
                     yield name, loaded_weight
                     continue
                 if vision_name not in params:
+                    # Checkpoints include vision weights even when images are disabled or another PP stage owns them.
+                    if self.vision is None or is_pp_missing_parameter(vision_name, self):
+                        continue
                     raise KeyError(f"Vision weight {name!r} has no parameter {vision_name!r}.")
                 param = params[vision_name]
                 loader = getattr(param, "weight_loader", default_weight_loader)

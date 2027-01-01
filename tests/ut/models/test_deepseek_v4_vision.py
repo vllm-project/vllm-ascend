@@ -4,6 +4,7 @@ import pytest
 import torch
 from torch import nn
 from vllm.model_executor.models.interfaces import supports_eagle3
+from vllm.model_executor.models.utils import StageMissingLayer
 from vllm.models.deepseek_v4.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 
 from vllm_ascend.models.deepseek_v4.vl_model import (
@@ -96,3 +97,49 @@ def test_embed_input_ids_without_image_params_is_passthrough(vision_wrapper):
     out = vision_wrapper.embed_input_ids(ids)
     base = vision_wrapper.language_model.embed_input_ids.return_value
     assert torch.equal(out, base)
+
+
+@pytest.fixture
+def loadable_wrapper(vision_wrapper, monkeypatch):
+    monkeypatch.setattr("vllm.model_executor.models.utils._model_to_pp_missing_layer_names", {})
+    vision_wrapper.language_model.load_weights.side_effect = lambda weights: {name for name, _ in weights}
+    return vision_wrapper
+
+
+@pytest.mark.parametrize("tower", ["disabled", "other_stage", "local"])
+def test_load_weights_respects_local_vision_parameters(loadable_wrapper, tower):
+    model = loadable_wrapper
+    if tower == "disabled":
+        model.vision = model.aligner = None
+        model.image_start = model.image_end = model.image_newline = model.image_pad = None
+    elif tower == "other_stage":
+        model.vision = StageMissingLayer("image_tower")
+        model.aligner = StageMissingLayer("image_tower")
+    else:
+        model.vision = nn.ModuleDict({"norm": nn.LayerNorm(2, bias=False)})
+        model.aligner = nn.ModuleDict({"w1": nn.Linear(2, 2)})
+
+    weights = {
+        "model.vision.norm.weight": torch.tensor([2.0, 3.0]),
+        "embed.weight": torch.zeros(1),
+        "aligner.w1.bias": torch.tensor([4.0, 5.0]),
+        "model.image_pad": torch.arange(8, dtype=torch.float32),
+    }
+    loaded = model.load_weights(iter(weights.items()))
+    local = {}
+    if tower != "disabled":
+        # The marker is a direct parameter, even when the tower is on another stage.
+        local["image_pad"] = weights["model.image_pad"]
+    if tower == "local":
+        local["vision.norm.weight"] = weights["model.vision.norm.weight"]
+        local["aligner.w1.bias"] = weights["aligner.w1.bias"]
+    assert loaded == {"language_model.embed.weight", *local}
+    for name, weight in local.items():
+        torch.testing.assert_close(model.get_parameter(name), weight)
+
+
+@pytest.mark.parametrize(("other_stage", "name"), [(False, "vision.unknown"), (True, "image_unknown")])
+def test_load_weights_rejects_unknown_local_vision_parameter(loadable_wrapper, other_stage, name):
+    loadable_wrapper.vision = StageMissingLayer("image_tower") if other_stage else nn.Linear(2, 2)
+    with pytest.raises(KeyError, match=name):
+        loadable_wrapper.load_weights([(f"model.{name}", torch.ones(2))])
