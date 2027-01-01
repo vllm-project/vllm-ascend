@@ -45,6 +45,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transform import create_transform
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transform.executor import TransformExecutor
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
@@ -350,6 +352,9 @@ class MooncakeTransferAddressMixin:
 class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
     """Worker implementation shared by Mooncake transfer modes."""
 
+    is_push_worker = False
+    transform_executor: TransformExecutor | None = None
+
     @staticmethod
     def _get_transfer_max_workers(vllm_config: VllmConfig, default: int = 32) -> int:
         assert vllm_config.kv_transfer_config is not None
@@ -413,6 +418,13 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         self.te_rpc_port = self.engine.get_rpc_port()
         self.xfer_handshake_metadata: KVConnectorHandshakeMetadata | None = None
         self.xfer_stats = MooncakeKVConnectorStats()
+        extra = getattr(self.kv_transfer_config, "kv_connector_extra_config", None) or {}
+        self.transform_name: str | None = extra.get("kv_transform") if isinstance(extra, dict) else None
+        if self.transform_name is not None:
+            transform = create_transform(self.transform_name)
+            if transform is None:
+                raise ValueError(f"Unregistered Mooncake kv_transform: {self.transform_name!r}")
+            self.transform_executor = TransformExecutor(transform, self.kv_transfer_config.is_kv_producer)
 
         logger.info("Initializing Mooncake worker %s", engine_id)
 
@@ -659,6 +671,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         # Push and Pull must use the same descriptors as the published addresses.
         # Keep the runner's full cache views and physical registration intact.
         transfer_specs = self.kv_cache_specs.copy()
+        executor = self.transform_executor
+        if executor is not None:
+            executor.layers.clear()
         self.kvpp_layer_owners = (
             map_kvpp_layers_to_owners(self.vllm_config, kv_caches.keys())
             if self.ascend_config.kvpp_config.size > 1
@@ -716,6 +731,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 spec_index = self.layer_name_to_spec_index[layer_name]
                 spec = self.kv_cache_specs[spec_index]
                 caches = as_kv_cache_tensors(cache_or_caches)
+                transformed = executor is not None and executor.bind(layer_name, spec, caches, self.num_blocks)
                 if isinstance(spec, MambaSpec):
                     wire_spec = _persistent_mamba_transfer_spec(spec, self.vllm_config)
                     if len(wire_spec.shapes) != len(spec.shapes):
@@ -727,7 +743,8 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 # indexer addresses even when packed into one local page.
                 shared_page_metadata = (
                     self._get_shared_page_metadata(caches)
-                    if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                    if not transformed
+                    and isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
                     and not isinstance(spec, AscendSFAIndexerCacheSpec)
                     else None
                 )
@@ -791,6 +808,15 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 )
 
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
+        kv_transforms: dict[str, str] = {}
+        if executor is not None and executor.layers:
+            # The executor exists only when the name resolved.
+            assert self.transform_name is not None
+            kv_transforms = dict.fromkeys(executor.layers, self.transform_name)
+            if executor.producer == self.is_push_worker:
+                for buffer in executor.allocate():
+                    register_regions.ptrs.append(buffer.data_ptr())
+                    register_regions.lengths.append(buffer.numel() * buffer.element_size())
         validate_register_region_count(register_regions)
         self._register_transfer_buffers(register_regions.ptrs, register_regions.lengths)
 
@@ -814,6 +840,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,
             nhd_layers=tuple(nhd_layers),
+            kv_transforms=kv_transforms,
         )
         self.kv_cache_specs = transfer_specs
         self.transfer_metadata = transfer_metadata

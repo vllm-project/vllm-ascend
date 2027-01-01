@@ -559,8 +559,13 @@ def test_dfly_fusion_writes_only_the_first_anchor_slot(monkeypatch):
     torch.testing.assert_close(anchor[:, 1:], original[:, 1:])
 
 
-@pytest.mark.parametrize("width", [1, 2, 3, 5])
-def test_fuse012_anchor_and_previous_token_drive_corrected_logits(monkeypatch, width):
+@pytest.mark.parametrize("width", range(1, 8))
+@pytest.mark.parametrize("local", [False, True])
+def test_fuse012_anchor_and_previous_token_drive_corrected_logits(monkeypatch, width, local):
+    from vllm_ascend.models.hy_v4_flash import dfly21
+
+    if local:
+        monkeypatch.setattr(dfly21, "_can_use_local_head", lambda *_: True)
     monkeypatch.setattr(
         "vllm_ascend.models.hy_v4_flash.dfly21.dual_rms_concat",
         lambda a, b, norm_a, norm_b: torch.cat((norm_a(a), norm_b(b)), dim=-1),
@@ -601,7 +606,11 @@ def test_fuse012_anchor_and_previous_token_drive_corrected_logits(monkeypatch, w
     logits = []
 
     def sample(step, features):
-        assert features.dtype == torch.float32
+        if local:
+            assert isinstance(features, dfly21.LocalHeadInputs)
+            assert features.hidden.is_contiguous() and features.hidden.dtype == torch.float32
+        else:
+            assert features.dtype == torch.float32
         logits.append(draft.compute_logits(features))
         return logits[step].argmax(-1)
 

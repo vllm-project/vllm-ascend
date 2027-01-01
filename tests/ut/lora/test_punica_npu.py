@@ -252,10 +252,28 @@ def test_punica_init_allocates_single_lora_mask_on_310p() -> None:
                 lora_dtype=torch.float16,
             ),
         )
-    # The Triton/matmul fast path stays A2/A3-only, but the mask must exist so
-    # the shape fallback works when a direct kernel rejects rank > slice size.
-    assert wrapper._single_lora_slot is False
+    assert wrapper._single_lora_slot is True
     assert wrapper._single_lora_mask is not None
+
+
+def test_custom_ops_expand_narrow_tp_slice_with_mixed_slots() -> None:
+    wrapper = _make_wrapper(is_prefill=True)
+    wrapper._token_lora_indices = torch.tensor([1, -1, 0, 1])
+    weights = torch.ones(2, 1, 16, 32, dtype=torch.float16)
+    weights[1].mul_(2)
+    y = torch.ones(4, 48, dtype=torch.float16)
+    wrapper._apply_expand(y, torch.ones(4, 32), weights, 16, 16)
+    expected = torch.ones_like(y)
+    expected[:, 16:32] += torch.tensor([64, 0, 32, 64], dtype=y.dtype)[:, None]
+    torch.testing.assert_close(y, expected)
+
+
+def test_narrow_expand_skips_prefill_without_lora() -> None:
+    wrapper = _make_wrapper(is_prefill=True, no_lora=True)
+    wrapper._token_lora_indices.fill_(-1)
+    y = torch.ones(4, 16)
+    wrapper._apply_expand(y, torch.ones(4, 32), torch.ones(2, 16, 32), 0, 16, add_inputs=False)
+    torch.testing.assert_close(y, torch.ones_like(y))
 
 
 def test_lora_linear_falls_back_to_matmul_when_rank_exceeds_slice() -> None:

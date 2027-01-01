@@ -3,7 +3,6 @@
 
 import inspect
 import math
-from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
@@ -21,6 +20,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
@@ -31,6 +31,15 @@ from vllm_ascend.core.kv_cache_compat import (
     legacy_allocation_blocks,
     legacy_block_table_width,
 )
+
+UNIFIED_BLNHC_MODEL_TYPES = ("step5", "step5_vl", "step5_mtp")
+
+
+def supports_unified_kv_cache_layout(model_type: str | None, layout: KVCacheLayout) -> bool:
+    """Keep the planner's cache budget consistent with the worker's shared layout."""
+    if layout is KVCacheLayout.BLNHC:
+        return model_type in UNIFIED_BLNHC_MODEL_TYPES
+    return layout.is_layer_compact and layout.is_block_compact
 
 
 @dataclass(frozen=True)
@@ -368,18 +377,7 @@ class AscendIndexerKPoolSpec(AscendMLAAttentionSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
-    """Attention with multiple components in each kernel cache page."""
-
-    @abstractmethod
-    def get_packed_cache_layout(
-        self, kernel_block_size: int
-    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
-        """Return the in-page component shapes and dtypes in storage order."""
-
-
-@dataclass(frozen=True, kw_only=True)
-class AscendMiniMaxM3Int8CacheSpec(AscendPackedAttentionSpec):
+class AscendMiniMaxM3Int8CacheSpec(FullAttentionSpec):
     """INT8 K/V with one FP32 GBSA K scale per token and head."""
 
     @staticmethod

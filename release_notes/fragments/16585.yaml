@@ -1,0 +1,9 @@
+pr: 16585
+entries:
+  - category: performance
+    text: >-
+      For non-layerwise AscendStore prefix lookups with Mooncake or MemCache,
+      the scheduler can now query the store directly, avoiding a round trip to
+      the worker and the cost of sending block hashes for long prompts.
+      Shared pools, HiSparse, and pipeline-parallel deployments where only
+      workers know which stages own each cache group keep the existing RPC path.
