@@ -1,0 +1,6 @@
+pr: 12316
+entries:
+  - category: bugfix
+    text: >-
+      Direct imports of the installed Ascend extension now find the wheel's
+      custom operators even when ASCEND_CUSTOM_OPP_PATH is unset.

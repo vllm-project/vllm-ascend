@@ -16,6 +16,7 @@
 #ifndef OP_API_COMMON_ADAPTER
 #define OP_API_COMMON_ADAPTER
 
+#include <algorithm>
 #include <fstream>
 #include <torch/types.h>
 #include <ATen/Tensor.h>
@@ -253,9 +254,6 @@ inline std::vector<std::string> get_default_custom_lib_path()
     return default_vendors_list;
 }
 
-const std::vector<std::string> g_custom_lib_path = get_custom_lib_path();
-const std::vector<std::string> g_default_custom_lib_path = get_default_custom_lib_path();
-
 inline const char *GetOpApiLibName(void) { return "libopapi.so"; }
 
 inline const char *GetTransformerOpApiLibName(void) {
@@ -275,38 +273,49 @@ inline void *GetOpApiLibHandler(const char *libName) {
   return handler;
 }
 
-inline void *GetOpApiFuncAddr(const char *apiName)
+static inline std::vector<std::string> get_custom_op_api_paths()
 {
-    if (!g_custom_lib_path.empty()) {
-        for (auto &it : g_custom_lib_path) {
-            auto cust_opapi_lib = real_path(it + "/" + GetCustOpApiLibName());
-            if (cust_opapi_lib.empty()) {
-                continue;
-            }
-            auto custOpApiHandler = GetOpApiLibHandler(cust_opapi_lib.c_str());
-            if (custOpApiHandler != nullptr) {
-                auto funcAddr =
-                    GetOpApiFuncAddrInLib(custOpApiHandler, GetCustOpApiLibName(), apiName);
-                if (funcAddr != nullptr) {
-                    return funcAddr;
-                }
-            }
+    auto paths = get_custom_lib_path();
+    auto defaults = get_default_custom_lib_path();
+    paths.insert(paths.end(), defaults.begin(), defaults.end());
+
+    // Direct extension imports can bypass Python's custom-op bootstrap.
+    // Keep the anchor local to this module, even if another DSO includes this header.
+    static int module_anchor = 0;
+    Dl_info info{};
+    if (dladdr(&module_anchor, &info) && info.dli_fname != nullptr) {
+        auto module = real_path(info.dli_fname);
+        auto slash = module.find_last_of('/');
+        if (slash != std::string::npos) {
+            paths.push_back(module.substr(0, slash) + "/_cann_ops_custom/vendors/custom_transformer/op_api/lib");
         }
     }
 
-    if (!g_default_custom_lib_path.empty()) {
-        for (auto &it : g_default_custom_lib_path) {
-            auto default_cust_opapi_lib = real_path(it + "/" + GetCustOpApiLibName());
-            if (default_cust_opapi_lib.empty()) {
-                continue;
-            }
-            auto custOpApiHandler = GetOpApiLibHandler(default_cust_opapi_lib.c_str());
-            if (custOpApiHandler != nullptr) {
-                auto funcAddr =
-                    GetOpApiFuncAddrInLib(custOpApiHandler, GetCustOpApiLibName(), apiName);
-                if (funcAddr != nullptr) {
-                    return funcAddr;
-                }
+    // Bootstrap may already have registered the packaged vendor.
+    std::vector<std::string> unique_paths;
+    for (const auto &path : paths) {
+        auto resolved = real_path(path);
+        if (!resolved.empty() && std::find(unique_paths.begin(), unique_paths.end(), resolved) == unique_paths.end()) {
+            unique_paths.push_back(resolved);
+        }
+    }
+    return unique_paths;
+}
+
+static inline void *GetOpApiFuncAddr(const char *apiName)
+{
+    // Snapshot the search order at first use, after vendor registration.
+    static const auto custom_paths = get_custom_op_api_paths();
+    for (const auto &path : custom_paths) {
+        auto lib = real_path(path + "/" + GetCustOpApiLibName());
+        if (lib.empty()) {
+            continue;
+        }
+        auto handler = GetOpApiLibHandler(lib.c_str());
+        if (handler != nullptr) {
+            auto func = GetOpApiFuncAddrInLib(handler, GetCustOpApiLibName(), apiName);
+            if (func != nullptr) {
+                return func;
             }
         }
     }
