@@ -21,6 +21,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.transfer_plan i
     remote_port_send_num,
     sfa_replicate_k_block_ids,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.worker import MooncakeConnectorWorker
 
 
 @pytest.mark.parametrize(
@@ -304,6 +305,29 @@ def test_dcp_shard_pulls_cases(ports, prefill_tp_size, tp_rank, groups, attn_num
 
 
 @pytest.mark.parametrize(
+    "groups,hma,pcp_size,pcp_rank,port",
+    [
+        ({0: ({**_ATTN, "dcp_sharded": False}, [0])}, False, 1, 0, 30001),
+        (_ATTN_GROUPS, True, 2, 1, 30003),
+    ],
+    ids=["replicated_attention_without_hma", "hma_with_pcp_offset"],
+)
+def test_group_pulls_metadata_maps_hybrid_port_to_rank_one(groups, hma, pcp_size, pcp_rank, port):
+    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    worker.kv_group2layeridx = groups
+    worker.dcp_size = 1
+    worker.block_size_scale = [[1]]
+    worker._is_hma_required = hma
+    worker._get_selected_pcp_rank = lambda *_: pcp_rank
+    worker._get_hybrid_remote_rank_group_pulls = lambda *_: ([1], {1: [_SINGLE_PULL]})
+    meta = _port_meta({})
+    meta.remote_pcp_size = pcp_size
+    ports, _, _, pulls = worker._get_kv_split_metadata("req", meta)
+    assert ports == [[port]]
+    assert pulls == [[[_SINGLE_PULL]]]
+
+
+@pytest.mark.parametrize(
     "ports,prefill_tp_size,prefill_pp_size,groups,expected",
     [
         # A single port per shard makes the TP offset follow the shard index.
@@ -450,3 +474,26 @@ def test_sfa_replicate_k_block_ids_rejects_invalid_metadata(options, reason):
     metadata = dict(num_external_tokens=16, remote_block_ids=[[1]], local_block_ids=[[2]])
     with pytest.raises(AssertionError, match=reason):
         _replicate_k(**(metadata | options))
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_remote_ranks_keep_the_same_replicas_across_pipeline_stages(sparse):
+    # Use the worker's actual TP split so a misplaced PP offset changes the returned ranks.
+    worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    worker._prefill_tp_size = 4
+    worker._decode_tp_size = worker._prefill_pp_size = 2
+    worker.num_key_value_heads = 2
+    worker.use_sparse = sparse
+    worker.tp_num_need_pulls = 1 if sparse else 2
+    worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(is_deepseek_mla=False))
+
+    ranks = worker._get_remote_ranks_for_req("req")
+    if sparse:
+        assert len(ranks) == 2
+        assert len({group[0] for group in ranks}) == 2
+        assert all(0 <= first < 4 and second == first + 4 for first, second in ranks)
+    else:
+        assert ranks in ([[0, 2, 4, 6]], [[1, 3, 5, 7]])
+    # An explicit single pull overrides the default partition.
+    split = worker._get_remote_ranks_for_req("req", num_key_value_heads=2, tp_num_need_pulls=1, use_mla=True)
+    assert split in ([[0, 4], [2, 6]], [[1, 5], [3, 7]])
