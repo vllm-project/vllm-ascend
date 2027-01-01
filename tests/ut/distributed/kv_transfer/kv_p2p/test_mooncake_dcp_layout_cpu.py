@@ -117,7 +117,8 @@ def test_matching_head_source_owns_complete_sequence_once(worker, rank):
 
 
 @pytest.mark.parametrize("worker", ["MLAAttentionSpec"], indirect=True)
-def test_dcp_tail_reordering_preserves_cached_ports(worker):
+@pytest.mark.parametrize("prefill_tp,prefill_pcp", [(4, 1), (2, 2)])
+def test_dcp_tail_reordering_preserves_cached_ports(worker, prefill_tp, prefill_pcp):
     worker.tp_rank = worker.dcp_rank = 0
     worker.dcp_size = 2
     worker.num_key_value_heads = 1
@@ -131,7 +132,8 @@ def test_dcp_tail_reordering_preserves_cached_ports(worker):
     # Only the first prompt ends on P rank 0, so only that request moves port 3000 last.
     for blocks, expected in [(5, [(3002, 4, 20), (3000, 5, 21)]), (6, [(3000, 5, 21), (3002, 4, 20)])]:
         meta = metadata(prompt=blocks * 768 + 1, computed=2 * 768, remote_dcp=4)
-        meta.remote_ptp_size = 4
+        meta.remote_ptp_size = prefill_tp
+        meta.remote_pcp_size = prefill_pcp
         meta.num_prompt_blocks = blocks
         meta.local_block_ids = ([4, 5],)
         meta.remote_block_ids = ([20, 21],)

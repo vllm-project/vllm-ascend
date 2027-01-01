@@ -136,7 +136,6 @@ def cp_group_meta(
             cp_group_meta[kv_head_group]["select_cp_groups_id"] = 0
         kv_head_group_offset = tp_size // len(kv_head_group_list) * kv_head_group_idx
         for dcp_repeat_idx in range(dcp_repeat_num):
-            # MRV2 orders DCP ranks along PCP first, then TP.
             cp_group = []
             dcp_repeat_offset = dcp_size * dcp_repeat_idx
             for dcp_rank in range(dcp_size):
@@ -144,6 +143,8 @@ def cp_group_meta(
                 pcp_rank = flat_rank % pcp_size
                 tp_rank = flat_rank // pcp_size + kv_head_group_offset
                 cp_group.append(port_base + pcp_rank * tp_size + tp_rank)
+            # Ports follow global rank order, which vLLM uses within each DCP group.
+            cp_group.sort()
             cp_group_meta[kv_head_group]["cp_groups"].append(cp_group)
 
     return cp_group_meta

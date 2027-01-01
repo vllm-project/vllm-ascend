@@ -3999,10 +3999,13 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                         )
                         ports, local_ids, remote_ids, pulls = worker._get_kv_split_metadata("pcp", meta)
                         seen = []
-                        for shard_ports, dst, src in zip(ports, local_ids, remote_ids):
+                        for shard_ports, dst, src, groups in zip(ports, local_ids, remote_ids, pulls, strict=True):
                             self.assertEqual(len(shard_ports), 1)
+                            ([pull],) = groups
+                            self.assertEqual((pull.group_id, pull.prefill_pp_rank), (0, 0))
                             offset = shard_ports[0] - meta.remote_port
-                            source_cp_rank = ((offset % 8) * 2 + offset // 8) % remote_dcp
+                            # PCP-only groups are columns. The full grid uses global rank order.
+                            source_cp_rank = offset // 8 if remote_dcp == 2 else offset
                             for local_block, remote_block in zip(dst[0], src[0]):
                                 global_block = (remote_block - 100) * remote_dcp + source_cp_rank
                                 self.assertEqual(global_block % local_dcp, rank)
@@ -4012,9 +4015,6 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                         local_index, remote_index = worker._get_sfa_replicate_k_block_ids(meta)
                         self.assertEqual(local_index, (list(range(200 * local_dcp, 200 * local_dcp + 33)),))
                         self.assertEqual(remote_index, (list(range(100 * remote_dcp, 100 * remote_dcp + 33)),))
-                        self.assertTrue(
-                            all(p.prefill_pp_rank == 0 for shard in pulls for group in shard for p in group)
-                        )
 
     def test_sfa_replicated_indexer_cp_ratio(self):
         for remote_cp, local_cp in ((8, 2), (2, 8), (4, 4), (6, 4), (0, 4), (4, 0)):
