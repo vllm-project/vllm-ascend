@@ -4,6 +4,7 @@
 import os
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from itertools import chain
@@ -12,6 +13,7 @@ from unittest.mock import Mock, patch
 
 import msgspec
 import torch
+import zmq
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -31,11 +33,13 @@ from tests.ut.distributed.kv_transfer.kv_p2p.mooncake_layerwise_helpers import (
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector import (
+    GET_META_MSG,
     KVCacheRecvingLayerThread,
     KVCacheSendingLayerThread,
     KVConnectorRole,
     LayerMetadata,
     MLAAttentionSpec,
+    MooncakeAgentMetadata,
     MooncakeLayerwiseConnector,
     MooncakeLayerwiseConnectorMetadata,
     MooncakeLayerwiseConnectorWorker,
@@ -464,6 +468,32 @@ class TestLayerwiseWorker(unittest.TestCase):
 
     def _worker(self, *groups, spec=None, producer=True):
         return MooncakeLayerwiseConnectorWorker(_config(producer=producer), _cache_config(*groups, spec=spec), "test")
+
+    def test_decoder_handshake_releases_socket_before_shutdown(self):
+        instance = self._worker([MAIN])
+        self.addCleanup(instance.shutdown)
+        req = _metadata([0], [1]).requests["req"]
+        with (
+            zmq.Context() as context,  # type: ignore[attr-defined]
+            context.socket(zmq.REP) as peer,  # type: ignore[attr-defined]
+            ThreadPoolExecutor(max_workers=1) as pool,
+            patch.object(worker, "ensure_zmq_send", wraps=worker.ensure_zmq_send) as send,
+        ):
+            req.remote_port = peer.bind_to_random_port("tcp://127.0.0.1")
+            peer.rcvtimeo = 2000
+            for rpc_port in (4567, 4568, 4569):
+                req.remote_engine_id = f"decoder-{rpc_port}"
+                query = pool.submit(instance.update_decoder_info, "req", req)
+                self.assertEqual(msgspec.msgpack.decode(peer.recv()), [GET_META_MSG, "req"])
+                peer.send(msgspec.msgpack.encode(MooncakeAgentMetadata(rpc_port, {})))
+                self.assertEqual(query.result(timeout=2).remote_te_rpc_port, rpc_port)
+                sock = send.call_args.args[0]
+                self.assertTrue(sock.closed)
+                self.assertTrue(sock.context.closed)
+
+            cached = instance.update_decoder_info("cached", replace(req, remote_te_rpc_port=None))
+            self.assertEqual(cached.remote_te_rpc_port, rpc_port)
+            self.assertEqual(send.call_count, 3)
 
     def test_validation_failure_releases_worker_cache_views(self):
         instance = self._worker([MAIN])

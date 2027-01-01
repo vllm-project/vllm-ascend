@@ -3509,31 +3509,69 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                         self._check_group_finishes(ports, pulls)
 
     def test_pd_disaggregated_hybrid_dcp_shards_attention_and_final_state(self):
+        # The second request selects the same attention replica on both D ranks.
+        routes = {
+            "req-dcp-12345678": ([1, 0, 1], [3, 2, 3]),
+            "req-dcp": ([3, 2, 0, 1], [3, 2, 3]),
+        }
+        senders = [make_pull_sender(tp_rank=rank, prefill_tp_size=4) for rank in range(4)]
+        base_port = senders[0].side_channel_port
+        metadata = MooncakeConnectorMetadata()
+        for req_id in routes:
+            metadata.requests[f"decode-{req_id}"] = make_request_metadata(
+                remote_request_id=req_id,
+                remote_dcp_size=2,
+                remote_ptp_size=4,
+                remote_port=base_port,
+                remote_block_ids=([10, 11, 12], [30]),
+                local_block_ids=([20, 21, 22, 23, 24], [40]),
+                num_external_tokens=80,
+                num_prompt_blocks=5,
+            )
+        metadata.reqs_in_batch = set(metadata.requests)
+
+        def notify(req_id, host, port, counts):
+            senders[port - base_port]._record_completion(req_id, counts)
+
+        receivers = []
         for tp_rank in range(2):
-            with self.subTest(tp_rank=tp_rank):
-                worker = self._build_worker(prefill_tp=4, decode_tp=2, tp_rank=tp_rank, num_groups=2)
-                worker._is_hma_required = True
-                worker.kv_group2layeridx[1] = ({"kv_cache_spec_type": "MambaSpec"}, [1])
-                meta = make_request_metadata(
-                    remote_dcp_size=2,
-                    remote_ptp_size=4,
-                    remote_port=31000,
-                    remote_block_ids=([10, 11, 12], [30]),
-                    local_block_ids=([20, 21, 22, 23, 24], [40]),
-                    num_external_tokens=80,
-                    num_prompt_blocks=5,
-                )
+            worker = self._build_worker(prefill_tp=4, decode_tp=2, tp_rank=tp_rank, num_groups=2)
+            worker._is_hma_required = True
+            worker.enable_sfa_dcp_replicated_indexer = False
+            worker.kv_group2layeridx[1] = ({"kv_cache_spec_type": "MambaSpec"}, [1])
+            receiver = make_receiver(tp_rank=tp_rank)
+            self.addCleanup(receiver.executor.shutdown)
+            receiver._transfer_kv_cache_all_groups = MagicMock()
+            receiver._send_done_recv_signal = notify
+            worker.kv_recv_thread = receiver
+            worker.start_load_kv(metadata)
+            receivers.append(receiver)
 
-                ports, local_ids, remote_ids, group_pulls = worker._get_kv_split_metadata("req-dcp", meta)
-
-                self.assertEqual(sorted(block for ids in local_ids for block in ids[0]), [20, 21, 22, 23, 24])
-                self.assertEqual([ids[1] for ids in local_ids], [[], [40]])
-                self.assertEqual([ids[1] for ids in remote_ids], [[], [30]])
-                self._check_group_finishes(ports, group_pulls, expected_finishes={0: 2, 1: 1})
-                state_ports = {
-                    port for port, pulls in zip(ports[-1], group_pulls[-1]) if any(pull.group_id == 1 for pull in pulls)
-                }
-                self.assertEqual(state_ports, {31000 + tp_rank * 2, 31001 + tp_rank * 2})
+        for req_id, ranks_by_decoder in routes.items():
+            with self.subTest(req_id=req_id):
+                for sender in senders:
+                    sender.task_tracker.add_req_to_process(req_id)
+                pending = [rank for ranks in ranks_by_decoder for rank in ranks]
+                for tp_rank, (receiver, ranks) in enumerate(zip(receivers, ranks_by_decoder)):
+                    tasks = [receiver.request_queue.get_nowait() for _ in ranks]
+                    self.assertEqual([task["remote_handshake_port"] - base_port for task in tasks], ranks)
+                    self.assertEqual(
+                        [task["local_block_ids"] for task in tasks[:2]], [([21, 23], []), ([20, 22, 24], [40])]
+                    )
+                    self.assertEqual([task["remote_block_ids"][1] for task in tasks[:2]], [[], [30]])
+                    pulls = [task["group_pulls"] for task in tasks]
+                    self._check_group_finishes(
+                        [ranks[:1], ranks[1:]], [pulls[:1], pulls[1:]], expected_finishes={0: 2, 1: 1}
+                    )
+                    state_ranks = [rank for rank, groups in zip(ranks, pulls) if any(p.group_id == 1 for p in groups)]
+                    self.assertEqual(state_ranks, [2 * tp_rank, 2 * tp_rank + 1])
+                    # Delay each final Mamba read. A source may release its blocks
+                    # only after the last reader across both D ranks has finished.
+                    for task, rank in zip(tasks, ranks):
+                        receiver._handle_request(task)
+                        pending.remove(rank)
+                        finished = senders[rank].get_and_clear_finished_requests()
+                        self.assertEqual(finished, set() if rank in pending else {req_id})
 
     def test_pd_disaggregated_hybrid_prefix_tp_and_pp_unequal(self):
         for tp_rank in range(2):
