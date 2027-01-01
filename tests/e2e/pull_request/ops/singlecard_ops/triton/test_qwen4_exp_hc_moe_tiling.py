@@ -92,6 +92,8 @@ def _mix_inputs(rows, use_combine):
 @torch.inference_mode()
 def test_hc_prefill_launcher_follows_current_stream(use_combine, hc_prefill_tuning, monkeypatch):
     monkeypatch.setattr(hc_prefill, "_mix_state", local())
+    # Keep all three Triton launcher slots active instead of taking the AscendC eager path.
+    monkeypatch.setattr(hc_prefill, "_has_ascendc_combine_norm", lambda: False)
     stream_a, stream_b = torch.npu.Stream(), torch.npu.Stream()
     with torch.npu.stream(stream_a):
         inputs = _mix_inputs(hc_prefill_tuning.mix_min_rows + 1, use_combine)
@@ -126,6 +128,47 @@ def test_hc_prefill_launcher_follows_current_stream(use_combine, hc_prefill_tuni
     assert not torch.equal(warm[0], reference[0])
     for actual, expected in zip(observed, (t for t in reference if t is not None), strict=True):
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("use_combine", [True, False])
+@torch.inference_mode()
+def test_hc_prefill_ascendc_follows_current_stream(use_combine, hc_prefill_tuning, monkeypatch):
+    if hc_prefill_tuning.recompute_norm or not hc_prefill._has_ascendc_combine_norm():
+        pytest.skip("Requires eager AscendC combine_norm path (A2/A3)")
+    monkeypatch.setattr(hc_prefill, "_mix_state", local())
+    stream_a, stream_b = torch.npu.Stream(), torch.npu.Stream()
+    with patch.object(hc_prefill, "_ensure_nd_contiguous", wraps=hc_prefill._ensure_nd_contiguous) as ascendc_hit:
+        with torch.npu.stream(stream_a):
+            inputs = _mix_inputs(hc_prefill_tuning.mix_min_rows + 1, use_combine)
+            warm = hc.try_hc_combine_mix(*inputs, use_combine=use_combine)
+            assert warm is not None
+            ready = stream_a.record_event()
+        assert ascendc_hit.call_count >= 1
+        hits_after_a = ascendc_hit.call_count
+
+        with torch.npu.stream(stream_b):
+            stream_b.wait_event(ready)
+            inputs[1].add_(0.25)
+            result = hc.try_hc_combine_mix(*inputs, use_combine=use_combine)
+            assert result is not None
+            observed = [t.clone() for t in result if t is not None]
+            with (
+                patch.object(hc_prefill, "_has_ascendc_combine_norm", return_value=False),
+                patch.object(hc_prefill, "_mix_launchers", return_value=None),
+            ):
+                reference = hc.try_hc_combine_mix(*inputs, use_combine=use_combine)
+            done = stream_b.record_event()
+        assert ascendc_hit.call_count > hits_after_a
+
+    done.synchronize()
+    assert reference is not None
+    assert not torch.equal(warm[0], observed[0])
+    names = ("combined", "mixed", "next_injection") if use_combine else ("combined", "mixed")
+    for name, actual, expected in zip(names, observed, (t for t in reference if t is not None), strict=True):
+        if name == "combined":
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        else:
+            assert_dcp_close(actual, expected)
 
 
 def _mix_cases():
@@ -188,8 +231,11 @@ def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, use_combine, hc_prefill
     with torch.npu.graph(graph):
         result = module.combine_and_mix(x, block, weights)
     if hc_prefill_tuning.recompute_norm:
-        # Compare the same projection tiles with and without recomputation.
-        with patch.object(hc_prefill, "TUNING", hc_prefill_tuning._replace(recompute_norm=False)):
+        # Compare the same Triton projection tiles with and without recomputation.
+        with (
+            patch.object(hc_prefill, "TUNING", hc_prefill_tuning._replace(recompute_norm=False)),
+            patch.object(hc_prefill, "_has_ascendc_combine_norm", return_value=False),
+        ):
             reference = module.combine_and_mix(x, block, weights)
         graph.replay()
         for name, actual, expected in zip(names, live_outputs(result), live_outputs(reference), strict=True):
