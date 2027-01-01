@@ -54,8 +54,10 @@
   FakeTensor implementation for `torch.compile` and graph capture. The public
   Python wrapper uses `eager_bypass_custom_op`, so eager calls avoid the
   dispatcher round trip while compiled graphs retain the custom-op boundary.
-- No dedicated JIT warmup registration is added; startup, graph capture, or the
-  first request compiles the variants used by the model.
+- JIT warmup registers the FP16, BF16, and FP32 weight variants through
+  `MoeExpertMaskWeightsKernel` in `TokenDispatcherWithAllGather.__init__`.
+  Runtime calls reuse the same wrapper instance. Registration is a no-op
+  outside an active `JitWarmupRegistry` window, such as standalone CPU tests.
 
 ## Origin and Differences
 
@@ -75,12 +77,14 @@
 ## Test Cases
 
 CPU unit tests cover matching reference values (including NaN/Inf and zero
-weights), non-contiguous inputs, out-of-range IDs, empty inputs, and invalid
-shapes. They run the kernel function body with a fake Triton runtime:
+weights), non-contiguous inputs, out-of-range IDs, empty inputs, invalid
+shapes, and warmup registration/compile keys. They run the kernel function body
+with a fake Triton runtime:
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv \
   tests/ut/ops/triton/qwen4_exp/test_moe_expert_mask.py \
+  tests/ut/model_executor/warmup/test_moe_expert_mask_warmup.py \
   tests/ut/ops/test_token_dispatcher.py
 ```
 

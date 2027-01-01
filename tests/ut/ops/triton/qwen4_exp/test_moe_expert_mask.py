@@ -52,18 +52,40 @@ class _Language:
 
 
 class _Kernel:
+    arg_names = (
+        "weights_ptr",
+        "ids_ptr",
+        "map_ptr",
+        "out_ptr",
+        "n_elements",
+        "num_experts",
+        "BLOCK_SIZE",
+    )
+
     def __init__(self, function, language):
         self.function = function
         self.language = language
         self.programs = 0
 
     def __getitem__(self, grid):
-        def launch(*args, **kwargs):
+        def launch(**kwargs):
             self.programs += grid[0]
+            args = [
+                kwargs[name]
+                for name in (
+                    "weights_ptr",
+                    "ids_ptr",
+                    "map_ptr",
+                    "out_ptr",
+                    "n_elements",
+                    "num_experts",
+                    "BLOCK_SIZE",
+                )
+            ]
             pointers = [_Pointer(arg.reshape(-1)) if isinstance(arg, torch.Tensor) else arg for arg in args]
             for program in range(grid[0]):
                 self.language.program = program
-                self.function(*pointers, **kwargs)
+                self.function(*pointers)
 
         return launch
 
@@ -86,7 +108,7 @@ def _load_cpu_kernel():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_moe_expert_mask_weights_matches_reference(monkeypatch, shape, dtype):
     kernel = _load_cpu_kernel()
-    monkeypatch.setattr(expert_mask, "_moe_expert_mask_weights_kernel", kernel)
+    monkeypatch.setattr(expert_mask._MOE_EXPERT_MASK_WEIGHTS_KERNEL, "kernel", kernel)
 
     generator = torch.Generator().manual_seed(20261231)
     expert_map = torch.tensor([0, -1, 2, 3, -1, 5], dtype=torch.int32)
@@ -109,7 +131,7 @@ def test_moe_expert_mask_weights_matches_reference(monkeypatch, shape, dtype):
 
 def test_moe_expert_mask_weights_accepts_noncontiguous_inputs(monkeypatch):
     kernel = _load_cpu_kernel()
-    monkeypatch.setattr(expert_mask, "_moe_expert_mask_weights_kernel", kernel)
+    monkeypatch.setattr(expert_mask._MOE_EXPERT_MASK_WEIGHTS_KERNEL, "kernel", kernel)
 
     generator = torch.Generator().manual_seed(7)
     expert_map = torch.tensor([0, -1, 2, 3], dtype=torch.int32)
@@ -127,7 +149,7 @@ def test_moe_expert_mask_weights_accepts_noncontiguous_inputs(monkeypatch):
 
 def test_moe_expert_mask_weights_masks_out_of_range_ids(monkeypatch):
     kernel = _load_cpu_kernel()
-    monkeypatch.setattr(expert_mask, "_moe_expert_mask_weights_kernel", kernel)
+    monkeypatch.setattr(expert_mask._MOE_EXPERT_MASK_WEIGHTS_KERNEL, "kernel", kernel)
 
     topk_weights = torch.ones(2, 4)
     topk_ids = torch.tensor([[-1, 0, 4, 5], [0, -2, 3, 100]], dtype=torch.int32)
@@ -141,7 +163,7 @@ def test_moe_expert_mask_weights_masks_out_of_range_ids(monkeypatch):
 
 def test_moe_expert_mask_weights_empty_skips_kernel(monkeypatch):
     kernel = _load_cpu_kernel()
-    monkeypatch.setattr(expert_mask, "_moe_expert_mask_weights_kernel", kernel)
+    monkeypatch.setattr(expert_mask._MOE_EXPERT_MASK_WEIGHTS_KERNEL, "kernel", kernel)
 
     actual = expert_mask.moe_expert_mask_weights(
         torch.empty(0, 2),

@@ -5,13 +5,21 @@ Kept weights are returned unchanged. Masked weights are multiplied by zero,
 matching PyTorch's NaN/Inf behavior rather than being directly set to zero.
 """
 
+from dataclasses import dataclass
+from typing import Any
+
 import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, TritonWarmupTensor
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
+
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
 # One 1024-element tile bounds each program while covering small decode
 # routing tensors in a single program.
 _EXPERT_MASK_BLOCK_SIZE = 1024
+_EXPERT_MASK_WEIGHT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
 @triton.jit(do_not_specialize=["n_elements", "num_experts"])
@@ -30,11 +38,67 @@ def _moe_expert_mask_weights_kernel(
     w = tl.load(weights_ptr + offs, mask=mask, other=0.0)
     ids = tl.load(ids_ptr + offs, mask=mask, other=0)
     in_bounds = mask & (ids >= 0) & (ids < num_experts)
-    e = tl.load(map_ptr + ids, mask=in_bounds, other=-1)
+    safe_ids = tl.where(in_bounds, ids, 0)
+    e = tl.load(map_ptr + safe_ids, mask=in_bounds, other=-1)
     keep = in_bounds & (e != -1)
     zero = w * 0
     out = tl.where(keep, w, zero)
     tl.store(out_ptr + offs, out, mask=mask)
+
+
+class MoeExpertMaskWeightsKernel(AscendTritonJitKernel["MoeExpertMaskWeightsKernel.CompileKey"]):
+    kernel = _moe_expert_mask_weights_kernel
+    # Explicit binding avoids Python signature binding on each routing call.
+    bind_launch_inputs = False
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        weights_dtype: torch.dtype
+
+    def dispatch(self, *, weights_dtype: torch.dtype) -> CompileKey:
+        return self.CompileKey(weights_dtype=weights_dtype)
+
+    def get_warmup_keys(self) -> list[CompileKey]:
+        return self._trace_dispatch(self.dispatch)(weights_dtype=_EXPERT_MASK_WEIGHT_DTYPES)
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        return dict(
+            weights=TritonWarmupTensor(compile_key.weights_dtype, shape=(1, 1)),
+            ids=TritonWarmupTensor(torch.int32, shape=(1, 1)),
+            expert_map=TritonWarmupTensor(torch.int32, shape=(1,)),
+            out=TritonWarmupTensor(compile_key.weights_dtype, shape=(1, 1)),
+            n_elements=1,
+            num_experts=1,
+            block_size=_EXPERT_MASK_BLOCK_SIZE,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        weights,
+        ids,
+        expert_map,
+        out,
+        n_elements: int,
+        num_experts: int,
+        block_size: int,
+    ) -> LaunchSpec:
+        return (triton.cdiv(n_elements, block_size),), dict(
+            weights_ptr=weights,
+            ids_ptr=ids,
+            map_ptr=expert_map,
+            out_ptr=out,
+            n_elements=n_elements,
+            num_experts=num_experts,
+            BLOCK_SIZE=block_size,
+        )
+
+
+_MOE_EXPERT_MASK_WEIGHTS_KERNEL = MoeExpertMaskWeightsKernel()
+
+
+def register_moe_expert_mask_warmup() -> None:
+    _MOE_EXPERT_MASK_WEIGHTS_KERNEL.register_warmup()
 
 
 def _moe_expert_mask_weights_impl(
@@ -53,14 +117,14 @@ def _moe_expert_mask_weights_impl(
     out = torch.empty_like(w)
     n = w.numel()
     if n:
-        _moe_expert_mask_weights_kernel[(triton.cdiv(n, _EXPERT_MASK_BLOCK_SIZE),)](
-            w,
-            ids,
-            emap,
-            out,
-            n,
-            emap.numel(),
-            BLOCK_SIZE=_EXPERT_MASK_BLOCK_SIZE,
+        _MOE_EXPERT_MASK_WEIGHTS_KERNEL(
+            weights=w,
+            ids=ids,
+            expert_map=emap,
+            out=out,
+            n_elements=n,
+            num_experts=emap.numel(),
+            block_size=_EXPERT_MASK_BLOCK_SIZE,
         )
     return out
 
