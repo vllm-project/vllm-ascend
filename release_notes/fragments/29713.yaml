@@ -1,0 +1,7 @@
+pr: 29713
+entries:
+  - category: dependency
+    text: >-
+      The verified vLLM main revision moves from `49130c54` to `ed14e319`.
+      Use `vllm serve` and `vllm run-batch` in place of the removed OpenAI
+      launcher modules. The supported vLLM release remains 0.36.0.
