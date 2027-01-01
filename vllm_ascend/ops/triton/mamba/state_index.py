@@ -20,7 +20,7 @@ def _gather_ssm_states_kernel(
     stride_state_batch: tl.int64,
     stride_indices,
     stride_has_initial_state,
-    row_size: tl.constexpr,
+    row_size: int,
     BLOCK_SIZE: tl.constexpr,
 ):
     block_idx = tl.program_id(0)
