@@ -63,9 +63,11 @@ Runs from:
   ``pr_ignore_owner_command.yml``, and the nightly-result bot).
 
 Needs two tokens:
-- ``CHECK_TOKEN`` (``GITHUB_TOKEN`` with ``statuses: write`` and ``issues: write``)
-  to write the required ``ci-gate`` commit status under the ``GitHub Actions``
-  App and post/update the gate report comment as ``github-actions[bot]``;
+- ``CHECK_TOKEN`` (``GITHUB_TOKEN`` with ``statuses: write``, ``issues: write``
+  and ``checks: write`` while the legacy ``ci-gate`` Check Runs drain) to write
+  the required ``ci-gate`` commit status under the ``GitHub Actions`` App,
+  post/update the gate report comment as ``github-actions[bot]``, and complete
+  any legacy ``ci-gate`` Check Runs;
 - ``GH_TOKEN`` (``PAT_TOKEN``) to read and verify live PR state.
 
 Environment: ``GITHUB_REPOSITORY``, ``GH_TOKEN``, ``CHECK_TOKEN``,
