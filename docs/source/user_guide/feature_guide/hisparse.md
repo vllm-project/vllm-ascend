@@ -295,6 +295,14 @@ Rebuild the vllm-ascend extension for the mapped host pool view. The fused
 path aligns C8 cache blocks to whole 128-row pages. Check the available
 device block count when sizing the pool for a fixed memory budget.
 
+With the GLM-5.3 FlashInfer MLA backend, eligible FP8 HiSparse Decode
+layers can use CATLASS QSFA after residency resolution with either a native
+or an MX indexer. To compare QSFA with native attention while keeping native
+C8 indexer pages, use `--sparse-indexer-topk-backend auto` on both sides
+and leave `GLM53_FI_FUSED_D` unset. When fused Decode is active, Copy-SFA
+owns the refill and attention instead. Check the worker logs for
+`Gather+QSFA executed` or `paged QSFA executed`.
+
 For GLM-5.3 with the FlashInfer MLA backend, Decode keeps native MLAPO by
 default. Set `GLM53_FI_D_MLA=1` to allow eligible Decode layers to use
 FlashInfer MLAProlog. For MX indexer pages, set `GLM53_FI_QLI_PROLOG=1`

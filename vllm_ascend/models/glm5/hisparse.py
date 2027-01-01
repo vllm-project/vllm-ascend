@@ -23,8 +23,11 @@ class Glm53HiSparseImpl(Glm53MLAPrologMixin, AscendHiSparseImpl):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._mx_indexer = self.vllm_config.kernel_config.sparse_indexer_topk_backend == "flashinfer"
+        # The resolver supplies physical rows regardless of how the indexer
+        # selected them. Only the fused QLIH path owns its own Copy-SFA.
         if (
-            not self._mx_indexer
+            self._fused_enabled
+            or not self.enable_sparse_sfa_c8
             or not self.is_kv_consumer
             or self.is_kv_producer
             or self.c8_cache_dtype != torch.float8_e4m3fn
@@ -43,8 +46,8 @@ class Glm53HiSparseImpl(Glm53MLAPrologMixin, AscendHiSparseImpl):
                 self._qsfa_gather = catlass.QSFAGather(gather)
 
     def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
-        # MX's step-local selector owns the remapped indexer table. The C8
-        # LIM hook clears this field even when fused decode is disabled.
+        # MX owns the remapped table. Keep native selection and the optional
+        # LIM hook independent of the attention kernel.
         if not self._mx_indexer:
             super()._prepare_indexer_metadata(indexer_metadata, attn_metadata)
 

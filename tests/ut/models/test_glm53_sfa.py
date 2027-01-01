@@ -17,6 +17,7 @@ from vllm_ascend.models.glm5 import mx_cache as mx
 from vllm_ascend.models.glm5.hisparse import Glm53HiSparseImpl, Glm53HiSparseSFABackend
 from vllm_ascend.models.glm5.indexer import Glm53MXIndexerBackend
 from vllm_ascend.models.glm5.qsfa import FlashInferQSFA, supports_qsfa
+from vllm_ascend.quantization.methods import AscendW4A4MXFP4DynamicLinearMethod
 
 pytestmark = pytest.mark.cpu_test
 
@@ -97,8 +98,9 @@ def test_hisparse_preserves_native_lifecycle_and_mx_selector():
     assert metadata.topk_selector is None
 
 
-@pytest.mark.parametrize("backend,leader", [("auto", True), ("flashinfer", True), ("flashinfer", False)])
-def test_hisparse_enables_gather_plan_only_for_mx_leader(monkeypatch, backend, leader):
+@pytest.mark.parametrize("leader", [True, False])
+@pytest.mark.parametrize("backend,fused", [("auto", False), ("auto", True), ("flashinfer", False)])
+def test_hisparse_qsfa_preserves_copy_sfa_ownership(monkeypatch, backend, fused, leader):
     monkeypatch.setattr(AscendHiSparseImpl, "__init__", lambda self: None)
     monkeypatch.setattr(hisparse, "get_current_hardware_profile", Mock())
     load, paged = Mock(), Mock()
@@ -106,16 +108,49 @@ def test_hisparse_enables_gather_plan_only_for_mx_leader(monkeypatch, backend, l
     monkeypatch.setattr(hisparse, "get_qsfa_kernel", paged)
     layer = Glm53HiSparseImpl.__new__(Glm53HiSparseImpl)
     layer.vllm_config = SimpleNamespace(kernel_config=SimpleNamespace(sparse_indexer_topk_backend=backend))
+    layer._fused_enabled, layer.enable_sparse_sfa_c8 = fused, True
     layer.is_kv_consumer, layer.is_kv_producer = True, False
     layer.c8_cache_dtype, layer.num_heads, layer.topk = mx.FP8, 8, 2048
     layer.index_group_index, layer.ascend_hisparse_cache_handle = int(not leader), Mock()
     layer.__init__()
-    enabled = backend == "flashinfer"
+    enabled = not fused
     assert paged.called is enabled
     assert load.called is (enabled and leader)
     assert (layer._qsfa_op is not None) is enabled
     assert (layer._qsfa_gather is not None) is (enabled and leader)
     assert layer.ascend_hisparse_cache_handle.enable_gather_plan.called is (enabled and leader)
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_native_indexer_qsfa_preserves_interleaved_pages_and_holes(monkeypatch, mapped):
+    monkeypatch.setattr(AscendHiSparseImpl, "__init__", lambda self: None)
+    monkeypatch.setattr(hisparse, "get_current_hardware_profile", Mock())
+    monkeypatch.setattr(hisparse.catlass, "_supported_query", lambda q, rope: True)
+    kernel = Mock(return_value=(torch.empty(1, 64, 512), None))
+    monkeypatch.setattr(hisparse, "get_qsfa_kernel", lambda: kernel)
+    layer = Glm53HiSparseImpl.__new__(Glm53HiSparseImpl)
+    layer.vllm_config = SimpleNamespace(kernel_config=SimpleNamespace(sparse_indexer_topk_backend="auto"))
+    layer._fused_enabled, layer.enable_sparse_sfa_c8 = False, True
+    layer.is_kv_consumer, layer.is_kv_producer = True, False
+    layer.c8_cache_dtype, layer.num_heads, layer.topk = mx.FP8, 64, 2048
+    layer.index_group_index, layer.scale = 1, 0.125
+    layer.__init__()
+    # An MXFP4 projection must skip the MXFP8 adapter without disabling
+    # attention on the resulting BF16 query and FP8 main cache.
+    projection = object.__new__(AscendW4A4MXFP4DynamicLinearMethod)
+    layer.fused_qkv_a_proj = SimpleNamespace(quant_method=SimpleNamespace(quant_method=projection))
+    assert layer._fused_preprocess_type() is None
+    # Page 1 starts at physical row 256 relative to this layer's first page.
+    cache = torch.empty(4, 128, 656, dtype=mx.FP8)[1::2]
+    slots = torch.full((1, 2048), -1, dtype=torch.int32)
+    slots[0, :4] = torch.tensor([127, -1, 258 if mapped else 130, 127])
+    q = torch.empty(1, 64, 576, dtype=torch.bfloat16)
+    layer._attention_physical(q[..., :512], q[..., 512:], cache, slots, indices_are_mapped=mapped, lengths=(1, 1))
+    _, pages_kv, indices, table, _ = kernel.call_args.args
+    assert kernel.call_args.kwargs["backend"] == "catlass_dsl"
+    assert pages_kv.data_ptr() == cache.data_ptr()
+    assert table[0, :4].tolist() == [0, -1, 2, 0]
+    assert indices[0, [0, 2, 3]].tolist() == [127, 258, 511]
 
 
 def test_hisparse_overlap_choice_stays_local(monkeypatch):

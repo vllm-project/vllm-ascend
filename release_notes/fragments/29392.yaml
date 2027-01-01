@@ -6,7 +6,8 @@ entries:
       through `attention_config.backend_per_kind.mla_attention=FLASHINFER_MLA_SPARSE`.
       With FP8 indexer storage, `--sparse-indexer-topk-backend flashinfer`
       selects MXFP8 pages. Use the same indexer backend on both sides
-      and restart with fresh pages when switching. With native C8 pages,
+      and restart with fresh pages when switching. HiSparse Decode can use
+      CATLASS QSFA with either indexer format. With native C8 pages,
       `GLM53_FI_FUSED_D=1` enables fused HiSparse decode on compatible
       workers. This requires the FlashInfer Ascend HiSparse operators and
       can reduce the available KV block count due to whole-page alignment.
