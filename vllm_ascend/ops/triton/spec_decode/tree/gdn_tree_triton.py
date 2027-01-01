@@ -158,7 +158,18 @@ class TreeRecurrentKernel(AscendTritonJitKernel["TreeRecurrentKernel.CompileKey"
         beta_dtype: torch.dtype,
     ) -> "TreeRecurrentKernel.CompileKey":
         return self.CompileKey(
-            heads, nv, dk, dv, slots, state_page_stride, block_v, block_k, dtype, state_dtype, g_dtype, beta_dtype
+            heads=heads,
+            nv=nv,
+            dk=dk,
+            dv=dv,
+            slots=slots,
+            state_page_stride=state_page_stride,
+            block_v=block_v,
+            block_k=block_k,
+            dtype=dtype,
+            state_dtype=state_dtype,
+            g_dtype=g_dtype,
+            beta_dtype=beta_dtype,
         )
 
     def get_warmup_keys(
