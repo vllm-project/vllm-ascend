@@ -16,6 +16,9 @@
 #
 
 
+from collections.abc import Sequence
+from enum import IntEnum
+
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup, ReduceOp
@@ -24,6 +27,7 @@ from vllm.logger import logger
 
 from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import (
     HCCLLibrary,
+    HcclSendRecvItem,
     aclrtStream_t,
     buffer_type,
     hcclComm_t,
@@ -32,6 +36,23 @@ from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import (
     hcclUniqueId,
 )
 from vllm_ascend.utils import current_stream
+
+_FP8_BYTE_BROADCAST_DTYPES = frozenset(
+    getattr(torch, name)
+    for name in (
+        "float8_e4m3fn",
+        "float8_e5m2",
+        "float8_e4m3fnuz",
+        "float8_e5m2fnuz",
+        "float8_e8m0fnu",
+    )
+    if hasattr(torch, name)
+)
+
+
+class HcclSendRecvType(IntEnum):
+    SEND = 0
+    RECV = 1
 
 
 class PyHcclCommunicator:
@@ -174,12 +195,57 @@ class PyHcclCommunicator:
         )
         if stream is None:
             stream = current_stream()
+        elif type(stream) is torch.Stream:
+            # torch.accelerator returns a generic stream. Unpack the same
+            # stream on its original device to obtain the ACL handle.
+            stream = torch.npu.Stream(
+                stream_id=stream.stream_id, device_index=stream.device_index, device_type=stream.device_type
+            )
         buffer = buffer_type(tensor.data_ptr())
+        # Broadcast copies bytes without arithmetic. Keep the FP8 tensor and
+        # element count unchanged and use uint8 only for the HCCL call.
+        hccl_dtype = (
+            hcclDataTypeEnum.hcclUint8
+            if tensor.dtype in _FP8_BYTE_BROADCAST_DTYPES
+            else hcclDataTypeEnum.from_torch(tensor.dtype)
+        )
         self.hccl.hcclBroadcast(
             buffer,
             tensor.numel(),
-            hcclDataTypeEnum.from_torch(tensor.dtype),
+            hccl_dtype,
             src,
             self.comm,
             aclrtStream_t(stream.npu_stream),
         )
+
+    def batch_send_recv(
+        self,
+        buffers: Sequence[tuple[int, torch.Tensor]],
+        *,
+        send: bool,
+        stream: "torch.npu.Stream | None" = None,
+    ) -> None:
+        """Enqueue sends or receives, one ND buffer per peer. The caller owns buffer lifetime."""
+        if not self.available or self.disabled:
+            raise RuntimeError("HCCL communicator is unavailable")
+        if not buffers:
+            return
+        if stream is None:
+            stream = torch.npu.current_stream(self.device)
+        if getattr(stream, "npu_stream", None) is None:
+            raise TypeError("HCCL batch transfer requires a stream with an npu_stream handle")
+        if stream.device != self.device:
+            raise ValueError("HCCL batch transfer stream must be on the communicator device")
+        op = HcclSendRecvType.SEND if send else HcclSendRecvType.RECV
+        items = []
+        peers = set()
+        for peer, tensor in buffers:
+            if not 0 <= peer < self.world_size or peer == self.rank or peer in peers:
+                raise ValueError(f"Invalid or duplicate HCCL peer rank: {peer}")
+            if tensor.device != self.device or not tensor.is_contiguous() or tensor.numel() == 0:
+                raise ValueError("HCCL P2P buffers must be nonempty contiguous tensors on the communicator device")
+            peers.add(peer)
+            items.append(
+                HcclSendRecvItem(op, tensor.data_ptr(), tensor.numel(), hcclDataTypeEnum.from_torch(tensor.dtype), peer)
+            )
+        self.hccl.hcclBatchSendRecv(items, self.comm, aclrtStream_t(stream.npu_stream))

@@ -2,7 +2,7 @@
 
 Orientation for the reviewing agent: what this repository is, where things
 live, and which upstream surfaces the plugin inherits from. This file is
-context, not rules — rules live in the L1/L2 checklists with citable IDs.
+background for the L0, L1 and L2 rules with citable IDs.
 
 ## What this repository is
 
@@ -27,7 +27,7 @@ important thing to keep in mind when reviewing a diff here.
 - `vllm_ascend/distributed/` — parallel state, NPUCommunicator, MC2/MLP-TP, KV transfer (Mooncake/AscendStore/UCM), EPLB state/policies/comms, expert offload
 - `vllm_ascend/quantization/` — W8A8/W4A8/W4A4/WNA16 and KV-cache quant methods
 - `vllm_ascend/models/` — Ascend-specific model implementations registered into ModelRegistry (deepseek_v4/v41, glm5*, kimi_k3, llama_eagle3, ...)
-- `vllm_ascend/ops/` — operator layer: fused MoE (routers/dispatchers/quant/eplb), triton kernels, custom op registration
+- `vllm_ascend/ops/` — operator layer: fused MoE (routers/dispatchers/quant/eplb), triton and tilelang kernels, custom op registration
 - `vllm_ascend/patch/` — upstream monkey-patches; `platform/` = global (pre-worker), `worker/` = per-worker; catalog in `patch/__init__.py`
 - `vllm_ascend/model_executor/` — weight offloader/prefetch and kernel warmup
 - `vllm_ascend/model_loader/` — non-standard loaders (netloader, rfork, bigtensorloader)

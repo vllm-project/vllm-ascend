@@ -60,12 +60,12 @@ Source: `vllm_ascend/ops/triton/rope.py` (host wrapper: `rope_forward_triton_sis
 - The wrapper raises `ValueError` if the selected coefficient tables have a column stride other than 1. Rows may have trailing padding. With separate tables, pass an explicit dimension to read only the first `rope_dim // 2` coefficients of each row. In cache mode the effective dimension determines the split between cosines and sines, even with an explicit dimension and a larger row stride. For example, at `rope_dim=96` the sines start at column 48. Padding the rotary dimension to 128 gives 64 lanes per half, of which the kernel masks the last 16.
 - `positions` values must be within `[0, cos_sin_cache.shape[0])`; they are loaded as `int64`.
 - All heads of a row are processed in a single `[pad_n_h, pad_rope_dim // 2]` tile, so the tile and its intermediates must fit in unified buffer (UB). The SFA indexer's K projection has a single head. Larger head counts and rotary dimensions can exceed the available UB.
-- Rotation is computed in fp32 and cast back to the input dtype on store.
+- Rotation is computed in fp32 and cast back to the input dtype on store. For fp32 support, use fp32 for both the input and the selected coefficient tables. The accuracy tests cover matching dtypes only.
 - `num_tokens` is dynamic (the grid is capped by the vector-core count and the kernel strides over rows), so the kernel is graph-mode friendly: the launch grid does not depend on runtime tensor values, and no host synchronization occurs inside.
 
 ## Origin and Differences
 
-- **Origin**: Developed for vllm-ascend, derived from `_triton_rope` in the same file (which implements the vLLM `rotary_embedding` custom op). The SFA indexer uses the SISO wrapper in its Triton path and `torch_npu.npu_rotary_mul` in its fallback.
+- **Origin**: Developed for vllm-ascend, derived from `_triton_rope` in the same file (which implements the vLLM `rotary_embedding` custom op). The SFA indexer calls `apply_indexer_rope` in `vllm_ascend/ops/rotary_embedding.py` for Q and K. With a nonzero rotation dimension and Triton available, this helper calls the SISO wrapper. Otherwise it skips zero-width rotation or uses the NPU operator for the selected rotation style.
 - **Differences**:
     - NPU adaptation for performance: rotates a single tensor in place with a persistent grid of `min(num_tokens, get_vectorcore_num())` programs and an inner row-stride loop; the whole row (all heads) is handled in one tile, which removes the head-loop overhead for the small-head-count SFA case, and the in-place update removes the split/concat copies of the `npu_rotary_mul` path;
     - Modified for a specific vllm-ascend logic or different input parameters: single input / single output instead of the Q+K pair, so callers that rotate Q and K in separate steps (SFA `q_li` / `k_li`) do not have to build a dummy tensor; keeps the same `cos_sin_cache` + `positions` and pre-selected `cos`/`sin` dual interface, the partial-rotary pass-through, and the NeoX / GPT-J switch as `_triton_rope`.
@@ -77,12 +77,12 @@ Source: `vllm_ascend/ops/triton/rope.py` (host wrapper: `rope_forward_triton_sis
 The tests compare every element with an independent PyTorch reference using `atol=rtol=1e-3` for fp16 and bf16. For fp32 they use `atol=2^-16`, `rtol=2^-10`, and a maximum absolute error of 0.01. The unrotated tail must match exactly, and the output must share the contiguous input's storage. CPU tests inspect launch arguments and check that invalid dimensions, short rows, mismatched token counts, and multiple positions per token are rejected before rotary padding and launch.
 
 > [!NOTE]
-> Single-operator accuracy test cases are placed under `tests/e2e/nightly/single_node/ops/singlecard_ops/triton`.
+> Single-operator accuracy test cases are placed under `tests/e2e/pull_request/ops/singlecard_ops/triton`.
 
-`test_rotary_embedding_triton_kernel_siso` in the same nightly directory also compares explicit dimensions at 64 heads with a PyTorch reference. Some large-head cases are skipped on A2/A3 for UB capacity.
+The 64-head cases in `test_rope.py` compare explicit dimensions against a PyTorch reference. Some large tiles exceed the unified buffer capacity on A2 and A3. The same file also tests graph replay for interleaved rotation.
 
 ```bash
-pytest -sv tests/ut/ops/test_rope_siso.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_rope_siso.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_rope.py -k "siso"
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/ops/test_rope_siso.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_rope_siso.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_rope.py -k "siso"
 ```

@@ -1,5 +1,7 @@
 # Non-Contiguous KV Cache
 
+This document introduces the non-contiguous KV cache layout, which keeps the logical block table unchanged and builds strided tensor views over the existing physical allocation. The layout applies to hybrid Attention + Mamba models and supported pure GQA Attention models.
+
 ## 1. Overview
 
 vLLM normally exposes a logical KV-cache block as a regular tensor view. On
@@ -18,10 +20,10 @@ Attention + Mamba models and supported pure GQA Attention models.
 
 The implementation aims to:
 
-- preserve vLLM's logical block and block-table semantics;
-- avoid copying padded pages into a dense K/V allocation;
-- expose correct shape, stride, and storage-offset metadata to Ascend kernels;
-- support separate Attention and Mamba cache groups in one allocation plan;
+- preserve vLLM's logical block and block-table semantics.
+- avoid copying padded pages into a dense K/V allocation.
+- expose correct shape, stride, and storage-offset metadata to Ascend kernels.
+- support separate Attention and Mamba cache groups in one allocation plan.
 - make the layout observable through temporary debug logs.
 
 It does not change token scheduling, block-table numbering, or the logical
@@ -168,9 +170,9 @@ allocation.
 
 The gather/scatter path preserves:
 
-- the request-to-state index mapping;
-- the `has_initial_state` mask;
-- the storage padding between physical pages;
+- the request-to-state index mapping.
+- the `has_initial_state` mask.
+- the storage padding between physical pages.
 - in-place updates of the original cache allocation.
 
 The state index tests cover both zero padding and padded physical rows.
@@ -242,10 +244,10 @@ validation.
 
 The PR covers the following test categories:
 
-- Model Runner unit tests for hybrid and pure-GQA cache views;
-- Mamba state gather/scatter tests, including physical padding;
-- FLA causal convolution and recurrent GDN numerical tests;
-- GDN layerwise KV connector tests with FLA operator mocks;
+- Model Runner unit tests for hybrid and pure-GQA cache views.
+- Mamba state gather/scatter tests, including physical padding.
+- FLA causal convolution and recurrent GDN numerical tests.
+- GDN layerwise KV connector tests with FLA operator mocks.
 - debug-log assertions confirming hybrid and GQA non-contiguous layouts.
 
 The intended validation matrix is:
@@ -269,5 +271,5 @@ graph, connector, and distributed configuration claimed as supported.
 Representative NPU commands are:
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mamba_state_index.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_mamba_state_index.py
 ```

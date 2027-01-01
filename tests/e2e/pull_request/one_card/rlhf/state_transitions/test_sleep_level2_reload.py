@@ -10,6 +10,10 @@ import torch
 from vllm import LLM, SamplingParams
 
 from tests.e2e.common.rlhf.common import MODEL_NAME
+from tests.e2e.pull_request.one_card.rlhf.state_transitions.c8_mxfp_camem_helper import (
+    run_in_spawned_process,
+    run_level2_discard_and_refresh,
+)
 
 # The offline engine starts a separate core process. Spawn is required for a
 # clean process tree on Ascend and for the reload RPC below.
@@ -72,3 +76,8 @@ def test_level2_discard_reload_restores_output():
 
     after = llm.generate([prompt], sampling)[0].outputs[0].text
     assert after == golden
+
+
+def test_level2_discard_and_weight_refresh_restore_c8_v_scale():
+    """Level-2 discard restores C8_MXFP kv_cache[3] before reload, and refresh updates subsequent wakes."""
+    run_in_spawned_process(run_level2_discard_and_refresh)

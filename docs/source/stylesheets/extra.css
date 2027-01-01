@@ -1,5 +1,17 @@
 /* vLLM Ascend docs custom styles */
 
+/* Mark external sidebar links, as in the upstream vLLM docs. */
+.md-nav__link[href^="https://"] > .md-ellipsis::after {
+  content: "";
+  display: inline-block;
+  width: 0.85em;
+  height: 0.85em;
+  margin-inline-start: 0.4em;
+  vertical-align: -0.05em;
+  background-color: var(--md-default-fg-color--light);
+  mask: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M8 3H2v11h11V8M9 2h5v5m0-5L7 9" fill="none" stroke="black" stroke-width="1.5"/></svg>') center / contain no-repeat;
+}
+
 /* Center the logo on the home page */
 .md-typeset .figure {
   display: flex;

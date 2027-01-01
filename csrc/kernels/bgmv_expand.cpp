@@ -174,6 +174,11 @@ private:
         }
         inQueueX_.EnQue(xLocal);
         xLocal = inQueueX_.DeQue<X_T>();
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+        // Keep one rank vector in UB and reuse it for every weight row.
+        Adds(dupBufferX_.Get<float>(), xLocal, 0.0f, maxLoRARank_);
+        AscendC::PipeBarrier<PIPE_V>();
+#else
         AscendC::LocalTensor<float> xDup = dupBufferX_.Get<float>();
 
         // As we are generating multiple output elements with one API invocation,
@@ -196,6 +201,7 @@ private:
                 }
             }
         }
+#endif
         inQueueX_.FreeTensor(xLocal);
     }
 
@@ -226,7 +232,13 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
 
         AscendC::LocalTensor<Y_T> yOutLocal = outQueueY_.AllocTensor<Y_T>();
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+        // Atlas 310P mis-computes the calCount form of Cast with CAST_RINT for
+        // float->half, so use CAST_NONE (round to nearest even) instead.
+        Cast(yOutLocal, yLocal, AscendC::RoundMode::CAST_NONE, numElements);
+#else
         Cast(yOutLocal, yLocal, AscendC::RoundMode::CAST_RINT, numElements);
+#endif
         AscendC::PipeBarrier<PIPE_V>();
 
         outQueueY_.EnQue<Y_T>(yOutLocal);
@@ -238,9 +250,17 @@ private:
                                    int32_t pairReduceRepeat32=PAIR_REDUCE_NUM_REPEATS_32)
     {
         AscendC::LocalTensor<float> yLocal = tmpBufferY_.Get<float>();
-        AscendC::LocalTensor<float> xDup = dupBufferX_.Get<float>();
         AscendC::LocalTensor<W_T> wLocal = inQueueW_.DeQue<W_T>();
         AscendC::LocalTensor<float> wTmpTensor = tmpBufferW_.Get<float>();
+
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+        const int32_t elements = blockReduceRepeatCount * NUM_ELEMENTS_PER_REPEAT;
+        Cast(wTmpTensor, wLocal, AscendC::RoundMode::CAST_NONE, elements);
+        AscendC::PipeBarrier<PIPE_V>();
+        inQueueW_.FreeTensor(wLocal);
+        ExpandRows310P(yLocal[progress], elements, wTmpTensor);
+#else
+        AscendC::LocalTensor<float> xDup = dupBufferX_.Get<float>();
 
         Cast(wTmpTensor, wLocal, AscendC::RoundMode::CAST_NONE, MASK_COUNT, blockReduceRepeatCount, castParams_);
         AscendC::PipeBarrier<PIPE_V>();
@@ -278,7 +298,30 @@ private:
                           reduceSumParams_.dstRepStride, reduceSumParams_.srcBlkStride, reduceSumParams_.srcRepStride);
             AscendC::PipeBarrier<PIPE_V>();
         }
+#endif
     }
+
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+    // Reduce one FP32 weight row per repeat, reusing the same input vector.
+    __aicore__ inline void ExpandRows310P(AscendC::LocalTensor<float> out, int32_t elements,
+                                         AscendC::LocalTensor<float> weights)
+    {
+        auto x = dupBufferX_.Get<float>();
+        const int32_t rank = static_cast<int32_t>(maxLoRARank_);
+        constexpr int32_t rowsPerChunk = 128;
+        const uint8_t stride = rank / (32 / sizeof(float));
+        const AscendC::BinaryRepeatParams params = {1, 1, 1, stride, 0, stride};
+        const int32_t rows = elements / rank;
+        for (int32_t row = 0; row < rows; row += rowsPerChunk) {
+            const uint8_t count = rows - row < rowsPerChunk ? rows - row : rowsPerChunk;
+            auto tile = weights[row * rank];
+            AscendC::Mul(tile, x, tile, rank, count, params);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::WholeReduceSum(out[row], tile, rank, count, 1, 1, stride);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+    }
+#endif
 
     __aicore__ inline void CopyOut(int32_t progress, int32_t numElements = Y_OUT_TILE_NUM_ELEMENTS)
     {
@@ -310,7 +353,6 @@ private:
     uint32_t numOutputElementsPerInputTile_;
     uint32_t numStreamInPerOutputTile_;
     uint64_t yOffset_;
-
     // The block stride is set to 1, and 8 blocks in the same repeat are processed continuously.
     // The repeat stride is 8, so the vector unit reads 8 consecutive blocks in the first repeat,
     // reads next 8 consecutive blocks in the second repeat.
@@ -342,7 +384,9 @@ private:
 
 // declare all dtype kernel
 BGMV_EXPAND_TYPE_DECLARE(half)
-#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+#if defined(ASCEND_PLATFORM_310P)
+    // skip bf16 on 310P
+#elif !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
     BGMV_EXPAND_TYPE_DECLARE(bfloat16_t)
 #endif
 
@@ -356,7 +400,9 @@ extern void bgmv_expand_impl(AscendType type, void* stream, void* x, void* weigh
         bgmv_expand_half<<<blockDim, nullptr, stream>>>(x, weight, indices, indicesSize, yIn, yOut, batchSize, numTokensPerCore,
                                                         maxLoRARank, outputHiddenDim, sliceOffset, outputFullDim);
     } else if (type == AscendType::BF16) {
-        #if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+        #if defined(ASCEND_PLATFORM_310P)
+        // skip bf16 on 310P
+        #elif !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
         bgmv_expand_bfloat16_t<<<blockDim, nullptr, stream>>>(x, weight, indices, indicesSize, yIn, yOut, batchSize,
                                                                   numTokensPerCore, maxLoRARank, outputHiddenDim,
                                                                   sliceOffset, outputFullDim);

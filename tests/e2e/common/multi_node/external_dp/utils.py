@@ -1,13 +1,19 @@
+import contextlib
 import json
 import logging
 import os
 import shlex
+import shutil
 import signal
 import subprocess
+import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -31,6 +37,16 @@ if TYPE_CHECKING:
     from tests.e2e.common.multi_node.external_dp.runtime import ServerCommand
 
 SENSITIVE_ENV_TOKENS = ("TOKEN", "SECRET", "PASSWORD", "ACCESS_KEY")
+LOG_TAIL_BYTES = 64 * 1024
+OPENSSL_LIBRARY_DIRS = (
+    "/usr/lib/aarch64-linux-gnu",
+    "/lib/aarch64-linux-gnu",
+    "/usr/lib64",
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib",
+    "/usr/local/lib",
+)
+OPENSSL_LIBRARY_VERSIONS = (".so.3", ".so.1.1")
 
 
 def format_server_cmd(cmd: list[str], env: dict[str, str] | None = None) -> str:
@@ -56,7 +72,14 @@ def start_logged_process(cmd: list[str], env: dict[str, str], log_file: Path) ->
         )
 
 
-def terminate_process_tree(pid: int, timeout: int = 30) -> None:
+def terminate_process_tree(pid: int, timeout: int = 30, *, kill_group: bool = False) -> None:
+    """Terminate a rank and, optionally, its whole process group.
+
+    ``kill_group=False`` keeps the original parent/descendant behaviour so
+    existing callers are unaffected. ``pool_ab.py`` opts in to also sweep
+    processes that left the rank's tree (multi-leg teardown and a leader that
+    already exited).
+    """
     try:
         import psutil
     except ModuleNotFoundError:
@@ -80,17 +103,113 @@ def terminate_process_tree(pid: int, timeout: int = 30) -> None:
     try:
         parent = psutil.Process(pid)
     except psutil.NoSuchProcess:
-        return
+        if not kill_group:
+            return
+        parent = None
 
-    children = parent.children(recursive=True)
-    for process in children:
-        process.terminate()
-    parent.terminate()
+    targets = list(parent.children(recursive=True)) if parent is not None else []
+    if parent is not None:
+        targets.append(parent)
+    if kill_group:
+        for process in targets:
+            with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                process.terminate()
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signal.SIGTERM)
+    else:
+        for process in targets:
+            process.terminate()
 
-    gone, alive = psutil.wait_procs([parent, *children], timeout=timeout)
-    del gone
-    for process in alive:
-        process.kill()
+    if targets:
+        _, alive = psutil.wait_procs(targets, timeout=timeout)
+        for process in alive:
+            if kill_group:
+                with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                    process.kill()
+            else:
+                process.kill()
+    elif kill_group:
+        # The leader is already gone; give its group a moment to exit before the
+        # group-wide SIGKILL.
+        time.sleep(0.1)
+
+    if kill_group:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signal.SIGKILL)
+        if targets:
+            psutil.wait_procs(targets, timeout=5)
+
+
+def _find_shared_library(search_dirs: list[Path], name: str) -> Path | None:
+    return next((directory / name for directory in search_dirs if (directory / name).exists()), None)
+
+
+def _create_openssl_shim() -> Path | None:
+    """Create a temporary shim exposing unversioned OpenSSL libraries when needed."""
+    search_dirs = [Path(path) for path in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if path]
+    search_dirs.extend(Path(path) for path in OPENSSL_LIBRARY_DIRS)
+    search_dirs = list(dict.fromkeys(search_dirs))
+    if _find_shared_library(search_dirs, "libcrypto.so") is not None:
+        return None
+    for version in OPENSSL_LIBRARY_VERSIONS:
+        crypto = _find_shared_library(search_dirs, f"libcrypto{version}")
+        if crypto is None:
+            continue
+        # UBSIO dlopens libcrypto.so, while some images only ship versioned OpenSSL libraries.
+        # TODO: Remove this shim once UBSIO resolves versioned OpenSSL libraries or the image ships libcrypto.so.
+        shim_dir = Path(tempfile.mkdtemp(prefix="mmc_openssl_"))
+        (shim_dir / "libcrypto.so").symlink_to(crypto.resolve())
+        ssl_lib = _find_shared_library(search_dirs, f"libssl{version}")
+        if ssl_lib is not None:
+            (shim_dir / "libssl.so").symlink_to(ssl_lib.resolve())
+        return shim_dir
+    return None
+
+
+@contextmanager
+def run_standalone_memcache(config_path: Path, timeout: int) -> Iterator[None]:
+    ready = config_path.with_suffix(".ready")
+    ready.unlink(missing_ok=True)
+    log = config_path.with_suffix(".log")
+    script = """
+import sys
+from pathlib import Path
+from threading import Event
+
+from memcache_hybrid import DistributedObjectStore
+
+store = DistributedObjectStore()
+result = store.init(0)
+if result != 0:
+    raise RuntimeError(f"Standalone MemCache initialization failed with code {result}")
+Path(sys.argv[1]).touch()
+Event().wait()
+"""
+    shim_dir = _create_openssl_shim()
+    env = {"MMC_LOCAL_CONFIG_PATH": str(config_path)}
+    if shim_dir is not None:
+        library_path_parts = [str(shim_dir)]
+        inherited_library_path = os.environ.get("LD_LIBRARY_PATH", "")
+        if inherited_library_path:
+            library_path_parts.append(inherited_library_path)
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(library_path_parts)
+    try:
+        process = start_logged_process([sys.executable, "-c", script, str(ready)], env, log)
+        try:
+            deadline = time.monotonic() + timeout
+            while process.poll() is None and time.monotonic() < deadline:
+                if ready.is_file():
+                    yield
+                    return
+                time.sleep(0.1)
+            raise RuntimeError(f"Standalone MemCache did not become ready (exit code {process.poll()}). See {log}")
+        finally:
+            if process.poll() is None:
+                terminate_process_tree(process.pid, timeout=10)
+            process.wait(timeout=10)
+    finally:
+        if shim_dir is not None:
+            shutil.rmtree(shim_dir, ignore_errors=True)
 
 
 def is_http_ready(url: str, timeout: float = 5.0) -> bool:
@@ -130,6 +249,24 @@ def collect_logs(src_dir: Path, output_tar: Path) -> None:
     output_tar.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(output_tar, "w:gz") as tar:
         tar.add(src_dir, arcname=src_dir.name)
+
+
+def read_log_tail(log_file: Path, max_lines: int) -> str:
+    """Return the last ``max_lines`` lines of a live log, capped at 64 KiB.
+
+    Raises ``OSError`` when the log cannot be read.
+    """
+    if max_lines <= 0:
+        return ""
+    with log_file.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        handle.seek(max(size - LOG_TAIL_BYTES, 0))
+        content = handle.read().decode("utf-8", errors="replace")
+    lines = content.splitlines()[-max_lines:]
+    if size > LOG_TAIL_BYTES:
+        lines.insert(0, "...")
+    return "\n".join(lines)
 
 
 def _common_command_envs(commands: list["ServerCommand"]) -> dict[str, str]:

@@ -35,7 +35,8 @@ def test_fa3_profile_can_enable_multiple_model_families(selection, monkeypatch, 
 @pytest.mark.parametrize("installed", [False, True])
 @pytest.mark.parametrize("arch", ["Step5ForCausalLM", "Step5ForConditionalGeneration", "Step5MTP"])
 @pytest.mark.parametrize("spec_state", ["none", "missing_draft", "mtp"])
-def test_step5_hardware_and_model_routing(selection, device, installed, arch, spec_state):
+@pytest.mark.parametrize("pp_size,dp_size", [(1, 4), (4, 1)])
+def test_step5_hardware_and_model_routing(selection, device, installed, arch, spec_state, pp_size, dp_size):
     r = selection
     r.device = getattr(r.profiles.AscendDeviceType, device)
     r.installed = installed
@@ -44,8 +45,9 @@ def test_step5_hardware_and_model_routing(selection, device, installed, arch, sp
         None if spec_state == "none" else NS(method="mtp", draft_model_config=NS() if spec_state == "mtp" else None)
     )
     r.config.parallel_config.tensor_parallel_size = 4
-    r.config.parallel_config.data_parallel_size = 4
-    assert ("flash_attention_v3" in r.select()) == (device == "A5" and installed and spec_state == "mtp")
+    r.config.parallel_config.data_parallel_size = dp_size
+    r.config.parallel_config.pipeline_parallel_size = pp_size
+    assert ("flash_attention_v3" in r.select()) == (device == "A5" and installed)
 
 
 @pytest.mark.parametrize(
@@ -56,28 +58,28 @@ def test_step5_hardware_and_model_routing(selection, device, installed, arch, sp
         "cache_dtype",
         "c8",
         "has_sink",
-        "use_pcp",
         "use_dcp",
         "use_rswa",
         "use_batch_invariant",
         "use_mm_prefix",
         "use_per_head_quant_scales",
         "use_adaptive_verification",
-        "pipeline_parallel_size",
-        "prefill_context_parallel_size",
         "decode_context_parallel_size",
         "use_compress",
         "use_sparse",
         "use_mla",
     ],
 )
-def test_step5_unsupported_configurations_fall_back(selection, fault):
+@pytest.mark.parametrize("pp_size", [1, 4])
+@pytest.mark.parametrize("with_mtp", [False, True])
+def test_step5_unsupported_configurations_fall_back(selection, fault, pp_size, with_mtp):
     r = selection
     r.device = r.profiles.AscendDeviceType.A5
     r.config.model_config = NS(hf_config=NS(architectures=["Step5ForConditionalGeneration"]))
-    r.config.speculative_config = NS(method="mtp", draft_model_config=NS())
-    if fault.endswith("parallel_size"):
-        setattr(r.config.parallel_config, fault, 2)
+    r.config.speculative_config = NS(method="mtp", draft_model_config=NS()) if with_mtp else None
+    r.config.parallel_config.pipeline_parallel_size = pp_size
+    if fault == "decode_context_parallel_size":
+        r.config.parallel_config.decode_context_parallel_size = 2
     elif fault == "cache_dtype":
         r.config.cache_config.cache_dtype = "fp8"
     elif fault == "c8":
@@ -100,6 +102,7 @@ def test_step5_mtp_graph_padding_bounds_scheduler_batch(fa3, num_reqs):
     spec = (16, 1, 128, torch.bfloat16, 0.1, 0.0, None)
     builder.scheduler_specs, builder.scheduler_buffers = {spec}, {}
     common = NS(
+        pcp_partitioned=False,
         num_reqs=num_reqs,
         num_actual_tokens=16,
         num_input_tokens=16,
@@ -120,3 +123,13 @@ def test_step5_mtp_graph_padding_bounds_scheduler_batch(fa3, num_reqs):
 
     fa3.get_scheduler_metadata.side_effect = scheduler
     builder.build(0, common)
+
+
+def test_step5_pcp_uses_fa3(selection):
+    r = selection
+    r.device = r.profiles.AscendDeviceType.A5
+    r.config.model_config = NS(hf_config=NS(architectures=["Step5ForConditionalGeneration"]))
+    r.config.speculative_config = NS(method="mtp", draft_model_config=NS())
+    r.config.parallel_config.prefill_context_parallel_size = 2
+    r.selector.use_pcp = True
+    assert "flash_attention_v3" in r.select()

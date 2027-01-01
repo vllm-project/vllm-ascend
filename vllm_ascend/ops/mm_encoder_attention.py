@@ -107,17 +107,14 @@ class AscendMMEncoderAttention(MMEncoderAttention):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Reshape query, key, value to 3D tensors:
-        (batch_size * seq_len, num_heads, head_size)
+        (batch_size * seq_len, num_heads, head_size), preserving the
+        configured KV head count for grouped-query attention.
         """
         query = query.view(bsz * q_len, self.num_heads, self.head_size)
         key = key.view(bsz * kv_len, self.num_kv_heads, self.head_size)
         value = value.view(bsz * kv_len, self.num_kv_heads, self.head_size)
-        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
-        if (num_repeat := self.num_queries_per_kv) > 1:
-            # Handle MQA and GQA
-            key = torch.repeat_interleave(key, num_repeat, dim=1)
-            value = torch.repeat_interleave(value, num_repeat, dim=1)
-
+        # Keep the KV heads distinct: FIA performs the GQA grouping natively
+        # and requires num_key_value_heads to match the KV tensor head count.
         return query, key, value
 
     def _maybe_pad_qkv(

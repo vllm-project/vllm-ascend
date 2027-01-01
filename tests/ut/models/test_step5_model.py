@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # UTs for vllm_ascend/models/step5/model.py -- CPU only.
 #
-# Every NPU entry point (DeviceOperator fused ops, the DSA impl, the CSA
-# ring / sparse-summary cache layers, the platform Attention backend and
-# the parallel linear projections) is patched in the module namespace, so
-# the tests exercise construction, validation and dispatch logic only.
+# Patch the NPU entry points and keep the upstream CSA ring and summary
+# layers so the tests cover the actual cache owners registered by Step5.
 
 from types import SimpleNamespace
 from typing import Any
@@ -13,9 +11,12 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.model_executor.models.utils import PPMissingLayer
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_ascend.models.step5.model as step5_model
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.models.step5.model import (
     AscendStep5Attention,
     AscendStep5DSAAttention,
@@ -232,21 +233,6 @@ def dsa_env(monkeypatch):
         built["impl_obj"] = impl
         return impl
 
-    def fake_summary(prefix, target_impl, static_forward_context):
-        built["summary"] = SimpleNamespace(
-            prefix=prefix, target_impl=target_impl, static_forward_context=static_forward_context
-        )
-        return SimpleNamespace(_prefix=prefix)
-
-    def fake_ring(prefix, main_layer_name, num_speculative_tokens, static_forward_context):
-        built["ring"] = SimpleNamespace(
-            prefix=prefix,
-            main_layer_name=main_layer_name,
-            num_speculative_tokens=num_speculative_tokens,
-            static_forward_context=static_forward_context,
-        )
-        return SimpleNamespace(_prefix=prefix)
-
     def fake_validate(**kwargs):
         built["geometry"] = kwargs
 
@@ -255,8 +241,8 @@ def dsa_env(monkeypatch):
     monkeypatch.setattr(step5_model, "RowParallelLinear", fake_row_parallel)
     monkeypatch.setattr(step5_model, "get_rope", fake_get_rope)
     monkeypatch.setattr(step5_model, "AscendStep5DSAImpl", fake_impl)
-    monkeypatch.setattr(step5_model, "AscendStep5SparseSummaryCacheLayer", fake_summary)
-    monkeypatch.setattr(step5_model, "AscendStep5CSATailRing", fake_ring)
+    built["ring"] = MagicMock(wraps=step5_model.AscendStep5CSATailRing)
+    monkeypatch.setattr(step5_model, "AscendStep5CSATailRing", built["ring"])
     monkeypatch.setattr(step5_model, "_validate_step5_dsa_parallel_geometry", fake_validate)
     monkeypatch.setattr(step5_model, "get_tensor_model_parallel_world_size", lambda: 1)
     return built
@@ -305,12 +291,17 @@ def test_dsa_attention_registers_layer_and_builds_components(dsa_env):
     )
 
     # ring/summary layers share the static forward context and the impl
-    assert dsa_env["summary"].static_forward_context is vllm_config.compilation_config.static_forward_context
-    assert dsa_env["summary"].target_impl is dsa_env["impl_obj"]
-    assert dsa_env["ring"].main_layer_name == attn.layer_name
-    assert dsa_env["ring"].static_forward_context is vllm_config.compilation_config.static_forward_context
+    context = vllm_config.compilation_config.static_forward_context
+    assert context[f"{attn.layer_name}.sparse_summary_cache"] is attn.sparse_summary_cache
+    assert context[f"{attn.layer_name}.csa_tail_ring"] is attn.csa_tail_ring
+    assert attn.csa_tail_ring.main_layer_name == attn.layer_name
     assert attn.impl is dsa_env["impl_obj"]
     assert attn.impl.csa_ring is attn.csa_tail_ring
+    spec = attn.sparse_summary_cache.get_kv_cache_config(vllm_config).spec
+    assert isinstance(spec, AttentionSpec)
+    summary = torch.empty(1, spec.num_kv_heads, spec.num_states, spec.head_size, dtype=spec.dtype)
+    attn.sparse_summary_cache.bind_kv_cache(summary)
+    assert attn.impl.summary_cache.mean.data_ptr() == summary.data_ptr()
 
     # head_dim 128 does not take the fused QKNorm+RoPE path
     assert attn.use_fused_qknorm_rope is False
@@ -323,13 +314,13 @@ def test_dsa_attention_forwards_speculative_token_count(dsa_env):
     _make_dsa(vllm_config, _sparse_config())
 
     assert dsa_env["impl"]["kwargs"]["num_speculative_tokens"] == 3
-    assert dsa_env["ring"].num_speculative_tokens == 3
+    assert dsa_env["ring"].call_args.kwargs["num_speculative_tokens"] == 3
 
     # a non-MTP spec config contributes nothing
     vllm_config = _vllm_config(spec_config=SimpleNamespace(method="eagle", num_speculative_tokens=3))
     _make_dsa(vllm_config, _sparse_config(), prefix="model.layers.1.self_attn")
     assert dsa_env["impl"]["kwargs"]["num_speculative_tokens"] == 0
-    assert dsa_env["ring"].num_speculative_tokens == 0
+    assert dsa_env["ring"].call_args.kwargs["num_speculative_tokens"] == 0
 
 
 def test_dsa_attention_fused_qknorm_rope_enabled_at_head_dim_192(dsa_env):
@@ -363,18 +354,20 @@ def test_dsa_attention_rejects_duplicate_layer_name(dsa_env):
         _make_dsa(vllm_config, _sparse_config())
 
 
-def test_dsa_attention_get_kv_cache_spec(dsa_env):
+def test_dsa_attention_get_kv_cache_config(dsa_env):
     vllm_config = _vllm_config(cache_dtype="fp16")
     attn = _make_dsa(vllm_config, _sparse_config())
 
-    spec = attn.get_kv_cache_spec(vllm_config)
+    layer_config = attn.get_kv_cache_config(vllm_config)
 
-    assert spec == FullAttentionSpec(
-        block_size=128,
-        num_kv_heads=1,
-        head_size=128,
-        head_size_v=128,
-        dtype=torch.float16,
+    assert layer_config == FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=128,
+            head_size_v=128,
+            dtype=torch.float16,
+        )
     )
 
 
@@ -392,7 +385,7 @@ def dense_attn_env(monkeypatch):
 
     def fake_attention(*args, **kwargs):
         built["attention"] = dict(args=args, kwargs=kwargs)
-        return SimpleNamespace()
+        return SimpleNamespace(attn_backend=built.get("backend", AscendAttentionBackend))
 
     monkeypatch.setattr(step5_model, "QKVParallelLinear", fake_linear)
     monkeypatch.setattr(step5_model, "RowParallelLinear", fake_linear)
@@ -424,6 +417,25 @@ def _make_dense(**overrides):
     )
     kwargs.update(overrides)
     return AscendStep5Attention(**kwargs)
+
+
+def test_tp2_swa_accepts_dsa_layout_without_fa3(dense_attn_env, monkeypatch):
+    monkeypatch.setattr(step5_model, "get_tensor_model_parallel_world_size", lambda: 2)
+    layer = _make_dense(num_kv_heads=2)
+    spec = AttentionSpec(block_size=128, num_kv_heads=layer.num_kv_heads, head_size=192, dtype=torch.bfloat16)
+    backend = layer.attn.attn_backend
+    shapes, dtypes = backend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.BLNHC)
+    assert shapes == ((3, 128, 1, 192),) * 2
+    assert dtypes == (torch.bfloat16,) * 2
+    assert backend.get_impl_cls() is AscendAttentionBackend.get_impl_cls()
+
+
+def test_dense_attention_preserves_specialized_backend(dense_attn_env):
+    class SpecializedBackend(AscendAttentionBackend):
+        pass
+
+    dense_attn_env["backend"] = SpecializedBackend
+    assert _make_dense().attn.attn_backend is SpecializedBackend
 
 
 def test_dense_attention_enables_fused_qknorm_rope_at_192(dense_attn_env):

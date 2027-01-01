@@ -5,14 +5,17 @@
 import math
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from threading import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.multiprocessing.reductions import reduce_tensor
 from vllm.distributed.weight_transfer import packed_tensor as upstream
-from vllm.distributed.weight_transfer.packed_tensor import PackedBufferImporter
 from vllm.logger import logger
+
+if TYPE_CHECKING:
+    from vllm.model_executor.model_loader.reload.plan import LoadPlan
 
 DEFAULT_PACKED_BUFFER_SIZE_BYTES = upstream.DEFAULT_PACKED_BUFFER_SIZE_BYTES
 DEFAULT_PACKED_NUM_BUFFERS = upstream.DEFAULT_PACKED_NUM_BUFFERS
@@ -99,6 +102,10 @@ class _HCCLPackedGroup:
         self.buffers = [torch.empty(0, dtype=torch.uint8, device="npu") for _ in streams]
         self.is_producer = is_producer
         self.previous_broadcast_stream = None
+
+    @property
+    def device(self) -> torch.device:
+        return torch.device("npu", torch.npu.current_device())
 
     def broadcast(self, tensor, src):
         stream = torch.npu.current_stream()
@@ -198,12 +205,13 @@ def packed_broadcast_consumer(
     post_unpack_func: Callable[[list[tuple[str, torch.Tensor]]], None],
     buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
+    *,
+    load_plan: "LoadPlan | None" = None,
 ) -> None:
     """Consume packed tensors and unpack them into a list of tensors.
 
-    Unpacking clones one actual chunk's payload in addition to the receive
-    buffer and loader copies. A HCCL chunk may exceed buffer_size_bytes; peak
-    memory also depends on in-flight slots and tensors retained by the loader.
+    Upstream reassembles split tensors before the callback. Peak memory also
+    depends on in-flight slots and tensors retained by the loader.
 
     Transfers must be serialized per device on every rank.
     Additional reader streams must arrange their own readiness and storage tracking.
@@ -213,12 +221,14 @@ def packed_broadcast_consumer(
         group: Process group (PyHcclCommunicator)
         src: Source rank (0 in current implementation)
         post_unpack_func: Function to apply to each list of (name, tensor) after
-                         unpacking. Tensors own independent storage and may be
-                         retained or modified without aliasing the packed buffer.
+                         unpacking. By default tensors own independent storage.
         buffer_size_bytes: Size in bytes for each packed tensor buffer.
                           Both producer and consumer must use the same value.
         num_buffers: Number of buffers for double/triple buffering.
                     Both producer and consumer must use the same value.
+        load_plan: Only pass with the matching upstream load_planned callback.
+                   Direct inputs can then borrow storage on the unpack stream
+                   until the callback returns. Fallbacks still own their storage.
     """
     if buffer_size_bytes <= 0 or num_buffers <= 0:
         raise ValueError(
@@ -227,7 +237,6 @@ def packed_broadcast_consumer(
         )
 
     # Byte metadata avoids upstream dtype views at unaligned offsets.
-    # Clone each byte slice before restoring its dtype and shape.
     expected: list[tuple[list[int], torch.dtype]] = []
     previous_load: Any = None
 
@@ -241,11 +250,13 @@ def packed_broadcast_consumer(
             stream.wait_event(previous_load)
         restored = []
         for (name, raw), (shape, dtype) in zip(tensors, expected):
-            tensor = raw.clone().view(dtype).reshape(shape)
-            # Retained clones may be read on later slot or caller streams.
-            for reader in reader_streams:
-                tensor.record_stream(reader)
-            restored.append((name, tensor))
+            # Upstream orders slot reuse after load_planned's copies. Only
+            # fallback loaders can retain inputs. An empty dest skips the name.
+            if load_plan is None or load_plan.get_dest(name) is None or raw.storage_offset() % dtype.itemsize:
+                raw = raw.clone()
+                for reader in reader_streams:
+                    raw.record_stream(reader)
+            restored.append((name, raw.view(dtype).reshape(shape)))
         del expected[: len(tensors)]
         try:
             post_unpack_func(restored)
@@ -262,7 +273,8 @@ def packed_broadcast_consumer(
             expected.append((shape, dtype))
             yield name, ([math.prod(shape) * dtype.itemsize], torch.uint8)
 
-    with _hccl_group(group, num_buffers) as transport:
+    stream_count = num_buffers + 1
+    with _hccl_group(group, stream_count) as transport:
         reader_streams = [*transport.streams, torch.npu.current_stream()]
         upstream.packed_nccl_broadcast_consumer(
             metadata(),
@@ -273,6 +285,21 @@ def packed_broadcast_consumer(
             num_buffers,
             device=f"npu:{torch.npu.current_device()}",
         )
+        # Native vLLM drains the unpack stream. Drain the HCCL slots too
+        # before another transfer can reuse the cached receive streams.
+        for stream in transport.streams[:-1]:
+            stream.synchronize()
+
+
+@dataclass(slots=True)
+class NPUPackedIpcChunk:
+    """A packed NPU IPC buffer containing complete tensors."""
+
+    names: list[str]
+    shapes: list[list[int]]
+    dtype_names: list[str]
+    ipc_handle: dict[str, tuple]
+    tensor_sizes: list[int]
 
 
 def packed_npu_ipc_producer(
@@ -280,7 +307,7 @@ def packed_npu_ipc_producer(
     npu_uuid: str,
     post_iter_func: Callable[[tuple[str, torch.Tensor]], torch.Tensor],
     buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
-) -> Iterator[upstream.PackedIpcChunk]:
+) -> Iterator[NPUPackedIpcChunk]:
     """Pack tensors into a reusable NPU IPC buffer and yield chunks.
 
     Allocates a single NPU buffer of ``buffer_size_bytes`` and registers
@@ -326,7 +353,7 @@ def packed_npu_ipc_producer(
 
         if total_bytes and total_bytes + flat.numel() > buffer_size_bytes:
             torch.npu.current_stream().synchronize()
-            yield upstream.PackedIpcChunk(
+            yield NPUPackedIpcChunk(
                 names=names,
                 shapes=shapes,
                 dtype_names=[str(d).split(".")[-1] for d in dtypes],
@@ -345,7 +372,7 @@ def packed_npu_ipc_producer(
 
     if names:
         torch.npu.current_stream().synchronize()
-        yield upstream.PackedIpcChunk(
+        yield NPUPackedIpcChunk(
             names=names,
             shapes=shapes,
             dtype_names=[str(d).split(".")[-1] for d in dtypes],
@@ -354,10 +381,15 @@ def packed_npu_ipc_producer(
         )
 
 
-class NPUPackedBufferImporter(PackedBufferImporter):
+class NPUPackedBufferImporter:
     """Cache one rebuilt NPU mapping per packed IPC export."""
 
-    _entry: tuple[tuple, torch.Tensor] | None
+    def __init__(self) -> None:
+        self._entry: tuple[tuple, torch.Tensor] | None = None
+
+    def close(self) -> None:
+        """Release the mapping held for the producer's IPC export."""
+        self._entry = None
 
     def rebuild(self, list_args: list) -> torch.Tensor:
         from torch_npu.multiprocessing.reductions import rebuild_npu_tensor
@@ -378,7 +410,7 @@ def packed_npu_ipc_consumer(
     dtype_names: list[str],
     tensor_sizes: list[int],
     device_index: int,
-    importer: PackedBufferImporter | None = None,
+    importer: NPUPackedBufferImporter | None = None,
 ) -> list[tuple[str, torch.Tensor]]:
     """Unpack a single packed IPC chunk into named tensors.
 

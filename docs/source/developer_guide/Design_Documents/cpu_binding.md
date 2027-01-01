@@ -1,5 +1,7 @@
 # CPU Binding
 
+This document introduces CPU binding, an Ascend-native host-side optimization that controls CPU placement for vLLM workers on ARM servers, covering strategy selection, CPU pool construction, role split and conditional host tuning, and applies to operators deploying inference services on multi-socket ARM servers.
+
 ## Overview
 
 CPU binding is an **Ascend-native host-side optimization** for vLLM workers on
@@ -36,7 +38,7 @@ The allocator derives its plan from runtime host state:
 | Logical NPU map | `npu-smi info -m` | Maps card/chip IDs to global logical NPU IDs and gives `total_logic_npus`. On 950PR&950DT Products, `Chip Logic ID` is not reported, so `NPU ID` is used as the logical ID. |
 | Running NPUs | `npu-smi info` process table, filtered by `ASCEND_RT_VISIBLE_DEVICES` | Identifies the logical NPUs used by this worker process. A2/A3 process rows use `NPU Chip`; 950PR&950DT Products process rows use `NPU ID`. |
 | Topology affinity | `npu-smi info -t topo` | Provides NPU-to-CPU affinity for `topo_affinity` mode. |
-| CPU NUMA map | `lscpu -e=CPU,NODE` | Used to extend single-NUMA affinity pools to the next NUMA node. |
+| CPU NUMA map | `lscpu -e=CPU,NODE` | Identifies each affinity pool's own NUMA node and the remote nodes a deficient pool borrows from. |
 | Thread topology | `lscpu` `Thread(s) per core` | Determines 950PR&950DT Products cluster size: 8 CPUs for 1 thread per core, 16 CPUs for 2 threads per core. |
 | UVB polling threads | `ps -Te` | Finds host `uvb_poll_window_thread` threads for 950PR&950DT Products UVB CPU binding. Docker containers must use `--pid=host` to see these host threads. |
 
@@ -99,8 +101,8 @@ affinity groups.
    - include non-running NPUs only when their affinity overlaps this process's allowed cpuset
 2. For each candidate NPU, intersect topo affinity with `allowed_cpus`.
 3. If the intersection is empty for a candidate, binding fails for this rank.
-4. If the affinity CPUs are all on one NUMA node, extend the pool with CPUs from the next NUMA node, constrained by `allowed_cpus`.
-5. Group NPUs with identical extended pools and split each shared pool evenly across that group.
+4. Group NPUs with identical (local) affinity pools and split each shared pool evenly across that group, so that every NPU receives CPUs from its own affinity NUMA node.
+5. Only when the shared pool is too small to host the whole group (fewer CPUs than the per-NPU role reservations require), borrow the missing CPUs from other NUMA nodes, constrained by `allowed_cpus`. Deficient groups are served first, each effective pool is reserved globally before the next group runs, and borrowers only take CPUs that no group claims or that another group holds beyond its own reservations, so the final pools are pairwise disjoint and every group keeps at least its minimum reservation.
 6. Keep only running NPUs in the final `npu_cpu_pool`.
 
 The non-running candidate step is intentional. It prevents two independent
@@ -220,15 +222,15 @@ Inputs from an A2 topology:
 - Both processes have `allowed_cpus = [144..191]`
 
 The allocator includes the hidden same-affinity NPU as a candidate in each
-process, splits the shared extended pool, and then keeps only the visible NPU in
+process, splits the shared affinity pool, and then keeps only the visible NPU in
 the final pool.
 
 Final pools:
 
 | Process | Visible NPU | Final CPU pool |
 | --- | --- | --- |
-| A | 0 | 144-167 |
-| B | 2 | 168-191 |
+| A | 0 | 144-155 |
+| B | 2 | 156-167 |
 
 This avoids overlapping CPU pools even when the two workers are launched as independent single-card services.
 
@@ -236,7 +238,7 @@ This avoids overlapping CPU pools even when the two workers are launched as inde
 
 The allocator logs the selected mode and allocation plan:
 
-```text
+```output
 [cpu_bind_mode] mode=topo_affinity rank=0 visible_npus=[0]
 The CPU allocation plan is as follows:
 NPU0: main=[...] acl=[...] release=[...]
@@ -246,7 +248,7 @@ NPU0: main=[...] acl=[...] release=[...]
 release fields. UVB polling thread binding is reported separately when matching
 threads are found:
 
-```text
+```output
 [cpu_bind_mode] mode=topo_affinity rank=0 visible_npus=[0]
 The CPU allocation plan is as follows:
 Ascend 950 NPU0: worker=[...]

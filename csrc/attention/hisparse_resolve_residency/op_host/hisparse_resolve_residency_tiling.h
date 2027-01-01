@@ -37,7 +37,20 @@ TILING_DATA_FIELD_DEF(uint64_t, maxUnionRows);
 TILING_DATA_FIELD_DEF(uint64_t, hashSize);
 TILING_DATA_FIELD_DEF(uint64_t, attentionCapacity);
 TILING_DATA_FIELD_DEF(uint64_t, byteMissMask);
+TILING_DATA_FIELD_DEF(uint64_t, emitGatherPlan);
 TILING_DATA_FIELD_DEF(uint32_t, ubBytes);
+TILING_DATA_FIELD_DEF(uint32_t, coopEnabled);
+TILING_DATA_FIELD_DEF(uint32_t, usedCoreNum);
+TILING_DATA_FIELD_DEF(uint64_t, coopGroupStrideBytes);
+TILING_DATA_FIELD_DEF(uint64_t, numRequests);
+TILING_DATA_FIELD_DEF(uint64_t, hotRows);
+TILING_DATA_FIELD_DEF(uint64_t, coresPerRequest);
+TILING_DATA_FIELD_DEF(uint64_t, planOverlap);
+TILING_DATA_FIELD_DEF(uint64_t, slots64);
+TILING_DATA_FIELD_DEF(uint64_t, hasWrites);
+TILING_DATA_FIELD_DEF(uint64_t, blockShift);
+TILING_DATA_FIELD_DEF(uint64_t, divMul);
+TILING_DATA_FIELD_DEF(uint64_t, divShift);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(HisparseResolveResidency, HisparseResolveResidencyTilingData)

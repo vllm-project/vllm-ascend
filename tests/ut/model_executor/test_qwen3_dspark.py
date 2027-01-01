@@ -69,23 +69,26 @@ class TestQwen3DSparkWeightLoading:
 
 
 @pytest.mark.parametrize(
-    "embed_name",
+    "embed_name,tied,has_head",
     [
-        "language_model.model.embed_tokens.weight",
-        "model.language_model.embed_tokens.weight",
+        ("language_model.model.embed_tokens.weight", False, True),
+        ("model.language_model.embed_tokens.weight", False, True),
+        ("model.embed_tokens.weight", True, True),
+        ("model.embed_tokens.weight", True, False),
+        ("model.embed_tokens.weight", False, False),
     ],
 )
 @pytest.mark.parametrize("model_cls", [qwen3_dspark.AscendQwen3DSparkForCausalLM, DFlash2Qwen3ForCausalLM])
 @pytest.mark.parametrize("lmhead_tp", [False, True])
-def test_quarot_loads_missing_target_vocab_shards(tmp_path, model_cls, embed_name, lmhead_tp) -> None:
+def test_quarot_loads_missing_target_vocab_shards(tmp_path, model_cls, embed_name, tied, has_head, lmhead_tp) -> None:
     head_name = "language_model.lm_head.weight"
-    shard_name = "model-00001-of-00001.safetensors"
     target_weight = torch.arange(8, dtype=torch.float32).view(4, 2)
-    save_file({embed_name: target_weight, head_name: target_weight + 10}, tmp_path / shard_name)
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {embed_name: shard_name, head_name: shard_name}}),
-        encoding="utf-8",
-    )
+    weight_map = {embed_name: "embed.safetensors"}
+    save_file({embed_name: target_weight}, tmp_path / weight_map[embed_name])
+    if has_head:
+        weight_map[head_name] = "head.safetensors"
+        save_file({head_name: target_weight + 10}, tmp_path / weight_map[head_name])
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}), encoding="utf-8")
     rotation = torch.tensor([[0.0, -1.0], [1.0, 0.0]])
     rotation_path = tmp_path / "rotation.safetensors"
     save_file({"global_rotation": rotation}, rotation_path)
@@ -113,16 +116,19 @@ def test_quarot_loads_missing_target_vocab_shards(tmp_path, model_cls, embed_nam
         layer.quant_method = SimpleNamespace(process_weights_after_loading=lambda layer: None)
         return layer
 
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(model=str(tmp_path), hf_text_config=SimpleNamespace(vocab_size=4, hidden_size=2))
-    )
+    target = SimpleNamespace(vocab_size=4, hidden_size=2, tie_word_embeddings=tied)
+    config = SimpleNamespace(model_config=SimpleNamespace(model=str(tmp_path), hf_text_config=target))
     with (
         patch.object(quarot_utils, "lmhead_tp_enable", return_value=lmhead_tp),
         patch.object(quarot_utils, "get_rotation_path", return_value=rotation_path),
-        patch.object(qwen3_dflash2, "resolve_rotation_path", return_value=rotation_path),
+        patch.object(qwen3_dflash2, "get_rotation_path", return_value=rotation_path),
         patch.object(quarot_utils, "VocabParallelEmbedding", side_effect=vocab_layer),
         patch.object(quarot_utils, "ParallelLMHead", side_effect=vocab_layer),
     ):
+        if not tied and not has_head:
+            with pytest.raises(KeyError, match="lm_head"):
+                model.post_process(config)
+            return
         model.post_process(config)
     expected_head_prefix = "lm_head" if lmhead_tp else ""
     assert prefixes == ["", expected_head_prefix]
@@ -131,7 +137,8 @@ def test_quarot_loads_missing_target_vocab_shards(tmp_path, model_cls, embed_nam
     torch.testing.assert_close(original_embed.weight, torch.full((3, 2), 99.0))
     torch.testing.assert_close(original_head.weight, torch.full((3, 2), 99.0))
 
-    for layer, weight in ((model.model.embed_tokens, target_weight), (model.lm_head, target_weight + 10)):
+    head_weight = target_weight if tied else target_weight + 10
+    for layer, weight in ((model.model.embed_tokens, target_weight), (model.lm_head, head_weight)):
         expected = torch.cat((weight[1:3] @ rotation.T, torch.zeros(1, 2)))
         torch.testing.assert_close(layer.weight, expected)
     assert model.has_own_embed_tokens
@@ -160,7 +167,7 @@ def test_quarot_draft_rebuild_preserves_vocab_layout(tmp_path, monkeypatch, mode
     )
     group = SimpleNamespace(world_size=8, rank_in_group=0)
     monkeypatch.setattr(quarot_utils, "get_rotation_path", lambda config: "rotation")
-    monkeypatch.setattr(qwen3_dflash2, "resolve_rotation_path", lambda config, **_: "rotation")
+    monkeypatch.setattr(qwen3_dflash2, "get_rotation_path", lambda config: "rotation")
     monkeypatch.setattr(quarot_utils, "get_rotation_matrix", lambda path: rotation)
     monkeypatch.setattr(quarot_utils, "ParallelLMHead", vocab_ops.AscendParallelLMHead)
     monkeypatch.setattr(quarot_utils, "lmhead_tp_enable", lambda: lmhead_tp)

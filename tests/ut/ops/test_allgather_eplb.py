@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.forward_context import override_forward_context
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -22,7 +24,35 @@ from vllm_ascend.ops.fused_moe.eplb import map_to_physical, record_expert_tokens
 from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-from vllm_ascend.patch.platform.patch_fused_moe import _ascend_apply_eplb_mapping
+from vllm_ascend.ops.fused_moe.router.eplb_router import AscendEplbRouter
+
+pytestmark = pytest.mark.usefixtures("mock_npu_histc")
+
+
+def test_allgather_prefill_counts():
+    num_tokens, top_k = 20480, 10
+    num_experts, local_experts = 512, 64
+    rng = torch.Generator().manual_seed(1024)
+    routes = torch.randint(num_experts, (num_tokens, top_k), generator=rng, dtype=torch.int32)
+    mask = torch.rand(num_tokens, generator=rng) > 0.3
+    # Exercise both sides of every rank boundary, including the two outer bounds.
+    edges = torch.arange(0, num_experts + 1, local_experts, dtype=routes.dtype)
+    routes[:2, : edges.numel()] = torch.stack((edges - 1, edges))
+    mask[:2] = True
+
+    valid = routes[mask]
+    expected = torch.bincount(valid[(valid >= 0) & (valid < num_experts)], minlength=num_experts)
+    counts = [
+        count_allgather_tokens(routes, mask, start, local_experts) for start in range(0, num_experts, local_experts)
+    ]
+    torch.testing.assert_close(torch.cat(counts), expected)
+
+
+@pytest.mark.parametrize("rows", [0, 4], ids=["empty", "fully_masked"])
+def test_allgather_no_eligible_tokens(rows):
+    routes = torch.zeros((rows, 1), dtype=torch.int32)
+    mask = torch.zeros(rows, dtype=torch.bool)
+    torch.testing.assert_close(count_allgather_tokens(routes, mask, 0, 1), torch.tensor([0]))
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
@@ -62,7 +92,7 @@ def test_allgather_routes_execute_and_count_each_token_once(monkeypatch, tp_size
             allgather_expert_replica_routing_table=table,
         )
         router = SimpleNamespace(eplb_state=layer_state, _validate_eplb_state=lambda: None)
-        physical = _ascend_apply_eplb_mapping(router, logical_ids)
+        physical = AscendEplbRouter._apply_eplb_mapping(router, logical_ids)
         local = (physical >= rank * 3) & (physical < (rank + 1) * 3)
         owners.add_(local)
         # TP ranks have the same inputs; ownership, rather than dividing load
@@ -150,7 +180,7 @@ def test_other_paths_keep_rank_dependent_mapping(monkeypatch, device, comm):
             expert_replica_routing_table=ranked, allgather_expert_replica_routing_table=torch.zeros_like(ranked)
         ),
     )
-    assert _ascend_apply_eplb_mapping(router, torch.tensor([[0, 1]])).tolist() == [[3, 3]]
+    assert AscendEplbRouter._apply_eplb_mapping(router, torch.tensor([[0, 1]])).tolist() == [[3, 3]]
 
 
 @pytest.mark.parametrize("padding_source", ["draft", "context", "unpadded_count"])
@@ -207,90 +237,6 @@ def test_source_mask_preserves_ubatch_padding_and_tp_slice(monkeypatch, padding_
     assert prepare.all_gather_eplb_mask.call_count == 2
 
 
-def test_allgather_source_gate_excludes_a_source_outside_the_phase(monkeypatch):
-    # Operator-counted layers record from ``should_record_tensor`` whatever the
-    # batch phase is; AllGather layers keep their own per-source phase gate.
-    state = _mask_layer_state()
-    state.allgather_source_record_tensor = torch.tensor(False)
-    prepare = MagicMock(spec=PrepareAndFinalizeWithAllGather)
-    prepare.all_gather_eplb_mask.side_effect = lambda mask: mask
-    monkeypatch.setattr(state_module, "get_forward_context", _forward_context)
-    monkeypatch.setattr(state_module, "dbo_current_ubatch_id", lambda: 0)
-    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", record_expert_tokens)
-
-    _record(state, prepare.all_gather_eplb_mask)
-
-    assert prepare.all_gather_eplb_mask.call_args.args[0].tolist() == [False, False]
-    assert state.expert_load_view.item() == 0
-    assert state.allgather_record_tensor.item() == 0
-
-
-def test_mixed_allgather_and_mc2_step_poisons_the_gathered_decision(monkeypatch):
-    # A step that also runs MC2 layers, such as a MoE drafter, mixes operator
-    # counts that bypass the per-source phase filter into the pass. Its slot
-    # decision must come from the host flags, so the gathered value drops to
-    # -2 and the AllGather layers of the same step cannot raise it again.
-    state = _mask_layer_state()
-    prepare = MagicMock(spec=PrepareAndFinalizeWithAllGather)
-    prepare.all_gather_eplb_mask.side_effect = lambda mask: mask
-    monkeypatch.setattr(state_module, "get_forward_context", _forward_context)
-    monkeypatch.setattr(state_module, "dbo_current_ubatch_id", lambda: 0)
-    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", record_expert_tokens)
-
-    _record(state, prepare.all_gather_eplb_mask)
-    assert state.allgather_record_tensor.item() == 1
-    assert state.expert_load_view.item() == 2
-
-    # The MC2 layer of the same step poisons the gathered decision.
-    state.record_load(
-        torch.tensor([2]),
-        1,
-        topk_ids=torch.zeros(2, 1, dtype=torch.int32),
-        num_source_tokens=2,
-    )
-    assert state.allgather_record_tensor.item() == -2
-    assert state.expert_load_view.item() == 4
-
-    # A later AllGather layer of the same step cannot raise it back, but its
-    # own source-filtered counts are still recorded: the poisoned decision
-    # only defers the slot verdict to the host flags at rearrangement time.
-    _record(state, prepare.all_gather_eplb_mask)
-    assert state.allgather_record_tensor.item() == -2
-    assert state.expert_load_view.item() == 6
-
-    # A bypass forward with the recording gate off must not poison the
-    # decision of the real step that shares this slot.
-    state.should_record_tensor.fill_(False)
-    state.record_load(
-        torch.tensor([2]),
-        1,
-        topk_ids=torch.zeros(2, 1, dtype=torch.int32),
-        num_source_tokens=2,
-    )
-    assert state.allgather_record_tensor.item() == -2
-    assert state.expert_load_view.item() == 6
-
-
-def test_suppressed_allgather_forward_does_not_move_the_gathered_decision(monkeypatch):
-    # A suppressed AllGather forward (warmup, graph capture) must leave the
-    # slot decision at its -1 unset value: an update to 0 would drop the valid
-    # slot of the real step that shares it, and an update to 1 would admit it
-    # behind a source mask a suppressed forward gathered. In production the
-    # suppressed forward has a zeroed source gate, so its mask is all False
-    # and the update is a no-op only because of the recording-flag gate.
-    state = _mask_layer_state()
-    prepare = MagicMock(spec=PrepareAndFinalizeWithAllGather)
-    prepare.all_gather_eplb_mask.side_effect = lambda mask: mask
-    monkeypatch.setattr(state_module, "get_forward_context", _forward_context)
-    monkeypatch.setattr(state_module, "dbo_current_ubatch_id", lambda: 0)
-    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", record_expert_tokens)
-
-    state.should_record_tensor.fill_(False)
-    _record(state, prepare.all_gather_eplb_mask)
-    assert state.allgather_record_tensor.item() == -1
-    assert state.expert_load_view.item() == 0
-
-
 def _mask_layer_state():
     state = AscendEplbLayerState()
     state.num_unpadded_tokens_tensors = [torch.tensor(2), torch.tensor(2)]
@@ -315,6 +261,20 @@ def _record(state, gather):
         num_source_tokens=2,
         all_gather_mask=gather,
     )
+
+
+@pytest.mark.parametrize("pass_index, expected_load", [(0, 0), (1, 2), (2, 2), (None, 2)])
+def test_record_load_skips_only_first_loop_pass(monkeypatch, pass_index, expected_load):
+    monkeypatch.setattr(state_module, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", record_expert_tokens)
+    state = _mask_layer_state()
+    gather = MagicMock(side_effect=lambda mask: mask)
+    replay = afc.loop_pass(pass_index) if pass_index is not None else nullcontext()
+    with override_forward_context(_forward_context()), replay:
+        _record(state, gather)
+
+    assert gather.call_count == (0 if pass_index == 0 else 1)
+    assert state.expert_load_view.item() == expected_load
 
 
 def test_source_mask_is_gathered_once_for_all_layers_of_a_model(monkeypatch):
@@ -398,12 +358,9 @@ def test_source_mask_is_not_shared_across_forwards_or_ubatches(monkeypatch, sepa
         (AscendDeviceType.A5, afc.MoECommType.ALLGATHER, 2, [False, False, False, True], 3, 1),
         (AscendDeviceType.A5, afc.MoECommType.ALLGATHER, 1, [True] * 4, 0, 0),
         (AscendDeviceType.A5, afc.MoECommType.ALLGATHER, 2, [True] * 4, 0, 0),
-        # An operator-count layer poisons the gathered decision: its counts
-        # bypass the per-source phase filter, so the slot decision must come
-        # from the host flags and the gathered value can never override them.
-        (AscendDeviceType.A5, afc.MoECommType.MC2, 1, [False, False, False, True], 4, -2),
-        (AscendDeviceType.A5, afc.MoECommType.ALLTOALL, 1, [False, False, False, True], 4, -2),
-        (AscendDeviceType.A3, afc.MoECommType.ALLGATHER, 1, [False, False, False, True], 4, -2),
+        (AscendDeviceType.A5, afc.MoECommType.MC2, 1, [False, False, False, True], 4, -1),
+        (AscendDeviceType.A5, afc.MoECommType.ALLTOALL, 1, [False, False, False, True], 4, -1),
+        (AscendDeviceType.A3, afc.MoECommType.ALLGATHER, 1, [False, False, False, True], 4, -1),
     ],
 )
 def test_eplb_recording_preserves_order_and_source_eligibility(
@@ -490,7 +447,7 @@ def test_eplb_recording_preserves_order_and_source_eligibility(
     monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", record_load)
     AscendRoutedExperts.forward_impl(layer, hidden_states=torch.ones(4, 2), router_logits=torch.ones(4, 1))
     expected_events = ["prepare", "route", "ffn"]
-    if expected_record_flag > -1:
+    if expected_record_flag != -1:
         expected_events += ["source_mask", "gather_mask"]
     assert events == expected_events + ["record_load", "finalize"]
     assert state.expert_load_view.item() == expected_load

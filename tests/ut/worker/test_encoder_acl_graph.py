@@ -165,14 +165,23 @@ def test_unset_frame_limit_is_resolved_during_initialization(video_limit, expect
 
 
 def test_capture_graph_params():
-    mgr, _ = _make_manager()
-    mgr.token_budgets = [2048]
-    mgr.path_token_budgets = {"default": [2048]}
-
+    mgr, model = _make_manager()
+    mgr.token_budgets = [128, 2048]
+    mgr.path_token_budgets = {"default": mgr.token_budgets}
+    model.prepare_encoder_cudagraph_capture_inputs.return_value = SimpleNamespace(
+        values={"cu_seqlens": torch.zeros(3, dtype=torch.int32)}
+    )
+    model.encoder_cudagraph_forward.return_value = torch.zeros(2, 64)
     assert not mgr.is_captured()
 
-    with patch("vllm.v1.worker.encoder_cudagraph.EncoderCudaGraphManager.capture", return_value=None):
-        mgr.capture()
+    # Exercise the parent capture loop, including its reset before recapture.
+    with patch.object(torch.npu, "NPUGraph"), patch.object(torch.npu, "graph"):
+        mgr.capture(graph_pool=object())
+        first = get_encoder_graph_params()
+        assert first is not None
+        mgr.capture(graph_pool=object())
+        assert get_encoder_graph_params() is not first
+        assert set(mgr._get_graph_set("default")) == {128, 2048}
 
     params = get_encoder_graph_params()
     assert params is not None
@@ -281,7 +290,13 @@ def test_capture_budget_graph_npu(token_budget, max_frames_per_batch, expected_m
     assert graph_meta.graph is fake_graph
     assert graph_meta.input_buffers is capture_values
     assert isinstance(graph_meta.output_buffer, torch.Tensor)
-    weak_ref.assert_called_once_with(model.encoder_cudagraph_forward.return_value)
+    weak_ref.assert_not_called()
+    assert model.encoder_cudagraph_forward.call_count == 2
+    assert graph_meta.output_buffer is not model.encoder_cudagraph_forward.return_value
+    assert (
+        mgr._shared_output_buffers[("default", ())].untyped_storage().data_ptr()
+        == graph_meta.output_buffer.untyped_storage().data_ptr()
+    )
 
 
 @pytest.mark.skipif(
