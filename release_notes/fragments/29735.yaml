@@ -1,0 +1,7 @@
+pr: 29735
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect generation that could occur with dynamic MTP on Qwen4
+      when Model Runner V2 replayed a full decode graph with fewer active
+      requests than the captured batch size.
