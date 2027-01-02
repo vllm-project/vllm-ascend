@@ -331,17 +331,18 @@ def test_a5_index_fill_matches_torch_index_fill(shape, dim, indices, value, dtyp
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("shape", [(2, 8), (2, 3, 8)])
 @pytest.mark.parametrize(
     ("adaptor", "uses_fused_kernel"),
     [
         (BaseDeviceAdaptor, True),
-        (A5DeviceAdaptor, False),
+        (A5DeviceAdaptor, True),
         (Ascend310PDeviceAdaptor, False),
     ],
 )
-def test_clipped_swiglu_kernel_selection_per_adaptor(adaptor, uses_fused_kernel):
+def test_clipped_swiglu_kernel_selection_per_adaptor(adaptor, uses_fused_kernel, shape):
     limit, alpha, beta = 7.0, 1.702, 1.0
-    x = torch.randn(2, 8)
+    x = torch.randn(shape)
 
     with mock.patch("vllm_ascend.device.device_op.torch_npu.npu_clipped_swiglu") as mock_kernel:
         out = adaptor.clipped_swiglu(x, swiglu_limit=limit, swiglu_alpha=alpha, swiglu_beta=beta)
@@ -349,6 +350,28 @@ def test_clipped_swiglu_kernel_selection_per_adaptor(adaptor, uses_fused_kernel)
     if uses_fused_kernel:
         mock_kernel.assert_called_once_with(x, interleaved=False, alpha=alpha, limit=limit, bias=beta)
         return
+
+    mock_kernel.assert_not_called()
+    d = x.shape[-1] // 2
+    gate = torch.clamp(x[..., :d], max=limit)
+    up = torch.clamp(x[..., d:], min=-limit, max=limit)
+    torch.testing.assert_close(out, gate * torch.sigmoid(alpha * gate) * (up + beta))
+
+
+@pytest.mark.parametrize(
+    ("x", "limit"),
+    [
+        (torch.randn(2, 16)[:, ::2], 7.0),
+        (torch.empty(0, 8), 7.0),
+        (torch.randn(2, 8), 0.0),
+        (torch.randn(8), 7.0),
+        (torch.randn(2, 8, dtype=torch.float64), 7.0),
+    ],
+)
+def test_a5_clipped_swiglu_eager_fallback(x, limit):
+    alpha, beta = 1.0, 0.0
+    with mock.patch("vllm_ascend.device.device_op.torch_npu.npu_clipped_swiglu") as mock_kernel:
+        out = A5DeviceAdaptor.clipped_swiglu(x, swiglu_limit=limit, swiglu_alpha=alpha, swiglu_beta=beta)
 
     mock_kernel.assert_not_called()
     d = x.shape[-1] // 2

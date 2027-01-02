@@ -42,7 +42,7 @@ class AscendSiluAndMul(SiluAndMul):
 
 class AscendSiluAndMulWithClamp(SiluAndMulWithClamp):
     def forward_oot(self, x: torch.Tensor) -> torch.Tensor:
-        # Dispatched through the device adaptor: A5 and 310P keep an eager fallback here.
+        # Dispatched through the device adaptor: A5 uses native npu_clipped_swiglu when eligible; 310P keeps eager.
         out = DeviceOperator.clipped_swiglu(
             x,
             swiglu_limit=self.swiglu_limit,

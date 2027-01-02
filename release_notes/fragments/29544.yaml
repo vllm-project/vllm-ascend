@@ -1,0 +1,6 @@
+pr: 29544
+entries:
+  - category: performance
+    text: Optimized clipped SwiGLU and shared-expert MXFP8 quantization on Ascend 950, improving DeepSeek-V4.1-Flash output throughput by 12.3% and reducing median TPOT by 20.7% on eight 950DT NPUs at concurrency 8 with 10,240 input and 100 output tokens.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A5]

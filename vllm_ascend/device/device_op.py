@@ -1902,6 +1902,21 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         swiglu_alpha: float,
         swiglu_beta: float,
     ) -> torch.Tensor:
+        if (
+            hidden_states.ndim in (2, 3)
+            and hidden_states.shape[-1] % 2 == 0
+            and hidden_states.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and hidden_states.is_contiguous()
+            and hidden_states.numel() > 0
+            and swiglu_limit > 0
+            and hasattr(torch_npu, "npu_clipped_swiglu")
+        ):
+            return BaseDeviceAdaptor.clipped_swiglu(
+                hidden_states,
+                swiglu_limit,
+                swiglu_alpha,
+                swiglu_beta,
+            )
         hidden_size = hidden_states.shape[-1] // 2
         gate = hidden_states[..., :hidden_size].clamp(max=swiglu_limit)
         up = hidden_states[..., hidden_size:].clamp(

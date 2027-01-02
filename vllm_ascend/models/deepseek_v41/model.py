@@ -109,6 +109,10 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID,
     deepseek_v4_image_token_mask,
 )
+from vllm_ascend.ops.fused_moe.shared_experts import (
+    can_fuse_clipped_swiglu_mxfp8,
+    prepare_clipped_swiglu_mxfp8_input,
+)
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
@@ -251,6 +255,9 @@ class DeepseekV41MLP(nn.Module):
 
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
+        if can_fuse_clipped_swiglu_mxfp8(gate_up, self.act_fn, self.down_proj, self.gate_up_proj):
+            x, _ = self.down_proj(prepare_clipped_swiglu_mxfp8_input(gate_up, self.act_fn, self.down_proj))
+            return x
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
