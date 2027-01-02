@@ -1,0 +1,7 @@
+pr: 28272
+entries:
+  - category: bugfix
+    text: >-
+      Fixed shared MemCache restores that could read an unfinished local save
+      after prefix eviction. On supported vLLM versions, the affected request
+      now follows the configured `kv_load_failure_policy`.

@@ -16,6 +16,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 
 import torch
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.logger import logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
@@ -49,6 +50,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import Ke
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
     MemCacheAllocationError,
     MemcacheStoreLayoutIO,
+    UnpublishedWriteError,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import (
     RequestStateLayout,
@@ -364,6 +366,8 @@ class SharedPoolTransfer:
         self.loads = []
         self.step = None
         self.completed_events = {}
+        self._failed_sync_recving: set[str] = set()
+        self._invalid_block_ids: set[int] = set()
         self.layer_bundles = {}
         self._executing_owner = None
         self._registered = False
@@ -716,20 +720,56 @@ class SharedPoolTransfer:
             self._abort_all()
             raise
 
-    def start_load(self, metadata):
+    def start_load(self, metadata) -> set[str]:
+        failed: set[str] = set()
         try:
             for request in metadata.requests:
                 if request.load_spec is not None and request.load_spec.can_load:
-                    session = self.io.begin(self._plans(request, writing=False), writing=False)
+                    plans = self._plans(request, writing=False)
+                    try:
+                        session = self.io.begin(plans, writing=False)
+                    except UnpublishedWriteError:
+                        # No lease or DMA has started for this request. Core owns
+                        # the decision to recompute or fail the synchronous load.
+                        if hasattr(KVConnectorTransferResults(), "failed_sync_recving"):
+                            self._failed_sync_recving.add(request.req_id)
+                        elif len(self.worker.kv_cache_config.kv_cache_groups) == 1:
+                            # TODO: Remove the block fallback once vLLM 0.35 is retired.
+                            self._invalid_block_ids.update(plan.block_id for plan in plans)
+                        else:
+                            # Flat block IDs cannot identify a hybrid cache group.
+                            raise
+                        failed.add(request.req_id)
+                        logger.warning("Shared pool restore overlaps a local save for request %s", request.req_id)
+                        continue
                     self.loads.append((request, session))
                     if not self.layerwise:
                         self.io.copy(session)
                         self.io.finish(session)
+            if failed:
+                # A failed restore may also have reserved a save for its suffix.
+                # Never publish that suffix or leave its scheduler pin outstanding.
+                for request, session in self.saves:
+                    if request.req_id in failed:
+                        self.io.abort(session)
+                        if request.event_id is not None:
+                            self.completed_events[request.event_id] = 1
+                self.saves = [(r, s) for r, s in self.saves if r.req_id not in failed]
             if self._prefetch_groups and self.loads:
                 self._start_prefetch(metadata.requests)
+            return failed
         except Exception:
             self._abort_all()
             raise
+
+    def report_load_failures(self, results: KVConnectorTransferResults) -> None:
+        if self._failed_sync_recving:
+            results.failed_sync_recving.update(self._failed_sync_recving)
+            self._failed_sync_recving.clear()
+
+    def take_invalid_block_ids(self) -> set[int]:
+        invalid, self._invalid_block_ids = self._invalid_block_ids, set()
+        return invalid
 
     def _start_prefetch(self, requests):
         sessions = tuple(session for _, session in self.loads)

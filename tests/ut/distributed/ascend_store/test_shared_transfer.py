@@ -13,6 +13,8 @@ import torch
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec, MLAAttentionSpec
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import shared_transfer
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     LoadSpec,
@@ -268,6 +270,95 @@ def saved_request():
         hash_block_size=2,
         is_last_chunk=False,
     )
+
+
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_load_cannot_borrow_an_unpublished_write_lease(monkeypatch, layerwise):
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
+    backend = MemoryBackend()
+    pool, caches = transfer(backend, 2, 0, layerwise, True)
+    # A hit was evicted after lookup. Another request in this step is
+    # saving the same prefix, but its new allocation has not been filled.
+    load = ReqMeta(
+        req_id="reader",
+        block_ids_by_group=[[2]],
+        block_hashes=[b"hash2", b"hash4"],
+        can_save=False,
+        load_spec=LoadSpec(0, 3, True),
+    )
+    writer = saved_request()
+    writer.event_id = 7
+    meta = step(writer, load)
+    connector = object.__new__(AscendStoreConnector)
+    connector.shared_pool_enabled = True
+    connector.use_layerwise = layerwise
+    connector.connector_worker = SimpleNamespace(
+        shared_pool=pool, get_failed_requests=set, get_block_ids_with_load_errors=set, num_kv_cache_groups=1
+    )
+    monkeypatch.setattr(connector, "get_finished", lambda _: (set(), set()))
+    try:
+        pool.prepare_step(meta)
+        assert backend.objects and not backend.readable
+        pool.start_load(meta)
+        assert not pool.loads
+        if layerwise:
+            for owner in caches:
+                pool.save_layer(owner)
+        pool.finish_step()
+        result = connector.get_transfer_results(set())
+        assert not result.failed_recving
+        if hasattr(result, "failed_sync_recving"):
+            assert result.failed_sync_recving == {"reader"}
+            assert not connector.get_transfer_results(set()).failed_sync_recving
+            assert not connector.get_block_ids_with_load_errors()
+        else:
+            assert connector.get_block_ids_with_load_errors() == {2}
+            assert not connector.get_block_ids_with_load_errors()
+        assert pool.completed_events == {7: 1}
+        assert backend.readable and not backend.leases
+        for tensors in caches.values():
+            for tensor in tensors:
+                assert torch.all(tensor[4:6] == -99)
+        # The writer completed normally. A later step can read the same key.
+        retry = step(load)
+        pool.prepare_step(retry)
+        pool.start_load(retry)
+        if layerwise:
+            for owner in caches:
+                pool.load_layer(owner)
+        pool.finish_step()
+        for tensors in caches.values():
+            for tensor in tensors:
+                assert torch.equal(tensor[4:6], tensor[2:4])
+    finally:
+        pool.close()
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+def test_unpublished_load_with_legacy_transfer_results(monkeypatch, groups):
+    # vLLM 0.35 can only report synchronous failures as flat block IDs.
+    monkeypatch.setattr(shared_transfer, "KVConnectorTransferResults", SimpleNamespace)
+    pool, _ = transfer(MemoryBackend(), 2, 0, False, True)
+    writer = saved_request()
+    writer.load_spec = LoadSpec(0, 3, True)
+    writer.event_id = 9
+    meta = step(writer)
+    try:
+        pool.prepare_step(meta)
+        pool.worker.kv_cache_config.kv_cache_groups *= groups
+        if groups == 2:
+            with pytest.raises(RuntimeError, match="unpublished"):
+                pool.start_load(meta)
+            assert not pool.take_invalid_block_ids()
+        else:
+            pool.start_load(meta)
+            assert pool.take_invalid_block_ids() == {1}
+            assert not pool.take_invalid_block_ids()
+            assert pool.completed_events == {9: 1}
+        assert not pool.saves and not pool.loads
+        assert not pool.io.backend.readable
+    finally:
+        pool.close()
 
 
 def test_pd_decode_skips_published_pages_including_private_terminal_draft(monkeypatch):

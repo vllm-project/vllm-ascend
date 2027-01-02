@@ -154,7 +154,18 @@ class PoolPDWorker:
             raise
 
     def start_load(self, metadata):
-        self.transfer.start_load(metadata.pool)
+        failed = self.transfer.start_load(metadata.pool)
+        if failed:
+            # A producer can restore a prefix and stage its PD tail in one step.
+            # A tail computed from a missing prefix must never be handed off.
+            keep = []
+            for request, session in zip(metadata.tails, self.tails, strict=True):
+                if request.request_id in failed:
+                    self.transfer.io.abort(session)
+                else:
+                    keep.append(session)
+            self.tails = keep
+            self.handoff_requests = [r for r in self.handoff_requests if r.request_id not in failed]
         for request in metadata.releases:
             try:
                 self._release_handoff(request)
@@ -269,6 +280,7 @@ class PoolPDWorker:
                     logger.exception("Pool PD receive failed for %s", rid)
                     self.results.failed_recving.add(rid)
             self.results.finished_recving.add(rid)
+        self.transfer.report_load_failures(self.results)
         result, self.results = self.results, KVConnectorTransferResults()
         return result
 
