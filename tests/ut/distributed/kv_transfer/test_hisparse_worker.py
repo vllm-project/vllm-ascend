@@ -209,6 +209,69 @@ def test_worker_uses_h2d_for_restore_and_resets_direction_on_failure(monkeypatch
 
 
 @pytest.mark.parametrize(
+    ("background", "count", "expected"),
+    [
+        (True, 32, [32]),
+        (True, 33, [33]),
+        (True, 2047, [2047]),
+        (True, 2048, [2047, 1]),
+        (False, 65, [65]),
+    ],
+)
+def test_unmapped_restore_uses_dma_batches_without_waiting(monkeypatch, background, count, expected):
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
+
+    from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+
+    calls: list[int] = []
+    stream = Mock()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
+    descriptors = torch.arange(count, dtype=torch.int64)
+
+    offset = 0
+
+    def submit(src, dst, sizes, direction, *, prefer_small_async):
+        nonlocal offset
+        assert direction == 0
+        assert torch.equal(src, descriptors[offset : offset + len(src)])
+        offset += len(src)
+        assert torch.equal(dst, src + 1)
+        assert torch.equal(sizes, src + 2)
+        calls.append(len(src))
+
+    def restore(worker, transfers):
+        worker.backend.swap_blocks_batch(descriptors, descriptors + 1, descriptors + 2)
+
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", submit, raising=False)
+    monkeypatch.setattr(HiSparseConnectorWorker, "_restore_pages", restore)
+    worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
+    worker.async_restore = background
+    worker.backend = AscendHiSparseBackend()
+    worker.shared_host_region = None
+    worker._copy_pages([object()])
+    assert calls == expected
+    stream.synchronize.assert_not_called()
+
+
+def test_mapped_restore_failure_retains_descriptors_and_prevents_resubmission(monkeypatch):
+    backend = AscendHiSparseBackend()
+    mapping = NS(host_address=4096, nbytes=64, closed=False)
+    submit = Mock(side_effect=[None, RuntimeError("mapped restore failed")])
+    monkeypatch.setattr(backend, "_restore_mapped_pages", submit)
+    src = torch.full((513,), 4096, dtype=torch.int64)
+    sizes = torch.full_like(src, 64)
+    with (
+        pytest.raises(RuntimeError, match="mapped restore failed"),
+        backend.host_to_device_dma(mapping, background=True),
+    ):
+        backend.swap_blocks_batch(src, src, sizes)
+    assert backend._failed_dma_batches[0][0] is src
+    with pytest.raises(RuntimeError, match="previously failed"):
+        backend.swap_blocks_batch(src, src, sizes)
+    assert submit.call_count == 2
+
+
+@pytest.mark.parametrize(
     ("device_base", "device_type", "batch_size"),
     [
         (4096, "A5", 2),
@@ -217,9 +280,11 @@ def test_worker_uses_h2d_for_restore_and_resets_direction_on_failure(monkeypatch
         (8192, "A5", 65),
         (8192, "A3", 48),
         (8192, "A3", 49),
+        (8192, "A3", 257),
     ],
 )
-def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, device_type, batch_size):
+@pytest.mark.parametrize("background", [False, True])
+def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, device_type, batch_size, background):
     import sys
 
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
@@ -247,7 +312,11 @@ def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, d
     mapping = NS(host_address=4096, device_ptr=device_base, device=torch.device("cpu"))
     worker.shared_host_region = NS(base_tensor=NS(_hisparse_registration=mapping))
 
-    worker._restore_pages([object()])
+    if background:
+        worker.async_restore = True
+        worker._copy_pages([object()])
+    else:
+        worker._restore_pages([object()])
 
     submit.assert_not_called()
     sparse_copy.assert_called_once()
@@ -264,19 +333,20 @@ def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, d
     assert submit.call_args.args[3] == 1
 
 
-def test_worker_reuses_core_local_events(monkeypatch):
+@pytest.mark.parametrize("writer", [False, True])
+def test_worker_reuses_core_local_events(monkeypatch, writer):
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
 
     from vllm_ascend.hisparse import worker
 
     events = (object(), object())
-    manager = NS(is_host_writer=False, shared_region=None)
+    manager = NS(is_host_writer=writer, shared_region=None, source=NS(_hisparse_registration=NS(_urma_pool=object())))
     monkeypatch.setattr(worker, "uses_memfabric_pd", lambda transfer: True)
     monkeypatch.setattr(worker.AscendHiSparseOffloadManager, "from_host_pool", lambda pool: manager)
 
     def initialize(state, *args, **kwargs):
         assert kwargs["shared_host_region"] is None
-        assert kwargs["is_host_writer"] is False
+        assert kwargs["is_host_writer"] is writer
         state.host_write_events = events
         state.host_write_event = events[1]
 
@@ -284,6 +354,7 @@ def test_worker_reuses_core_local_events(monkeypatch):
     state = worker.AscendHiSparseConnectorWorker.__new__(worker.AscendHiSparseConnectorWorker)
     state.kv_cache_config = object()
     state.initialize([NS(runtime=NS(host_pool=NS(vllm_config=NS(kv_transfer_config=None))))], [], 1, 1, "cpu", [])
+    assert state._owner_mapping is None
     assert state.host_write_events is events
     assert state.host_write_event is events[1]
 
@@ -405,3 +476,78 @@ def test_async_restore_propagates_submission_failure():
     worker._restore_futures = deque([failed])
     with pytest.raises(RuntimeError, match="restore failed"):
         worker.take_transfer_updates()
+
+
+@pytest.mark.parametrize(("count", "chunks"), [(1, [1]), (256, [256]), (257, [256, 1]), (512, [256, 256])])
+@pytest.mark.parametrize("shared", [False, True], ids=["private", "shared-tp0"])
+def test_mte_owner_background_restore(monkeypatch, count, chunks, shared):
+    import sys
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
+
+    from vllm_ascend.hisparse import worker
+
+    mapping = NS(
+        host_address=4096, device_ptr=8192, nbytes=count * 64, device=torch.device("cpu"), closed=False, _urma_pool=None
+    )
+    source = NS(_hisparse_registration=mapping)
+    region = NS(base_tensor=source) if shared else None
+    manager = NS(is_host_writer=True, shared_region=region, source=source)
+    monkeypatch.setattr(worker, "uses_memfabric_pd", lambda transfer: True)
+    monkeypatch.setattr(worker.AscendHiSparseOffloadManager, "from_host_pool", lambda pool: manager)
+
+    def initialize(state, *args, **kwargs):
+        state.is_host_writer = kwargs["is_host_writer"]
+
+    monkeypatch.setattr(HiSparseConnectorWorker, "initialize", initialize)
+    state = worker.AscendHiSparseConnectorWorker.__new__(worker.AscendHiSparseConnectorWorker)
+    state.initialize(
+        [NS(runtime=NS(host_pool=NS(vllm_config=NS(kv_transfer_config=None))))],
+        [],
+        1,
+        1,
+        "cpu",
+        [],
+        shared_host_region=region,
+    )
+    state.async_restore = True
+    state.backend = AscendHiSparseBackend()
+    copy = Mock(return_value=0)
+    monkeypatch.setitem(sys.modules, "memfabric_hybrid", NS(offload=NS(sparse_copy=copy)))
+    dma = Mock()
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", dma, raising=False)
+    stream = Mock()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
+    offsets = torch.arange(count - 1, -1, -1, dtype=torch.int64) * 64
+    src, dst, sizes = 4096 + offsets, 16384 + offsets, torch.full_like(offsets, 64)
+
+    def restore(worker, transfers):
+        worker.backend.swap_blocks_batch(src, dst, sizes)
+
+    monkeypatch.setattr(HiSparseConnectorWorker, "_restore_pages", restore)
+    state._copy_pages([object()])
+    dma.assert_not_called()
+    stream.synchronize.assert_not_called()
+    calls = [call.args for call in copy.call_args_list]
+    assert [args[3].item() for args in calls] == chunks
+    assert torch.equal(torch.cat([args[0] for args in calls]), 8192 + offsets)
+    assert torch.equal(torch.cat([args[1] for args in calls]), dst)
+    assert torch.equal(torch.cat([args[2] for args in calls]), sizes)
+    state.async_restore = False
+    state._copy_pages([object()])
+    assert dma.call_args.args[3] == 0
+    state.backend.swap_blocks_batch(src, dst, sizes)
+    assert dma.call_args.args[3] == 1
+    assert copy.call_count == len(chunks)
+
+
+def test_owner_restore_rejects_invalid_range_and_retains_failed_batch(monkeypatch):
+    backend = AscendHiSparseBackend()
+    mapping = NS(host_address=4096, nbytes=64, closed=False)
+    submit = Mock()
+    monkeypatch.setattr(backend, "_restore_mapped_pages", submit)
+    src = torch.tensor([4097])
+    with backend.host_to_device_dma(mapping, background=True), pytest.raises(ValueError, match="mapped"):
+        backend.swap_blocks_batch(src, src, torch.tensor([64]))
+    submit.assert_not_called()
+    assert backend._failed_dma_batches[0][0] is src

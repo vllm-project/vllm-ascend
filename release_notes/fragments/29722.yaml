@@ -1,0 +1,7 @@
+pr: 29722
+entries:
+  - category: performance
+    text: >-
+      HiSparse now batches background KV restores on MemFabric MTE pool
+      owners, including TP0 of a shared pool. Each asynchronous copy handles
+      up to 256 descriptors to limit interference with concurrent decode.
