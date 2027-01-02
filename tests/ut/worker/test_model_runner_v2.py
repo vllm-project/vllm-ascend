@@ -3161,6 +3161,138 @@ def test_flashmla_async_dspark_syncs_rejected_lengths_for_colocated_batches(conn
         assert runner.input_buffers.seq_lens_cpu[i] == counts[index] + output.num_scheduled_tokens[req_id]
 
 
+@pytest.mark.parametrize(
+    "case,connector,role,backend,async_sched,has_prefill,is_prefilling,prefill_as_decode,expect_sync",
+    [
+        (
+            "pd_consumer_mixed",
+            "MooncakeHybridConnector",
+            "kv_consumer",
+            "FLASHMLA_MEGA_ATTN_DSV41",
+            True,
+            True,
+            [False, True],
+            None,
+            True,
+        ),
+        (
+            "pd_consumer_pure_decode",
+            "MooncakeHybridConnector",
+            "kv_consumer",
+            "FLASHMLA_MEGA_ATTN_DSV41",
+            True,
+            False,
+            [False, False],
+            None,
+            False,
+        ),
+        (
+            "pd_consumer_prompt_tail_as_decode",
+            "MooncakeHybridConnector",
+            "kv_consumer",
+            "FLASHMLA_MEGA_ATTN_DSV41",
+            True,
+            True,
+            [False, True],
+            [False, True],
+            False,
+        ),
+        (
+            "pd_consumer_pure_prefill",
+            "MooncakeHybridConnector",
+            "kv_consumer",
+            "FLASHMLA_MEGA_ATTN_DSV41",
+            True,
+            True,
+            [True, True],
+            None,
+            False,
+        ),
+        (
+            "colocated_already_synced",
+            "AscendStoreConnector",
+            "kv_both",
+            "FLASHMLA_MEGA_ATTN_DSV41",
+            True,
+            True,
+            [False, True],
+            None,
+            False,
+        ),
+        (
+            "non_ascendstore_kv_both_mixed",
+            "MooncakeHybridConnector",
+            "kv_both",
+            "FLASHMLA_MEGA_ATTN_DSV41",
+            True,
+            True,
+            [False, True],
+            None,
+            True,
+        ),
+        (
+            "non_flashmla_backend",
+            "MooncakeHybridConnector",
+            "kv_consumer",
+            "CUSTOM",
+            True,
+            True,
+            [False, True],
+            None,
+            False,
+        ),
+        (
+            "sync_scheduling",
+            "MooncakeHybridConnector",
+            "kv_consumer",
+            "FLASHMLA_MEGA_ATTN_DSV41",
+            False,
+            True,
+            [False, True],
+            None,
+            False,
+        ),
+    ],
+)
+def test_flashmla_mixed_batch_syncs_rejected_seq_lens_when_step_sync_skipped(
+    case,
+    connector,
+    role,
+    backend,
+    async_sched,
+    has_prefill,
+    is_prefilling,
+    prefill_as_decode,
+    expect_sync,
+):
+    runner, scheduler_output, batch_req_state, batch_desc = _prepare_inputs_runner(speculator=True)
+    runner.model_config.hf_config.model_type = "deepseek_v41"
+    runner.speculative_config = SimpleNamespace(method="dspark")
+    runner.vllm_config.attention_config = AttentionConfig(backend=backend)
+    runner.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=async_sched)
+    runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_connector=connector, kv_role=role)
+    batch_req_state.has_prefill = has_prefill
+    batch_req_state.is_prefilling_np = np.array(is_prefilling, dtype=np.bool_)
+    batch_req_state.prefill_runs_as_decode_np = (
+        None if prefill_as_decode is None else np.array(prefill_as_decode, dtype=np.bool_)
+    )
+    # Optimistic host seq_lens_cpu from _update_seq_lens_cpu would be [3, 4] (or [5, 4] if step-synced).
+    # Simulate device prepare_pos_seq_lens writing rejection-corrected lengths [16640, 16414].
+    runner.input_buffers.seq_lens[:2] = torch.tensor([16640, 16414], dtype=torch.int32)
+
+    assert runner._needs_flashmla_mixed_seq_lens_sync(batch_req_state, 2) is expect_sync, case
+    _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
+    if expect_sync:
+        np.testing.assert_array_equal(runner.input_buffers.seq_lens_np[:2], np.array([16640, 16414], dtype=np.int32))
+        runner.num_computed_tokens_event.synchronize.assert_not_called()
+    else:
+        assert runner.input_buffers.seq_lens_np[0] != 16640
+        if case == "colocated_already_synced":
+            runner.num_computed_tokens_event.synchronize.assert_called_once()
+        else:
+            runner.num_computed_tokens_event.synchronize.assert_not_called()
+
+
 def _device_length_runner(model_type="glm_moe_dsa"):
     runner, output, batch, _ = _prepare_inputs_runner(speculator=True)
     runner.model_config.hf_text_config = SimpleNamespace(model_type=model_type)

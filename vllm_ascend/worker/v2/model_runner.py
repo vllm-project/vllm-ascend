@@ -79,6 +79,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
+from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
@@ -1319,7 +1320,9 @@ class NPUModelRunner(GPUModelRunner):
             self.input_buffers.seq_lens,
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
-        if adaptive_verification_active and self.use_fia:
+        if (adaptive_verification_active and self.use_fia) or self._needs_flashmla_mixed_seq_lens_sync(
+            batch_req_state, num_reqs
+        ):
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
 
         # Pad for full CUDA graph mode.
@@ -1587,6 +1590,37 @@ class NPUModelRunner(GPUModelRunner):
             backend.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
             for backend in draft_backends
         )
+
+    def _needs_flashmla_mixed_seq_lens_sync(
+        self,
+        batch_req_state: BatchReqState,
+        num_reqs: int,
+    ) -> bool:
+        """Sync device seq_lens for mixed FlashMLA batches when step sync is skipped.
+
+        Non-colocated deployments (e.g., PD ``kv_consumer``) skip per-step CPU
+        length sync so pure-decode async scheduling stays unblocked, but a mixed
+        batch with local prompt suffixes still enters FlashMLA Prefill and sizes
+        host gather descriptors from ``input_buffers.seq_lens_np``.
+        """
+        if (
+            not num_reqs
+            or not batch_req_state.has_prefill
+            or batch_req_state.is_prefilling_np is None
+            or self.speculator is None
+            or not is_deepseek_v41(self.model_config.hf_config)
+            or getattr(getattr(self.vllm_config, "attention_config", None), "backend", None)
+            is not AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+            or not self.vllm_config.scheduler_config.async_scheduling
+            or not self._can_skip_spec_cpu_length_sync()
+        ):
+            return False
+        is_prefilling = batch_req_state.is_prefilling_np[:num_reqs]
+        prefill_as_decode = batch_req_state.prefill_runs_as_decode_np
+        if prefill_as_decode is not None:
+            prefill_as_decode = prefill_as_decode[:num_reqs]
+        effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, prefill_as_decode)
+        return bool(effective_is_prefilling.any() and not effective_is_prefilling.all())
 
     def _can_skip_spec_cpu_length_sync(self) -> bool:
         """Allow device lengths for supported speculative-decoding paths."""
