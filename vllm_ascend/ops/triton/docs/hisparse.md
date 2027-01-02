@@ -143,7 +143,11 @@ The kernel checks INT64 slot IDs before narrowing them to INT32.
 
 On 950PR&950DT Products, the wrapper chooses between `invalidate_kernel` and
 `invalidate_written_slots_sorted` based on the estimated scan work and the
-temporary memory needed for sorting.
+temporary memory needed for sorting. In `invalidate_kernel`, each program
+checks INT64 slot IDs before narrowing to INT32, skips unmatched tiles, and
+invalidates matching entries via `tl.atomic_min` with `-1` so concurrent
+writes to the same request state never clobber each other through a
+contiguous masked-store RMW.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
