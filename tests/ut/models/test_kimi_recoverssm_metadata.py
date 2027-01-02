@@ -40,9 +40,11 @@ def test_context_is_reused_only_while_all_layer_buffers_remain_bound(monkeypatch
 @pytest.mark.parametrize("pcp_size", [1, 2])
 def test_recoverssm_pcp_builder_allocates_buffers_without_mutating_runner_config(pcp_size):
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, tensor_parallel_size=2),
+        parallel_config=SimpleNamespace(
+            pcp_shard_decode_requests=True, prefill_context_parallel_size=pcp_size, tensor_parallel_size=2
+        ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
-        compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=4, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
     )
 
     def init_base(self, spec, layers, vllm_config, device):
@@ -57,23 +59,21 @@ def test_recoverssm_pcp_builder_allocates_buffers_without_mutating_runner_config
     assert config.compilation_config.max_cudagraph_capture_size == 4
     assert builder.decode_cudagraph_max_bs == 4 * pcp_size
     assert builder.pcp_rank == (1 if pcp_size > 1 else 0)
-    assert builder._pcp_restore_idx.numel() == 16 * pcp_size
-    assert builder._pcp_local_idx.numel() == 16
+    if pcp_size > 1:
+        assert builder._pcp_restore_idx.numel() == 16 * pcp_size
+        assert builder._pcp_local_idx.numel() == 16
+    else:
+        assert not hasattr(builder, "_pcp_restore_idx")
     assert builder.head_parallel_size == 2 * pcp_size
 
 
 def test_recoverssm_pcp_build_attaches_permutations_and_padding_masks():
     builder = object.__new__(AscendKimiKDARecoverSSMMetadataBuilder)
     builder.pcp_size = 2
+    builder._is_pcp_decode_sharded = True
     builder.pcp_rank = 0
     builder.head_parallel_size = 4
-    builder._pcp_scatter_idx = torch.zeros(8, dtype=torch.long)
-    builder._pcp_scatter_mask = torch.zeros(8, dtype=torch.bool)
-    builder._pcp_logical_idx = torch.arange(8, dtype=torch.long)
-    builder._pcp_restore_idx = torch.zeros(8, dtype=torch.long)
-    builder._pcp_restore_mask = torch.zeros(8, dtype=torch.bool)
-    builder._pcp_local_idx = torch.zeros(4, dtype=torch.long)
-    builder._pcp_local_mask = torch.zeros(4, dtype=torch.bool)
+    builder._init_pcp_buffers(4, torch.device("cpu"))
     context = SimpleNamespace(
         local_num_tokens=2,
         hidden_restore_idx=torch.tensor([0, 2, 1]),
@@ -129,9 +129,9 @@ def test_recoverssm_real_builder_propagates_pcp_context(for_capture):
     )
     common.pcp_context = context
 
-    # Four global tokens exceed the rank-local capture limit of two, but fit
-    # the builder's scaled limit. Capture dummies have no local_token_indices.
-    assert builder.decode_cudagraph_max_bs == 4
+    # Only a sharded FULL capture needs the scaled limit. Eager builds
+    # can process all four rows without changing the graph configuration.
+    assert builder.decode_cudagraph_max_bs == (4 if for_capture else 2)
     if for_capture:
         metadata = builder.build_for_cudagraph_capture(common)
     else:

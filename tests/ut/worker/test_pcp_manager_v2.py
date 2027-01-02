@@ -314,15 +314,16 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
     batch.input_ids.copy_(torch.arange(1, 3 * query_len + 1, dtype=torch.int32))
     assert captured.padded_gather_idx is None
     builder = Glm5NextGDNHostMetadataBuilder.__new__(Glm5NextGDNHostMetadataBuilder)
-    builder._pcp_size = 2
+    builder.pcp_size = builder.head_parallel_size = 2
     builder._is_pcp_decode_sharded = True
-    builder._pcp_gather_indices = torch.empty(64, dtype=torch.int64)
-    captured = builder._attach_pcp_permutation(SimpleNamespace(pcp_context=captured)).pcp_context
+    builder.pcp_rank = rank
+    builder._init_pcp_buffers(32, torch.device("cpu"))
+    indices = builder._attach_pcp(SimpleNamespace(), captured).pcp_output_indices
     assert captured.global_batch.num_tokens == 3 * query_len
-    assert captured.padded_gather_idx.numel() == 4 * query_len
+    assert indices.numel() == 4 * query_len
     # The global capacity is capped at three requests, so rank padding must
     # never index a fourth request, even during capture.
-    assert int(captured.padded_gather_idx.max()) < 3 * query_len
+    assert int(indices.max()) < 3 * query_len
     with (
         patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
         patch("vllm_ascend.worker.v2.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
@@ -334,12 +335,13 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
     live = replace(
         captured,
         global_batch=batch,
+        local_token_indices=manager._local_gather_idx[: local.num_tokens],
         hidden_restore_idx=manager._hidden_restore_idx,
         padded_gather_idx=manager._padded_gather_idx,
     )
-    metadata = builder._attach_pcp_permutation(SimpleNamespace(pcp_context=live))
-    assert captured.padded_gather_idx.data_ptr() == metadata.pcp_context.padded_gather_idx.data_ptr()
-    assert captured.padded_gather_idx.data_ptr() != manager._padded_gather_idx.data_ptr()
+    metadata = builder._attach_pcp(SimpleNamespace(), live)
+    assert indices.data_ptr() == metadata.pcp_output_indices.data_ptr()
+    assert indices.data_ptr() != manager._padded_gather_idx.data_ptr()
     expected_mapping = torch.cat(
         [
             torch.arange(query_len),
@@ -348,10 +350,10 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
             torch.zeros(query_len, dtype=torch.int64),
         ]
     )
-    torch.testing.assert_close(captured.padded_gather_idx, expected_mapping)
-    valid_rows = batch.input_ids[captured.padded_gather_idx].view(2, -1)[rank, : local.num_tokens]
+    torch.testing.assert_close(indices, expected_mapping)
+    valid_rows = batch.input_ids[indices].view(2, -1)[rank, : local.num_tokens]
     torch.testing.assert_close(local.input_ids[: local.num_tokens], valid_rows)
-    gathered = batch.input_ids[captured.padded_gather_idx]
+    gathered = batch.input_ids[indices]
     torch.testing.assert_close(gathered[captured.hidden_restore_idx], batch.input_ids)
 
 

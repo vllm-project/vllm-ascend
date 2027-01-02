@@ -638,7 +638,8 @@ def test_gdn_block_table_reuse_requires_non_pcp_builder(builder_cls, pcp_size):
 
 @pytest.mark.parametrize("hisparse_enabled", [False, True])
 @pytest.mark.parametrize("pcp_size", [1, 2])
-def test_glm5next_gdn_block_table_reuse_requires_hisparse_and_non_pcp(hisparse_enabled, pcp_size):
+@patch("vllm_ascend.ops.recurrent_pcp.get_pcp_group", return_value=SimpleNamespace(rank_in_group=0))
+def test_glm5next_gdn_block_table_reuse_requires_hisparse_and_non_pcp(_pcp_group, hisparse_enabled, pcp_size):
     from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBuilder
 
     config = _make_vllm_config(num_speculative_tokens=3)
@@ -817,7 +818,8 @@ def _make_vllm_config(
 
 @pytest.mark.parametrize("pcp_size", [2, 8, 32])
 @pytest.mark.parametrize("num_spec", [0, 5])
-def test_kpool_capture_uses_global_gdn_capacity(pcp_size, num_spec):
+@patch("vllm_ascend.ops.recurrent_pcp.get_pcp_group", return_value=SimpleNamespace(rank_in_group=0))
+def test_kpool_capture_uses_global_gdn_capacity(_pcp_group, pcp_size, num_spec):
     config = _make_vllm_config(
         max_num_seqs=32, num_speculative_tokens=num_spec, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
     )
@@ -868,7 +870,8 @@ def test_generic_gdn_keeps_local_capture_capacity(capture_limit):
 
 
 @pytest.mark.parametrize("excluded", ["pcp1", "dcp", "eager", "unbounded"])
-def test_glm_global_capture_capacity_respects_configuration(excluded):
+@patch("vllm_ascend.ops.recurrent_pcp.get_pcp_group", return_value=SimpleNamespace(rank_in_group=0))
+def test_glm_global_capture_capacity_respects_configuration(_pcp_group, excluded):
     config = _make_vllm_config(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
     config.cache_config.use_kda_recoverssm = True
     config.model_config.hf_text_config.index_kpool = 4
@@ -887,7 +890,8 @@ def test_glm_global_capture_capacity_respects_configuration(excluded):
 
 
 @pytest.mark.parametrize("builder_cls", [Glm5NextGDNHostMetadataBuilder, Glm5NextRecoverSSMMetadataBuilder])
-def test_glm_pcp2_mtp5_capture_exceeds_local_limit(builder_cls):
+@patch("vllm_ascend.ops.recurrent_pcp.get_pcp_group", return_value=SimpleNamespace(rank_in_group=0))
+def test_glm_pcp2_mtp5_capture_exceeds_local_limit(_pcp_group, builder_cls):
     config = _make_vllm_config(
         max_num_seqs=128, num_speculative_tokens=5, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
     )

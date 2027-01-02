@@ -11,6 +11,8 @@ from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumn
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_ascend.ops.recurrent_pcp import finish_pcp_projection, projection_metadata
+
 
 def create_head_parallel_group() -> GroupCoordinator:
     """Create the model-owned PCP x TP group in the same order on every rank."""
@@ -119,12 +121,15 @@ class HeadParallelMergedColumnLinear(MergedColumnParallelLinear, HeadParallelCol
 
 
 class HeadParallelRowLinear(RowParallelLinear):
+    pcp_output_layer_name: str | None = None
+
     def __init__(
         self,
         input_size: int,
         output_size: int,
         *,
         head_parallel_group: GroupCoordinator | None = None,
+        pcp_output_layer_name: str | None = None,
         **kwargs,
     ) -> None:
         self.pcp_group = get_pcp_group()
@@ -138,6 +143,7 @@ class HeadParallelRowLinear(RowParallelLinear):
         self.tp_rank = _head_parallel_rank(self.tp_group, self.pcp_group)
         self.update_param_tp_status()
         self.head_parallel_group = head_parallel_group
+        self.pcp_output_layer_name = pcp_output_layer_name
 
     def can_reduce_scatter_rows(self, num_rows: int) -> bool:
         """Whether the head shards can reduce-scatter this row extent."""
@@ -174,6 +180,11 @@ class HeadParallelRowLinear(RowParallelLinear):
                 )
             return group.reduce_scatter(output, dim=0)
 
+        layer_name = self.pcp_output_layer_name
+        metadata = projection_metadata(layer_name) if layer_name is not None else None
+        if metadata is not None:
+            pcp_output_indices = metadata.pcp_output_indices
+
         # The decoder can defer TP reduction to sequence-parallel reduce-scatter.
         # It does not reduce over PCP, so always combine those shards here.
         if self.pcp_group.world_size > 1:
@@ -183,7 +194,16 @@ class HeadParallelRowLinear(RowParallelLinear):
                 output = self.pcp_group.all_reduce(output)
         if self.reduce_results and self.tp_group.world_size > 1:
             output = self.tp_group.all_reduce(output)
-        return output
+        if layer_name is None:
+            return output
+        if metadata is None:
+            return torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_group.world_size, layer_name)
+        return finish_pcp_projection(
+            output,
+            metadata,
+            metadata.pcp_local_idx.numel(),
+            select_rows=not metadata.pcp_replicated and pcp_output_indices is None,
+        )
 
     def forward(
         self,

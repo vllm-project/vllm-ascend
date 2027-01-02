@@ -5,10 +5,10 @@ import torch
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
-from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
+from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 
 
-class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMetadataBuilder):
+class Glm5NextGDNHostMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
     @staticmethod
     def finalize_followers(followers: list) -> None:
         """Finalize follower metadata and batch output-buffer zeroing."""
@@ -27,14 +27,9 @@ class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMeta
         return type(self) is Glm5NextGDNHostMetadataBuilder and is_hisparse_enabled(self.vllm_config)
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         # Follower reuse already requires this exact GLM builder, HiSparse and no PCP.
         self.batch_follower_finalize = self.supports_update_block_table
-        self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
-
-    def build(self, *args, **kwargs):
-        return self._attach_pcp_permutation(super().build(*args, **kwargs))
 
 
 class Glm5NextGDNHostMetadataBackend(AscendGDNHostMetadataBackend):

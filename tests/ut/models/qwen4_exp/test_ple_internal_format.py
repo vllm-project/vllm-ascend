@@ -207,7 +207,7 @@ def _ple_pcp_batches(monkeypatch, layer, lengths, pcp, dcp=1):
         _partition_batch(manager, batch)
         common.pcp_context = manager.build_attention_context()
         group = SimpleNamespace(rank_in_group=rank)
-        monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", Mock(return_value=group))
+        monkeypatch.setattr("vllm_ascend.models.qwen4_exp.ple.get_pcp_group", Mock(return_value=group))
         builder = ple.AscendPCPPLEMetadataBuilder(spec, [layer.prefix], cfg, device)
         yield common.pcp_context, builder.build(0, common)
 

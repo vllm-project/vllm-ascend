@@ -11,6 +11,7 @@ from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.attention.utils import has_requests_to_run_as_prefill
 from vllm_ascend.ops.triton.recurrent_pcp import pcp_index_mask
 
 if TYPE_CHECKING:
@@ -23,7 +24,11 @@ else:
 
 def prepare_recurrent_pcp_config(vllm_config: "VllmConfig") -> "VllmConfig":
     pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-    if pcp_size > 1:
+    if (
+        pcp_size > 1
+        and vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+        and vllm_config.parallel_config.pcp_shard_decode_requests
+    ):
         # Runner capture sizes count local tokens. Recurrence uses the
         # global batch, including requests owned by other decode shards.
         vllm_config = copy(vllm_config)
@@ -32,6 +37,30 @@ def prepare_recurrent_pcp_config(vllm_config: "VllmConfig") -> "VllmConfig":
         if capture_size is not None:
             vllm_config.compilation_config.max_cudagraph_capture_size = capture_size * pcp_size
     return vllm_config
+
+
+def stage_rows(indices: torch.Tensor, mask: torch.Tensor, source: torch.Tensor, count: int):
+    """Refresh captured indices and validity in place, including the previous batch's tail."""
+    if source.numel() > count or count > indices.numel():
+        raise ValueError("Recurrent PCP token permutation exceeds the input capacity")
+    indices = indices[:count]
+    mask = mask[:count]
+    live = source.numel()
+    indices[:live].copy_(source)
+    indices[live:].zero_()
+    mask[:live].fill_(True)
+    mask[live:].fill_(False)
+    return indices, mask
+
+
+def projection_metadata(layer_name: str):
+    """PIECEWISE reuses the same graph for all ownership patterns at a given size."""
+    if torch.compiler.is_compiling():
+        return None
+    context = get_forward_context()
+    if context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+        return None
+    return (context.attn_metadata or {}).get(layer_name)
 
 
 def can_scatter_pcp_rows(metadata, *, graph_mode: CUDAGraphMode = CUDAGraphMode.NONE) -> bool:
@@ -49,13 +78,19 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         parallel_config = vllm_config.parallel_config
         self.pcp_size = parallel_config.prefill_context_parallel_size
+        self._is_pcp_decode_sharded = parallel_config.pcp_shard_decode_requests
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
         self.head_parallel_size = self.pcp_size * parallel_config.tensor_parallel_size
         capacity = max(vllm_config.scheduler_config.max_num_batched_tokens, self.decode_cudagraph_max_bs)
+        if self.pcp_size > 1:
+            self._init_pcp_buffers(capacity, device)
+
+    def _init_pcp_buffers(self, capacity, device):
         self._pcp_restore_idx = torch.zeros(capacity * self.pcp_size, dtype=torch.long, device=device)
         self._pcp_restore_mask = torch.zeros(capacity * self.pcp_size, dtype=torch.bool, device=device)
         self._pcp_local_idx = torch.zeros(capacity, dtype=torch.long, device=device)
         self._pcp_local_mask = torch.zeros(capacity, dtype=torch.bool, device=device)
+        self._pcp_local_padding = torch.empty_like(self._pcp_local_mask)
         global_capacity = capacity * self.pcp_size
         scatter_capacity = (
             (global_capacity + self.head_parallel_size - 1) // self.head_parallel_size * self.head_parallel_size
@@ -65,62 +100,109 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         self._pcp_logical_idx = torch.arange(capacity * self.pcp_size, dtype=torch.long, device=device)
 
     def _attach_pcp(self, metadata, context):
-        if context is None:
+        if context is None or self.pcp_size == 1:
             return metadata
         local_tokens = context.local_num_tokens
-        if local_tokens is None:
+        if not local_tokens:
             raise ValueError("Recurrent PCP metadata requires the padded local token count")
         global_tokens = local_tokens * self.pcp_size
         scatter_tokens = (
             (global_tokens + self.head_parallel_size - 1) // self.head_parallel_size * self.head_parallel_size
         )
-        restore = context.hidden_restore_idx[: context.global_batch.num_tokens]
+        batch = context.global_batch
+        restore = context.hidden_restore_idx[: batch.num_tokens]
         if (
             global_tokens > self._pcp_restore_idx.numel()
             or scatter_tokens > self._pcp_scatter_idx.numel()
             or restore.numel() > global_tokens
         ):
             raise ValueError("Recurrent PCP token permutation exceeds the input capacity")
-        restore_idx = self._pcp_restore_idx[:global_tokens]
-        restore_mask = self._pcp_restore_mask[:global_tokens]
-        restore_idx.zero_()
-        restore_idx[: restore.numel()].copy_(restore)
-        restore_mask.zero_()
-        restore_mask[: restore.numel()].fill_(True)
-        # Invert the restore map once per step. With TP=1 each PCP rank owns
-        # local_tokens consecutive slots, including its masked padding.
-        scatter_idx = self._pcp_scatter_idx[:scatter_tokens]
-        scatter_mask = self._pcp_scatter_mask[:scatter_tokens]
-        scatter_idx.zero_()
-        scatter_mask.zero_()
-        logical_idx = self._pcp_logical_idx[: restore.numel()]
-        scatter_idx.scatter_(0, restore, logical_idx)
-        scatter_mask.scatter_(0, restore, torch.ones_like(restore, dtype=torch.bool))
-        local_idx = self._pcp_local_idx[:local_tokens]
-        local_mask = self._pcp_local_mask[:local_tokens]
-        local_idx.zero_()
-        local_mask.zero_()
+        metadata.pcp_context = context
+        metadata.pcp_has_unique_rows = getattr(context, "has_unique_rows", False)
+        # Unsharded dummies bypass partitioning. Real batches can run prompt tails as decode.
+        metadata.pcp_replicated = (
+            not self._is_pcp_decode_sharded
+            and not metadata.pcp_has_unique_rows
+            and (batch.is_dummy or (batch.num_tokens > 0 and not has_requests_to_run_as_prefill(batch)))
+        )
+        metadata.pcp_restore_idx, metadata.pcp_restore_mask = stage_rows(
+            self._pcp_restore_idx, self._pcp_restore_mask, restore, global_tokens
+        )
         indices = context.local_token_indices
         if indices is None:
-            # Capture/idle batches bypass partition_batch. Decode-sharded
-            # dummies own disjoint requests; replicated dummies share them.
-            start = self.pcp_rank * local_tokens if context.global_batch.num_tokens > local_tokens else 0
-            indices = torch.arange(start, start + local_tokens, device=local_idx.device)
-        local_idx[: indices.numel()].copy_(indices)
-        local_mask[: indices.numel()].fill_(True)
-        metadata.pcp_restore_idx = restore_idx
-        metadata.pcp_restore_mask = restore_mask
-        metadata.pcp_local_idx = local_idx
-        metadata.pcp_local_mask = local_mask
+            # Capture dummies bypass partitioning. Reuse the preallocated logical range.
+            start = self.pcp_rank * local_tokens if batch.num_tokens > local_tokens else 0
+            indices = self._pcp_logical_idx[start : start + local_tokens]
+        metadata.pcp_local_idx, metadata.pcp_local_mask = stage_rows(
+            self._pcp_local_idx, self._pcp_local_mask, indices, local_tokens
+        )
+        metadata.pcp_local_padding = self._pcp_local_padding[:local_tokens]
+        torch.logical_not(metadata.pcp_local_mask, out=metadata.pcp_local_padding)
+        scatter_idx = self._pcp_scatter_idx[:scatter_tokens]
+        scatter_mask = self._pcp_scatter_mask[:scatter_tokens]
+        # Only disjoint rows have an inverse. For replicated rows the writer map
+        # contains a single owner and cannot be used to select each rank's output.
+        packed = getattr(context, "padded_gather_idx", None)
+        if metadata.pcp_has_unique_rows and packed is not None:
+            if packed.numel() != global_tokens:
+                raise ValueError("Recurrent PCP packed permutation does not match the padded extent")
+            scatter_idx[:global_tokens].copy_(packed)
+            scatter_idx[global_tokens:].zero_()
+        else:
+            scatter_idx.zero_()
+            scatter_idx.scatter_(0, restore, self._pcp_logical_idx[: restore.numel()])
+        scatter_mask.zero_()
+        scatter_mask.index_fill_(0, restore, True)
         metadata.pcp_scatter_idx = scatter_idx
         metadata.pcp_scatter_mask = scatter_mask
-        if self.pcp_size > 1 and self.head_parallel_size == self.pcp_size:
-            metadata.pcp_has_unique_rows = getattr(context, "has_unique_rows", False)
+        metadata.pcp_output_indices = scatter_idx[:global_tokens] if metadata.pcp_has_unique_rows else None
         return metadata
 
     def build(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
         metadata = super().build(common_prefix_len, common_attn_metadata, *args, **kwargs)
-        return self._attach_pcp(metadata, getattr(common_attn_metadata, "pcp_context", None))
+        context = getattr(metadata, "pcp_context", None)
+        if context is None:
+            context = getattr(common_attn_metadata, "pcp_context", None)
+        return self._attach_pcp(metadata, context)
+
+
+def select_pcp_rows(tokens, indices, mask=None):
+    if mask is None:
+        return torch.index_select(tokens, 0, indices)
+    if tokens.device.type == "npu":
+        return pcp_index_mask(tokens, indices, mask)
+    return torch.index_select(tokens, 0, indices).masked_fill_(~mask[:, None], 0)
+
+
+def gather_recurrent_input(hidden_states, pcp_group, layer_name, metadata):
+    if metadata is None:
+        # TODO: Remove the fixed-shape custom op once Dynamo PIECEWISE is retired.
+        return torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, layer_name)
+    if metadata.pcp_replicated:
+        return hidden_states
+    gathered = pcp_group.all_gather(hidden_states.contiguous(), dim=0)
+    return select_pcp_rows(gathered, metadata.pcp_restore_idx, metadata.pcp_restore_mask)
+
+
+def finish_pcp_projection(output, metadata, local_tokens, *, select_rows, out=None):
+    """Select mixed rows or trim a reduced shard without resizing graph output storage."""
+    if out is not None:
+        if out.shape[0] < local_tokens:
+            raise ValueError("Recurrent PCP output buffer is smaller than the padded local token count")
+        out = out[:local_tokens]
+    if select_rows:
+        if out is None and output.device.type == "npu":
+            return pcp_index_mask(output, metadata.pcp_local_idx, metadata.pcp_local_mask)
+        output = torch.index_select(output, 0, metadata.pcp_local_idx, out=out)
+    else:
+        output = output[:local_tokens]
+        if out is not None:
+            out.copy_(output)
+            output = out
+    padding = getattr(metadata, "pcp_local_padding", None)
+    if padding is not None:
+        output.masked_fill_(padding[:, None], 0)
+    return output
 
 
 def pcp_gather_tokens(hidden_states: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:

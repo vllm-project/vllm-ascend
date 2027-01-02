@@ -59,7 +59,7 @@ from vllm_ascend.ops.gdn_checkpoint import (
     run_fla_checkpoint_prefill,
     run_gdn_checkpoint_prefill,
 )
-from vllm_ascend.ops.recurrent_pcp import can_scatter_pcp_rows
+from vllm_ascend.ops.recurrent_pcp import can_scatter_pcp_rows, gather_recurrent_input, projection_metadata
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
@@ -378,6 +378,7 @@ def shard_gdn_heads_over_pcp(
         bias=False,
         input_is_parallel=True,
         reduce_results=layer.out_proj.reduce_results,
+        pcp_output_layer_name=prefix,
         quant_config=layer.quant_config,
         prefix=f"{prefix}.out_proj",
         # At TP=1 the PCP group already contains every GDN head shard.
@@ -718,22 +719,24 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         pure_pcp = pcp_group is not None and self.out_proj.tp_group.world_size == 1
         separate_qkv = hasattr(self, "in_proj_qkv")
         use_packed = not separate_qkv and not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False)
-        packed_pcp = pure_pcp and use_packed
+        # Replicated decode already has request-ordered inputs on every rank.
+        # Bypass both TP1's packed gather and the matching fused restore.
+        layout = projection_metadata(self.prefix) if pcp_group is not None else None
+        replicated = layout is not None and layout.pcp_replicated
+        packed_pcp = pure_pcp and use_packed and not replicated
         # Packed TP1 chooses the layout inside the core and reduction ops, including during replay.
-        metadata = None
-        if pcp_group is not None and not packed_pcp:
+        metadata = None if packed_pcp else layout
+        use_scatter = metadata is not None and pure_pcp and metadata.pcp_has_unique_rows
+        if pcp_group is not None and not pure_pcp and not self.out_proj.reduce_results:
+            # HC may combine the decoder TP scatter with PCP for aligned shards.
             context = get_forward_context()
             metadata = (context.attn_metadata or {}).get(self.prefix)
-        use_scatter = False
-        if metadata is not None:
-            if pure_pcp:
-                use_scatter = can_scatter_pcp_rows(metadata, graph_mode=context.cudagraph_runtime_mode)
-            elif not self.out_proj.reduce_results:
-                # Keep the existing HC sequence-sharded output contract for TP.
-                use_scatter = (
-                    metadata.pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
-                    and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
-                )
+            use_scatter = (
+                metadata is not None
+                and can_scatter_pcp_rows(metadata, graph_mode=context.cudagraph_runtime_mode)
+                and metadata.pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
+                and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
+            )
 
         if packed_pcp:
             assert pcp_group is not None
@@ -744,7 +747,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 proj_input = pcp_group.all_gather(hidden_states.contiguous(), dim=0)
         else:
             if pcp_group is not None:
-                hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
+                hidden_states = gather_recurrent_input(hidden_states, pcp_group, self.prefix, layout)
             proj_input = hidden_states
 
         core_attn_out = None
@@ -857,8 +860,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             out = project_checkpoint_output(self.out_proj, core_attn_out, metadata)
         else:
             out, _ = self.out_proj(core_attn_out)
-            if pcp_group is not None:
-                out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
         if output is not None:
             output[: out.shape[0]] = out
         return out

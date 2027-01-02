@@ -219,37 +219,42 @@ def test_non_pcp_gdn_preserves_checkpoint_projection_boundary():
 
 def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     model = _GDNForwardWrapper()
-    model.out_proj.pcp_group = SimpleNamespace(world_size=2)
-    model.out_proj.tp_group = SimpleNamespace(world_size=2)
-    model.out_proj.reduce_results = True  # The decoder has HC sequence parallelism disabled.
-    model.out_proj.can_reduce_scatter_rows = Mock(return_value=True)
-    metadata = SimpleNamespace(pcp_scatter_idx=torch.arange(4), pcp_scatter_mask=torch.ones(4, dtype=torch.bool))
     global_hidden = torch.arange(8, dtype=torch.float32).view(4, 2)
     local_hidden = global_hidden[[0, 3]]
-    gather = Mock(return_value=global_hidden)
+    pcp = SimpleNamespace(
+        world_size=2,
+        all_gather=Mock(return_value=global_hidden[[0, 3, 1, 2]]),
+        reduce_scatter=Mock(side_effect=lambda rows, dim: rows[:2]),
+    )
+    model.out_proj = _make_pcp_packed_attention(pcp).out_proj
+    model.out_proj.tp_group = SimpleNamespace(world_size=2, all_reduce=Mock(side_effect=lambda rows: rows))
+    model.out_proj.pcp_output_layer_name = model.prefix
+    metadata = _make_pcp_builder()._attach_pcp(
+        SimpleNamespace(),
+        SimpleNamespace(
+            local_num_tokens=2,
+            global_batch=SimpleNamespace(num_tokens=4),
+            hidden_restore_idx=torch.tensor([0, 2, 3, 1]),
+            local_token_indices=torch.tensor([0, 3]),
+            has_unique_rows=True,
+        ),
+    )
+    context = ForwardContext(no_compile_layers={}, attn_metadata={model.prefix: metadata}, slot_mapping={})
     output = torch.empty_like(local_hidden)
 
-    def core(qkv, b, a, out, prefix, use_aiter):
+    def core(qkv, _b, _a, _z, out, _prefix, _packed):
         torch.testing.assert_close(qkv, global_hidden)
         out.copy_(qkv.view_as(out) + 1)
 
     with (
-        patch(
-            "vllm_ascend.attention.gdn.get_forward_context",
-            return_value=SimpleNamespace(attn_metadata={model.prefix: metadata}),
-        ),
-        patch.object(torch.ops.vllm, "pcp_gather_tokens", gather),
-        patch.object(
-            torch.ops.vllm,
-            "qwen_gdn_attention_core_norm_with_output",
-            side_effect=lambda qkv, _b, _a, _z, out, _prefix, _packed: core(qkv, None, None, out, None, None),
-        ),
-        patch.object(torch.ops.vllm, "pcp_scatter_tokens", side_effect=lambda rows, *_: rows[[0, 3]]),
+        override_forward_context(context),
+        patch.object(torch.ops.vllm, "qwen_gdn_attention_core_norm_with_output", side_effect=core),
     ):
         result = model(local_hidden, output)
 
-    gather.assert_called_once_with(local_hidden, 2, model.prefix)
-    model.out_proj.can_reduce_scatter_rows.assert_not_called()
+    pcp.all_gather.assert_called_once()
+    pcp.reduce_scatter.assert_called_once()
+    model.out_proj.tp_group.all_reduce.assert_called_once()
     torch.testing.assert_close(result, local_hidden + 1)
     torch.testing.assert_close(output, result)
 
@@ -302,12 +307,14 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
     for pcp_rank, indices in enumerate(owners):
         builder = SimpleNamespace(
             pcp_size=2,
+            _is_pcp_decode_sharded=True,
             pcp_rank=pcp_rank,
             head_parallel_size=4,
             _pcp_restore_idx=torch.zeros(8, dtype=torch.long),
             _pcp_restore_mask=torch.zeros(8, dtype=torch.bool),
             _pcp_local_idx=torch.zeros(4, dtype=torch.long),
             _pcp_local_mask=torch.zeros(4, dtype=torch.bool),
+            _pcp_local_padding=torch.empty(4, dtype=torch.bool),
             _pcp_scatter_idx=torch.zeros(8, dtype=torch.long),
             _pcp_scatter_mask=torch.zeros(8, dtype=torch.bool),
             _pcp_logical_idx=torch.arange(8),
@@ -318,6 +325,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
             SimpleNamespace(
                 local_num_tokens=local_tokens,
                 global_batch=SimpleNamespace(num_tokens=tokens),
+                has_unique_rows=True,
                 hidden_restore_idx=restore,
                 local_token_indices=indices,
             ),
@@ -374,6 +382,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
             attention.in_proj_qkvz = _Linear(8)
             attention.gqa_interleaved_layout = False
             attention.use_packed_gdn = True
+            projection.pcp_output_layer_name = attention.prefix
             attention.out_proj = projection
             decoder = SimpleNamespace(
                 ple=None,
@@ -406,18 +415,13 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
             assert [entry[0] for entry in communication.mock_calls] == expected_calls
 
 
-def _make_pcp_builder(pcp_rank=0):
+def _make_pcp_builder(pcp_rank=0, *, shard_decode=True):
     builder = recurrent_pcp.PCPRecurrentMetadataBuilderMixin.__new__(recurrent_pcp.PCPRecurrentMetadataBuilderMixin)
     builder.pcp_size = 2
+    builder._is_pcp_decode_sharded = shard_decode
     builder.pcp_rank = pcp_rank
     builder.head_parallel_size = builder.pcp_size
-    builder._pcp_restore_idx = torch.zeros(8, dtype=torch.long)
-    builder._pcp_restore_mask = torch.zeros(8, dtype=torch.bool)
-    builder._pcp_local_idx = torch.zeros(4, dtype=torch.long)
-    builder._pcp_local_mask = torch.zeros(4, dtype=torch.bool)
-    builder._pcp_scatter_idx = torch.zeros(8, dtype=torch.long)
-    builder._pcp_scatter_mask = torch.zeros(8, dtype=torch.bool)
-    builder._pcp_logical_idx = torch.arange(8)
+    builder._init_pcp_buffers(4, torch.device("cpu"))
     return builder
 
 
@@ -440,11 +444,45 @@ def _make_pcp_packed_attention(pcp, *, pcp_rank=0, in_proj_qkvz=None, in_proj_ba
         attn.in_proj_ba = in_proj_ba
     attn.gqa_interleaved_layout = False
     attn.use_packed_gdn = True
+    proj.pcp_output_layer_name = attn.prefix
     attn.out_proj = proj
     # Sharding rewrites the layer's tp_size to the total number of head shards.
     attn.tp_size = attn.num_k_heads = attn.num_v_heads = pcp.world_size
     attn.key_dim = attn.value_dim = 4
     return attn
+
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+def test_packed_replicated_decode_skips_gather_and_restore(mode, monkeypatch):
+    pcp = SimpleNamespace(world_size=2, all_reduce=Mock(side_effect=lambda rows: rows * 2))
+    attn = _make_pcp_packed_attention(pcp)
+    metadata = _make_pcp_builder(shard_decode=False)._attach_pcp(
+        SimpleNamespace(),
+        SimpleNamespace(
+            local_num_tokens=3,
+            global_batch=SimpleNamespace(num_tokens=2, is_dummy=False, is_prefilling_np=[False, False]),
+            hidden_restore_idx=torch.arange(2),
+            local_token_indices=torch.arange(2),
+        ),
+    )
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+    hidden = torch.arange(24, dtype=torch.float32).view(3, 8)
+
+    def packed_core(qkvz, _ba, out, _prefix, _prefill, packed_pcp):
+        assert not packed_pcp
+        torch.testing.assert_close(qkvz, hidden)
+        out.copy_(qkvz[:, :2].reshape_as(out))
+
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", packed_core)
+    ctx = ForwardContext(
+        no_compile_layers={}, attn_metadata={attn.prefix: metadata}, slot_mapping={}, cudagraph_runtime_mode=mode
+    )
+    with override_forward_context(ctx):
+        result = attn(hidden)
+    pcp.all_reduce.assert_called_once()
+    expected = hidden[:, :2] * 2
+    expected[2].zero_()
+    torch.testing.assert_close(result, expected)
 
 
 @pytest.mark.parametrize("pcp_rank", [0, 1])
@@ -489,11 +527,11 @@ def test_pure_pcp_returns_local_rows_with_padding(pcp_rank, replicated, graph_mo
     monkeypatch.setattr(torch.ops.vllm, "pcp_reduce_scatter_or_select", recurrent_pcp.pcp_reduce_scatter_or_select)
 
     indices = owners[pcp_rank]
-    metadata = _make_pcp_builder(pcp_rank)._attach_pcp(
+    metadata = _make_pcp_builder(pcp_rank, shard_decode=False)._attach_pcp(
         SimpleNamespace(),
         SimpleNamespace(
             local_num_tokens=local_tokens,
-            global_batch=SimpleNamespace(num_tokens=5),
+            global_batch=SimpleNamespace(num_tokens=5, is_dummy=False, is_prefilling_np=[not replicated, True]),
             hidden_restore_idx=restore,
             local_token_indices=indices,
             has_unique_rows=not replicated,
