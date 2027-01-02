@@ -39,9 +39,7 @@ def _short_conv_forward(
     output: torch.Tensor,
 ):
     triton_causal_conv1d_update = _decode_kernel()
-    from vllm_ascend.patch.worker.patch_ascend_ops import (
-        _npu_causal_conv1d_fn,
-    )
+    from vllm_ascend.ops.causal_conv1d import causal_conv1d_fn as _npu_causal_conv1d_fn
 
     metadata = get_forward_context().attn_metadata
     if metadata is not None:
