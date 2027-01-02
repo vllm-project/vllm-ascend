@@ -3,7 +3,6 @@
 """Exercise recapture ordering and recovery failures with CPU boundaries."""
 
 import ast
-import json
 import threading
 from collections import namedtuple
 from contextlib import nullcontext
@@ -235,7 +234,6 @@ def test_retry_classification_controls_teardown(retry_worker, decision, device):
         torch_npu=NS(npu=Mock()),
         NPUPlatform=Mock(),
         timedelta=timedelta,
-        json=json,
         _agree_fault_classification=Mock(return_value=classification),
         get_ascend_device_type=lambda: device,
         AscendDeviceType=NS(A3="A3"),
@@ -251,7 +249,7 @@ def test_retry_classification_controls_teardown(retry_worker, decision, device):
     sentinel._prepare_retry_transfers = Mock(side_effect=lambda *args: events.append("teardown"))
     ns["torch_npu"].npu.stop_device.return_value = int(decision == "stop_failed")
     ns["torch"].distributed.PrefixStore.return_value.multi_get.return_value = (
-        [b"non_kv", b"[false,true]"] if decision == "non_kv" else [b"[true,true]"] * 2
+        [b"non_kv", b"normal"] if decision == "non_kv" else [b"kv"] * 2
     )
     if decision == "non_kv":
         ns["classify_uce_after_stop"].side_effect = ns["HbmUceNonKvFault"]()
@@ -267,6 +265,8 @@ def test_retry_classification_controls_teardown(retry_worker, decision, device):
             dead_dp_ranks=[1],
         ),
     )
+    if decision == "peer_kv":
+        request.params.pop("abort")
     prepare = type(sentinel)._agree_retry_and_release_transfers
     recover_graphs = device != "A3" or classification == b"kv"
     succeeds = decision in ("normal", "kv", "peer_kv") or (decision == "unsupported_normal" and not recover_graphs)
@@ -274,6 +274,8 @@ def test_retry_classification_controls_teardown(retry_worker, decision, device):
         assert prepare(sentinel, request) == (local_kv, None, recover_graphs)
         assert sentinel._prepare_retry_transfers.call_args.args[-1] is (classification == b"kv")
         assert ns["_agree_fault_classification"].call_count == 1
+        if decision == "peer_kv":
+            assert ns["_agree_fault_classification"].call_args.args[3] == "normal"
     elif decision == "peer_non_kv":
         result = prepare(sentinel, request)
         assert result.error and result.reset_prefix_cache and not result.kv_transfer_recovered
