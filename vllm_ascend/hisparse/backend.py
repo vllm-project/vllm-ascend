@@ -211,8 +211,6 @@ class AscendHiSparseBackend(HiSparseBackend):
     # Verified for row and page D2H on the installed A5 runtime. Use this
     # conservative bound so the driver never receives an oversized batch.
     _D2H_BATCH_LIMIT = 2047
-    # Limit interference with concurrent decode on the background H2D path.
-    _RESTORE_WINDOW = 32
     # Short vector kernels let decode make progress between mapped copies.
     _MAPPED_RESTORE_WINDOW = 256
 
@@ -370,8 +368,7 @@ class AscendHiSparseBackend(HiSparseBackend):
         if self._failed_dma_batches:
             raise RuntimeError("HiSparse DMA submission previously failed; restart this worker.")
         restoring, mapping, background = self._dma_restore.get()
-        bounded = restoring and background and mapping is None
-        limit = self._RESTORE_WINDOW if bounded else self._D2H_BATCH_LIMIT
+        limit = self._D2H_BATCH_LIMIT
         count = src.size(0)
         if count > limit and any(t.ndim != 1 or t.size(0) != count or not t.is_contiguous() for t in (src, dst, sizes)):
             raise ValueError("HiSparse DMA split requires equal-length contiguous descriptor arrays.")
@@ -387,17 +384,10 @@ class AscendHiSparseBackend(HiSparseBackend):
             if count <= limit:
                 submit(src, dst, sizes, direction, prefer_small_async=True)
                 return
-            # Bound outstanding H2D work only on the dedicated restore stream.
-            restore_stream = torch.npu.current_stream() if bounded else None
             for start in range(0, count, limit):
                 end = min(start + limit, count)
                 # Keep every chunk on Core's current DMA stream and on the batch API.
                 submit(src[start:end], dst[start:end], sizes[start:end], direction, prefer_small_async=False)
-                if restore_stream is not None:
-                    restore_stream.synchronize()
-            if bounded:
-                logger.info_once("[hisparse] Background H2D window: %d", limit, scope="process")
-                return
             logger.info_once("[hisparse] Oversized DMA descriptor batch submitted in bounded chunks.", scope="process")
         except BaseException:
             # Core publishes its completion only after this method returns. Retain

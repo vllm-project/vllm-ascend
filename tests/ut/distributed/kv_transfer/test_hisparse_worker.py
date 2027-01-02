@@ -212,12 +212,13 @@ def test_worker_uses_h2d_for_restore_and_resets_direction_on_failure(monkeypatch
     ("background", "count", "expected"),
     [
         (True, 32, [32]),
-        (True, 33, [32, "wait", 1, "wait"]),
-        (True, 64, [32, "wait", 32, "wait"]),
+        (True, 33, [33]),
+        (True, 2047, [2047]),
+        (True, 2048, [2047, 1]),
         (False, 65, [65]),
     ],
 )
-def test_restore_window_only_drains_large_background_copies(monkeypatch, background, count, expected):
+def test_unmapped_restore_uses_dma_batches_without_waiting(monkeypatch, background, count, expected):
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
 
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
@@ -252,20 +253,22 @@ def test_restore_window_only_drains_large_background_copies(monkeypatch, backgro
     assert calls == expected
 
 
-def test_restore_window_failure_retains_descriptors_and_prevents_resubmission(monkeypatch):
+def test_mapped_restore_failure_retains_descriptors_and_prevents_resubmission(monkeypatch):
     backend = AscendHiSparseBackend()
-    stream = Mock()
-    stream.synchronize.side_effect = RuntimeError("restore stream failed")
-    monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
-    submit = Mock()
-    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", submit, raising=False)
-    descriptors = torch.arange(65, dtype=torch.int64)
-    with pytest.raises(RuntimeError, match="restore stream failed"), backend.host_to_device_dma(background=True):
-        backend.swap_blocks_batch(descriptors, descriptors, descriptors)
-    assert backend._failed_dma_batches[0][0] is descriptors
+    mapping = NS(host_address=4096, nbytes=64, closed=False)
+    submit = Mock(side_effect=[None, RuntimeError("mapped restore failed")])
+    monkeypatch.setattr(backend, "_restore_mapped_pages", submit)
+    src = torch.full((513,), 4096, dtype=torch.int64)
+    sizes = torch.full_like(src, 64)
+    with (
+        pytest.raises(RuntimeError, match="mapped restore failed"),
+        backend.host_to_device_dma(mapping, background=True),
+    ):
+        backend.swap_blocks_batch(src, src, sizes)
+    assert backend._failed_dma_batches[0][0] is src
     with pytest.raises(RuntimeError, match="previously failed"):
-        backend.swap_blocks_batch(descriptors, descriptors, descriptors)
-    submit.assert_called_once()
+        backend.swap_blocks_batch(src, src, sizes)
+    assert submit.call_count == 2
 
 
 @pytest.mark.parametrize(
