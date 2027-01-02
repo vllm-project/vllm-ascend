@@ -1,0 +1,8 @@
+pr: 28719
+entries:
+  - category: performance
+    text: >-
+      On A3, `enable_fused_mc2=1` now honors `multistream_overlap_shared_expert=true`
+      when `enable_shared_expert_dp=true` replicates shared weights with expert parallelism
+      and TP greater than one. Shared expert computation can overlap routed experts
+      without a TP reduction on the auxiliary stream. Overlap remains off by default.
