@@ -35,12 +35,14 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCu
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.pp_utils import PPHandler
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import TargetDependentARSpeculator
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.compilation import acl_graph
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
@@ -95,6 +97,8 @@ class AscendGraphManagerMixin:
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
 
+    _sp_aux_unbind: Callable[[], None] | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -120,6 +124,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
+        self._sync_speculator_graphs()
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
 
@@ -130,6 +135,40 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
         if metadata is not None:
             metadata.wait_for_pending_metadata()
+
+    def release_sp_aux_graphs(self) -> None:
+        self.release_graphs()
+        self.hidden_states = None
+        self.aux_hidden_states.clear()
+        self.intermediate_tensors = None
+        self.graph_outputs.clear()
+        for wrapper in list(acl_graph._acl_graph_wrappers):
+            wrapper.concrete_aclgraph_entries.clear()
+            wrapper.first_run_finished = False
+        speculator = getattr(getattr(self, "model_runner", None), "speculator", None)
+        query_cg = getattr(speculator, "query_cudagraph_manager", None)
+        if query_cg is not None:
+            query_cg.release_graphs()
+
+    def _sync_speculator_graphs(self, model: Any = None, *, before_capture: bool = False) -> None:
+        runner = getattr(self, "model_runner", None)
+        speculator = getattr(runner, "speculator", None)
+        sync = (
+            getattr(speculator, "sync_target_cudagraph_manager", None)
+            if isinstance(speculator, DFlashSpeculator)
+            else None
+        )
+        if callable(sync):
+            target_model = model if model is not None else getattr(runner, "model", None)
+            sync(self, target_model=target_model, before_capture=before_capture)
+        elif self._sp_aux_unbind is not None:
+            unbind, self._sp_aux_unbind = self._sp_aux_unbind, None
+            unbind()
+
+    def dispatch(self, *args: Any, **kwargs: Any) -> BatchExecutionDescriptor:
+        if getattr(self, "_graphs_captured", False):
+            self._sync_speculator_graphs()
+        return super().dispatch(*args, **kwargs)
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
@@ -221,6 +260,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         pp_handler: PPHandler | None = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
+        # Ensure target/draft SP auxiliary projection binding is settled before target graph capture.
+        self._sync_speculator_graphs(model, before_capture=True)
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
         # vLLM main supplies a handler for layout-aware PP capture.

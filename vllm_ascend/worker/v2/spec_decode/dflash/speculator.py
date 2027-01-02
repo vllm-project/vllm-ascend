@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import weakref
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import replace
@@ -9,6 +10,7 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+from vllm import envs
 from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
@@ -110,6 +112,23 @@ def _prepare_dflash_inputs_with_block_stride(
 
 
 class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
+    _sp_aux_projected = False
+    _aux_staging: torch.Tensor | None = None
+    _inactive_aux_staging: torch.Tensor | None = None
+    _bound_sp_aux_draft_ref: weakref.ReferenceType[Any] | None = None
+    _sp_aux_target_ref: weakref.ReferenceType[Any] | None = None
+    _target_cudagraph_manager_ref: weakref.ReferenceType[Any] | None = None
+    query_cudagraph_manager: Any = None
+
+    @property
+    def target_cudagraph_manager(self) -> Any:
+        ref = self._target_cudagraph_manager_ref
+        return ref() if ref is not None else None
+
+    @target_cudagraph_manager.setter
+    def target_cudagraph_manager(self, manager: Any) -> None:
+        self._target_cudagraph_manager_ref = weakref.ref(manager) if manager is not None else None
+
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
 
@@ -129,12 +148,151 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         target_model: torch.nn.Module,
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
+        if self.query_cudagraph_manager is not None and self.query_cudagraph_manager.graphs:
+            self.query_cudagraph_manager.release_graphs()
+        # Clear any prior draft callable and release stale target graphs before loading a new draft.
+        self._bind_sp_aux_projection(target_model, None)
         model = super().load_draft_model(target_model, target_attn_layer_names)
         # QuaRot targets require draft weights to be aligned after sharing
         # target layers, using the target Ascend configuration.
         if hasattr(model, "post_process"):
             model.post_process(self.vllm_config)
+        self._bind_sp_aux_projection(target_model, model)
         return model
+
+    def shutdown(self) -> None:
+        self._clear_sp_aux_binding()
+        super().shutdown()
+
+    def _clear_sp_aux_binding(self) -> None:
+        target = self._sp_aux_target_ref() if self._sp_aux_target_ref is not None else None
+        self._bind_sp_aux_projection(target, None)
+
+    def sync_target_cudagraph_manager(
+        self, manager: Any, target_model: Any = None, *, before_capture: bool = False
+    ) -> None:
+        self.target_cudagraph_manager = manager
+        manager._sp_aux_unbind = self._clear_sp_aux_binding
+        if target_model is None:
+            return
+        draft = getattr(self, "model", None)
+        get_original = getattr(draft, "get_original_model", None)
+        if callable(get_original):
+            draft = get_original()
+        bound = self._bound_sp_aux_draft_ref() if self._bound_sp_aux_draft_ref is not None else None
+        if before_capture or draft is not bound:
+            self._bind_sp_aux_projection(target_model, draft)
+
+    def _sync_sp_aux_staging(self, *, projected: bool, target: Any, input_size: int = 0) -> None:
+        self._sp_aux_projected = projected
+        if self._aux_staging is not None:
+            self._inactive_aux_staging = self._aux_staging
+        if projected:
+            # FULL graphs now read the same fixed-address hidden_states buffer
+            # as drafts without an auxiliary FC. Never project the prefix twice.
+            self._aux_staging = None
+            return
+
+        template = self._inactive_aux_staging
+        if template is None:
+            return
+        raw_width = input_size
+        if raw_width <= 0:
+            aux_layers = getattr(target, "aux_hidden_state_layers", ())
+            target_config = getattr(target, "config", None)
+            target_hidden = getattr(target_config, "hidden_size", self.hidden_size)
+            if aux_layers and isinstance(target_hidden, int) and target_hidden > 0:
+                raw_width = len(aux_layers) * target_hidden
+        if raw_width <= 0:
+            self._aux_staging = None
+            return
+        if template.shape[1] != raw_width:
+            template = template.new_zeros((template.shape[0], raw_width))
+            self._inactive_aux_staging = template
+        self._aux_staging = template
+
+    def _bind_sp_aux_projection(self, target_model: Any, draft: Any) -> bool:
+        """Connect the target and draft hooks and keep staging and graphs synced."""
+        get_original = getattr(target_model, "get_original_model", None)
+        if callable(get_original):
+            target_model = get_original()
+        language_model = getattr(target_model, "language_model", target_model)
+        target = getattr(language_model, "model", language_model)
+        if isinstance(target, torch.nn.Module):
+            self._sp_aux_target_ref = weakref.ref(target)
+
+        bound_draft = self._bound_sp_aux_draft_ref() if self._bound_sp_aux_draft_ref is not None else None
+        if bound_draft is not None:
+            bound_draft._sp_aux_refresh_callback = None
+            self._bound_sp_aux_draft_ref = None
+
+        target_cg_ref = self._target_cudagraph_manager_ref
+        if target_cg_ref is not None and hasattr(target, "_sp_aux_graph_invalidator"):
+            target._sp_aux_graph_invalidator = lambda: (
+                mgr.release_sp_aux_graphs() if (mgr := target_cg_ref()) is not None else None
+            )
+        bind = getattr(target, "bind_sp_aux_projection", None)
+        if not callable(bind):
+            self._sync_sp_aux_staging(projected=False, target=target)
+            return False
+
+        get_projection = getattr(draft, "get_sp_aux_projection", None)
+        config = self.vllm_config
+        # DFlash can replace the target's context parallel sizes with its own.
+        parallel = getattr(getattr(language_model, "vllm_config", None), "parallel_config", None)
+        if (
+            draft is None
+            or not callable(get_projection)
+            # Changing the GEMM row count can change BF16 rounding.
+            or envs.VLLM_BATCH_INVARIANT
+            # Pre-gather projection only saves collectives under pure TP>1 SP;
+            # PP, PCP, and target/draft DCP repartition token rows differently.
+            or parallel is None
+            or parallel.tensor_parallel_size <= 1
+            or parallel.pipeline_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or config.parallel_config.decode_context_parallel_size != 1
+            # Keep LoRA, disaggregated KV transfer, and non-DFlash subclasses
+            # (e.g. LiLiCorr) on the standard post-gather projection path.
+            or config.lora_config is not None
+            or config.kv_transfer_config is not None
+            or config.speculative_config is None
+            or config.speculative_config.method != "dflash"
+        ):
+            bind(None)
+            self._sync_sp_aux_staging(projected=False, target=target)
+            return False
+
+        if isinstance(draft, torch.nn.Module) and hasattr(draft, "_sp_aux_refresh_callback"):
+            draft._sp_aux_refresh_callback = getattr(target, "_refresh_sp_aux_projection", None)
+            self._bound_sp_aux_draft_ref = weakref.ref(draft)
+
+        # Target graphs capture fc.weight's storage address when the draft FC
+        # runs inside target forward. DFlash2 keeps fc in ND storage so
+        # in-place reloads update weights at that address; any draft reload,
+        # tap change, or weight update that replaces fc.weight storage changes
+        # the target's projection key and releases captured target and draft graphs.
+        def resolve_projection(input_size: int):
+            projection = (
+                get_projection(input_size, output_size=self.hidden_size, dtype=self.dtype) if input_size > 0 else None
+            )
+            self._sync_sp_aux_staging(projected=projection is not None, target=target, input_size=input_size)
+            return projection
+
+        return bind(resolve_projection) is True
+
+    def _store_hidden_states(
+        self,
+        num_tokens: int,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_graph_tokens: int = 0,
+    ) -> None:
+        if self._sp_aux_projected and aux_hidden_states:
+            (last_hidden_states,) = aux_hidden_states
+            aux_hidden_states = None
+        super()._store_hidden_states(num_tokens, last_hidden_states, aux_hidden_states, num_graph_tokens)
 
     def _build_attn_metadata(
         self,

@@ -1,3 +1,4 @@
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any
 
@@ -8,7 +9,7 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
@@ -38,7 +39,7 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     gather_lm_head_hidden_states,
     gather_lm_head_outputs,
 )
-from vllm_ascend.utils import get_rotation_path
+from vllm_ascend.utils import get_rotation_path, is_internal_npu_format
 
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
 
@@ -237,6 +238,10 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
         )
 
         draft_config = self.config.dflash_config
+        if self.use_aux_hidden_state:
+            # Keep the auxiliary FC in ND storage so in-place weight reloads
+            # preserve the parameter address captured by target ACL graphs.
+            self.fc.skip_weight_nz_conversion = True
         self.input_embedding_scale = float(draft_config.get("input_embedding_scale", 1.0))
         # The selector has different inputs from the draft backbone, so it
         # must use a separate compilation cache namespace.
@@ -417,6 +422,7 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
 
     # Share the target LM head so compute_candidates can top-k the full vocab.
     has_own_lm_head = False
+    _sp_aux_refresh_callback: Callable[[], Any] | None = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         speculative_config = vllm_config.speculative_config
@@ -434,6 +440,52 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         self.lmhead_tp_candidate_capacity = (
             vllm_config.scheduler_config.max_num_seqs * vllm_config.speculative_config.num_speculative_tokens
         )
+
+    def get_sp_aux_projection(
+        self, input_size: int, *, output_size: int, dtype: torch.dtype
+    ) -> Callable[[torch.Tensor], torch.Tensor] | None:
+        """Only the standard, replicated token-wise FC can run on local target rows."""
+        # Decline disabled aux taps or custom/monkeypatched combiners.
+        if (
+            input_size <= 0
+            or not self.model.use_aux_hidden_state
+            or "combine_hidden_states" in self.__dict__
+            or type(self).combine_hidden_states is not DFlashQwen3ForCausalLM.combine_hidden_states
+        ):
+            return None
+        fc = self.model.fc
+        # Require a bias-free, unquantized BF16 ReplicatedLinear matching target tap and hidden widths.
+        if (
+            not isinstance(fc, ReplicatedLinear)
+            or not isinstance(fc.quant_method, UnquantizedLinearMethod)
+            or fc.bias is not None
+            or fc.return_bias
+            or getattr(fc, "precast_fp32_weight", False)
+            or fc.params_dtype != dtype
+            or dtype != torch.bfloat16
+            or fc.input_size != input_size
+            or fc.output_size != output_size
+        ):
+            return None
+        weight = getattr(fc, "weight", None)
+        # Internal NPU layouts (e.g. NZ) or freed storage cannot run inside captured ND target GEMMs.
+        if isinstance(weight, torch.Tensor) and not weight.is_meta:
+            if weight.numel() != input_size * output_size or is_internal_npu_format(weight):
+                return None
+        return self.combine_hidden_states
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        loaded = super().load_weights(weights)
+        self.refresh_derived_weights()
+        return loaded
+
+    def process_weights_after_loading(self) -> None:
+        super().process_weights_after_loading()
+        self.refresh_derived_weights()
+
+    def refresh_derived_weights(self) -> None:
+        if self._sp_aux_refresh_callback is not None:
+            self._sp_aux_refresh_callback()
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         names = []
