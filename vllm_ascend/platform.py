@@ -1856,6 +1856,7 @@ def _setup_compile_backend(
                 "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
                 "vllm::qwen_gdn_packed_attention_core_norm_with_output",
                 "vllm::step5_sparse_attention_forward",
+                "vllm::dsv41_engram_wait",
             ]
         )
         # npugraph_ex compiles each piece (force_eager) and runs the static/

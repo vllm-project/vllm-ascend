@@ -1,0 +1,11 @@
+pr: 29108
+entries:
+  - category: performance
+    model: DeepSeek-V4.1
+    hardware: [A5]
+    text: >-
+      DeepSeek-V4.1 deployments using non-breakable PIECEWISE ACLGraph
+      (`cudagraph_mode=PIECEWISE` or `FULL_AND_PIECEWISE`) now overlap
+      asynchronous Engram preparation with compiled model execution when
+      `--additional-config '{"multistream_engram_overlap": true}'` is enabled
+      instead of falling back to synchronous lookups.

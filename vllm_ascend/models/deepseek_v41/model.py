@@ -22,7 +22,7 @@ import torch
 import vllm.envs as envs
 from torch import nn
 from transformers import PretrainedConfig
-from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture, is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_engram_dp_size,
@@ -70,7 +70,7 @@ from vllm.model_executor.models.utils import (
 from vllm.models.deepseek_v41.common.engram import EngramLayout
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import direct_register_custom_op, kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
@@ -202,6 +202,44 @@ def _rollback_local_engram_tables(model, error):
     if errors:
         _retain_local_engram_tables(model)
         raise RuntimeError(f"{error}; Engram VMM cleanup failed: {'; '.join(errors)}")
+
+
+def dsv41_engram_wait(
+    hidden_states: torch.Tensor,
+    layer_name: str,
+    layer_idx: int,
+) -> None:
+    """Wait on pending PIECEWISE Engram side-stream events outside ACLGraph."""
+    if not is_forward_context_available():
+        return
+    forward_context = get_forward_context()
+    state = forward_context.no_compile_layers.get(layer_name)
+    if not state:
+        return
+    stream = torch.npu.current_stream()
+    mask_ev = state.pop("mask", None)
+    if mask_ev is not None:
+        stream.wait_event(mask_ev)
+    layer_ev = state.pop(layer_idx, None)
+    if layer_ev is not None:
+        stream.wait_event(layer_ev)
+
+
+def dsv41_engram_wait_fake(
+    hidden_states: torch.Tensor,
+    layer_name: str,
+    layer_idx: int,
+) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="dsv41_engram_wait",
+    op_func=dsv41_engram_wait,
+    mutates_args=["hidden_states"],
+    fake_impl=dsv41_engram_wait_fake,
+    dispatch_key="PrivateUse1",
+)
 
 
 def _engram_enabled_for_runtime(config, vllm_config) -> bool:
@@ -1506,6 +1544,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     _engram_edp_buffer: EngramEpdBuffer | None = None
     _engram_use_packed_wkv: bool = False
     _engram_overlap_explicit: bool = False
+    _pw_engram_mode: bool = False
+    _has_full_cudagraphs: bool = False
+    pw_engram_wait_layer_name: str | None = None
+    _pw_engram_wait_state: dict[Any, Any] | None = None
+    _pw_engram_events_pool: tuple[Any, dict[int, Any]] | None = None
 
     @close_engram_on_init_failure(("_engram_remote_reader",), ("engram_offload_pool",))
     def __init__(self, *, vllm_config, prefix=""):
@@ -1793,6 +1836,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
 
             self._init_routing_input_ids_cache(vllm_config)
             rollback.pop_all()
+        self._init_piecewise_engram_wait(vllm_config, prefix)
 
     def validate_weight_reload(self) -> None:
         if self._engram_edp_buffer is not None:
@@ -2158,20 +2202,55 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     ready_events[layer_id].record(torch.npu.current_stream())
         return lookups, mask if mask_output_buffer is None else mask_output_buffer
 
+    def _init_piecewise_engram_wait(self, vllm_config: VllmConfig, prefix: str) -> None:
+        cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
+        self._has_full_cudagraphs = cudagraph_mode.has_full_cudagraphs()
+        # Non-breakable PIECEWISE splits FX graphs at splitting_ops so
+        # vllm::dsv41_engram_wait runs eagerly outside compiled pieces.
+        # Breakable PIECEWISE uses runtime capture breaks instead; PP > 1
+        # and SP are excluded because SP shards token_mask before the
+        # decoder loop.
+        self._pw_engram_mode = (
+            cudagraph_mode.requires_piecewise_compilation()
+            and not is_breakable_cudagraph_enabled(vllm_config.compilation_config)
+            and get_pp_group().world_size == 1
+            and not self.use_sequence_parallel
+        )
+        self._pw_engram_wait_state = {}
+        self._pw_engram_events_pool = None
+        self.pw_engram_wait_layer_name = None
+        if self.has_engram and self._pw_engram_mode and self._engram_overlap_enabled:
+            self.pw_engram_wait_layer_name = f"{prefix}.pw_engram_wait" if prefix else "pw_engram_wait"
+            vllm_config.compilation_config.static_forward_context[self.pw_engram_wait_layer_name] = (
+                self._pw_engram_wait_state
+            )
+
+    def _pw_engram_wait_active(self) -> bool:
+        return (
+            self.pw_engram_wait_layer_name is not None
+            and self._pw_engram_wait_state is not None
+            and self._engram_overlap_enabled
+        )
+
     def _can_overlap_engram_preparation(self) -> bool:
-        """Preparation runs outside capture; consumers support eager and FULL."""
+        """Preparation runs outside capture; consumers support eager, FULL, and PIECEWISE with wait op."""
         if not self.has_engram or not self._engram_overlap_enabled:
             return False
         if not is_forward_context_available():
             return True
         context = get_forward_context()
-        return getattr(context, "cudagraph_runtime_mode", CUDAGraphMode.NONE) in (
-            CUDAGraphMode.NONE,
-            CUDAGraphMode.FULL,
-        )
+        mode = getattr(context, "cudagraph_runtime_mode", CUDAGraphMode.NONE)
+        if mode == CUDAGraphMode.PIECEWISE:
+            return getattr(self, "pw_engram_wait_layer_name", None) is not None
+        return mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
 
     def can_capture_engram_producer(self) -> bool:
         """Capture supported MRV2 slotless lookup paths inside the graph."""
+        if self._pw_engram_mode:
+            # Non-breakable PIECEWISE compiles with torch.compile, which cannot
+            # trace captured_engram_inputs' stream/event ops; overlap runs on
+            # the auxiliary prepare stream and waits via dsv41_engram_wait.
+            return False
         return (
             self.has_engram
             and getattr(self, "_engram_remote_reader", None) is None
@@ -2293,6 +2372,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     def retire_engram_lookups(self, *, reset_events=False):
         """Join preparation before input reuse, including skipped consumers."""
         if self.has_engram:
+            if self._pw_engram_wait_state:
+                self._pw_engram_wait_state.clear()
             main = torch.npu.current_stream()
             if self._engram_prepare_stream is not None:
                 main.wait_stream(self._engram_prepare_stream)
@@ -2346,13 +2427,17 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
 
         The runtime graph mode is unknown at dummy preparation, so FULL buckets
         get primed ExternalEvents; non-FULL consumers rely on the forward's
-        guard to skip captured waits. The returned buffers keep fixed addresses
-        across capture and replay.
+        guard to skip captured waits. Pure PIECEWISE builds have no FULL
+        buckets, so they omit ExternalEvent kwargs to keep Dynamo's compiled
+        signature fixed across warmup and replay. The returned buffers keep
+        fixed addresses across capture and replay.
         """
         if not self.has_engram:
             return {}
         buffers, mask_buffer = self._get_engram_input_buffers()
         result: dict[str, Any] = {"engram_lookups": buffers, "engram_mask": mask_buffer}
+        if self._pw_engram_mode and not self._has_full_cudagraphs:
+            return result
         if self._engram_overlap_enabled:
             mask_ready, events = self._get_engram_external_events(padded_tokens, prime=True)
             result.update(engram_pending=events, engram_mask_ready_event=mask_ready, engram_graph_events=True)
@@ -2379,10 +2464,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         ``prepare_engram_graph_inputs``) and the overlap check read the
         context. The V2 state defers lookup until the forward context exists and
         passes ``cg_mode`` explicitly: FULL steps reuse bucket-keyed ExternalEvents,
-        NONE steps get per-step plain events, unknown/other modes stay
-        synchronous because compiled regions must not trace stream control
-        ops. ``slot_mapping``/``block_table`` stay ``None`` under the V2
-        runner, whose hashing is slotless.
+        non-breakable PIECEWISE steps (when ``vllm::dsv41_engram_wait`` is
+        registered) reuse pooled plain events passed through
+        ``static_forward_context`` so compiled kwargs stay fixed, NONE steps get
+        plain events, and unknown/other modes stay synchronous because compiled
+        regions must not trace stream control ops. ``slot_mapping``/``block_table``
+        stay ``None`` under the V2 runner, whose hashing is slotless.
         """
         if not self.has_engram:
             return {"engram_lookups": {}, "engram_mask": self.engram_rotation.new_empty(0, dtype=torch.bool)}
@@ -2391,6 +2478,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         if not num_tokens <= output_tokens <= self._engram_max_tokens:
             raise ValueError("Engram token count exceeds the output buffer capacity")
         if cg_mode is None and is_forward_context_available():
+            runtime_mode = getattr(get_forward_context(), "cudagraph_runtime_mode", CUDAGraphMode.NONE)
+        else:
+            runtime_mode = cg_mode
+        pw_overlap = runtime_mode in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE) and self._pw_engram_wait_active()
+        if pw_overlap:
+            overlap = True
+        elif cg_mode is None and is_forward_context_available():
             # V1: the context decided above (capture registered ExternalEvents
             # under the batch descriptor).
             overlap = self._can_overlap_engram_preparation()
@@ -2399,6 +2493,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             # event keys after entering the forward context. None
             # means unknown, which stays synchronous.
             overlap = cg_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL) and self._engram_overlap_enabled
+        if not pw_overlap and self._pw_engram_wait_state:
+            self._pw_engram_wait_state.clear()
         if (
             not overlap
             and cg_mode == CUDAGraphMode.NONE
@@ -2425,11 +2521,28 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         if overlap and cg_mode == CUDAGraphMode.FULL:
             mask_ready, events = self._get_engram_external_events(output_tokens, prime=False)
             graph_inputs.update(engram_pending=events, engram_mask_ready_event=mask_ready, engram_graph_events=True)
-        if overlap and "engram_pending" not in graph_inputs:
-            graph_inputs.update(
-                engram_pending={layer: torch.npu.Event() for layer in self.local_engram_layer_ids},
-                engram_mask_ready_event=torch.npu.Event(),
-            )
+        if pw_overlap:
+            if self._pw_engram_events_pool is None:
+                self._pw_engram_events_pool = (
+                    torch.npu.Event(),
+                    {layer: torch.npu.Event() for layer in self.local_engram_layer_ids},
+                )
+            pw_mask_ev, pw_layer_evs = self._pw_engram_events_pool
+            assert self._pw_engram_wait_state is not None
+            self._pw_engram_wait_state.clear()
+            self._pw_engram_wait_state["mask"] = pw_mask_ev
+            for layer_id, event in pw_layer_evs.items():
+                self._pw_engram_wait_state[layer_id] = event
+            ready_events = pw_layer_evs
+            mask_ready_event = pw_mask_ev
+        else:
+            if overlap and "engram_pending" not in graph_inputs:
+                graph_inputs.update(
+                    engram_pending={layer: torch.npu.Event() for layer in self.local_engram_layer_ids},
+                    engram_mask_ready_event=torch.npu.Event(),
+                )
+            ready_events = graph_inputs.get("engram_pending")
+            mask_ready_event = graph_inputs.get("engram_mask_ready_event")
         prepare = partial(
             self.prepare_engram,
             input_ids,
@@ -2441,10 +2554,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             token_indices=token_indices,
             force_dummy=force_dummy,
             output_buffers=graph_inputs["engram_lookups"],
-            ready_events=graph_inputs.get("engram_pending"),
+            ready_events=ready_events,
             output_tokens=output_tokens,
             mask_output_buffer=graph_inputs["engram_mask"],
-            mask_ready_event=graph_inputs.get("engram_mask_ready_event"),
+            mask_ready_event=mask_ready_event,
         )
         if not overlap:
             prepare()
@@ -2601,6 +2714,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                         engram_pending[layer.layer_idx],
                         external=engram_graph_events,
                     )
+                pw_wait_layer_name = self.pw_engram_wait_layer_name if self._pw_engram_wait_active() else None
+                if pw_wait_layer_name is not None:
+                    torch.ops.vllm.dsv41_engram_wait(
+                        hidden_states,
+                        pw_wait_layer_name,
+                        layer.layer_idx,
+                    )
                 n = hidden_states.shape[0]
                 # Graph captures keep lookup buffers at static capacity; the
                 # model's actual token dimension remains scheduler-dynamic.
@@ -2611,6 +2731,17 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 active_mask = token_mask[:n]
                 if isinstance(lookup, tuple):
                     hidden_states = layer.engram(hidden_states, (lookup[0][:n], lookup[1][:n]), active_mask, None)
+                elif pw_wait_layer_name is not None:
+                    # Avoid redundant hidden_states[:n] = ... slice aliasing
+                    # across the mutating FX split boundary
+                    # (n == hidden_states.shape[0]), which otherwise triggers
+                    # AOTAutograd synthetic_base ndim mismatch under npugraph_ex.
+                    hidden_states = layer.engram(
+                        hidden_states,
+                        lookup[:n],
+                        active_mask,
+                        self.engram_rotation if self.engram_rotated else None,
+                    )
                 else:
                     hidden_states[:n] = layer.engram(
                         hidden_states[:n],

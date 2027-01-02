@@ -1208,6 +1208,7 @@ def test_setup_compile_backend_keeps_static_kernel_flags_under_piecewise(mode):
     _setup_compile_backend(config, compile_backend="test_backend")
 
     assert compilation_config.splitting_ops.count("vllm::ascend_qsa_shared_dynamic_quant") == 1
+    assert compilation_config.splitting_ops.count("vllm::dsv41_engram_wait") == 1
     ascend_cfg = config.additional_config["ascend_compilation_config"]
     assert ascend_cfg["enable_npugraph_ex"] is True
     assert ascend_cfg["enable_static_kernel"] is True
@@ -1246,6 +1247,7 @@ def test_setup_compile_backend_disables_static_kernel_flags_without_cudagraph():
     _setup_compile_backend(config, compile_backend="test_backend")
 
     ascend_cfg = config.additional_config["ascend_compilation_config"]
+    assert "vllm::dsv41_engram_wait" not in (compilation_config.splitting_ops or [])
     assert ascend_cfg["enable_npugraph_ex"] is False
     assert ascend_cfg["enable_static_kernel"] is False
     assert ascend_cfg["enable_super_kernel"] is False
