@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import ctypes
 import os
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from math import prod
 from pathlib import Path
 
@@ -34,22 +34,24 @@ def pack_int4(values):
     return ((values[..., ::2] & 15) | ((values[..., 1::2] & 15) << 4)).contiguous()
 
 
-def call_acl(x, weight, weight_scale, x_scale, groups, smooth, limit, key, width):
+@contextmanager
+def acl_runner(x, weight, weight_scale, x_scale, groups, smooth, limit, key, width, *, assist=None):
     # Use the operator's native NZ descriptor for INT8 and packed INT4, including the transposed layout.
     acl = ctypes.CDLL("libnnopbase.so")
     libs = (Path(p) / "op_api/lib/libcust_opapi.so" for p in os.environ["ASCEND_CUSTOM_OPP_PATH"].split(":"))
     op = ctypes.CDLL(str(next(p for p in libs if p.is_file() and p.parents[2].name == "custom_transformer")))
     ptr, size, integer = ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int64
     acl.aclCreateTensor.restype = acl.aclCreateTensorList.restype = ptr
-    query = op.aclnnGroupedMatmulSwigluQuantV2GetWorkspaceSize
+    name = "aclnnGroupedMatmulSwigluQuantWeightNzV2" if key == 2 else "aclnnGroupedMatmulSwigluQuantV2"
+    query = getattr(op, name + "GetWorkspaceSize")
     query.argtypes = (
         [ptr] * 8 + [integer] * 4 + [ptr, ctypes.c_double, ptr, ptr, ctypes.POINTER(size), ctypes.POINTER(ptr)]
     )
-    execute = op.aclnnGroupedMatmulSwigluQuantV2
+    execute = getattr(op, name)
     execute.argtypes = [ptr, size, ptr, ptr]
-    acl_int4, acl_int8, acl_float, acl_int64, acl_uint64 = 29, 2, 0, 9, 10
+    acl_int4, acl_int8, acl_int32, acl_float, acl_int64, acl_uint64 = 29, 2, 3, 0, 9, 10
     tokens = x_scale.numel()
-    hidden = x.size(1) if key == 3 else 2 * x.size(1)
+    hidden = x.size(1) if key in (2, 3) else 2 * x.size(1)
     codes = torch.empty(tokens, width, dtype=torch.int8, device="npu")
     scales = torch.empty_like(x_scale)
 
@@ -80,16 +82,23 @@ def call_acl(x, weight, weight_scale, x_scale, groups, smooth, limit, key, width
             cleanup.callback(acl.aclDestroyTensor, ptr(desc))
             return desc
 
-        nz = tuple(weight.shape[:-1]) + ((32 if key == 3 else 64),)
-        view = (*nz[:-2], nz[-1], nz[-2]) if key == 5 else nz
-        strides = (*[prod(view[i + 1 :]) for i in range(3)], 1, view[-2]) if key == 5 else None
-        dtype = acl_int8 if key == 3 else acl_int4
+        if key == 2:
+            # WeightNzV2 takes packed INT32 weights with a 3D view and 5D NZ storage.
+            nz = (groups.numel(), 2 * width // 64, hidden // 16, 16, 8)
+            view, strides = tuple(weight.shape), None
+            x_dtype, weight_dtype, scale_dtype = acl_int8, acl_int32, acl_int64
+        else:
+            nz = tuple(weight.shape[:-1]) + ((32 if key == 3 else 64),)
+            view = (*nz[:-2], nz[-1], nz[-2]) if key == 5 else nz
+            strides = (*[prod(view[i + 1 :]) for i in range(3)], 1, view[-2]) if key == 5 else None
+            x_dtype = weight_dtype = acl_int8 if key == 3 else acl_int4
+            scale_dtype = acl_float if key == 3 else acl_uint64
         work_size, executor = size(), ptr()
         status = query(
-            descriptor(x, dtype, (tokens, hidden)),
-            descriptor(weight, dtype, view, nz, strides, ACL_FORMAT_FRACTAL_NZ, tensor_list=True),
-            descriptor(weight_scale, acl_float if key == 3 else acl_uint64, tensor_list=True),
-            None,
+            descriptor(x, x_dtype, (tokens, hidden)),
+            descriptor(weight, weight_dtype, view, nz, strides, ACL_FORMAT_FRACTAL_NZ, tensor_list=True),
+            descriptor(weight_scale, scale_dtype, tensor_list=True),
+            descriptor(assist, acl_float, tensor_list=True) if assist is not None else None,
             None,
             descriptor(x_scale, acl_float),
             descriptor(smooth, acl_float) if smooth is not None else None,
@@ -107,9 +116,42 @@ def call_acl(x, weight, weight_scale, x_scale, groups, smooth, limit, key, width
         )
         assert status == 0, f"GetWorkspaceSize returned {status}"
         work = torch.empty(max(work_size.value, 1), dtype=torch.uint8, device="npu")
-        assert execute(work.data_ptr(), work_size, executor, torch.npu.current_stream().npu_stream) == 0
-        torch.npu.synchronize()
-    return codes, scales
+        if key == 2:
+            cleanup.callback(acl.aclDestroyAclOpExecutor, executor)
+            status = acl.aclSetAclOpExecutorRepeatable(executor)
+            assert status == 0, f"aclSetAclOpExecutorRepeatable returned {status}"
+
+        def run():
+            assert execute(work.data_ptr(), work_size, executor, torch.npu.current_stream().npu_stream) == 0
+            torch.npu.synchronize()
+            return codes, scales
+
+        yield run
+
+
+@torch.inference_mode()
+def test_repeatable_weight_nz_v2():
+    tokens, hidden, width, experts = 8, 2048, 256, 8
+    groups = torch.tensor([4, 0, 0, 0, 4, 0, 0, 0], device="npu")
+    x = torch.empty(tokens, hidden, dtype=torch.int8, device="npu")
+    x_scale = torch.ones(tokens, device="npu")
+    matrix = torch.eye(width, hidden, dtype=torch.int8).repeat(experts, 2, 1).transpose(1, 2)
+    weight = torch_npu.npu_format_cast(pack_int4(matrix).npu(), ACL_FORMAT_FRACTAL_NZ).view(torch.int32)
+    weight_scale = torch.ones(experts, 2 * width).view(torch.int32).long().npu()
+    assist = torch.full((experts, 2 * width), 8.0, device="npu")
+
+    with acl_runner(x, weight, weight_scale, x_scale, groups, None, 0.0, 2, width, assist=assist) as run:
+        # Change both the peak channel and magnitude in the same input storage.
+        for column, value in ((0, 1), (width - 1, 3)):
+            sample = torch.zeros(tokens, hidden, dtype=torch.int8)
+            sample[:, column] = value
+            x.copy_(sample)
+            codes, scales = run()
+            expected = torch.zeros(tokens, width, dtype=torch.int8)
+            expected[:, column] = 127
+            peak = torch.full((tokens,), float(value))
+            torch.testing.assert_close(codes.cpu(), expected, rtol=0, atol=0)
+            torch.testing.assert_close(scales.cpu(), torch.nn.functional.silu(peak) * peak / 127, rtol=0.001, atol=1e-6)
 
 
 _UNSMOOTHED = [(1, 128, 0.0, 0), (19, 256, 0.0, 0), (256, 256, 0.0, 0), (256, 512, 4.0, 0), (513, 1024, 0.0, 0)]
@@ -167,7 +209,7 @@ def test_per_token_swiglu_quant(tokens, width, limit, smooth_rank, key):
         block = 32 if key == 3 else 64
         nz = matrix.reshape(k // 16, 16, n // block, block).permute(2, 0, 1, 3).contiguous().unsqueeze(0)
         weight = nz if key == 3 else pack_int4(nz)
-        codes, scales = call_acl(
+        with acl_runner(
             (x if key == 3 else pack_int4(x)).npu(),
             weight.npu(),
             weight_scale.npu(),
@@ -177,7 +219,8 @@ def test_per_token_swiglu_quant(tokens, width, limit, smooth_rank, key):
             limit,
             key,
             width,
-        )
+        ) as run:
+            codes, scales = run()
     projected = projected.float() * x_scale[:, None]
     gate = projected.clamp(max=limit) if limit else projected
     up = projected.clamp(-limit, limit) if limit else projected
