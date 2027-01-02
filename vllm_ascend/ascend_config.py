@@ -35,6 +35,7 @@ from vllm.utils.math_utils import cdiv
 from vllm_ascend.attention.tree_attention.common_tree import TreeSpecConfig, get_tree_spec_config
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 
@@ -685,6 +686,9 @@ def has_deepseek_v41_engram(vllm_config: VllmConfig) -> bool:
     )
 
 
+EngramHostEncoding = Literal["plain", "pair79"]
+
+
 def normalize_engram_config(vllm_config: VllmConfig) -> None:
     """Resolve the unified input before upstream Engram validation and hashing."""
     additional = getattr(vllm_config, "additional_config", None)
@@ -694,6 +698,11 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
     from vllm.config.engram import EngramConfig
 
     options = TypeAdapter(dict[str, Any]).validate_python(additional["engram_config"])
+    resolved = {name: value for name, value in additional.items() if name != "engram_config"}
+    if "host_encoding" in options:
+        encoding = TypeAdapter(EngramHostEncoding).validate_python(options.pop("host_encoding"))
+        if resolved.setdefault("engram_host_encoding", encoding) != encoding:
+            raise ValueError("Conflicting engram_host_encoding and engram_config.host_encoding")
     embedded = options.pop("embedded_pool", None)
     standalone = options.pop("standalone_pool", None)
     if sum(pool is not None for pool in (embedded, standalone, additional.get("shared_engram"))) > 1:
@@ -713,7 +722,6 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
             raise ValueError("standalone_pool backend must match the detected device")
         pool = TypeAdapter(SharedEngramConfig).validate_python(owner)
 
-    resolved = {name: value for name, value in additional.items() if name != "engram_config"}
     if pool is not None:
         resolved["shared_engram"] = dataclasses.asdict(pool)
     vllm_config.engram_config = engram
@@ -909,6 +917,7 @@ class AscendConfig:
     # round-robin instead of taxing every rank for an unshaved peak.
     pcp_decode_balance_flatten_guard_tau: float = Field(default=0.10, ge=0.0, allow_inf_nan=False, strict=True)
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
+    engram_host_encoding: EngramHostEncoding = "plain"
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
@@ -1075,6 +1084,16 @@ class AscendConfig:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
             os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
         engram_config = getattr(vc, "engram_config", None)
+        if self.engram_host_encoding == "pair79":
+            if get_ascend_device_type() != AscendDeviceType.A3 or not has_deepseek_v41_engram(vc):
+                raise ValueError("pair79 requires DeepSeek V4.1 Engram on Atlas A3")
+            if shared_config is not None or engram_config is None or not engram_config.cpu_offload:
+                raise ValueError("pair79 requires local Engram cpu_offload without a pool")
+            if vc.model_config.enable_sleep_mode or vc.load_config.load_format not in ("auto", "safetensors"):
+                raise ValueError("pair79 requires indexed safetensors and does not support sleep mode")
+            # Reject unsupported transfers at startup, before allocating the packed table.
+            if vc.weight_transfer_config is not None:
+                raise ValueError("pair79 does not support online weight transfer")
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend == "a3":
             if not engram_config or not engram_config.cpu_offload:
                 raise ValueError("shared_engram requires Engram cpu_offload")
