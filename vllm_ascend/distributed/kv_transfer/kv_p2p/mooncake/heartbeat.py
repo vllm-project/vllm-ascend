@@ -45,6 +45,8 @@ class MooncakeHeartbeatThread(threading.Thread):
 
     def add_request(self, local_id: str, host: str, port: int, remote_id: str) -> None:
         with self.state_lock:
+            if self.stop_event.is_set():
+                return
             was_empty = not self.requests
             self.requests[local_id] = (host, port, remote_id)
         if was_empty:
@@ -57,10 +59,12 @@ class MooncakeHeartbeatThread(threading.Thread):
     def shutdown(self) -> None:
         self.stop_event.set()
         self.wake_event.set()
-        if self.ident is not None:
-            self.join()
-        with self.state_lock:
-            self.requests.clear()
+        try:
+            if self.ident is not None:
+                self.join()
+        finally:
+            with self.state_lock:
+                self.requests.clear()
 
     def run(self) -> None:
         peers: dict[tuple[str, int], _Peer] = {}
@@ -135,9 +139,11 @@ class MooncakeHeartbeatThread(threading.Thread):
                     else:
                         # An idle connector needs no periodic wakeup.
                         with self.state_lock:
+                            self.wake_event.clear()
+                            if self.stop_event.is_set():
+                                break
                             idle = not self.requests
                         self.wake_event.wait(None if idle else max(0.0, next_send - time.monotonic()))
-                        self.wake_event.clear()
                         next_send = 0.0
             except Exception:
                 logger.exception("Mooncake heartbeat thread failed")
@@ -164,5 +170,11 @@ class MooncakeHeartbeatThread(threading.Thread):
 
     @staticmethod
     def _close_peer(peer: _Peer, poller: Any) -> None:
-        poller.unregister(peer.socket)
-        peer.socket.close(linger=0)
+        try:
+            poller.unregister(peer.socket)
+        except Exception:
+            logger.debug("Ignoring Mooncake heartbeat poller unregister error", exc_info=True)
+        try:
+            peer.socket.close(linger=0)
+        except Exception:
+            logger.debug("Ignoring Mooncake heartbeat socket close error", exc_info=True)
