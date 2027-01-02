@@ -466,8 +466,11 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        output = super().sample_tokens(grammar_output)
-        d2h_record_source_ready(self)
+        with torch.profiler.record_function("MRV2::sample_tokens_submit"):
+            output = super().sample_tokens(grammar_output)
+        if getattr(self, "sparse_kv_offload_manager", None) is not None:
+            with torch.profiler.record_function("MRV2::d2h_record_source_ready"):
+                d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
         # path (v1 parity: v1 finalizes at the end of sample_tokens).
@@ -910,7 +913,9 @@ class NPUModelRunner(GPUModelRunner):
             profile_kwargs["num_dummy_reqs"] = num_dummy_reqs
         forward_failed = True
         with dp_coordination_context:
-            d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
+            if getattr(self, "sparse_kv_offload_manager", None) is not None:
+                with torch.profiler.record_function("MRV2::d2h_retire"):
+                    d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             buffers = getattr(self, "input_buffers", None)
             dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None
             previous_dummy_shape = dummy_buffers.dummy_batch_shape if dummy_buffers is not None else None
@@ -1421,8 +1426,10 @@ class NPUModelRunner(GPUModelRunner):
         # vLLM #56456 added num_active_loras to prepare_inputs on main; it
         # only feeds FastPrefillHelper, which this Ascend path does not use.
         if self.input_buffers.use_upstream_inputs:
-            return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
-        return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+            with torch.profiler.record_function("MRV2::prepare_inputs_upstream"):
+                return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
+        with torch.profiler.record_function("MRV2::prepare_inputs_ascend"):
+            return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
     def prepare_attn(self, input_batch):
         # Siblings share a RoPE position but need distinct KV slots. Apply any
