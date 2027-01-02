@@ -1077,6 +1077,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         A Mamba state handed off at any other position, i.e. a shared-prefix
         junction (``--enable-mamba-shared-prefix-checkpoint``), adds no puts here.
         """
+        # HiSparse GQA only reuses LCM-aligned prefixes. The normal save covers all reusable KV.
+        if self.hisparse_gqa:
+            return []
         coord = self.cache_coordinator
         assert coord is not None
         mamba_tails = [

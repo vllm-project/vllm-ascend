@@ -364,6 +364,30 @@ def finishing_tail():
     return scheduler, request
 
 
+def test_hisparse_gqa_keeps_only_gdn_at_a_partial_boundary(finishing_tail):
+    scheduler, request = finishing_tail
+    scheduler.hisparse_gqa = True
+    scheduler.enable_partial_hash_hits = False
+    scheduler.register_finished_partial_tail(request, ([1, 2, 3, 4], [50]), [(1, 50, 44)])
+    assert scheduler._finished_partial_tail_metas["tail"].boundary_puts == [(1, 50, 44)]
+
+
+def test_packed_indexer_pages_keep_offsets_and_pcp_owners():
+    hashes = [BlockHash(bytes([i]) * 8) for i in range(10)]
+    key = metadata.KeyMetadata("model", 0, 0, 0, 0)
+    db = metadata.ChunkedTokenDatabase([key], [4], None, hash_block_size=4, pages_per_block={0: 3})
+    # Each block holds three 4-byte pages and 4 bytes of padding.
+    db.set_group_buffers({0: [1000]}, {0: [12]}, {0: [16]})
+    chunks = db.process_token_key_strings_with_block_ids(40, hashes, [5, 2])
+    values = [db.prepare_value(start, end, [], block_id=bid) for start, end, _, _, bid in chunks]
+    assert values == [([1080], [4], 5), ([1084], [4], 5), ([1088], [4], 5), ([1032], [4], 2)]
+
+    # Null block 0 skips all three pages without shifting the following hashes or PCP owners.
+    for rank, indices in enumerate(([0, 2, 6, 8], [1, 7])):
+        chunks = db.process_token_key_strings_with_block_ids(36, hashes, [1, 0, 5], shard_rank=rank, shard_size=2)
+        assert [(start // 4, h) for start, _, _, h, _ in chunks] == [(i, hashes[i]) for i in indices]
+
+
 @pytest.mark.parametrize("partial_hits", [False, True])
 def test_finished_partial_tail_pins_exact_sources_through_next_step(finishing_tail, partial_hits):
     scheduler, request = finishing_tail
