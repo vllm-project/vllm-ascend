@@ -15,6 +15,7 @@ from torch import nn
 from torch.nn import functional as F
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SituAndMul
+from vllm.model_executor.model_loader.reload.utils import get_layer_size
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend import utils as ascend_utils
@@ -3696,6 +3697,7 @@ def _stub_moe_runner_init(
     gate=None,
     shared_experts=None,
     fused_mc2_comm=None,
+    alltoall_comm=None,
     divide_shared_output_in_fp16=False,
     routed_scale_mode=None,
     deepgemm=False,
@@ -3703,12 +3705,11 @@ def _stub_moe_runner_init(
 ):
     """Construct AscendMoERunner with a lightweight MoERunner.__init__ stub."""
     moe_config = SimpleNamespace(hidden_dim=4, ep_size=8 if deepgemm else 1, deepgemm_mega_moe=deepgemm)
-    routed_experts = SimpleNamespace(
-        quant_type=QuantType.W4A8MXFP if deepgemm else QuantType.NONE,
-        quant_method=object(),
-        return_with_event=False,
-        router=None,
-    )
+    routed_experts = nn.Module()
+    routed_experts.quant_type = QuantType.W4A8MXFP if deepgemm else QuantType.NONE
+    routed_experts.quant_method = object()
+    routed_experts.return_with_event = False
+    routed_experts.router = None
 
     def init_base_runner(
         runner,
@@ -3749,6 +3750,8 @@ def _stub_moe_runner_init(
 
     def get_comm_method(kind, config):
         assert config is moe_config
+        if kind == MoECommType.ALLTOALL:
+            return alltoall_comm
         return fused_mc2_comm if kind == MoECommType.FUSED_MC2 else None
 
     monkeypatch.setattr(
@@ -3768,6 +3771,33 @@ def _stub_moe_runner_init(
         routed_scale_mode=routed_scale_mode,
         routed_scaling_factor=routed_scaling_factor,
     )
+
+
+def test_dispatcher_buffer_does_not_delay_layerwise_reload(monkeypatch):
+    ids = torch.tensor([0, 1, 0, 1], dtype=torch.int32)
+    comm = SimpleNamespace(token_dispatcher=SimpleNamespace(expert_ids_per_ep_rank=ids))
+    experts = _stub_moe_runner_init(monkeypatch, alltoall_comm=comm).routed_experts
+    experts.weight = nn.Parameter(torch.ones(4, 2))
+
+    assert experts.get_buffer("expert_ids_per_ep_rank") is ids
+    assert "expert_ids_per_ep_rank" not in experts.state_dict()
+    assert get_layer_size(experts) == experts.weight.numel()
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_runner_validates_shared_experts_after_reload(monkeypatch, overlap):
+    runner = _stub_moe_runner_init(monkeypatch)
+    shared = MagicMock(multistream_overlap=overlap)
+    runner.ascend_shared_experts = shared
+    calls = []
+    finalize = MagicMock(side_effect=lambda: calls.append("finalize"))
+    shared.validate_consistency.side_effect = lambda: calls.append("validate_consistency")
+    monkeypatch.setattr(fused_moe_module.MoERunner, "process_weights_after_loading", finalize)
+
+    runner.process_weights_after_loading()
+
+    finalize.assert_called_once_with()
+    assert calls == ["finalize"] + (["validate_consistency"] if overlap else [])
 
 
 @pytest.mark.parametrize("divide_shared", [False, True])

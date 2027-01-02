@@ -145,9 +145,9 @@ def test_shared_runner_checks_linear_layout(monkeypatch, gather_output, input_is
     monkeypatch.setattr(shared_module, "get_shared_expert_tp_group", lambda: group)
     if gather_output or not input_is_parallel:
         with pytest.raises(ValueError, match="partitioned down input"):
-            AscendSharedExperts(layer, moe, QuantType.NONE, SimpleNamespace())
+            AscendSharedExperts(layer, moe, QuantType.NONE)
     else:
-        executor = AscendSharedExperts(layer, moe, QuantType.NONE, SimpleNamespace())
+        executor = AscendSharedExperts(layer, moe, QuantType.NONE)
         assert executor.finegrained_tp_group is group
         assert not executor.megamoe_shared_weights_ready
 

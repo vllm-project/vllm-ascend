@@ -250,7 +250,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 shared_experts,
                 self.moe_config,
                 self.quant_type,
-                self._quant_method,
             )
             if self.moe_config.deepgemm_mega_moe:
                 routed_experts._deepgemm_mega_moe_shared_experts = weakref.ref(self.ascend_shared_experts)
@@ -275,11 +274,22 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         if alltoall_comm is not None:
             expert_ids_per_ep_rank = getattr(alltoall_comm.token_dispatcher, "expert_ids_per_ep_rank", None)
             if expert_ids_per_ep_rank is not None:
+                # The dispatcher builds this map locally. Counting it as checkpoint
+                # data prevents layerwise reload from releasing each layer's weights.
+                expert_ids_per_ep_rank.weight_loader_numel = 0
                 self.routed_experts.register_buffer(
                     "expert_ids_per_ep_rank",
                     expert_ids_per_ep_rank,
                     persistent=False,
                 )
+
+    def process_weights_after_loading(self) -> None:
+        super().process_weights_after_loading()
+        # Routed experts can finish while shared projections are still on meta.
+        # The runner is finalized after both sets of weights have been restored.
+        shared = self.ascend_shared_experts
+        if shared is not None and shared.multistream_overlap:
+            shared.validate_consistency()
 
     def restore_routed_experts_rows(self, topk_ids: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         return collect_local_routing_rows(

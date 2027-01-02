@@ -31,7 +31,7 @@ from vllm.model_executor.layers.activation import (
     SituAndMul,
     SwigluOAIAndMul,
 )
-from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodBase
+from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
@@ -176,7 +176,6 @@ class AscendSharedExperts:
         layer: torch.nn.Module,
         moe_config: FusedMoEConfig,
         quant_type: QuantType,
-        quant_method: FusedMoEMethodBase,
     ):
         """`quant_type` is the ROUTED experts' quant type: it gates whether
         the routed MegaMoe path supports stacking the shared-expert fusion.
@@ -248,21 +247,6 @@ class AscendSharedExperts:
         # Handed out by megamoe_shared_fusion() and filled in place once the
         # shared linears are rebuilt; see MegamoeSharedExpertFusion.
         self._megamoe_shared_fusion = MegamoeSharedExpertFusion()
-
-        if self.multistream_overlap:
-            # Wrap the quant_method's process_weights_after_loading to validate that
-            # splitting shared expert computation (gate_up projection, activation,
-            # then down projection) yields identical results to integrated
-            # computation after weight loading.
-            original_process_weights = quant_method.process_weights_after_loading
-
-            @wraps(original_process_weights)
-            def wrapped_process_weights(*args, **kwargs):
-                result = original_process_weights(*args, **kwargs)
-                self.validate_consistency()
-                return result
-
-            quant_method.process_weights_after_loading = wrapped_process_weights  # type: ignore
 
         self._setup_megamoe_shared_fusion()
 
