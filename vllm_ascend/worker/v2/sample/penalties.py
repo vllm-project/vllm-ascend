@@ -170,6 +170,59 @@ def apply_penalties(
     )
 
 
+def decode_prompt_bin_mask(packed_mask: torch.Tensor, vocab_size: int) -> torch.Tensor:
+    """Expand ``prompt_bin_mask`` (uint32 words, 32 token bits per word) to bool.
+
+    CPU/torch parity oracle for the bits_matrix block in ``_penalties_kernel``:
+    bit ``b`` of word ``w`` stands for vocabulary index ``w * 32 + b``.
+    """
+    words = triton.cdiv(vocab_size, 32)
+    mask = packed_mask[:, :words].to(torch.int64)
+    bit_masks = torch.arange(32, device=mask.device, dtype=torch.int64)
+    bits = (mask.unsqueeze(-1) & (1 << bit_masks)) != 0  # [reqs, words, 32]
+    return bits.reshape(mask.shape[0], words * 32)[:, :vocab_size].to(torch.bool)
+
+
+def apply_penalties_torch(
+    logits: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    token_ids: torch.Tensor,
+    expanded_local_pos: torch.Tensor,
+    repetition_penalty: torch.Tensor,
+    frequency_penalty: torch.Tensor,
+    presence_penalty: torch.Tensor,
+    prompt_bin_mask: torch.Tensor,
+    output_bin_counts: torch.Tensor,
+) -> torch.Tensor:
+    """Pure torch implementation of ``apply_penalties`` (reference / test oracle).
+
+    Mirrors ``_penalties_kernel`` operation for operation but is written as
+    plain tensor math so it runs on CPU as well as on NPU. It is not on the
+    serving path; tests compare it against the Triton kernel on device.
+    """
+    out = logits.to(torch.float32).clone()
+    num_tokens, vocab_size = out.shape
+    prompt_masks = decode_prompt_bin_mask(prompt_bin_mask, vocab_size)
+    for token_idx in range(num_tokens):
+        req = int(expanded_idx_mapping[token_idx].item())
+        rep = float(repetition_penalty[req].item())
+        freq = float(frequency_penalty[req].item())
+        pres = float(presence_penalty[req].item())
+        pos = int(expanded_local_pos[token_idx].item())
+        start = token_idx - pos
+        counts = output_bin_counts[req].to(torch.int32).clone()
+        for prev_pos in range(pos):
+            prev_token = int(token_ids[start + prev_pos + 1].item())
+            counts[prev_token] += 1
+        row = out[token_idx]
+        if rep != 1.0:
+            scale = torch.where(prompt_masks[req] | (counts != 0), rep, 1.0).to(row.dtype)
+            row.mul_(torch.where(row > 0, 1.0 / scale, scale))
+        row.sub_(freq * counts.to(row.dtype))
+        row.sub_(pres * (counts != 0).to(row.dtype))
+    return out
+
+
 @triton.jit
 def _bincount_kernel(
     expanded_idx_mapping_ptr,
