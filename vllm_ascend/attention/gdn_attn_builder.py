@@ -64,6 +64,32 @@ def _stable_argsort_for_npu(tensor: torch.Tensor) -> torch.Tensor:
     return torch.argsort(tensor, stable=True)
 
 
+def _sort_free_binary_partition(
+    mask: torch.Tensor,
+    num_non_spec: int,
+    device: torch.device | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stable binary partition on CPU with a single non-blocking H2D copy.
+
+    A stable argsort of a 0/1 mask orders all False (non-spec) indices ascending,
+    then all True (spec) indices ascending. Computing the two 1D nonzero groups
+    on CPU via ``as_tuple=True`` and copying the packed index tensor to ``device``
+    once with ``non_blocking=True`` avoids both ``aclnnSort`` AiCPU fallback and
+    device-side ``torch.nonzero`` data-dependent D2H stream synchronizations.
+    """
+    if mask.dtype != torch.bool:
+        mask = mask.to(torch.bool)
+    non_spec_all = torch.nonzero(~mask, as_tuple=True)[0]
+    spec_all = torch.nonzero(mask, as_tuple=True)[0]
+    target_device = mask.device if device is None else device
+    if target_device == mask.device and non_spec_all.numel() == num_non_spec:
+        return non_spec_all, spec_all
+    index = torch.cat((non_spec_all, spec_all))
+    if target_device != index.device:
+        index = index.to(device=target_device, non_blocking=True)
+    return index[:num_non_spec], index[num_non_spec:]
+
+
 def _remove_spec_graph_padding_queries(
     common_attn_metadata: CommonAttentionMetadata,
     num_decode_draft_tokens_cpu: torch.Tensor | None,
@@ -1265,15 +1291,18 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     spec_sequence_masks_cpu,
                     num_spec_decodes,
                 )
-                spec_token_masks = torch.repeat_interleave(
-                    spec_sequence_masks,
-                    query_lens,
-                    output_size=query_start_loc_cpu[-1].item(),
+                query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
+                spec_token_masks_cpu = torch.repeat_interleave(
+                    spec_sequence_masks_cpu,
+                    query_lens_cpu,
+                    output_size=int(query_start_loc_cpu[-1].item()),
                 )
-                index = _stable_argsort_for_npu(spec_token_masks)
                 num_non_spec_tokens = num_prefill_tokens + num_decode_tokens
-                non_spec_token_indx = index[:num_non_spec_tokens]
-                spec_token_indx = index[num_non_spec_tokens:]
+                non_spec_token_indx, spec_token_indx = _sort_free_binary_partition(
+                    spec_token_masks_cpu,
+                    num_non_spec_tokens,
+                    device=query_start_loc.device,
+                )
 
                 spec_state_indices_tensor = torch.index_select(
                     block_table_tensor[:, : self.num_spec + 1],
