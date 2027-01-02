@@ -58,12 +58,12 @@ def test_startup_overlay_enables_detector(tmp_path: Path):
         hot_reload=False,
         startup_overlay={
             "detector": {
-                "token_repeat": {"enabled": True, "window": 8, "repeat_sum_threshold": 4},
+                "token_repeat": {"enabled": True, "think_end": 8},
             }
         },
     )
     assert cfg.detector_get("token_repeat", "enabled") is True
-    assert cfg.detector_get("token_repeat", "window") == 8
+    assert cfg.detector_get("token_repeat", "think_end") == 8
 
 
 def test_malformed_json_keeps_previous(tmp_path: Path):
@@ -75,7 +75,7 @@ def test_malformed_json_keeps_previous(tmp_path: Path):
         ensure_file=True,
         hot_reload=True,
         startup_overlay={
-            "detector": {"token_repeat": {"enabled": True, "window": 16}},
+            "detector": {"token_repeat": {"enabled": True, "think_end": 16}},
         },
     )
     cfg._reload_interval = 0.01  # UT: avoid waiting fixed 3s
@@ -85,7 +85,7 @@ def test_malformed_json_keeps_previous(tmp_path: Path):
     time.sleep(0.02)
     changed = cfg.reload(force=True)
     assert changed is False or cfg.detector_get("token_repeat", "enabled") is True
-    assert cfg.detector_get("token_repeat", "window") == 16
+    assert cfg.detector_get("token_repeat", "think_end") == 16
 
 
 def test_hot_reload_picks_up_detector_enable(tmp_path: Path):
@@ -105,9 +105,7 @@ def test_hot_reload_picks_up_detector_enable(tmp_path: Path):
             "detector": {
                 "token_repeat": {
                     "enabled": True,
-                    "window": 8,
-                    "repeat_sum_threshold": 4,
-                    "min_tokens": 4,
+                    "think_end": 8,
                 }
             }
         },
@@ -183,27 +181,44 @@ def test_dump_manual_trigger_unknown_key_rejected():
         validate_runtime_config(data)
 
 
-def test_token_repeat_window_wrong_type_rejected():
+def test_legacy_token_repeat_isolated_at_startup_and_reload(tmp_path: Path):
+    legacy = {"window": 32, "min_tokens": 32, "repeat_sum_threshold": 64, "consecutive_hits": 1, "ignore_token_ids": []}
+    cfg_path = tmp_path / "runtime_config.json"
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path,
+        startup_overlay={"detector": {"token_repeat": {"enabled": True, **legacy}, "logits_finite": {"enabled": True}}},
+    )
+    assert cfg.detector_get("logits_finite", "enabled") is True
+    assert cfg.detector_get("token_repeat", "enabled") is False
+    assert legacy.keys().isdisjoint(cfg.detector_section("token_repeat"))
+
+    _write(cfg_path, {"detector": {"token_repeat": {"enabled": True}}, "dump": {"auto_max_times": 2}})
+    assert cfg.reload(force=True)
+    assert cfg.detector_get("token_repeat", "enabled") is True
+    _write(
+        cfg_path,
+        {"detector": {"token_repeat": {"enabled": True, "algorithm": "window"}}, "dump": {"auto_max_times": 3}},
+    )
+    assert cfg.reload(force=True)
+    assert cfg.auto_dump_max_times() == 3
+    assert cfg.detector_get("token_repeat", "enabled") is False
+
+    _write(cfg_path, {"detector": {"token_repeat": {"window": 32, "unknown_key": 32}}, "dump": {"auto_max_times": 4}})
+    assert not cfg.reload(force=True)
+    assert cfg.auto_dump_max_times() == 3
+
+
+@pytest.mark.parametrize("value, error", [("x", "detector.token_repeat.think_end"), (2.7, "must be an integer")])
+def test_token_repeat_think_end_wrong_type_rejected(value, error):
     from copy import deepcopy
 
     from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
     from vllm_ascend.observability.runtime_config.config import validate_runtime_config
 
     data = deepcopy(_DEFAULTS)
-    data["detector"]["token_repeat"]["window"] = "x"
-    with pytest.raises(ValueError, match="detector.token_repeat.window"):
-        validate_runtime_config(data)
-
-
-def test_token_repeat_window_non_integer_float_rejected():
-    from copy import deepcopy
-
-    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
-    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
-
-    data = deepcopy(_DEFAULTS)
-    data["detector"]["token_repeat"]["window"] = 2.7
-    with pytest.raises(ValueError, match="must be an integer"):
+    data["detector"]["token_repeat"]["think_end"] = value
+    with pytest.raises(ValueError, match=error):
         validate_runtime_config(data)
 
 
@@ -539,25 +554,25 @@ def test_same_mtime_content_change_reloads_via_digest(tmp_path: Path):
         hot_reload=True,
     )
     # Equal-length values so st_size can stay stable; pin mtime after rewrite.
-    _write(cfg_path, {"detector": {"token_repeat": {"enabled": False, "window": 10}}})
+    _write(cfg_path, {"detector": {"token_repeat": {"enabled": False, "think_end": 10}}})
     assert cfg.reload(force=True) is True
-    assert cfg.detector_get("token_repeat", "window") == 10
+    assert cfg.detector_get("token_repeat", "think_end") == 10
     pinned = cfg_path.stat().st_mtime_ns
     version_before = float(cfg.config_version)
     det = TokenRepeatDetector(runtime_config=cfg, runner=None)
     assert det.enabled is False
-    assert det._window == 10
+    assert det._think_end == 10
     applied = det._applied_config_version
 
-    _write(cfg_path, {"detector": {"token_repeat": {"enabled": False, "window": 33}}})
+    _write(cfg_path, {"detector": {"token_repeat": {"enabled": False, "think_end": 33}}})
     os.utime(cfg_path, ns=(pinned, pinned))
     assert cfg_path.stat().st_mtime_ns == pinned
     assert cfg.reload(force=False) is True
-    assert cfg.detector_get("token_repeat", "window") == 33
+    assert cfg.detector_get("token_repeat", "think_end") == 33
     # Revision must advance even when file mtime is unchanged.
     assert float(cfg.config_version) > version_before
     det.refresh_from_config()
-    assert det._window == 33
+    assert det._think_end == 33
     assert det._applied_config_version != applied
 
 
@@ -646,15 +661,15 @@ def test_mtime_change_without_content_change_skips_reload(tmp_path: Path, mtime_
         ensure_file=True,
         hot_reload=True,
     )
-    _write(cfg_path, {"detector": {"token_repeat": {"enabled": True, "window": 8}}})
+    _write(cfg_path, {"detector": {"token_repeat": {"enabled": True, "think_end": 8}}})
     assert cfg.reload(force=True) is True
-    assert cfg.detector_get("token_repeat", "window") == 8
+    assert cfg.detector_get("token_repeat", "think_end") == 8
     digest_before = cfg._content_digest
     changed_mtime = cfg_path.stat().st_mtime + mtime_offset
     os.utime(cfg_path, (changed_mtime, changed_mtime))
     assert cfg.reload(force=False) is False
     assert cfg._content_digest == digest_before
-    assert cfg.detector_get("token_repeat", "window") == 8
+    assert cfg.detector_get("token_repeat", "think_end") == 8
 
 
 # ---- JSONC (loads_jsonc lives in config.py) ---------------------------------
