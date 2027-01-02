@@ -16,7 +16,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
-from functools import lru_cache
+from functools import cache, lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -374,8 +374,10 @@ class BaseDeviceAdaptor:
         """Return mHC outputs, optional FP32 router input and optional packed QKV."""
         # The A2/A3 kernel specializes the post-mix layout for DeepSeek V4.1 Flash.
         if (
+            # The delivered mHC pre/post pair owns the whole mixing step.
+            get_current_hardware_profile().supports(HardwareCapability.MHC_V41_DELIVERED)
             # TODO(#28480): Optimize HcPostPreNorm for disaggregated PD before enabling fusion here.
-            is_disaggregated
+            or is_disaggregated
             or x.shape[0] == 0
             or residual.shape[1:] != (4, 5120)
             or iterations < 1
@@ -422,6 +424,11 @@ class BaseDeviceAdaptor:
         return None
 
     @staticmethod
+    def supports_dsa_candidate_filter() -> bool:
+        """Return whether DeepSeek-V4.1 can use the folded two-level candidate TopK."""
+        return True
+
+    @staticmethod
     def host_register_flags() -> int:
         """ACL host registration flags for all Ascend device families."""
         # PINNED is unnecessary for UVA and can fail on newer HDK versions.
@@ -437,6 +444,80 @@ class BaseDeviceAdaptor:
             if op is not None:
                 return op(x, weight, epsilon)
         return None
+
+    @staticmethod
+    @cache
+    def _load_cann_transformer_op(op_name: str):
+        """Load a CANN-delivered transformer operator used by the V4.1 delivered mHC path."""
+        try:
+            import_module("cann_ops_transformer")
+        except ImportError as exc:
+            raise RuntimeError(
+                f"cann_ops_transformer.{op_name} is required when enabled on this hardware profile."
+            ) from exc
+        op = getattr(torch.ops.cann_ops_transformer, op_name, None)
+        if op is None:
+            raise RuntimeError(f"cann_ops_transformer.{op_name} is required when enabled on this hardware profile.")
+        return op
+
+    @staticmethod
+    def mhc_pre_v41(
+        x: torch.Tensor,
+        hc_fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        hc_mult: int,
+        sinkhorn_iters: int,
+        norm_eps: float,
+        hc_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Dispatch DeepSeek-V4.1 mHC pre-layer Sinkhorn to the delivered op.
+
+        Unlike the in-tree ``npu_hc_pre_v3`` operator, the delivered
+        ``mhc_pre_sinkhorn`` returns the full ``(y, post, comb, pre)`` tuple
+        with ``outFlag=True``. ``x`` and ``hc_fn`` are already padded by the
+        caller to a width the operator accepts, and ``sinkhorn_iters`` has the
+        operator's floor applied.
+        """
+        if not get_current_hardware_profile().supports(HardwareCapability.MHC_V41_DELIVERED):
+            raise RuntimeError("DeepSeek-V4.1 delivered mHC requires HardwareCapability.MHC_V41_DELIVERED.")
+        op = BaseDeviceAdaptor._load_cann_transformer_op("mhc_pre_sinkhorn")
+        # CANN mhc_pre_sinkhorn schema: (x, phi, alpha, bias, hcMult,
+        # numIters, hcEps, normEps, outFlag). hcEps precedes normEps, and
+        # outFlag=True returns (y, post, h_res, h_pre, ...).
+        out = op(
+            x,
+            hc_fn,
+            hc_scale,
+            hc_base,
+            hc_mult,
+            sinkhorn_iters,
+            hc_eps,
+            norm_eps,
+            True,
+        )
+        if len(out) < 4:
+            raise RuntimeError(f"mhc_pre_sinkhorn returned {len(out)} values; four are required for DeepSeek-V4.1")
+        y, post, h_res, pre = out[:4]
+        return y, post, h_res.reshape(-1, hc_mult, hc_mult), pre
+
+    @staticmethod
+    def mhc_post_v41(
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+    ) -> torch.Tensor:
+        """Dispatch DeepSeek-V4.1 mHC post-layer residual update to the delivered op.
+
+        ``residual`` is the ``[T, n, D]`` stream, ``comb`` the ``[T, n, n]``
+        Sinkhorn matrix, and ``x``/``post`` the ``[T, D]``/``[T, n]`` sub-layer
+        output and coefficients, matching the delivered ``mhc_post`` schema.
+        """
+        if not get_current_hardware_profile().supports(HardwareCapability.MHC_V41_DELIVERED):
+            raise RuntimeError("DeepSeek-V4.1 delivered mHC requires HardwareCapability.MHC_V41_DELIVERED.")
+        op = BaseDeviceAdaptor._load_cann_transformer_op("mhc_post")
+        return op(residual, comb, x, post)
 
     @staticmethod
     def apply_partial_rotary_inplace(x, cos, sin, *, start, end, inverse=False):

@@ -1096,12 +1096,19 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         cu_seqlens_ori_kv: torch.Tensor | None,
     ) -> torch.Tensor:
         # DSpark widens the SWA window to include the whole draft block.
-        # Metadata and execution must use the same window so split-G cores
-        # agree on the number of KV iterations and synchronization events.
-        # These values change attention semantics even for the same ratio.
+        # Execution keeps that window so split-G cores agree on KV iterations;
+        # the delivered metadata contract below moves visibility into the
+        # explicit index list and reports unspecified bounds instead.
         layer_name = f"c{self.compressor_ratio}"
         ori_win_left, ori_win_right = req.ori_win_left, req.ori_win_right
         dspark_swa = req.dspark_swa_indices is not None
+        metadata_ori_win_left = ori_win_left
+        metadata_ori_win_right = ori_win_right
+        if dspark_swa and get_current_hardware_profile().smla_quant_mode != 1:
+            # Non-causal metadata expresses visibility through the explicit
+            # index list; delivered readers require unspecified bounds.
+            metadata_ori_win_left = -1
+            metadata_ori_win_right = -1
         key = ("sas", layer_name, ori_win_left, ori_win_right, dspark_swa)
         use_specialized_metadata = self._use_specialized_metadata()
         output_key = ("sas_output", key)
@@ -1149,8 +1156,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                 cmp_ratio=cmp_ratio,
                 ori_mask_mode=0 if dspark_swa else 4,
                 cmp_mask_mode=3,  # 3:causal
-                ori_win_left=ori_win_left,
-                ori_win_right=ori_win_right,
+                ori_win_left=metadata_ori_win_left,
+                ori_win_right=metadata_ori_win_right,
                 layout_q="TND",
                 layout_kv=_dsa_layout_kv(self.vllm_config),
                 has_ori_kv=True,
@@ -1660,6 +1667,9 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         metadata_kwargs = kv_plan.get_dsa_sparse_attn_metadata_kwargs(self.seqused_q.device)
         tp_size = self.vllm_config.parallel_config.tensor_parallel_size
         n_local_heads = self.model_config.hf_config.num_attention_heads // tp_size
+        delivered_dspark_windows = (
+            dspark_swa_indices is not None and get_current_hardware_profile().smla_quant_mode != 1
+        )
 
         def build_attention_metadata() -> torch.Tensor:
             if build_dspark_swa is not None:
@@ -1683,8 +1693,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                 cmp_ratio=1,
                 ori_mask_mode=0 if dspark_swa_indices is not None else 4,
                 cmp_mask_mode=3,
-                ori_win_left=ori_win_left,
-                ori_win_right=ori_win_right,
+                ori_win_left=(-1 if delivered_dspark_windows else ori_win_left),
+                ori_win_right=(-1 if delivered_dspark_windows else ori_win_right),
                 layout_q="TND",
                 layout_kv=_dsa_layout_kv(self.vllm_config),
                 has_ori_kv=True,

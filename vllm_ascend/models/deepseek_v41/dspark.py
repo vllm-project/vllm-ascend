@@ -517,12 +517,20 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
     def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
         return draft_ids  # full-vocab: draft ids are target ids
 
+    def reset_weight_dependent_caches(self) -> None:
+        """Refresh caches derived from weights after an in-place load."""
+        for module in self.modules():
+            reset = getattr(module, "reset_hc_pre_cache", None)
+            if reset is not None:
+                reset()
+
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
         spec_step_idx: int = 0,
     ) -> torch.Tensor | None:
         del spec_step_idx
+
         return self.model.compute_logits(
             hidden_states,
             self.lm_head,
@@ -684,6 +692,8 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
 
             prepare_flashmla_input_projections(self.model.layers.values())
 
+        # Draft layers keep the same weight-derived mHC caches as the target.
+        self.reset_weight_dependent_caches()
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
         return loaded_params
 

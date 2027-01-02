@@ -39,6 +39,8 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.indexer import DeepseekV41Indexer
@@ -2060,6 +2062,53 @@ def test_a5_async_plans_use_real_lengths_and_first_consumption_order(builders, m
         addresses = current
 
 
+def test_mode4_smla_plan_passes_explicit_contract(builders, monkeypatch):
+    owners = builders(rank=0)
+    swa_builder = owners["swa"]
+    for owner in (swa_builder, swa_builder._global_builder):
+        owner._uses_a5_packed_cache = True
+        # Mode 4 preallocates the larger plan capacity before any capture.
+        owner._a5_smla_metadata = torch.empty(dsa_v41.V41_MODE4_METADATA_BUFFER_SIZE, dtype=torch.int32)
+        owner._a5_smla_length_rows = torch.empty(64, 1, dtype=torch.int32)
+    swa_builder.vllm_config.model_config.hf_text_config.compress_ratios = [0, 0, 2, 2, 1, 1]
+    profile = replace(get_hardware_profile(AscendDeviceType.A5), smla_quant_mode=4)
+    monkeypatch.setattr(dsa_v41, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(
+        dsa_v41,
+        "DeviceOperator",
+        SimpleNamespace(supports_dsa_candidate_filter=lambda: False),
+    )
+    calls = []
+    resized = dsa_v41.V41_METADATA_BUFFER_SIZE + 32
+
+    def plan(ori, cmp, **kwargs):
+        calls.append((ori.clone(), cmp.clone(), kwargs))
+        return torch.ones(resized, dtype=torch.int32)
+
+    for owner in (swa_builder, swa_builder._global_builder):
+        owner._device_backend = SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=plan)
+    batch = _batch(2, 0, "prefill")
+    with swa_builder.defer_device_metadata(in_graph=batch.graph):
+        result = _build_planes(owners, batch)[PREFIXES["swa"]]
+    tasks = swa_builder.take_device_metadata_tasks()
+    assert len(tasks) == 3
+    for ratio in (0, 2, 1):
+        dict(zip((0, 2, 1), tasks))[ratio].run()
+
+    assert len(calls) == 3
+    for ratio, (_, _, kwargs) in zip((0, 2, 1), calls):
+        assert kwargs["quant_mode"] == 4
+        assert kwargs["has_cmp_kv"] is bool(ratio)
+        assert kwargs["ori_topk"] == swa_builder._window_size
+        assert kwargs["cmp_topk"] == (3 if ratio else 0)
+        assert kwargs["cmp_ratio"] == (ratio if ratio else 1)
+        assert kwargs["max_seqlen_cmp_kv"] == (max(kwargs["max_seqlen_ori_kv"] // ratio, 1) if ratio else 0)
+        assert (kwargs["seqused_cmp_kv"] is None) is (ratio == 0)
+    assert all(result.a5_smla_plans[ratio].numel() == resized for ratio in (0, 2, 1))
+    assert result.smla_metadata is result.a5_smla_plans[0]
+    assert result.smla_metadata.data_ptr() == swa_builder._a5_smla_metadata.data_ptr()
+
+
 @pytest.mark.parametrize("draft", [False, True])
 def test_flashmla_decode_preserves_rows_without_smla_plans(builders, monkeypatch, draft):
     fixture = builders(max_seqs=4)["swa"]
@@ -2086,6 +2135,7 @@ def test_flashmla_decode_preserves_rows_without_smla_plans(builders, monkeypatch
     with builder.defer_device_metadata(in_graph=True):
         result = builder.build(0, common, full_graph_mode=True)
     assert result.a5_smla_plans is None
+    assert result.a5_smla_plan_lengths is None
     assert result.smla_metadata is None
     assert not builder.take_device_metadata_tasks()
     assert result.flat_slot_mapping is not None
@@ -2095,12 +2145,16 @@ def test_flashmla_decode_preserves_rows_without_smla_plans(builders, monkeypatch
 
 
 @pytest.mark.parametrize("in_graph", [False, True])
-def test_a5_noncausal_draft_plan_keeps_actual_window_lengths(builders, monkeypatch, in_graph):
+@pytest.mark.parametrize("delivered", [False, True], ids=["a5", "mode4"])
+def test_noncausal_draft_plan_keeps_actual_window_lengths(builders, monkeypatch, in_graph, delivered):
     builder = builders()["swa"]
     builder._uses_a5_packed_cache = True
     builder._a5_smla_metadata = torch.empty(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
     builder._a5_smla_length_rows = torch.empty(64, 1, dtype=torch.int32)
     builder.vllm_config.model_config.hf_text_config.compress_ratios = [0, 0, 2, 1]
+    if delivered:
+        profile = replace(get_hardware_profile(AscendDeviceType.A5), smla_quant_mode=4)
+        monkeypatch.setattr(dsa_v41, "get_current_hardware_profile", lambda: profile)
     calls = []
 
     def make_indices(*args, **kwargs):
@@ -2127,6 +2181,8 @@ def test_a5_noncausal_draft_plan_keeps_actual_window_lengths(builders, monkeypat
     assert torch.count_nonzero(ori[common.num_actual_tokens :]) == 0
     assert torch.count_nonzero(cmp) == 0
     assert not kw["has_cmp_kv"]
+    expected_window = (-1, -1) if delivered else (builder._window_size - 1, 0)
+    assert (result.ori_win_left, result.ori_win_right) == expected_window
 
 
 @pytest.mark.parametrize(
@@ -2149,3 +2205,142 @@ def test_a5_async_plans_reject_unsupported_visibility_contract(
     with pytest.raises(ValueError, match=error):
         dsa_v41.AscendDSAV41MetadataBuilder.build(builder, 0, common)
     builder._device_backend.mixed_quant_sparse_flash_mla_metadata.assert_not_called()
+
+
+def test_a5_async_plans_publish_the_lengths_they_were_built_from(builders):
+    owners = builders(rank=0)
+    builder = owners["swa"]
+    builder.vllm_config.model_config.hf_text_config.compress_ratios = [0, 0, 2, 2, 1, 1]
+    builder._uses_a5_packed_cache = True
+    builder._global_builder._uses_a5_packed_cache = True
+    builder._a5_smla_metadata = torch.empty(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    builder._a5_smla_length_rows = torch.empty(64, 1, dtype=torch.int32)
+    planned_with = []
+
+    def plan(ori, cmp, **kwargs):
+        planned_with.append((ori, cmp))
+        return torch.ones(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
+
+    builder._device_backend = SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=plan)
+    batch = _batch(2, 0, "prefill")
+    with builder.defer_device_metadata(in_graph=batch.graph):
+        result = _build_planes(owners, batch)[PREFIXES["swa"]]
+
+    lengths = result.a5_smla_plan_lengths
+    assert lengths is not None
+    assert list(lengths) == [0, 2, 1] == list(result.a5_smla_plans)
+    for ratio in (0, 2, 1):
+        plan_ori, plan_cmp = lengths[ratio]
+        assert plan_ori.dtype == torch.int32 and plan_ori.shape == (64, 1)
+        assert plan_cmp.dtype == torch.int32 and plan_cmp.shape == (64, 1)
+        assert plan_ori is builder._a5_smla_plan_lengths[ratio][0]
+        assert plan_cmp is builder._a5_smla_plan_lengths[ratio][1]
+    assert len({lengths[ratio][1].data_ptr() for ratio in (0, 2, 1)}) == 3
+
+    tasks = builder.take_device_metadata_tasks()
+    assert len(tasks) == 3
+    for task in tasks:
+        task.run()
+    rows = result.num_actual_tokens
+    for ratio, (ori, cmp) in zip((0, 2, 1), planned_with):
+        assert ori.shape == (rows, 1) and cmp.shape == (rows, 1)
+        assert ori.data_ptr() == lengths[ratio][0].data_ptr()
+        assert cmp.data_ptr() == lengths[ratio][1].data_ptr()
+    assert torch.count_nonzero(lengths[0][1][:rows]) == 0
+
+    with builder.defer_device_metadata(in_graph=batch.graph):
+        reused = _build_planes(owners, batch)[PREFIXES["swa"]]
+    assert reused is not result
+    assert list(reused.a5_smla_plan_lengths) == [0, 2, 1] == list(reused.a5_smla_plans)
+    for ratio in (0, 2, 1):
+        assert reused.a5_smla_plans[ratio] is result.a5_smla_plans[ratio]
+        assert reused.a5_smla_plan_lengths[ratio][:] == lengths[ratio][:]
+        assert all(
+            reused_length is planned_length
+            for reused_length, planned_length in zip(reused.a5_smla_plan_lengths[ratio], lengths[ratio])
+        )
+
+
+def test_a5_empty_batch_zeroes_published_plan_lengths(builders):
+    template = builders(world=1, max_seqs=4)["swa"]
+    builder = dsa_v41.AscendDSAV41SWAMetadataBuilder(
+        template.kv_cache_spec, template.layer_names, template.vllm_config, torch.device("cpu")
+    )
+    builder.vllm_config.model_config.hf_text_config.compress_ratios = [0, 2, 1]
+    builder._uses_a5_packed_cache = True
+    builder._a5_smla_metadata = torch.empty(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    builder._a5_smla_length_rows = torch.empty(64, 1, dtype=torch.int32)
+    builder._a5_smla_plans = {
+        0: builder._a5_smla_metadata,
+        2: torch.empty_like(builder._a5_smla_metadata),
+        1: torch.empty_like(builder._a5_smla_metadata),
+    }
+    builder._a5_smla_plan_lengths = {
+        ratio: (
+            torch.full((64, 1), 7, dtype=torch.int32),
+            torch.full((64, 1), 7, dtype=torch.int32),
+        )
+        for ratio in (0, 2, 1)
+    }
+    builder._device_backend = SimpleNamespace(
+        mixed_quant_sparse_flash_mla_metadata=Mock(side_effect=AssertionError("empty batch must not plan"))
+    )
+    batch = _batch(8, 7, "empty")
+    common = batch.local.replace(pcp_context=None, pcp_cache_group_idx=0)
+    with builder.defer_device_metadata(in_graph=False):
+        result = builder.build(
+            0,
+            common,
+            num_actual_reqs=batch.local.num_reqs,
+            full_graph_mode=False,
+            common_v41_metadata={},
+            common_v41_batch_metadata={},
+        )
+    tasks = builder.take_device_metadata_tasks()
+    assert len(tasks) == 3
+    for task in tasks:
+        task.run()
+    assert result.num_actual_tokens == 0
+    for plan_ori, plan_cmp in result.a5_smla_plan_lengths.values():
+        assert torch.count_nonzero(plan_ori) == 0
+        assert torch.count_nonzero(plan_cmp) == 0
+
+
+def test_a5_shared_plan_without_lengths_raises(builders):
+    owners = builders(rank=0)
+    builder = owners["swa"]
+    builder.vllm_config.model_config.hf_text_config.compress_ratios = [0, 0, 2, 2, 1, 1]
+    builder._uses_a5_packed_cache = True
+    builder._global_builder._uses_a5_packed_cache = True
+    builder._a5_smla_metadata = torch.empty(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    builder._a5_smla_length_rows = torch.empty(64, 1, dtype=torch.int32)
+    builder._device_backend = SimpleNamespace(
+        mixed_quant_sparse_flash_mla_metadata=lambda *args, **kwargs: torch.ones(
+            dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32
+        )
+    )
+    batch = _batch(2, 0, "prefill")
+    common = batch.local.replace(pcp_context=None, pcp_cache_group_idx=0)
+    shared: dict[str, Any] = {}
+    kwargs = {
+        "num_actual_reqs": batch.local.num_reqs,
+        "full_graph_mode": batch.graph,
+        "common_v41_metadata": {},
+        "common_v41_batch_metadata": shared,
+    }
+    with builder.defer_device_metadata(in_graph=batch.graph):
+        builder.build(0, common, **kwargs)
+    for task in builder.take_device_metadata_tasks():
+        task.run()
+
+    plan_keys = [
+        key for key in shared if isinstance(key, str) and key.startswith("smla:a5:") and not key.endswith(":lengths")
+    ]
+    assert len(plan_keys) == 3
+    del shared[f"{plan_keys[0]}:lengths"]
+
+    with (
+        builder.defer_device_metadata(in_graph=batch.graph),
+        pytest.raises(RuntimeError, match="published without its lengths"),
+    ):
+        builder.build(0, common, **kwargs)

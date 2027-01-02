@@ -54,6 +54,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.lora.dsa import dsa_prolog_uses_lora
 from vllm_ascend.models.deepseek_v41.cache_config import (
     DSV41_INT8_CACHE_DTYPE,
@@ -82,6 +83,8 @@ from vllm_ascend.worker.device_metadata import (
 )
 
 V41_METADATA_BUFFER_SIZE = 1024
+# Delivered mode-4 plans are longer than the mode-1 layout.
+V41_MODE4_METADATA_BUFFER_SIZE = 2048
 
 
 @eager_break_during_capture
@@ -219,6 +222,10 @@ class AscendDSAV41Metadata(AttentionMetadata):
     replay_cache_offsets: torch.Tensor | None = None
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
+    # Per-row (ori, cmp) lengths each A5 SMLA plan was built from. The reader
+    # must receive exactly these lengths so every planned candidate tile has
+    # initialized offsets even when a row's selected index list is shorter.
+    a5_smla_plan_lengths: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None
     qli_metadata: torch.Tensor | None = None
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
@@ -339,6 +346,41 @@ def pack_long_kv_int8(rows: torch.Tensor) -> torch.Tensor:
     values, scales = torch_npu.npu_dynamic_quant(rows.reshape(-1, LONG_KV_INT8_QUANT_GROUP_SIZE), dst_type=torch.int8)
     scale_bytes = scales.reshape(row_count, groups_per_row).view(torch.int8)
     return torch.cat((values.view_as(rows), scale_bytes), dim=-1)
+
+
+def _metadata_buffer_size() -> int:
+    """Metadata buffer capacity: delivered mode-4 plans exceed the mode-1 layout."""
+    return (
+        V41_MODE4_METADATA_BUFFER_SIZE
+        if get_current_hardware_profile().smla_quant_mode != 1
+        else V41_METADATA_BUFFER_SIZE
+    )
+
+
+def _fit_metadata_buffer(buffer: torch.Tensor, value: torch.Tensor) -> None:
+    """Resize ``buffer`` to ``value`` within its preallocated storage.
+
+    Captured graphs read the buffer at its current address, so a value that
+    does not fit is an error instead of a reallocation.
+    """
+    capacity = buffer.untyped_storage().size() // buffer.element_size()
+    if value.numel() > capacity:
+        raise RuntimeError(
+            f"metadata needs {value.numel()} elements but the buffer holds {capacity}; "
+            f"increase V41_MODE4_METADATA_BUFFER_SIZE before capture"
+        )
+    if buffer.numel() != value.numel():
+        buffer.resize_(value.numel())
+
+
+def _c1_produces(role) -> bool:
+    """Whether a C1 index source runs the dense producer pass of DeepSelect.
+
+    The folded candidate filter has one producer layer and sparse consumers.
+    Profiles without that filter have no producer, so every index source
+    selects over the full context itself.
+    """
+    return role.is_candidate_source or not DeviceOperator.supports_dsa_candidate_filter()
 
 
 def scatter_cache_sk(
@@ -828,7 +870,7 @@ class AscendDSAV41Impl:
                     source_cache,
                     self.index_k_source_prefix,
                     self.role.layer_idx,
-                    self.role.is_candidate_source,
+                    _c1_produces(self.role),
                     self.topology.candidate_block_size,
                     query,
                     sf,
@@ -1140,7 +1182,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                     "SWA bounded replay pads the layer's sliding_window "
                     f"({spec_window}) while the mask floors on the text config's ({window_size})."
                 )
-        query_metadata_size = V41_METADATA_BUFFER_SIZE if build_query_metadata else 0
+        metadata_buffer_size = _metadata_buffer_size()
+        query_metadata_size = metadata_buffer_size if build_query_metadata else 0
         compressor_tokens = max_tokens if build_compressor_metadata else 0
         compressor_reqs = max_reqs if build_compressor_metadata else 0
         self._slot_mapping = torch.full((max_tokens,), -1, dtype=torch.int64, device=device)
@@ -1166,7 +1209,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         if self._supports_device_ops and self._uses_a5_packed_cache and self._cache_kind == "swa":
             self._a5_causal_swa_indices = torch.empty((max_tokens, 1, window_size), dtype=torch.int32, device=device)
             self._a5_causal_swa_lengths = torch.empty((max_tokens, 1), dtype=torch.int32, device=device)
-            self._a5_smla_metadata = torch.empty(V41_METADATA_BUFFER_SIZE, dtype=torch.int32, device=device)
+            self._a5_smla_metadata = torch.empty(metadata_buffer_size, dtype=torch.int32, device=device)
             self._a5_smla_length_rows = torch.empty((max_tokens, 1), dtype=torch.int32, device=device)
         else:
             self._a5_causal_swa_indices = None
@@ -1702,8 +1745,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         elif req.ori_topk_length is None and req.ori_sparse_indices is not None and noncausal:
             req.ori_topk_length = (req.ori_sparse_indices >= 0).sum(dim=-1, dtype=torch.int32)
         req.ori_mask_mode = 0 if noncausal else 4
-        req.ori_win_left = max(0, window_size - 1)
-        req.ori_win_right = 0
+        if noncausal and get_current_hardware_profile().smla_quant_mode != 1:
+            # The delivered metadata contract requires -1/-1 whenever
+            # mask_mode != 4; band visibility is carried by ori_topk_length.
+            req.ori_win_left = -1
+            req.ori_win_right = -1
+        else:
+            req.ori_win_left = max(0, window_size - 1)
+            req.ori_win_right = 0
         return max_ori_seq_len
 
 
@@ -1894,6 +1943,10 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             ratios = kwargs.get("smla_plan_ratios")
             if ratios is None:
                 ratios = tuple(dict.fromkeys((0, *(get_config_value(text_config, "compress_ratios", ()) or ()))))
+            ori_topk = (
+                int(req.ori_sparse_indices.shape[-1]) if req.ori_sparse_indices is not None else self._window_size
+            )
+            quant_mode = get_current_hardware_profile().smla_quant_mode
             noncausal = not bool(getattr(common, "causal", True))
             if noncausal:
                 ratios = (0,)  # DSpark uses noncausal SWA, no compressed KV.
@@ -1901,9 +1954,14 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 raise ValueError("A5 shared MLA plans support compression ratios 0/1/2")
             candidate_blocks = int(get_config_value(text_config, "candidate_topk_blocks", 0))
             candidate_width = int(get_config_value(text_config, "candidate_block_size", 0))
-            if candidate_blocks and candidate_blocks * candidate_width - (candidate_width - 1) < index_topk:
+            if (
+                DeviceOperator.supports_dsa_candidate_filter()
+                and candidate_blocks
+                and candidate_blocks * candidate_width - (candidate_width - 1) < index_topk
+            ):
                 raise ValueError("A5 shared MLA planning requires candidate coverage >= index_topk")
             req.a5_smla_plans = {}
+            req.a5_smla_plan_lengths = {}
             # Noncausal/replay masks may differ even at equal Q shapes.
             mask_key = (
                 id(req.ori_topk_length)
@@ -1916,9 +1974,14 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             visible_submission = None
             for plan_ratio in ratios:
                 plan_key = f"smla:a5:w{self._window_size}:mask{mask_key}:c{plan_ratio}"
+                lengths_key = f"{plan_key}:lengths"
                 shared_plan = self.common_v41_smla_metadata.get(plan_key)
                 if shared_plan is not None:
+                    shared_lengths = self.common_v41_smla_metadata.get(lengths_key)
+                    if shared_lengths is None:
+                        raise RuntimeError(f"A5 MLA plan {plan_key} was published without its lengths")
                     req.a5_smla_plans[plan_ratio] = shared_plan
+                    req.a5_smla_plan_lengths[plan_ratio] = shared_lengths
                     continue
                 if plan_ratio not in self._a5_smla_plans:
                     self._a5_smla_plans[plan_ratio] = (
@@ -1929,7 +1992,10 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                         torch.empty_like(self._a5_smla_length_rows),
                     )
                 plan_buffer = self._a5_smla_plans[plan_ratio]
-                plan_ori, plan_cmp = self._a5_smla_plan_lengths[plan_ratio]
+                plan_lengths = self._a5_smla_plan_lengths[plan_ratio]
+                self.common_v41_smla_metadata[lengths_key] = plan_lengths
+                req.a5_smla_plan_lengths[plan_ratio] = plan_lengths
+                plan_ori, plan_cmp = plan_lengths
 
                 def build_a5_smla_metadata(
                     plan_ratio=plan_ratio,
@@ -1938,15 +2004,17 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     plan_cmp=plan_cmp,
                 ) -> None:
                     nonlocal visible, visible_submission
-                    if metadata_tokens == 0 or req.num_reqs == 0:
+                    if metadata_tokens == 0 or req.num_reqs == 0 or (quant_mode != 1 and req.positions is None):
                         plan_buffer.zero_()
+                        plan_ori.zero_()
+                        plan_cmp.zero_()
                         return
                     positions = req.positions
                     ori = plan_ori[:metadata_tokens]
                     cmp = plan_cmp[:metadata_tokens]
                     if req.ori_topk_length is not None:
                         lengths = req.ori_topk_length[:metadata_tokens]
-                        ori[: lengths.shape[0]].copy_(lengths.reshape(-1, 1))
+                        ori[: lengths.shape[0]].copy_(lengths.clamp(0, ori_topk).reshape(-1, 1))
                         # Full draft graphs can contain rows beyond the live mask.
                         if lengths.shape[0] < metadata_tokens:
                             ori[lengths.shape[0] :].zero_()
@@ -1974,26 +2042,40 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     else:
                         cmp.zero_()
                     assert self._device_backend is not None
+                    call_kwargs: dict[str, Any] = {
+                        "cu_seqlens_q": common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
+                        "batch_size": req.num_reqs,
+                        "num_heads_q": 64,
+                        "num_heads_kv": 1,
+                        "head_dim": 512,
+                        "quant_mode": quant_mode,
+                        "layout_q": "TND",
+                        "layout_kv": "PA_BBND",
+                        "has_ori_kv": True,
+                        "has_cmp_kv": bool(plan_ratio),
+                        "ori_topk": ori_topk,
+                        "cmp_topk": index_topk if plan_ratio else 0,
+                    }
+                    if quant_mode != 1:
+                        # Mode-4 reads explicit sparse indices; the delivered
+                        # wrapper supplies mask modes 0 and no residual KV by
+                        # default, so the request geometry is passed explicitly.
+                        seqused_ori = req.replay_seq_lens if req.replay_seq_lens is not None else req.seq_lens
+                        seqused_cmp = torch.div(req.seq_lens, plan_ratio, rounding_mode="floor") if plan_ratio else None
+                        call_kwargs.update(
+                            seqused_ori_kv=seqused_ori,
+                            seqused_cmp_kv=seqused_cmp,
+                            max_seqlen_q=int(getattr(common, "max_query_len", 0)),
+                            max_seqlen_ori_kv=max_ori_seq_len,
+                            max_seqlen_cmp_kv=(max(max_ori_seq_len // plan_ratio, 1) if plan_ratio else 0),
+                            cmp_ratio=(plan_ratio if plan_ratio else 1),
+                        )
                     value = self._device_backend.mixed_quant_sparse_flash_mla_metadata(
                         ori,
                         cmp,
-                        cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
-                        batch_size=req.num_reqs,
-                        num_heads_q=64,
-                        num_heads_kv=1,
-                        head_dim=512,
-                        quant_mode=1,
-                        layout_q="TND",
-                        layout_kv="PA_BBND",
-                        has_ori_kv=True,
-                        has_cmp_kv=bool(plan_ratio),
-                        ori_topk=(
-                            req.ori_sparse_indices.shape[-1]
-                            if req.ori_sparse_indices is not None
-                            else self._window_size
-                        ),
-                        cmp_topk=index_topk if plan_ratio else 0,
+                        **call_kwargs,
                     )
+                    _fit_metadata_buffer(plan_buffer, value)
                     plan_buffer.copy_(value)
 
                 req.a5_smla_plans[plan_ratio] = self._publish_task(
@@ -2137,7 +2219,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                 candidate_source = int(get_config_value(text_config, "candidate_source_layer_id", -1))
                 ratios = get_config_value(text_config, "compress_ratios")
                 emits_candidates = (
-                    ratios is not None
+                    DeviceOperator.supports_dsa_candidate_filter()
+                    and ratios is not None
                     and 0 <= candidate_source < len(ratios)
                     and int(ratios[candidate_source]) == req.compress_ratio
                 )
@@ -2173,6 +2256,7 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         candidate_topk_blocks=candidate_blocks,
                         candidate_block_size=candidate_block_size,
                     )
+                    _fit_metadata_buffer(self._qli_metadata, value)
                     self._qli_metadata.copy_(value)
             else:
 
@@ -2194,6 +2278,7 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
                     )
+                    _fit_metadata_buffer(self._qli_metadata, value)
                     self._qli_metadata.copy_(value)
 
             req.qli_metadata = self._publish_task(

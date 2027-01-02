@@ -427,6 +427,10 @@ class NPUWorker(GPUWorker):
         if wake_weights:
             self._check_nz_disabled()
         super().wake_up(tags)
+        if wake_weights:
+            # A weight wake restores parameters in place; value-derived caches
+            # (such as the padded mHC weight) must not keep the old values.
+            self._reset_model_weight_dependent_caches()
         wake_kv = tags is None or "kv_cache" in tags
         clear_null_block = wake_kv and isinstance(self.model_runner, NPUModelRunner)
         if clear_null_block and not wake_weights:
@@ -1729,6 +1733,25 @@ class NPUWorker(GPUWorker):
     def _refresh_after_weight_update(self) -> None:
         self._refresh_recurrent_gate_biases()
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
+        self._reset_model_weight_dependent_caches()
+
+    def _reset_model_weight_dependent_caches(self) -> None:
+        runner = getattr(self, "model_runner", None)
+        if runner is None:
+            return
+        model = getattr(runner, "model", None)
+        if model is None:
+            get_model = getattr(runner, "get_model", None)
+            model = get_model() if callable(get_model) else None
+        models = [model]
+        # Draft layers share the target's weight-derived mHC caches.
+        get_draft_model = getattr(runner, "get_draft_model", None)
+        if callable(get_draft_model):
+            models.append(get_draft_model())
+        for target in models:
+            reset = getattr(target, "reset_weight_dependent_caches", None)
+            if reset is not None:
+                reset()
 
     def reload_weights(self, *args, **kwargs) -> None:
         require_private_weights(self._loaded_model(), "reload_weights")

@@ -21,6 +21,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 # Longer scheduled contexts are split across additional request-local workers.
@@ -32,6 +33,11 @@ _SAMPLE_BLOCK_SIZE = 16
 _REQUEST_PADDING_BLOCK_SIZE = 16
 _SAMPLE_PADDING_BLOCK_SIZE = 64
 _QUERY_PADDING_BLOCK_SIZE = 256
+
+
+def _increasing_query_start_loc_pad() -> bool:
+    """Whether padded request slots keep the TND query-start-loc tail invariant."""
+    return get_current_hardware_profile().supports(HardwareCapability.INCREASING_QUERY_START_LOC_PAD)
 
 
 @triton.jit
@@ -131,6 +137,7 @@ def _prepare_dflash_inputs_kernel(
     REQUEST_PADDING_BLOCK_SIZE: tl.constexpr,
     SAMPLE_PADDING_BLOCK_SIZE: tl.constexpr,
     QUERY_PADDING_BLOCK_SIZE: tl.constexpr,
+    INCREASING_QUERY_START_LOC_PAD: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     worker_idx = tl.program_id(1)
@@ -261,7 +268,14 @@ def _prepare_dflash_inputs_kernel(
 
     for i in range(qs_begin, qs_end, REQUEST_PADDING_BLOCK_SIZE):
         qs_off = i + tl.arange(0, REQUEST_PADDING_BLOCK_SIZE)
-        tl.store(out_query_start_loc_ptr + qs_off, last_query_end, mask=qs_off < qs_end)
+        if INCREASING_QUERY_START_LOC_PAD:
+            # Full graphs keep TND's q_rows == query_start_loc[-1] invariant:
+            # each padded request owns its own uniform query range instead of
+            # sharing the real tail, so padded rows resolve to a valid batch
+            # and table slot.
+            tl.store(out_query_start_loc_ptr + qs_off, qs_off * num_query_per_req, mask=qs_off < qs_end)
+        else:
+            tl.store(out_query_start_loc_ptr + qs_off, last_query_end, mask=qs_off < qs_end)
 
     # seq_lens: [num_reqs, max_num_reqs)
     seq_pad_count = max_num_reqs - num_reqs
@@ -418,6 +432,7 @@ def prepare_dflash_inputs_triton(
         REQUEST_PADDING_BLOCK_SIZE=_REQUEST_PADDING_BLOCK_SIZE,
         SAMPLE_PADDING_BLOCK_SIZE=_SAMPLE_PADDING_BLOCK_SIZE,
         QUERY_PADDING_BLOCK_SIZE=_QUERY_PADDING_BLOCK_SIZE,
+        INCREASING_QUERY_START_LOC_PAD=_increasing_query_start_loc_pad(),
     )
     # Upstream's prepare kernel also writes is_padding: the query rows above are
     # real and the rest up to max_num_tokens is padding. MoE layers in the draft

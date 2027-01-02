@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import torch
 
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.ops import packaged_attention as ops
 from vllm_ascend.ops.triton.build_window_indices import (
     build_window_indices_triton,
@@ -48,6 +49,11 @@ def _common(query, weights, source_cache, source_metadata, compress_ratio, quant
             return_value=False,
         ),
     )
+
+
+def _qli_quant_mode() -> int:
+    """QLI quant mode of the profile's cache contract (1=A5, 5=delivered MXFP4)."""
+    return 5 if get_current_hardware_profile().smla_quant_mode != 1 else 1
 
 
 def _qli(
@@ -144,7 +150,7 @@ def _qsli(
         num_heads_k=1,
         head_dim=q.shape[2] * 2,
         topk=topk,
-        quant_mode=1,
+        quant_mode=_qli_quant_mode(),
         candidate_block_size=candidate_block_size,
         mask_mode=3,
         cmp_ratio=compress_ratio,
@@ -161,7 +167,7 @@ def _qsli(
         candidates,
         candidate_lengths,
         topk,
-        1,
+        _qli_quant_mode(),
         candidate_block_size,
         **common,
     )
@@ -256,21 +262,54 @@ def qsmla(
     compressed_lengths=None,
 ):
     ori_indices, ori_lengths = _resolve_window_indices(q, metadata, window_size)
+    quant_mode = get_current_hardware_profile().smla_quant_mode
+    explicit_contract = quant_mode != 1
+    if explicit_contract:
+        ori_indices = ori_indices.clamp_min(0)
     has_cmp = cmp_kv is not None
     if has_cmp:
-        cmp_indices = compressed_indices[:, None, :].to(torch.int32).contiguous()
-        cmp_lengths = compressed_lengths
+        raw_cmp_indices = compressed_indices[:, None, :]
+        if explicit_contract:
+            # The delivered mode-4 reader rejects negative sparse indices; -1 is
+            # the "no entry" sentinel, so clamp it to a safe slot and bound the
+            # length by the number of real entries when the caller has no mask.
+            cmp_indices = raw_cmp_indices.to(torch.int32).clamp_min(0).contiguous()
+            cmp_lengths = (
+                compressed_lengths
+                if compressed_lengths is not None
+                else (compressed_indices >= 0).sum(dim=-1, keepdim=True).to(torch.int32)
+            )
+        else:
+            cmp_indices = raw_cmp_indices.to(torch.int32).contiguous()
+            cmp_lengths = compressed_lengths
     else:
         cmp_indices = None
         cmp_lengths = None
     ratio = metadata.attention.compress_ratio if has_cmp else 0
     plans = metadata.swa.a5_smla_plans
-    if plans is None or ratio not in plans:
+    if plans is not None and ratio in plans:
+        task_metadata = plans[ratio]
+    elif has_cmp or not explicit_contract:
+        # Plan 0 was built without the compressed cache and cannot stand in for c1/c2.
         raise RuntimeError(f"A5 MLA plan c{ratio} was not prepared by the metadata builder")
-    task_metadata = plans[ratio]
+    else:
+        task_metadata = metadata.swa.smla_metadata
+    plan_lengths = getattr(metadata.swa, "a5_smla_plan_lengths", None)
+    if explicit_contract and plan_lengths is not None and ratio in plan_lengths:
+        # The plan's task geometry is computed from these lengths while the
+        # reader bounds each row by the lengths passed here. Give the reader the
+        # plan's lengths instead of recounting the index list: a shorter
+        # recounted row would leave offsets for a planned candidate tile
+        # uninitialized. Unused index lanes are already clamped to slot 0.
+        # TODO: Remove once metadata preparation receives the final per-row
+        # candidate counts instead of predicting them from positions and
+        # sequence lengths.
+        plan_ori, plan_cmp = plan_lengths[ratio]
+        ori_lengths = plan_ori[: q.shape[0]]
+        if has_cmp:
+            cmp_lengths = plan_cmp[: q.shape[0]]
     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
-    output, _ = ops.mixed_quant_sparse_flash_mla(
-        q,
+    attention_kwargs = dict(
         ori_kv=ori_kv,
         cmp_kv=cmp_kv,
         ori_sparse_indices=ori_indices,
@@ -284,11 +323,17 @@ def qsmla(
         cmp_topk_length=cmp_lengths if has_cmp else None,
         sinks=sinks.detach().float().contiguous(),
         metadata=task_metadata,
-        quant_mode=1,
+        quant_mode=quant_mode,
         softmax_scale=softmax_scale,
         layout_q="TND",
         layout_kv="PA_BBND",
         return_softmax_lse=False,
+    )
+    if explicit_contract:
+        attention_kwargs["cmp_ratio"] = ratio if has_cmp else 1
+    output, _ = ops.mixed_quant_sparse_flash_mla(
+        q,
+        **attention_kwargs,
     )
     return output
 
