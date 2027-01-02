@@ -3113,6 +3113,19 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
 
 class TestKVPPConfig(TestBase):
+    def test_active_block_broadcast_requires_replication_and_explicit_opt_in(self):
+        key = "kvpp_active_block_broadcast"
+        config = make_kvpp_config(2)
+        self.assertFalse(KVPPConfig.from_vllm_config(config).active_block_broadcast)
+        config.additional_config[key] = True
+        self.assertTrue(KVPPConfig.from_vllm_config(config).active_block_broadcast)
+        for tp, enabled, value in ((2, False, True), (1, True, True), (2, True, "invalid")):
+            with self.subTest(tp=tp, enabled=enabled, value=value):
+                config = make_kvpp_config(tp)
+                config.additional_config = {"enable_kvpp": enabled, key: value}
+                with self.assertRaisesRegex(ValueError, key):
+                    KVPPConfig.from_vllm_config(config)
+
     def test_graph_modes(self):
         for mode in CUDAGraphMode:
             with self.subTest(mode=mode):

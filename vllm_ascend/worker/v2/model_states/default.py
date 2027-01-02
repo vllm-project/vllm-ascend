@@ -620,7 +620,8 @@ class AscendModelState(DefaultModelState):
             )
             self.kvpp_runtime.prepare_forward(
                 not self.kvpp_is_dummy_run
-                and bool(np.any(history_batch.num_computed_tokens_np[: history_batch.num_reqs] > 0))
+                and bool(np.any(history_batch.num_computed_tokens_np[: history_batch.num_reqs] > 0)),
+                history_batch,
             )
         query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
         offload_req_ids = getattr(self, "_offload_req_ids", None)

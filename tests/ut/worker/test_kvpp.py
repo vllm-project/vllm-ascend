@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import numpy as np
 import torch
 from vllm.config import KVTransferConfig
 
@@ -28,6 +29,7 @@ from vllm_ascend.core.kv_cache_placement import (
 )
 from vllm_ascend.distributed import kvpp as transport_module
 from vllm_ascend.worker.v2 import kvpp
+from vllm_ascend.worker.v2.block_table import AscendBlockTables
 
 
 class TestKVPPRuntime(TestCase):
@@ -173,6 +175,48 @@ class TestKVPPRuntime(TestCase):
         payload.copy_(torch.arange(96, dtype=torch.int8))
         torch.testing.assert_close(bound.reshape(-1).view(torch.int8), torch.arange(96, dtype=torch.int8))
         self.assertTrue(torch.all(backing[:4] == -1))
+
+    def test_active_broadcast_uses_staged_assignments_and_skips_warmup(self):
+        config = make_kvpp_config(2)
+        config.additional_config["kvpp_active_block_broadcast"] = True
+        config.scheduler_config = SimpleNamespace(max_num_seqs=1)
+        config.model_config.max_model_len = 4
+        name = layer_name(9)
+        specs = {name: make_kvpp_specs()[name]}
+        plan = create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), 0)
+        self.group.rank_in_group = 0
+        tables = AscendBlockTables.__new__(AscendBlockTables)
+        tables.device = torch.device("cpu")
+        tables.num_kv_cache_groups = 1
+        tables.num_blocks = SimpleNamespace(np=np.zeros((1, 2), dtype=np.int32))
+        tables.block_tables = [SimpleNamespace(gpu=torch.zeros((2, 4)), stage_write=Mock())]
+        raw = torch.arange(4 * specs[name].page_size_bytes, dtype=torch.int8).view(4, -1)
+        runtime = kvpp.KVPPRuntime.create_from_kv_cache(
+            vllm_config=config,
+            kv_cache_config=apply_kvpp_kv_cache_plan(make_cache_config(specs, 4), plan),
+            static_forward_context=config.compilation_config.static_forward_context,
+            kv_caches={name: (raw,)},
+            block_tables=tables,
+        )
+        self.assertEqual(runtime.scheduler.transport._packed.numel(), 2 * specs[name].page_size_bytes)
+        self.assertEqual(tables.kvpp_blocks._ids.numel(), 2)
+        batch = SimpleNamespace(num_reqs=1, idx_mapping_np=np.array([1]), num_computed_tokens_np=np.array([3]))
+        tables.redirect_writes_to_null_block = True
+        tables.append_block_ids(1, ([3, 1],), overwrite=True)
+        runtime.prepare_forward(True, batch)
+        runtime.complete_forward()
+        self.assertFalse(self.executor.pending)
+        tables.redirect_writes_to_null_block = False
+        tables.append_block_ids(1, ([3],), overwrite=True)
+        tables.append_block_ids(1, ([1, 2],), overwrite=False)
+        runtime.prepare_forward(True, batch)
+        self.executor.run_next()
+        runtime.scheduler.wait_for_layer(name)
+        runtime.complete_forward()
+        torch.testing.assert_close(self.broadcast.call_args.args[0], raw[[1, 3]].flatten())
+        runtime.prepare_forward(False, batch)
+        self.assertFalse(self.executor.pending)
+        self.assertIsNone(runtime.scheduler.transport.block_ids)
 
     def test_create_from_kv_cache_requires_kvpp_allocation_plan(self):
         config = make_kvpp_config(2)

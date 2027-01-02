@@ -1128,6 +1128,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 
     def _make_config(self, kv_role="kv_producer", block_size=16, extra_config=None, num_layers=2):
         config = MagicMock()
+        config.additional_config = {}
         config.num_hash_lookahead_tokens = 0
         config.kv_transfer_config.kv_role = kv_role
         config.kv_transfer_config.kv_connector_extra_config = extra_config or {}

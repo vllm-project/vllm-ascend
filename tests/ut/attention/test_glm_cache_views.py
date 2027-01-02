@@ -1322,7 +1322,8 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     recorded: dict[str, Any] = {}
 
     class _FakeTransport:
-        def __init__(self, group, layer_owner_ranks, layer_buffers):
+        def __init__(self, group, layer_owner_ranks, layer_buffers, block_views=None, packed_blocks=0):
+            assert block_views is None and packed_blocks == 0
             recorded["owners"] = layer_owner_ranks
             recorded["buffers"] = layer_buffers
 

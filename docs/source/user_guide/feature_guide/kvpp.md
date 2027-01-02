@@ -78,6 +78,20 @@ If the launch command already contains `--additional-config`, merge `enable_kvpp
 
 The example selects `PIECEWISE` graphs explicitly. To use eager execution, replace `--compilation-config` with `--enforce-eager`. Full graph modes, including `FULL_DECODE_ONLY`, are not supported with KVPP. Hybrid models and DCP are also not supported.
 
+### Active block broadcast
+
+By default, KVPP broadcasts a whole layer when the batch has historical KV. To transfer only the blocks containing that history, set the following options on every worker:
+
+```bash
+--additional-config '{"enable_kvpp": true, "kvpp_active_block_broadcast": true}'
+```
+
+This option requires a single full-attention cache group and at least two ranks in the KVPP group. Each forward uses the global batch before PCP partitioning. Shared prefix blocks are sent once per layer. A partially filled block is included if it contains prior tokens. The sender gathers fresh bytes on every forward, even when decode reuses the same block IDs.
+
+Each rank reserves a reusable buffer for the largest target layer bundle and an eight-byte index per packed block. Both allocations cover at most `min(num_blocks, max_num_seqs * ceil(max_model_len / block_size))` blocks. For example, 12 sequences of up to 132,096 tokens with 128 tokens per block require space for at most 12,384 blocks, even if the cache holds more.
+
+The workspace can reduce the number of blocks that fit in memory. Compare throughput, latency and cache capacity with the option on and off for your workload. Gathering and scattering can cost more than the communication saved when the cache is small or most blocks are active.
+
 ### Combining Features
 
 KVPP can be combined with EP, PP, chunked prefill, prefix caching, and asynchronous scheduling. The following example uses an MoE model that supports EP:
