@@ -33,7 +33,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionS
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_mlapo_decode_only
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.a3_mla_sink import A3MLAAdapter, A3MLAConfig, get_a3_mla_ops, supports_a3_mla
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
@@ -1968,14 +1968,11 @@ class AscendMLAImpl(MLAAttentionImpl):
             self.dequant_scale_w_dq = weight_scale[: self.q_lora_rank].to(torch.float).unsqueeze(0)
             self.dequant_scale_w_dkv_kr = weight_scale[self.q_lora_rank : kv_end].to(torch.float).unsqueeze(0)
 
-        # On KV consumers (decode-only) MLAPO uses the transformed weights built above;
-        # the original fused_qkv_a_proj/q_proj weights and quant params are no longer
-        # referenced by the MLAPO decode fast path, so drop them to save NPU memory.
-        # However, D nodes have normal local-prefill paths (recompute / fallback /
-        # preempt) that dereference these weights, and freeing them crashes the
-        # worker with UndefinedTensorImpl (issue #11882). When
-        # mlapo_keep_prefill_weights is enabled, skip the free to trade NPU
-        # memory for stability.
+        # RecomputeScheduler._preempt_or_recompute offloads KV for resume or
+        # sends the request back to P (or aborts). Append-prefill and local
+        # KV load recovery can still run prefill on D and need both projections.
+        # TODO(#11882): Remove this restriction once local prefill can use
+        # the packed MLAPO weights without the original projections.
         ascend_config = get_ascend_config()
         if (
             not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
@@ -1984,8 +1981,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             and not self.use_dcp
             # Sharded PCP uses the unfused projections to gather current KV.
             and not self.is_pcp_decode_sharded
-            and self.vllm_config.kv_transfer_config is not None
-            and self.vllm_config.kv_transfer_config.is_kv_consumer
+            and is_mlapo_decode_only(self.vllm_config, ascend_config)
             and self.vllm_config.scheduler_config.max_num_batched_tokens <= MLAPO_MAX_SUPPORTED_TOKENS
             and not ascend_config.mlapo_keep_prefill_weights
         ):

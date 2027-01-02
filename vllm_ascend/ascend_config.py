@@ -738,6 +738,19 @@ class ExpertOffloadConfig:
         return self
 
 
+def is_mlapo_decode_only(vc: VllmConfig, ascend_config: AscendConfig) -> bool:
+    """Check whether PD scheduling and KV recovery avoid local prefill."""
+    kv = vc.kv_transfer_config
+    return (
+        kv is not None
+        and kv.is_kv_consumer
+        and not kv.is_kv_producer
+        and ascend_config.scheduler_config.recompute_scheduler_enable
+        and not ascend_config.scheduler_config.decoder_append_prefill_enable
+        and kv.kv_load_failure_policy == "fail"
+    )
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -1249,6 +1262,13 @@ class AscendConfig:
                 "mlapo_keep_prefill_weights=True is only supported for MLA models "
                 "(e.g., DeepSeek). The prefill weights are only freed by MLAPO "
                 "in the MLA attention path."
+            )
+
+        if self.mlapo_keep_prefill_weights and not is_mlapo_decode_only(vc, self):
+            logger.warning_once(
+                "mlapo_keep_prefill_weights=True has no effect here. MLAPO already retains prefill weights "
+                "unless a kv_consumer uses recompute_scheduler_enable=True, decoder_append_prefill_enable=False "
+                "and kv_load_failure_policy='fail'."
             )
 
         # PD tp_ratio / head_ratio / num_head_replica derivation
