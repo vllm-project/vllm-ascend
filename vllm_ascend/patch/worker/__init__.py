@@ -17,7 +17,6 @@
 
 from vllm.triton_utils import HAS_TRITON
 
-import vllm_ascend.patch.worker.patch_worker_profiler  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 # The platform hook registers NPU Triton overrides with the vLLM dispatcher
@@ -29,6 +28,7 @@ if HAS_TRITON:
 
 import vllm_ascend.patch.worker.patch_distributed  # noqa
 import vllm_ascend.patch.worker.patch_dummy_weight  # noqa
+import vllm_ascend.patch.worker.patch_encoder_budget  # noqa
 import vllm_ascend.patch.worker.patch_mamba_utils  # noqa
 import vllm_ascend.patch.worker.patch_step3p5  # noqa
 
@@ -43,9 +43,8 @@ else:
 # the MRv1-only vllm_ascend.sample package, so there is no rejection sampler
 # left to rebind on Ascend.
 
+import vllm_ascend.patch.worker.patch_deepseek_mtp  # noqa
 import vllm_ascend.patch.worker.patch_deepseek_v2  # noqa
-
-import vllm_ascend.patch.worker.patch_fused_moe  # noqa
 
 import vllm_ascend.patch.worker.patch_uva  # noqa
 import vllm_ascend.patch.worker.patch_input_batch  # noqa

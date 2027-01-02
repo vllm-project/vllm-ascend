@@ -1,0 +1,10 @@
+pr: 26460
+entries:
+  - category: performance
+    text: >-
+      Qwen4 and Qwen3.8-Flash prefill can use fused GDN kernels and internal
+      prefix-cache checkpoints when
+      `gdn_internal_prefill_checkpoints` is enabled on supported A2/A3
+      deployments. MooncakeConnectorV2 producer-only P/D deployments can
+      transfer the terminal recurrent state page to the decoder, while the
+      option remains disabled by default.

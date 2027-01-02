@@ -143,7 +143,7 @@ def test_exact_counts_after_rejection_or_chunk(
     runner.num_computed_tokens_event = SimpleNamespace(synchronize=lambda: runner.events.append("wait"))
     # Slot 1 is newly allocated: its initialized count must not be overwritten by an old snapshot.
     runner.req_states = SimpleNamespace(
-        req_id_to_index={"cached": 0, "new": 1}, num_computed_tokens_cpu=torch.tensor([35, 128])
+        req_id_to_index={"cached": 0, "new": 1}, num_computed_tokens_np=np.array([35, 128], dtype=np.int32)
     )
     seq_lens_cpu = torch.zeros(2, dtype=torch.int32)
     runner.input_buffers = SimpleNamespace(seq_lens_cpu=seq_lens_cpu, seq_lens_np=seq_lens_cpu.numpy())
@@ -179,7 +179,7 @@ def test_exact_counts_after_rejection_or_chunk(
         expected_events.append("wait")
     assert runner.events == expected_events
     count = runner.device_count if copies and needs_sync else 35
-    assert runner.req_states.num_computed_tokens_cpu.tolist() == [count, 128]
+    assert runner.req_states.num_computed_tokens_np.tolist() == [count, 128]
     assert runner.input_buffers.seq_lens_cpu.tolist() == [count + 4, 136]
 
 
@@ -385,7 +385,9 @@ def test_fa3_skips_cpu_snapshot_and_wait(fa3_runner):
     # No stream/buffer dependencies are supplied: taking the D2H path fails.
     namespace[copy.name](runner)
     runner.num_computed_tokens_event = SimpleNamespace(synchronize=lambda: pytest.fail("unexpected CPU wait"))
-    runner.req_states = SimpleNamespace(req_id_to_index={"cached": 0}, num_computed_tokens_cpu=torch.tensor([20]))
+    runner.req_states = SimpleNamespace(
+        req_id_to_index={"cached": 0}, num_computed_tokens_np=np.array([20], dtype=np.int32)
+    )
     seq_lens_cpu = torch.zeros(1, dtype=torch.int32)
     runner.input_buffers = SimpleNamespace(seq_lens_cpu=seq_lens_cpu, seq_lens_np=seq_lens_cpu.numpy())
     scheduler = SimpleNamespace(

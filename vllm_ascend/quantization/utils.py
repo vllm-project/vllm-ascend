@@ -34,11 +34,71 @@ from vllm_ascend.utils import (
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization import QuantizationConfig
 
+
+# HiFloat4 dtypes are provided by the CANN 9.3.0 torch_npu stack. The scale is
+# a plain float32 tagged `hifloat4_scale` (vs MXFP4's uint8 e8m0). Resolve them
+# on use: A5 builds do not expose these attributes, and importing this module
+# must not fail there.
+# TODO: Remove these lazy accessors and the lazy HiF4 parser mapping once the
+# torch_npu versions are unified and A5 builds also expose these dtypes.
+def get_hif4_x2_dtype() -> torch.dtype:
+    """Return the packed HiFloat4 dtype; resolved only on a HiF4 path."""
+    return torch_npu.hifloat4_x2
+
+
+def get_hif4_scale_dtype() -> torch.dtype:
+    """Return the HiFloat4 scale dtype; resolved only on a HiF4 path."""
+    return torch_npu.hifloat4_scale
+
+
 # TODO(zzzzzz198): Currently three formats(float8_e8m0fnu, float4_e2m1fn_x2, hifloat8) have to be
 # specified for some operators like GMM in Ascend950, while float8_e4m3fn does not. Remove these
 # filterations when operators allow to pass data with these three dtypes directly.
 QUANT_DTYPES = (torch_npu.float4_e2m1fn_x2, torch_npu.hifloat8)
 SCALE_DTYPES = (torch_npu.float8_e8m0fnu,)
+
+# HiFloat4 activation quantization uses the delivered ``cann_ops_nn`` ops instead
+# of the ``torch_npu`` wrappers, whose prototypes do not match the CANN 9.3.0
+# aclnn interface. The package is imported on use so that a tree without it can
+# still import this module.
+
+
+def hif4_dynamic_quant(hidden_states: torch.Tensor, axis: int = -1) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize activations to HiFloat4.
+
+    Returns the packed activation (``uint8``, two HiFloat4 codes per byte) and the
+    per-token ``float32`` scale carrying the trailing block dim, ready for the
+    matmul calls that label them ``hifloat4_x2`` / ``hifloat4_scale``.
+    """
+    import cann_ops_nn  # noqa: F401
+
+    return torch.ops.cann_ops_nn.dynamic_hi_f4_quant(hidden_states, axis=axis)
+
+
+def hif4_swiglu_quant(
+    hidden_states: torch.Tensor,
+    *,
+    activate_dim: int = -1,
+    activate_left: bool = True,
+    swiglu_mode: int = 0,
+    clamp_limit: float,
+    glu_alpha: float = 1.702,
+    glu_bias: float = 1.0,
+    axis: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """SwiGLU fused with the HiFloat4 requant, returning (packed activation, scale)."""
+    import cann_ops_nn  # noqa: F401
+
+    return torch.ops.cann_ops_nn.swiglu_hi_f4_quant(
+        hidden_states,
+        activate_dim=activate_dim,
+        activate_left=activate_left,
+        swiglu_mode=swiglu_mode,
+        clamp_limit=clamp_limit,
+        glu_alpha=glu_alpha,
+        glu_bias=glu_bias,
+        axis=axis,
+    )
 
 
 def is_fused_moe_layer(layer: torch.nn.Module) -> bool:
@@ -58,14 +118,13 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None, dst_type=None) -> int:
 
     ``scale_alg=0`` derives a shared exponent directly from the block's
     maximum absolute value. ``scale_alg=1`` (``CEIL``) rounds the E8M0 scale
-    exponent up to avoid quantization overflow for FP8 (required by MiniMax M3
-    checkpoints); when ``dst_type`` is packed MXFP4, ``CEIL`` maps to
-    ``FP4_CEIL=2``.
+    exponent up to keep activations in FP8 range. Models can declare their
+    preferred algorithm. For packed MXFP4, ``CEIL`` maps to ``FP4_CEIL=2``.
     """
     if not get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE):
         return DynamicMXQuantScaleAlg.MAX_EXPONENT
 
-    scale_alg = None
+    scale_alg: int | None = None
     if vllm_config is None:
         from vllm.forward_context import get_forward_context, is_forward_context_available
 
@@ -90,7 +149,7 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None, dst_type=None) -> int:
         ):
             scale_alg = DynamicMXQuantScaleAlg.CEIL
         else:
-            scale_alg = DynamicMXQuantScaleAlg.MAX_EXPONENT
+            scale_alg = getattr(model_config, "dynamic_mx_quant_scale_alg", DynamicMXQuantScaleAlg.MAX_EXPONENT)
 
     if (
         dst_type is not None
@@ -322,8 +381,8 @@ def enable_fa_quant(vllm_config, layer_name=None, *, draft_quant_config: "Quanti
         else:
             return True
     raise ValueError(
-        "The current MLA‑related models adopt static quantization. "
-        "KV quantization is configured via `--kv‑cache‑dtype` upon service startup, "
+        "The current MLA-related models adopt static quantization. "
+        "KV quantization is configured via `--kv-cache-dtype` upon service startup, "
         "and the corresponding quantized weights are required."
     )
 
@@ -335,8 +394,7 @@ _GMM_SWIGLU_OAI_NK_ALIGNMENT = 128
 
 def can_use_gmm_swiglu_oai_mx_quant(vllm_config, *, n: int, k: int) -> bool:
     return (
-        not vllm_config.parallel_config.enable_eplb
-        and vllm_config.lora_config is None
+        vllm_config.lora_config is None
         and get_dynamic_mx_quant_scale_alg(vllm_config) == DynamicMXQuantScaleAlg.CEIL
         and enable_custom_op()
         and n % _GMM_SWIGLU_OAI_NK_ALIGNMENT == 0

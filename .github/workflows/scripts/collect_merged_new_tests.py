@@ -48,6 +48,8 @@ def _as_posix(path: str) -> str:
 
 def _in_watched_dirs(path: str) -> bool:
     posix = _as_posix(path)
+    if posix.startswith("tests/e2e/pull_request/ops/"):
+        return False
     return posix.startswith(_WATCHED_TEST_DIRS)
 
 

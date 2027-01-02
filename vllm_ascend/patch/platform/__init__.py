@@ -15,21 +15,19 @@
 # limitations under the License.
 
 
+import vllm_ascend.patch.platform.patch_deepseek_v41_encoding  # noqa
 import vllm_ascend.patch.platform.patch_distributed  # noqa
-import vllm_ascend.patch.platform.patch_dp_supervisor  # noqa
+import vllm_ascend.patch.platform.patch_glm54_config  # noqa
 import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
-import vllm_ascend.patch.platform.patch_qwen4_config  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PATCH):
     import vllm_ascend.patch.platform.patch_mamba_config  # noqa
 else:
     import vllm_ascend.patch.platform.patch_mamba_config_310  # noqa
-import vllm_ascend.patch.platform.patch_torch_utils  # noqa
 
-import vllm_ascend.patch.platform.patch_balance_schedule  # noqa
 import vllm_ascend.patch.platform.patch_engine_core  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_owner_map  # noqa
 import vllm_ascend.patch.platform.patch_metrics_level  # noqa
@@ -45,28 +43,34 @@ import vllm_ascend.patch.platform.patch_engram_config  # noqa
 
 import vllm_ascend.patch.platform.patch_example_connector  # noqa
 
+import vllm_ascend.patch.platform.patch_preload  # noqa: F401
+
 # ** File: platform/patch_kv_cache_owner_map.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.kv_cache_planning.get_kv_cache_configs`
+#   1. `vllm.v1.core.kv_cache_planning.plan_kv_cache`
+#   2. `vllm.v1.engine.core.plan_kv_cache`
 #    Why:
-#       The scheduler keeps only one worker's projected cache config, so it
-#       cannot tell which PP stage owns a group that is empty on that worker.
-#       This includes global-only layers such as PLE state and draft-only
-#       groups, not just one model.
+#       Upstream builds the scheduler config from scratch, so it lacks the
+#       Ascend annotations the worker cache config carries (the transfer config
+#       and the DSpark context/draft-only group ids).
 #    How:
-#       After all worker configs are resolved, record the PP stages that have
-#       local layers for each projected group and attach the map to every
-#       config. Mooncake layerwise uses it for lookup and empty-group checks.
+#       Carry those annotations from the first worker config onto the scheduler
+#       config. The builder's own ``scheduler_metadata_fields`` names the
+#       forwarded fields; an explicit list is the fallback for configs built
+#       without the Ascend builder.
+#       Group ownership is no longer propagated: Mooncake layerwise resolves it
+#       from `KVCacheConfig.pipeline_stages`/`stage_groups` on both lanes.
 #    Related PR (if no, explain why):
-#       No upstream API currently exposes per-group PP ownership on the
-#       scheduler config.
+#       vLLM #71176 exposes the stage plan to both halves of Mooncake.
 #    Future Plan:
-#       Remove this patch when upstream carries group ownership metadata on
-#       the scheduler KV cache config.
+#       Remove this patch once upstream keeps Ascend's scheduler annotations or
+#       the workers stop stamping them.
+#       Track removal in https://github.com/vllm-project/vllm-ascend/issues/25940
 #
 # ** File: platform/patch_example_connector.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.distributed.ec_transfer.ec_connector.example_connector.ECExampleConnector.start_load_caches`
+#   1. `vllm.distributed.ec_transfer.ec_connector.example.connector.ECExampleConnector.start_load_caches`
+#      (v0.35.0 uses `ec_connector.example_connector`.)
 #    Why:
 #       The upstream method only qualifies the safetensors load device with an
 #       index when `current_platform.is_cuda_alike()` returns True. Ascend NPU
@@ -102,15 +106,14 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #       alignment constraints.
 #
 # ** File: platform/patch_kv_cache_admission.py **
-# Targets SWA and chunked-local admission in SingleTypeKVCacheManager.
-# First-time admission shifts the cap past skipped prefix entries. Existing
-# requests offset the cap only with non-NULL blocks held exclusively by that
-# request; releasing shared blocks does not return capacity to the pool.
-# Uncapped allocation and full-attention managers retain upstream behavior.
-# Upstream plan: contribute physical-block accounting to vLLM and remove this
-# patch once both supported vLLM versions cover first-time and shared-block
-# admission accounting.
+# Targets SWA and chunked-local admission in SingleTypeKVCacheManager on the
+# v0.36.0 lane. First-time admission shifts the cap past skipped prefix entries.
+# Existing requests offset the cap only with non-NULL blocks held exclusively
+# by that request; releasing shared blocks does not return capacity to the
+# pool. Uncapped allocation and full-attention managers retain upstream
+# behavior. Main uses upstream's recycling-aware admission calculation.
+# Upstream plan: remove this patch once v0.36.0 support ends.
+
+import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
-
-import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402

@@ -31,6 +31,7 @@
 #include "utils.h"
 #include "aclnn_torch_adapter/op_api_common.h"
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
+#include "moe/hc_post_pre_norm/op_kernel/hc_post_pre_norm_config.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
 #include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
 #include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
@@ -41,6 +42,7 @@
 #include "gmm/gmm_swiglu_oai_mx_quant/gmm_swiglu_oai_mx_quant_torch_adpt.h"
 #include "attention/sparse_flash_attention_vllm/sparse_flash_attention_vllm_torch_adpt.h"
 #include "attention/sparse_flash_mla_vllm/sparse_flash_mla_vllm_torch_adpt.h"
+#include "attention/sparse_flash_mla_int8_kv/sparse_flash_mla_int8_kv_torch_adpt.h"
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
 #include "attention/hy4_kv_quant_sparse_flash_attention/hy4_kv_quant_sparse_flash_attention_torch_adpt.h"
@@ -146,6 +148,22 @@ c10::optional<at::Tensor> get_npu_view_from_cpu_tensor(const at::Tensor& cpu_ten
     auto keep_cpu_alive = [base = cpu_tensor](void*) mutable {};
     return at_npu::native::from_blob(mapped_data, cpu_tensor.sizes(), cpu_tensor.strides(),
                                      0, keep_cpu_alive, options, npu_device);
+}
+
+at::Tensor hisparse_mapped_host_view(const at::Tensor& cpu_tensor, int64_t mapped_address)
+{
+    TORCH_CHECK(cpu_tensor.device().is_cpu() && cpu_tensor.is_contiguous() && cpu_tensor.numel() > 0 &&
+                (cpu_tensor.scalar_type() == at::kChar || cpu_tensor.scalar_type() == at::kFloat8_e4m3fn) &&
+                mapped_address > 0,
+                "HiSparse requires a registered contiguous host cache and its mapped device address");
+    const c10::Device device(c10::DeviceType::PrivateUse1, c10_npu::current_device());
+    // This view retains the CPU allocation only. The caller owns the Host registration.
+    // Before unregistering, synchronize outstanding NPU work and retire all views
+    // and captured graphs. No access or graph replay is valid after unregistering.
+    auto keep_cpu_alive = [owner = cpu_tensor](void*) {};
+    auto* mapped = reinterpret_cast<void*>(static_cast<uintptr_t>(mapped_address));
+    return at_npu::native::from_blob(mapped, cpu_tensor.sizes(), cpu_tensor.strides(),
+                                     0, keep_cpu_alive, cpu_tensor.options().device(device), device);
 }
 
 // user_device_id is the ordinal passed to torch.npu.set_device/aclrtSetDevice,
@@ -1785,6 +1803,43 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_hc_pre_v3_npu(
     return run_hc_pre_fusion(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, hc_sinkhorn_iters, norm_eps, hc_eps);
 }
 
+std::tuple<at::Tensor, c10::optional<at::Tensor>, at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_hc_post_pre_norm_npu(
+    const at::Tensor& attn_out, const at::Tensor& residual, const at::Tensor& attn_post,
+    const at::Tensor& attn_comb, const at::Tensor& attn_pre, const at::Tensor& ffn_hc_fn,
+    const at::Tensor& ffn_hc_scale, const at::Tensor& ffn_hc_base, const at::Tensor& ffn_norm_weight,
+    int64_t hc_sinkhorn_iters, double hc_eps, double hc_norm_eps, double ffn_norm_eps, bool return_fp32)
+{
+    constexpr auto hidden = HcPostPreNorm::kHiddenSize;
+    constexpr auto hc_mult = HcPostPreNorm::kHcMult;
+    TORCH_CHECK(residual.dim() == 3 && residual.size(2) == hidden,
+                "npu_hc_post_pre_norm requires residual [T, ", hc_mult, ", ", hidden, "]");
+    check_hc_pre_shape_and_dtype(residual, ffn_hc_fn, ffn_hc_scale, ffn_hc_base, attn_pre, hc_mult);
+    const auto tokens = residual.size(0);
+    TORCH_CHECK(attn_out.sizes() == at::IntArrayRef({tokens, hidden}) && attn_out.dtype() == at::kBFloat16,
+                "attn_out must be BF16 [T, ", hidden, "]");
+    TORCH_CHECK(attn_post.sizes() == at::IntArrayRef({tokens, hc_mult}) && attn_post.dtype() == at::kFloat,
+                "attn_post must be FP32 [T, ", hc_mult, "]");
+    TORCH_CHECK(attn_comb.sizes() == at::IntArrayRef({tokens, hc_mult, hc_mult}) && attn_comb.dtype() == at::kFloat,
+                "attn_comb must be FP32 [T, ", hc_mult, ", ", hc_mult, "]");
+    TORCH_CHECK(ffn_norm_weight.sizes() == at::IntArrayRef({hidden}) && ffn_norm_weight.dtype() == at::kBFloat16,
+                "ffn_norm_weight must be BF16 [", hidden, "]");
+    for (const auto* input : {&attn_out, &attn_post, &attn_comb, &attn_pre, &ffn_hc_fn,
+                              &ffn_hc_scale, &ffn_hc_base, &ffn_norm_weight}) {
+        TORCH_CHECK(input->device() == residual.device(), "npu_hc_post_pre_norm requires all inputs on the same device");
+    }
+
+    auto [y, post, comb] = construct_hc_pre_output_tensor(residual, hc_mult);
+    auto pre = construct_hc_pre_pre_output_tensor(residual, hc_mult);
+    auto new_residual = at::empty(residual.sizes(), residual.options());
+    const auto fp32_options = y.options().dtype(at::kFloat);
+    // ACLNN keeps the output slot; the BF16-only variant needs no FP32 storage.
+    auto fp32_output = return_fp32 ? at::empty(y.sizes(), fp32_options) : at::empty({0}, fp32_options);
+    EXEC_NPU_CMD(aclnnHcPostPreNorm, residual, ffn_hc_fn, ffn_hc_scale, ffn_hc_base, attn_pre,
+                 attn_out, attn_post, attn_comb, ffn_norm_weight, hc_mult, hc_sinkhorn_iters, hc_eps,
+                 hc_norm_eps, ffn_norm_eps, return_fp32, y, post, comb, pre, new_residual, fp32_output);
+    return {y, return_fp32 ? c10::optional<at::Tensor>(fp32_output) : c10::nullopt, new_residual, post, comb, pre};
+}
+
 void inplace_partial_rotary_mul_npu(at::Tensor & x, const at::Tensor &r1, const at::Tensor &r2, c10::string_view rotary_mode, at::IntArrayRef partial_slice, bool negate_sin)
 {
     constexpr int BSND_DIM_NUM = 4;
@@ -2929,13 +2984,21 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
-    ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
+    const std::string resolver_schema =
+            "(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "
             "Tensor(a!)? swap_host, Tensor(a!)? swap_device, Tensor(a!)? swap_counts, Tensor(a!)? miss_mask, "
             "Tensor(a!)? stats, int host_rows, int hot_block_size, int source_block_size, int resident_block_size, "
-            "int resident_null_block, int attention_block_stride, int union_rows, int attention_capacity=0) -> ()");
-    ops.impl("hisparse_resolve_residency", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_residency);
+            "int resident_null_block, int attention_block_stride, int union_rows, int attention_capacity=0, "
+            "Tensor(a!)? cached_tokens=None, Tensor? query_start_loc=None, Tensor? seq_lens=None, "
+            "Tensor? slot_mapping=None, int num_requests=0, int hot_rows=0) -> ()";
+    ops.def(("hisparse_resolve_residency" + resolver_schema).c_str());
+    ops.impl("hisparse_resolve_residency", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_residency<false>);
+    ops.def(("hisparse_resolve_residency.c8" + resolver_schema).c_str());
+    ops.impl("hisparse_resolve_residency.c8", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_residency<true>);
+    ops.def("hisparse_mapped_host_view(Tensor cpu_tensor, int mapped_address) -> Tensor");
+    ops.impl("hisparse_mapped_host_view", torch::kCPU, &vllm_ascend::hisparse_mapped_host_view);
     ops.def("hisparse_resolver_validate_scratch(int hot, int union_rows) -> ()",
             [](int64_t hot, int64_t union_rows) {
                 vllm_ascend::hisparse::validate_resolver_scratch(hot, union_rows);
@@ -3292,8 +3355,23 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
              &vllm_ascend::npu_sparse_flash_mla);
 
     ops.def("npu_hy4_kv_quant_sparse_flash_attention(Tensor query, Tensor kv, Tensor indices, Tensor sinks, "
-            "float scale, Tensor? actual_seq_lengths_kv=None) -> Tensor");
+            "float scale, Tensor? actual_seq_lengths_kv=None, Tensor? dfly_kv=None, *, Tensor? block_table=None) -> Tensor");
     ops.impl("npu_hy4_kv_quant_sparse_flash_attention", torch::kPrivateUse1, &vllm_ascend::npu_hy4_kv_quant_sparse_flash_attention);
+
+    ops.def(
+        "npu_sparse_flash_mla_int8_kv(Tensor q, *, Tensor? ori_kv=None, Tensor? cmp_kv=None, "
+        "Tensor? ori_sparse_indices=None, Tensor? cmp_sparse_indices=None, "
+        "Tensor? ori_block_table=None, Tensor? cmp_block_table=None, "
+        "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_ori_kv=None, Tensor? cu_seqlens_cmp_kv=None, "
+        "Tensor? seqused_q=None, Tensor? seqused_ori_kv=None, Tensor? seqused_cmp_kv=None, "
+        "Tensor? cmp_residual_kv=None, Tensor? ori_topk_length=None, Tensor? cmp_topk_length=None, "
+        "Tensor? sinks=None, Tensor? metadata=None, float softmax_scale=1.0, int cmp_ratio=0, "
+        "int ori_mask_mode=0, int cmp_mask_mode=0, int ori_win_left=-1, int ori_win_right=-1, "
+        "str layout_q='TND', str layout_kv='PA_BBND', int topk_value_mode=1, "
+        "bool return_softmax_lse=False) -> (Tensor, Tensor)"
+    );
+    ops.impl("npu_sparse_flash_mla_int8_kv", torch::kPrivateUse1,
+             &vllm_ascend::npu_sparse_flash_mla_int8_kv);
 
     ops.def(
         "npu_kv_quant_sparse_flash_attention_vllm(Tensor query, Tensor key, Tensor value,"
@@ -3318,6 +3396,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm", torch::kPrivateUse1,
              &vllm_ascend::npu_kv_quant_sparse_flash_attention_vllm);
+
+    ops.def("npu_fused_sparse_attention_overlap.c8(Tensor query, Tensor(a!) key, Tensor sparse_indices, "
+            "Tensor hisparse_host_cache, Tensor hisparse_plan, Tensor actual_seq_lengths_query, "
+            "Tensor actual_seq_lengths_kv, float scale_value) -> (Tensor, Tensor, Tensor)");
+    ops.impl("npu_fused_sparse_attention_overlap.c8", torch::kPrivateUse1,
+             &vllm_ascend::npu_fused_sparse_attention_overlap_c8);
 
     // Callers consume out and expert_token_nums directly. Register only the writes for AOTAutograd.
     ops.def(
@@ -3532,6 +3616,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         ") -> (Tensor y, Tensor post, Tensor comb_frag, Tensor pre)"
         );
     ops.impl("npu_hc_pre_v3", torch::kPrivateUse1, &vllm_ascend::npu_hc_pre_v3_npu);
+
+    ops.def(
+        "npu_hc_post_pre_norm(Tensor attn_out, Tensor residual, Tensor attn_post, Tensor attn_comb, Tensor attn_pre, "
+        "Tensor ffn_hc_fn, Tensor ffn_hc_scale, Tensor ffn_hc_base, Tensor ffn_norm_weight, *, "
+        "int hc_sinkhorn_iters=20, float hc_eps=1e-6, float hc_norm_eps=1e-6, float ffn_norm_eps=1e-6, "
+        "bool return_fp32=True) "
+        "-> (Tensor y, Tensor? y_fp32, Tensor new_residual, Tensor ffn_post, Tensor ffn_comb, Tensor ffn_pre)");
+    ops.impl("npu_hc_post_pre_norm", torch::kPrivateUse1, &vllm_ascend::npu_hc_post_pre_norm_npu);
 
     ops.def(
         "inplace_partial_rotary_mul("

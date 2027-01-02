@@ -1,0 +1,8 @@
+pr: 27136
+entries:
+  - category: performance
+    text: >-
+      Mooncake layerwise KV pooling can start the first layer read earlier
+      during eager prefill. Set `kv_pool_get_merge_layers` above `1` in
+      `--additional-config` to group adjacent reads within the prefetch window
+      for eligible single-group prefill batches.

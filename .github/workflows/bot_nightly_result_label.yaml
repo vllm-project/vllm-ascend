@@ -48,7 +48,7 @@ on:
 
 permissions:
   actions: write # re-run the ci-gate job of the newest E2E pull_request run
-  contents: read # checkout this repository's default branch for the script
+  contents: write # dispatch ci-gate-evaluate for the commit-status gate
   issues: write # create/add/remove the nightly-failure label
   pull-requests: write # read the PR's state, creation time, and head SHA
 
@@ -77,7 +77,7 @@ jobs:
         !contains(github.event.workflow_run.display_title, '[presmoke]') &&
         !contains(github.event.workflow_run.display_title, '(scheduled)') &&
         !contains(github.event.workflow_run.display_title, '(Daily)') }}
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     # Purely API-bound; a short timeout keeps a hung call from pinning a pool
     # machine. Re-running the gate job is asynchronous, so this never waits
     # for CI.

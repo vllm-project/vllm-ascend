@@ -67,9 +67,9 @@ def async_all_to_all(input_, output_split_sizes, input_split_sizes, group, event
     else:
         # Unequal split (all2all-v)
         a2a_out = input_.new_empty(
-            size=[sum(output_split_sizes)] + list(input_.size()[1:]),
+            size=[sum(output_split_sizes), *input_.shape[1:]],
             dtype=input_.dtype,
-            device=torch.npu.current_device(),
+            device=input_.device,
         )
 
     if event:
