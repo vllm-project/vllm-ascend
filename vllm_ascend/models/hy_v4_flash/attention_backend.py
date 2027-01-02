@@ -168,7 +168,7 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
 
 
 class FlashAttentionBackend(CacheOnlyAttentionBackend):
-    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16", "fp8"]
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16", "float16", "fp8"]
     uses_contiguous_cache_components: ClassVar[bool] = True
 
     @staticmethod
