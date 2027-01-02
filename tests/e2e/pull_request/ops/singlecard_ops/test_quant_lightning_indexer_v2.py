@@ -340,6 +340,89 @@ def test_candidate_consumer_preserves_each_query_mask(ratio, query_count):
         assert torch.isin(indices // 8, candidates_cpu[row]).all(), f"wrong candidate row at query {row}"
 
 
+@pytest.mark.parametrize(
+    "tile_scores, expected_start",
+    [
+        # A break on the middle tile would lose the entire last tile.
+        pytest.param((20, 1, 100), 1024, id="non-monotone"),
+        # MergeSort puts the incoming tile first on ties. Pruning on <= would keep tile 0.
+        pytest.param((20, 20), 512, id="equal-tail"),
+        # Six tiles trigger a cross-core split. ProcessLD prefers the earlier shard on ties.
+        pytest.param((20, 1, 1, 1, 1, 20), 0, id="equal-across-shards"),
+    ],
+)
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="QLI arch22 candidate consumption requires Ascend A2/A3",
+)
+@torch.inference_mode()
+def test_qli_candidate_consumer_tile_pruning(tile_scores, expected_start):
+    """Consumer scores need not decrease in the source layer's candidate order."""
+    heads, width, page, topk = 64, 128, 128, 512
+    tile_tokens, block_size = 512, 8
+    kv_len = len(tile_scores) * tile_tokens
+    blocks = kv_len // block_size
+
+    # With all-one queries, each INT8 key value x scores exactly 64 * (128 * x / 1024) * (1 / 8) = x.
+    query = torch.ones((1, heads, width), dtype=torch.int8, device="npu")
+    key = torch.tensor(tile_scores, dtype=torch.int8).view(-1, 1, 1)
+    key = key.expand(-1, tile_tokens, width).contiguous().view(-1, page, 1, width).npu()
+    weights = torch.ones((1, heads), dtype=torch.float16, device="npu")
+    query_scale = torch.full_like(weights, 1 / 8)
+    key_scale = torch.ones(key.shape[:-1], dtype=torch.float16, device="npu")
+    table = torch.arange(kv_len // page, dtype=torch.int32, device="npu").view(1, -1)
+    candidates = torch.arange(blocks, dtype=torch.int32, device="npu").view(1, 1, -1)
+    # Without candidate lengths the consumer scans the full KV cache with a mask.
+    common = dict(
+        candidate_block_length=torch.tensor([[blocks]], dtype=torch.int32, device="npu"),
+        cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32, device="npu"),
+        seqused_k=torch.tensor([kv_len], dtype=torch.int32, device="npu"),
+        max_seqlen_q=1,
+        layout_q="TND",
+        layout_k="PA_BBND",
+        mask_mode=3,
+        cmp_ratio=1,
+    )
+    metadata = torch.ops._C_ascend.npu_quant_sparse_lightning_indexer_metadata(
+        heads, 1, width, topk, 2, batch_size=1, max_seqlen_k=kv_len, **common
+    )
+
+    def run():
+        indices, _, _, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
+            query,
+            key,
+            weights,
+            query_scale,
+            key_scale,
+            topk,
+            2,
+            block_table=table,
+            metadata=metadata,
+            candidate_topk_index=candidates,
+            candidate_mode=2,
+            candidate_topk_blocks=blocks,
+            candidate_block_size=block_size,
+            **common,
+        )
+        return indices
+
+    for _ in range(3):
+        eager = run()
+    eager = eager.cpu()
+    # Scores tie throughout the winning tile. Check every ID and preserve the raw order on replay.
+    expected = torch.arange(expected_start, expected_start + topk, dtype=torch.int32, device="cpu").view(1, 1, topk)
+    torch.testing.assert_close(eager.sort().values, expected, rtol=0, atol=0)
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        captured = run()
+    captured.fill_(-1)
+    graph.replay()
+    torch.npu.synchronize()
+    torch.testing.assert_close(captured.cpu(), eager, rtol=0, atol=0)
+    graph.reset()
+
+
 @torch.inference_mode()
 def _check_qli_candidate_vector_repeats(queries, context, ratio, mode, topk):
     """Check candidate padding, partial causal blocks and strided PA caches."""
