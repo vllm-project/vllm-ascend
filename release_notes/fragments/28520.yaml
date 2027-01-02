@@ -1,0 +1,6 @@
+pr: 28520
+entries:
+  - category: performance
+    text: >-
+      Mistral 5 Nano and Flash now use 64 value channels throughout GDP prefill on Ascend 950,
+      avoiding padding to 128 channels and reducing time to first token.

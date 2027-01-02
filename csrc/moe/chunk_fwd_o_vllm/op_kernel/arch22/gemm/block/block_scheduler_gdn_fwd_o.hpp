@@ -129,7 +129,8 @@ struct BlockSchedulerGdnFwdO {
 
         cubeCoreIdx = coreIdx;
         cubeCoreNum = coreNum;
-        vLoops = vHeadDim / vBlockSize;
+        // A 64-channel value head fits in one tile. GEMM and writeback use the actual width.
+        vLoops = vHeadDim == 64 ? 1 : vHeadDim / vBlockSize;
         taskNum = vLoops * shapeBatch * numChunks * vNumHead;
         headGroups = vNumHead / kNumHead;
         taskIdx = cubeCoreIdx * PING_PONG_STAGES;
