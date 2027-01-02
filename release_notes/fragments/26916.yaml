@@ -1,0 +1,12 @@
+pr: 26916
+entries:
+  - category: feature
+    model: Qwen3.8-Flash-Next
+    hardware: [A5]
+    text: >-
+      Block-wise FP8 MoE checkpoints on Ascend 950 now load when the
+      TP-sharded intermediate size is not a multiple of the 128x128
+      checkpoint block (for example Qwen3.8-Flash-Next official FP8 at TP2).
+      The loader refines the block-scale grid to divide the local shard
+      instead of padding expert weights, and falls back to block-aligned TP
+      padding when refinement is not possible.
