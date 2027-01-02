@@ -5,7 +5,8 @@ from collections.abc import Callable, Iterable
 
 import torch
 import torch.nn as nn
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -34,6 +35,21 @@ from .model import (
     _try_load_fp8_indexer_wk,
     get_spec_layer_idx_from_weight_name,
 )
+
+
+def _supports_mtp_row_pruning(vllm_config: VllmConfig) -> bool:
+    """Only plain TP can change the row count without changing MoE metadata."""
+    parallel = vllm_config.parallel_config
+    return (
+        parallel.data_parallel_size == 1
+        and parallel.pipeline_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and not parallel.enable_expert_parallel
+        and not parallel.use_sequence_parallel_moe
+        and not parallel.enable_eplb
+        and vllm_config.lora_config is None
+    )
 
 
 class Glm5NextMultiTokenPredictorLayer(nn.Module):
@@ -87,7 +103,8 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         previous_hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_index: int = 0,
-    ) -> torch.Tensor:
+        mtp_rows: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         assert inputs_embeds is not None
         # Fused: zero pos-0 embeds + enorm(embeds) + hnorm(prev) + cat -> [N, 2H].
         eh_input = fused_eh_norm(
@@ -102,8 +119,16 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         # Fuse the residual add and final RMSNorm. Glm5NextMoE already performs
         # its all-reduce, so no collective is needed here. The post-norm result
         # feeds both draft logits and the next recycled hidden state.
-        hidden_states, residual, _, _ = self.mtp_block(positions=positions, hidden_states=hidden_states, residual=None)
+        hidden_states, residual, _, _ = self.mtp_block(
+            positions=positions, hidden_states=hidden_states, residual=None, mtp_rows=mtp_rows
+        )
         hidden_states, _ = self.shared_head.norm(hidden_states, residual=residual)
+        if mtp_rows is not None:
+            # The upstream sampler and recycled state read only these indices.
+            # Keep their original offsets without evaluating the other rows.
+            output = hidden_states.new_empty((positions.shape[0], hidden_states.shape[-1]))
+            output.index_copy_(0, mtp_rows, hidden_states)
+            hidden_states = output
         return hidden_states, hidden_states
 
 
@@ -136,6 +161,35 @@ class Glm5NextMultiTokenPredictor(nn.Module):
             assert isinstance(self_attn, Glm5NextMLAAttention)
             self._mtp_mla_attns.append(self_attn.mla_attn)
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        self.prefill_rows: torch.Tensor | None = None
+        self._prune_prefill_rows = _supports_mtp_row_pruning(vllm_config)
+
+    def set_prefill_rows(self, rows: torch.Tensor) -> None:
+        """Bind the speculator's persistent device buffer before ACL graph capture."""
+        self.prefill_rows = rows
+
+    def _get_prefill_rows(self, num_tokens: int, layer_idx: int) -> torch.Tensor | None:
+        """Select request slots only while recording the FULL draft prefill graph."""
+        if not self._prune_prefill_rows or self.prefill_rows is None or not is_forward_context_available():
+            return None
+        ctx = get_forward_context()
+        if (
+            ctx.cudagraph_runtime_mode != CUDAGraphMode.FULL
+            or not ctx.additional_kwargs.get("is_draft_model_prefill")
+            or not isinstance(ctx.attn_metadata, dict)
+        ):
+            return None
+
+        # SFA stores one query boundary per captured slot plus the end offset.
+        # Read only the shape. Both rejected and padded rows change on replay.
+        layer_name = self._mtp_mla_attns[layer_idx].mla_attn.layer_name
+        offsets = getattr(ctx.attn_metadata.get(layer_name), "query_start_loc", None)
+        if offsets is None:
+            return None
+        slots = offsets.shape[0] - 1
+        if not 0 < slots < num_tokens or slots > self.prefill_rows.shape[0]:
+            return None
+        return self.prefill_rows[:slots]
 
     def set_skip_topk(self, skip: bool):
         # index_share_for_mtp_iteration: step 0 computes top-k, steps 1+ reuse.
@@ -160,7 +214,7 @@ class Glm5NextMultiTokenPredictor(nn.Module):
         previous_hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         current_step_idx = spec_step_idx % self.num_mtp_layers
@@ -170,6 +224,7 @@ class Glm5NextMultiTokenPredictor(nn.Module):
             previous_hidden_states,
             inputs_embeds,
             current_step_idx,
+            mtp_rows=self._get_prefill_rows(positions.shape[0], current_step_idx),
         )
 
     def compute_logits(
@@ -236,7 +291,7 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         # Apply the checkpoint-exported correction before MTP's hnorm,
         # matching the quantized AscendDeepSeekMTP input path.
         if self.is_rot_weight_used:

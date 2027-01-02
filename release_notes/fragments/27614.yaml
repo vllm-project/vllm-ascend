@@ -1,0 +1,7 @@
+pr: 27614
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash MTP on Ascend now skips unused rows after attention
+      in eligible FULL draft prefill graphs with Model Runner V2 and plain
+      tensor parallelism. No configuration change is required.
