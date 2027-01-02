@@ -445,6 +445,10 @@ class NPUModelRunner(GPUModelRunner):
                 before_verify = torch.npu.memory_allocated(self.device)
                 prepare_kda_verify(layers)
                 self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
+        # rare_chars builds its per-tokenizer table here from the served tokenizer.
+        guard = getattr(self, "runtime_guard", None)
+        if guard is not None:
+            guard.warmup_detectors()
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
