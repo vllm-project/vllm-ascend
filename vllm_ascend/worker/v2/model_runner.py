@@ -74,7 +74,11 @@ from vllm_ascend.ascend_forward_context import (
     set_mc2_tokens_capacity,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.backend_selector import QWEN_FA3_TARGETS
+from vllm_ascend.attention.backend_selector import (
+    QWEN_FA3_TARGETS,
+    supports_cann_device_lengths,
+    supports_fa3_device_lengths,
+)
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
@@ -1588,6 +1592,26 @@ class NPUModelRunner(GPUModelRunner):
             for backend in draft_backends
         )
 
+        # A new draft kernel must not opt its target into the generic FA3
+        # shortcut or a model hook that recognizes CANN draft backends.
+        self._cann_draft_requires_cpu_lengths = False
+        spec = self.speculative_config
+        if not draft_backends or spec is None or spec.method not in ("dspark", "dflash"):
+            return
+        # Reuse the draft KV dtype and causality resolved for its attention builders.
+        draft_config = getattr(self.speculator, "attn_vllm_config", None)
+        if draft_config is None:
+            return
+        model_tag = f"{spec.method}_head"
+        if self._skip_fa3_cpu_length_sync:
+            self._skip_fa3_cpu_length_sync = supports_fa3_device_lengths(
+                draft_config, model_tag, draft_layer_names=getattr(self.speculator, "draft_attn_layer_names", None)
+            )
+        elif callable(initialize_cpu_lengths) and all(
+            backend is AscendFlashAttentionBackend for backend in draft_backends
+        ):
+            self._cann_draft_requires_cpu_lengths = not supports_cann_device_lengths(draft_config, model_tag)
+
     def _can_skip_spec_cpu_length_sync(self) -> bool:
         """Allow device lengths for supported speculative-decoding paths."""
         if self.sync_spec_pp_cpu_counts:
@@ -1612,7 +1636,7 @@ class NPUModelRunner(GPUModelRunner):
 
         model_can_skip = getattr(getattr(self, "model_state", None), "can_skip_spec_cpu_length_sync", None)
         if callable(model_can_skip) and model_can_skip() is True:
-            return True
+            return not getattr(self, "_cann_draft_requires_cpu_lengths", False)
 
         spec = self.speculative_config
         if (  # noqa: SIM103

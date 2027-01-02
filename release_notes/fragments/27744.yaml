@@ -1,0 +1,6 @@
+pr: 27744
+entries:
+  - category: feature
+    text: >-
+      DSpark, DFlash and DFlash2 can use FA3 on A2/A3 or CANN FlashAttn on A5 for
+      compatible GQA and MHA drafts, independently of the target model's attention backend.

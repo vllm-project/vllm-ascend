@@ -83,6 +83,21 @@ def test_gemma4_multimodal_text_config_and_mm_prefix_routing(selection):
     assert "flash_attention_v3" not in selection.select()
 
 
+@pytest.mark.parametrize("method,head_size", [("dspark", 512), ("dflash", 128)])
+def test_gemma4_non_causal_draft_uses_common_fa3(selection, method, head_size):
+    from vllm.compilation import backends
+
+    _configure_gemma4(selection, device="A3", installed=True, model_type="gemma4_text", head_size=head_size)
+    selection.config.speculative_config = NS(method=method, draft_model_config=NS())
+    selection.selector.use_non_causal = selection.selector.use_mm_prefix = True
+    backends.model_tag = f"{method}_head"
+    assert "flash_attention_v3" in selection.select()
+    if head_size == 512:
+        selection.installed = False
+        with pytest.raises(ValueError, match="compatible FA3 backend"):
+            selection.select()
+
+
 @pytest.mark.parametrize("installed", [True, False])
 def test_gemma4_slot_decision_rejects_inner_language_model(selection, installed):
     _configure_gemma4(selection, device="A3", installed=installed, model_type="gemma4_text", head_size=512)
