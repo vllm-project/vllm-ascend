@@ -1,0 +1,4 @@
+pr: 27970
+entries:
+  - category: feature
+    text: Added support for encoder ACL graph capture on standalone E instances with cudagraph_mm_encoder=true and cudagraph_mode=NONE. A compatible vLLM revision with encoder-only graph capture support is required.
