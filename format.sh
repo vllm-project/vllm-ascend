@@ -19,26 +19,85 @@
 # Adapted from https://github.com/vllm-project/vllm/tree/main/tools
 #
 
-check_command() {
-    if ! command -v "$1" &> /dev/null; then
-        echo "❓❓$1 is not installed, please run:"
-        echo "# Install lint deps"
-        echo "pip install -r requirements-lint.txt"
-        echo "# (optional) Enable git commit pre check"
-        echo "pre-commit install"
-        echo ""
-        echo "See step by step contribution guide:"
-        echo "https://docs.vllm.ai/projects/ascend/en/latest/developer_guide/contribution"
-        exit 1
-    fi
+show_help() {
+    cat <<'EOF'
+Usage: bash format.sh [changed|all|ci]
+
+Modes:
+  changed  Check uncommitted changes (staged, unstaged and untracked files).
+           This is the default. Untracked files ignored by Git are skipped.
+  all      Run local hooks on all tracked files.
+  ci       Run all tracked files through the manual hook stage used by CI.
+EOF
 }
 
-check_command pre-commit
+if (( $# > 1 )); then
+    echo "Expected at most one format mode." >&2
+    show_help >&2
+    exit 2
+fi
+
+mode=${1-changed}
+case "$mode" in
+    -h|--help|help)
+        show_help
+        exit 0
+        ;;
+    changed|all|ci) ;;
+    *)
+        echo "Unknown format mode: $mode" >&2
+        show_help >&2
+        exit 2
+        ;;
+esac
+
+if ! command -v pre-commit &> /dev/null; then
+    echo "Error: pre-commit is not installed. Run: pip install -r requirements-lint.txt" >&2
+    exit 1
+fi
 
 # TODO: cleanup SC exclude
 export SHELLCHECK_OPTS="--exclude=SC2046,SC2006,SC2086"
-if [[ "$1" != 'ci' ]]; then
-    pre-commit run --all-files
-else
-    pre-commit run --all-files --hook-stage manual
-fi
+case "$mode" in
+    changed)
+        if ! command -v git &> /dev/null; then
+            echo "Error: git is not installed." >&2
+            exit 1
+        fi
+        repo_root=$(git rev-parse --show-toplevel) || exit 1
+        cd "$repo_root" || exit 1
+
+        # Porcelain v1 gives one XY status per path, even for partially staged
+        # files. Disable rename detection so each NUL record holds one path.
+        set -o pipefail
+        git status --porcelain=v1 -z --no-renames --untracked-files=all | {
+            changed_files=()
+            while IFS= read -r -d '' entry; do
+                file=${entry:3}
+                case "${entry:0:2}" in
+                    DD|AU|UD|UA|DU|AA|UU)
+                        echo "Error: resolve Git conflicts before formatting $file." >&2
+                        exit 1
+                        ;;
+                    "D ") continue ;;  # A recreated file has a separate untracked entry.
+                esac
+                [[ -f $file ]] || continue
+                # Keep leading dashes from being parsed as pre-commit options.
+                [[ $file == -* ]] && file="./$file"
+                changed_files+=("$file")
+            done
+
+            if [[ ${#changed_files[@]} -eq 0 ]]; then
+                echo "No changed files to format."
+                exit 0
+            fi
+            pre-commit run --files "${changed_files[@]}"
+        }
+        ;;
+    all)
+        pre-commit run --all-files
+        ;;
+    ci)
+        pre-commit run --all-files --hook-stage manual
+        ;;
+esac
