@@ -287,30 +287,6 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
     export LD_LIBRARY_PATH=/usr/local/Ascend/cann/opp/vendors/custom_transformer/op_api/lib:$LD_LIBRARY_PATH
     export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH
     export ASCEND_BUFFER_POOL="0:0"
-    export FLASHINFER_NPU_JIT_DISABLE=1
-
-    export ASCEND_CUSTOM_OPP_PATH=$(python3 -c "
-    import json
-    from flashinfer._resources import data_root
-    prefixes=('ascendc/attention/quant_flash_attn/native/',
-              'ascendc/attention/quant_flash_attn_metadata/native/')
-    matched={p: [] for p in prefixes}
-    for m in sorted((data_root()/'op_packages').glob('*/manifest.json')):
-        kid=str(json.loads(m.read_text())['spec'].get('kernel_id',''))
-        for p in prefixes:
-            if kid.startswith(p):
-                pkg=json.loads((m.parent/'op-package.json').read_text())
-                matched[p].append(str(m.parent/pkg['vendor_path']))
-    for p, vs in matched.items():
-        if len(vs) != 1:
-            if not vs:
-                reason='the operator package is missing (non-standard flashinfer wheel?)'
-            else:
-                reason='several SoC variants are installed (uninstall the flashinfer wheel that does not match this machine)'
-            raise SystemExit('%s: expected exactly one vendor path, got %d (%s); %s'
-                             % (p, len(vs), ', '.join(vs) or 'none', reason))
-    print(':'.join(v[0] for v in matched.values()))")
-    echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
 
     export VLLM_USE_MODELSCOPE=True
     export HCCL_BUFFSIZE=1024
