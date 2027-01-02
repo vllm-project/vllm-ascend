@@ -1,0 +1,8 @@
+pr: 28178
+entries:
+  - category: bugfix
+    text: >-
+      Native KV offloading with the default pageable CPU tier no longer
+      blocks startup in process-wide `migratepages` when CPU binding is enabled.
+      Host offload mappings now skip process-wide NUMA page migration while
+      keeping CPU and IRQ affinity active.
