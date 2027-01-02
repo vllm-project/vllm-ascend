@@ -76,7 +76,7 @@ def _add_edge(prefix, edge):
     return tl.where(score == score, tl.maximum(score, low), low)
 
 
-@triton.jit(do_not_specialize=["budget", "token_stride"])
+@triton.jit(do_not_specialize=["budget", "token_stride", "parent_stride"])
 def _build_tree_best_first_kernel(
     ids,
     values,
@@ -85,6 +85,7 @@ def _build_tree_best_first_kernel(
     out_parents,
     budget,
     token_stride,
+    parent_stride,
     DRAFT_DEPTH: tl.constexpr,
     NUM_CANDIDATES_PER_DEPTH: tl.constexpr,
     NUM_SORTED_CHILDREN: tl.constexpr,
@@ -92,52 +93,70 @@ def _build_tree_best_first_kernel(
     ID_BLOCK: tl.constexpr,
 ):
     req = tl.program_id(0)
+    total_entries = DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH * NUM_SORTED_CHILDREN
     ids += req * DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH
-    values += req * DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH * NUM_SORTED_CHILDREN
-    slot_ids += req * DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH * NUM_SORTED_CHILDREN
+    values += req * total_entries
+    slot_ids += req * total_entries
     lane = tl.arange(0, LANES)
     pending = tl.where(lane == 0, _add_edge(0.0, tl.load(values)), -float("inf"))
     prefixes = tl.full((LANES,), 0.0, tl.float32)
     cursors = tl.full((LANES,), 0, tl.int32)
     descriptor = tl.full((LANES,), 0, tl.int32)
+    emitted = 0
     # Child row probabilities are sorted. Adding the same prefix preserves
     # this order. Rounded ties are resolved in favor of the earlier child.
     for node in tl.range(1, budget + 1):
         best = tl.max(pending, 0)
+        has_candidate = best > -float("inf")
+        emitted += has_candidate.to(tl.int32)
         parent = tl.min(tl.where(pending == best, lane, LANES), 0)
         own = lane == parent
         cursor = tl.sum(tl.where(own, cursors, 0), 0)
         prefix = tl.sum(tl.where(own, prefixes, 0.0), 0)
-        slot = tl.load(slot_ids + cursor).to(tl.int32)
-        depth = cursor // (NUM_CANDIDATES_PER_DEPTH * NUM_SORTED_CHILDREN)
+        safe_cursor = tl.minimum(cursor, total_entries - 1)
+        slot = tl.load(slot_ids + safe_cursor).to(tl.int32)
+        depth = safe_cursor // (NUM_CANDIDATES_PER_DEPTH * NUM_SORTED_CHILDREN)
         row = ((depth + 1) * NUM_CANDIDATES_PER_DEPTH + slot) * NUM_SORTED_CHILDREN
         next_score = _add_edge(
             prefix,
-            tl.load(values + tl.minimum(cursor + 1, DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH * NUM_SORTED_CHILDREN - 1)),
+            tl.load(values + tl.minimum(safe_cursor + 1, total_entries - 1)),
         )
         child_score = _add_edge(
             best,
-            tl.load(values + tl.minimum(row, DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH * NUM_SORTED_CHILDREN - 1)),
+            tl.load(values + tl.minimum(row, total_entries - 1)),
         )
-        next_score = tl.where(cursor % NUM_SORTED_CHILDREN < NUM_SORTED_CHILDREN - 1, next_score, -float("inf"))
+        next_score = tl.where(safe_cursor % NUM_SORTED_CHILDREN < NUM_SORTED_CHILDREN - 1, next_score, -float("inf"))
         child_score = tl.where(depth + 1 < DRAFT_DEPTH, child_score, -float("inf"))
-        pending = tl.where(lane == node, child_score, tl.where(own, next_score, pending))
-        cursors = tl.where(lane == node, row, tl.where(own, cursor + 1, cursors))
-        prefixes = tl.where(lane == node, best, prefixes)
+        next_pending = tl.where(lane == node, child_score, tl.where(own, next_score, pending))
+        next_cursors = tl.where(lane == node, row, tl.where(own, safe_cursor + 1, cursors))
+        next_prefixes = tl.where(lane == node, best, prefixes)
+        pending = tl.where(has_candidate, next_pending, pending)
+        cursors = tl.where(has_candidate, next_cursors, cursors)
+        prefixes = tl.where(has_candidate, next_prefixes, prefixes)
         record = depth * NUM_CANDIDATES_PER_DEPTH + slot + ID_BLOCK * parent
-        descriptor = tl.where(lane == node - 1, record, descriptor)
+        descriptor = tl.where(has_candidate & (lane == node - 1), record, descriptor)
 
     token_index = descriptor % ID_BLOCK
     all_tokens = tl.arange(0, ID_BLOCK)
     ids_ub = tl.load(ids + all_tokens, all_tokens < DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH, other=0).to(tl.int32)
     valid = lane < budget
-    tl.store(out_tokens + req * token_stride + lane, tl.gather(ids_ub, token_index, 0), valid)
-    tl.store(out_parents + req * (budget + 1) + lane + 1, descriptor // ID_BLOCK, valid)
+    active = lane < emitted
+    out_tok = tl.where(active, tl.gather(ids_ub, token_index, 0), -1)
+    out_par = tl.where(active, descriptor // ID_BLOCK, -1)
+    tl.store(out_tokens + req * token_stride + lane, out_tok, valid)
+    tl.store(out_parents + req * parent_stride + lane + 1, out_par, valid)
 
 
 def build_tree_from_sorted_child_scores(
     candidate_token_ids, sorted_child_log_probs, sorted_child_candidate_slots, tokens, parents
 ):
+    if tokens.ndim != 2 or parents.ndim != 2:
+        raise ValueError(f"tokens and parents must be 2D tensors, got {tokens.ndim}D and {parents.ndim}D")
+    if tokens.stride(1) != 1 or parents.stride(1) != 1:
+        raise ValueError(
+            "tokens and parents must have unit inner stride, "
+            f"got tokens.stride()={tokens.stride()} and parents.stride()={parents.stride()}"
+        )
     requests, depth, candidates = candidate_token_ids.shape
     budget = tokens.shape[1]
     _build_tree_best_first_kernel[(requests,)](
@@ -148,6 +167,7 @@ def build_tree_from_sorted_child_scores(
         parents,
         budget,
         tokens.stride(0),
+        parents.stride(0),
         depth,
         candidates,
         sorted_child_log_probs.shape[-1],

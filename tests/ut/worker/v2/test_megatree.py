@@ -449,3 +449,85 @@ def test_tree_budget_independent_of_prediction_rows_on_npu(npu):
         build_tree_from_sorted_child_scores(ids, scores, slots, tokens, parents)
         assert tokens.tolist() == [list(range(budget))]
         assert parents.tolist() == [[-1] + [0] * budget]
+
+
+def test_tree_spec_config_rejects_depth1_budget_exceeding_candidates():
+    config = NS(
+        speculative_config=NS(
+            method="dflash",
+            draft_model_config=NS(architectures=["DFlash2DraftModel"]),
+            num_speculative_tokens=1,
+            enable_adaptive_verification=False,
+            uses_dynamic_speculative_decoding=lambda: False,
+            prefill_context_kv_only=False,
+            draft_decode_context_parallel_size=1,
+        ),
+        model_config=NS(architectures=["Qwen3_5ForConditionalGeneration"], dtype=torch.bfloat16),
+        parallel_config=NS(pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        cache_config=NS(use_replayssm=False, enable_prefix_caching=False),
+        additional_config={"tree_spec_config": {"budget": 80}},
+    )
+    with pytest.raises(ValueError, match="candidate_size"):
+        get_tree_spec_config(config).validate_runtime(config)
+
+
+def test_build_tree_frontier_exhaustion_clamped_slot_and_parent_stride_on_npu(npu):
+    from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_tree_from_sorted_child_scores
+
+    # 1) Exhausted depth-1 frontier: budget=80 > 64 leaves tail lanes at -1 (no duplicate root resurrection).
+    ids = torch.arange(64, dtype=torch.int64, device=npu).view(1, 1, 64)
+    slots = torch.arange(64, dtype=torch.int64, device=npu).expand(1, 1, 64, 64).contiguous()
+    scores = -1.0 - slots.float() * 0.01
+    tokens = torch.full((1, 80), 999, dtype=torch.int64, device=npu)
+    parents = torch.full((1, 81), -1, dtype=torch.int32, device=npu)
+    build_tree_from_sorted_child_scores(ids, scores, slots, tokens, parents)
+    assert tokens[0, :64].tolist() == list(range(64))
+    assert tokens[0, 64:].tolist() == [-1] * 16
+    assert parents[0, 1:65].tolist() == [0] * 64
+    assert parents[0, 65:].tolist() == [-1] * 16
+
+    # 2) Small lattice where budget > total slot_ids entries: safe_cursor clamp prevents OOB read.
+    ids_small = torch.arange(4, dtype=torch.int64, device=npu).view(1, 1, 4)
+    slots_small = torch.arange(4, dtype=torch.int64, device=npu).expand(1, 1, 4, 4).contiguous()
+    scores_small = -1.0 - slots_small.float() * 0.01
+    tokens_small = torch.full((1, 20), 999, dtype=torch.int64, device=npu)
+    parents_small = torch.full((1, 21), -1, dtype=torch.int32, device=npu)
+    build_tree_from_sorted_child_scores(ids_small, scores_small, slots_small, tokens_small, parents_small)
+    assert tokens_small[0, :4].tolist() == [0, 1, 2, 3]
+    assert tokens_small[0, 4:].tolist() == [-1] * 16
+    assert parents_small[0, 1:5].tolist() == [0, 0, 0, 0]
+    assert parents_small[0, 5:].tolist() == [-1] * 16
+
+    # 3) Non-contiguous parents view (stride(0)=32 > budget+1=9): respects parents.stride(0).
+    budget = 8
+    ids_nc = torch.arange(2 * 2 * 64, dtype=torch.int64, device=npu).view(2, 2, 64)
+    slots_nc = torch.arange(budget, dtype=torch.int64, device=npu).expand(2, 2, 64, budget).contiguous()
+    scores_nc = -1.0 - slots_nc.float() * 0.01
+    tokens_buf = torch.full((2, 32), -7, dtype=torch.int64, device=npu)
+    parents_buf = torch.full((2, 32), -7, dtype=torch.int32, device=npu)
+    build_tree_from_sorted_child_scores(
+        ids_nc, scores_nc, slots_nc, tokens_buf[:, :budget], parents_buf[:, : budget + 1]
+    )
+    assert tokens_buf[0, :budget].tolist() == list(range(budget))
+    assert tokens_buf[1, :budget].tolist() == list(range(128, 128 + budget))
+    assert tokens_buf[0, budget:].tolist() == [-7] * (32 - budget)
+    assert tokens_buf[1, budget:].tolist() == [-7] * (32 - budget)
+    assert parents_buf[0, 1 : budget + 1].tolist() == [0] * budget
+    assert parents_buf[1, 1 : budget + 1].tolist() == [0] * budget
+    assert parents_buf[0, budget + 1 :].tolist() == [-7] * (32 - budget - 1)
+    assert parents_buf[1, budget + 1 :].tolist() == [-7] * (32 - budget - 1)
+
+    # 4) Reject non-unit inner column stride so strided views cannot overwrite untouched columns.
+    strided_parents_buf = torch.full((2, 18), -7, dtype=torch.int32, device=npu)
+    with pytest.raises(ValueError, match="unit inner stride"):
+        build_tree_from_sorted_child_scores(
+            ids_nc, scores_nc, slots_nc, tokens_buf[:, :budget], strided_parents_buf[:, ::2]
+        )
+    assert strided_parents_buf.tolist() == [[-7] * 18, [-7] * 18]
+
+    strided_tokens_buf = torch.full((2, 16), -7, dtype=torch.int64, device=npu)
+    with pytest.raises(ValueError, match="unit inner stride"):
+        build_tree_from_sorted_child_scores(
+            ids_nc, scores_nc, slots_nc, strided_tokens_buf[:, ::2], parents_buf[:, : budget + 1]
+        )
+    assert strided_tokens_buf.tolist() == [[-7] * 16, [-7] * 16]
