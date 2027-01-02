@@ -57,5 +57,6 @@ class AscendGroupedTopKRouter310(AscendGroupedTopKRouter):
             topk_weights, topk_ids, _ = torch_npu.npu_moe_gating_top_k_softmax(router_logits, k=self.top_k)
 
         topk_weights = self._renormalize_topk_weights(topk_weights)
-        topk_weights = topk_weights * self.routed_scaling_factor
+        if self.routed_scaling_factor != 1.0:
+            topk_weights = topk_weights * self.routed_scaling_factor
         return topk_weights, topk_ids.to(torch.int32)
