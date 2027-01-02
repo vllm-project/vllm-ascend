@@ -9,6 +9,8 @@ import torch
 from vllm.distributed.eplb.policy import DefaultEplbPolicy
 
 from vllm_ascend.ascend_config import EplbConfig
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 from vllm_ascend.worker.v2.eplb import (
@@ -131,6 +133,45 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
 
 
 class TestAscendEplbFreshLoadGate(unittest.TestCase):
+    def test_a3_default_prefill_reaches_runtime_rearrangement(self):
+        for is_async in (False, True):
+            with self.subTest(is_async=is_async):
+                controller = TestEplbLoadCollectionPhase._make_controller(
+                    load_collection_phase="prefill", policy="default"
+                )
+                controller.set_batch_phase(batch_has_prefill=True)
+                state = self._make_state()
+                state.policy = DefaultEplbPolicy()
+                state.is_async = is_async
+                state.should_record_tensor = torch.zeros((), dtype=torch.bool)
+                state._should_record_value = False
+                state.prepare_forward = MagicMock()
+                controller.state = state
+                model_config = SimpleNamespace()
+
+                with (
+                    patch(
+                        "vllm_ascend.worker.v2.eplb.get_current_hardware_profile",
+                        return_value=get_hardware_profile(AscendDeviceType.A3),
+                    ),
+                    patch(
+                        "vllm.distributed.eplb.eplb_state.get_ep_group",
+                        return_value=self._ep_group(),
+                    ),
+                    patch.object(
+                        state,
+                        "_has_global_fresh_recorded_load",
+                        side_effect=lambda state=state: state._has_fresh_recorded_load,
+                    ),
+                    patch("vllm.distributed.eplb.eplb_state.EplbState.rearrange") as rearrange,
+                ):
+                    controller.prepare_forward(model_config, 8192)
+                    state.step()
+
+                state.prepare_forward.assert_called_once_with(model_config, 8192, None)
+                rearrange.assert_called_once_with(is_profile=False, rank_mapping=None)
+                self.assertFalse(state._has_fresh_recorded_load)
+
     @staticmethod
     def _make_state(*, rearrangement_step=1):
         state = object.__new__(AscendEplbState)

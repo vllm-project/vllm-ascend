@@ -221,6 +221,9 @@
 #       Ascend lookup after an async layer commit. Router behavior and load
 #       scope are owned by downstream instances rather than patched upstream
 #       classes; upstream torch.distributed communication runs over HCCL.
+#       Extend the existing EPLBConfig policy selector with Ascend's stair
+#       and deepinfer policies while retaining upstream validation. Remove
+#       this selector extension when upstream accepts plugin policy names.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/49700
 #    Related RFC:
