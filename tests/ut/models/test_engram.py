@@ -1174,3 +1174,162 @@ def test_update_payload_must_be_the_full_table(monkeypatch):
 
     with pytest.raises(ValueError, match="must be the full table"):
         table._weight_loader(table.weight, shard)
+
+
+@pytest.mark.parametrize("use_output_buffers", [False, True])
+@pytest.mark.parametrize("num_local_tokens", [0, 1, 3])
+def test_prepare_engram_batches_host_uva_tp_all_gather(monkeypatch, use_output_buffers, num_local_tokens):
+    """Multi-layer Host-UVA with dp=1, tp>1 merges per-layer TP all_gather into one call."""
+    import vllm_ascend.models.deepseek_v41.model as dsv41_model
+
+    class _FakeTable:
+        def __init__(self, layer_scale: float, *, dp_size: int = 1, tp_size: int = 2, n_hash_cols: int = 4):
+            self.dp_size = dp_size
+            self.tp_size = tp_size
+            self.part_n_hash_cols = 2
+            self.n_hash_cols = n_hash_cols
+            self.dim = 4
+            self.layer_scale = layer_scale
+            self.lookup_calls = 0
+            self.embed_calls = 0
+
+        def lookup(self, ids: torch.Tensor, out: torch.Tensor) -> None:
+            self.lookup_calls += 1
+            base = ids[:, : self.part_n_hash_cols].to(torch.bfloat16).unsqueeze(-1)
+            out.copy_(base + self.layer_scale)
+
+        def embed_gathered(self, gathered: torch.Tensor, num_tokens: int, **kwargs) -> torch.Tensor:
+            self.embed_calls += 1
+            return torch.zeros((num_tokens, self.n_hash_cols, self.dim), dtype=torch.bfloat16)
+
+    class _FakeHashState:
+        use_slot_cache = False
+
+        @staticmethod
+        def ensure_cache() -> bool:
+            return True
+
+        def __call__(self, input_ids, *args, **kwargs):
+            return torch.arange(input_ids.shape[0] * 2 * 4, dtype=torch.int64).view(input_ids.shape[0], 2, 4)
+
+    tables = {1: _FakeTable(10.0), 14: _FakeTable(20.0)}
+    layers = [SimpleNamespace(engram=None) for _ in range(15)]
+    for lid, tbl in tables.items():
+        layers[lid] = SimpleNamespace(engram=SimpleNamespace(embed_tokens=tbl))
+
+    model = object.__new__(dsv41_model.DeepseekV41Model)
+    model.has_engram = True
+    model.layers = layers
+    model.config = SimpleNamespace(engram_layer_ids=(1, 14), image_token_id=-1, image_pad_token_id=-2)
+    model._engram_use_packed_wkv = False
+    model._engram_remote_reader = None
+    model._engram_edp_buffer = None
+    model.engram_dp_shared_memory = False
+    model.engram_hash = _FakeHashState()
+
+    ag_calls = []
+
+    def fake_all_gather(tensor: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        ag_calls.append((tuple(tensor.shape), dim))
+        return torch.cat([tensor, tensor + 100.0], dim=dim)
+
+    monkeypatch.setattr(dsv41_model, "tensor_model_parallel_all_gather", fake_all_gather)
+    monkeypatch.setattr(dsv41_model, "gather_engram_hashes", lambda h, dp_shared_memory=False: h)
+    monkeypatch.setattr(dsv41_model, "engram_dead_mask", lambda ids, *a: torch.zeros_like(ids, dtype=torch.bool))
+
+    output_buffers = (
+        {lid: torch.full((5, 16), -1.0, dtype=torch.bfloat16) for lid in (1, 14)} if use_output_buffers else None
+    )
+    recorded = []
+    ready_events = {lid: SimpleNamespace(record=lambda stream, lid=lid: recorded.append(lid)) for lid in (1, 14)}
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: "stream", raising=False)
+
+    token_indices = torch.arange(num_local_tokens, dtype=torch.int64) if num_local_tokens < 3 else None
+    lookups, mask = model.prepare_engram(
+        torch.tensor([1, 2, 3], dtype=torch.int64),
+        positions=torch.arange(3, dtype=torch.int64),
+        lookback_token_ids=torch.full((1, 2), -1, dtype=torch.int64),
+        query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
+        token_indices=token_indices,
+        output_buffers=output_buffers,
+        output_tokens=5 if use_output_buffers else None,
+        ready_events=ready_events,
+    )
+
+    assert ag_calls == [((2 * num_local_tokens, 2, 4), 1)]
+    assert all(t.lookup_calls == 1 and t.embed_calls == 0 for t in tables.values())
+    assert recorded == [1, 14]
+    assert mask.shape == (num_local_tokens,)
+    full_hashes = torch.arange(3 * 2 * 4, dtype=torch.int64).view(3, 2, 4)
+    local_hashes = full_hashes if token_indices is None else full_hashes.index_select(0, token_indices)
+    for slot, lid in enumerate((1, 14)):
+        ids = local_hashes[:, slot, :2].to(torch.bfloat16).unsqueeze(-1)
+        part = ids.expand(num_local_tokens, 2, 4) + tables[lid].layer_scale
+        expected = torch.cat([part, part + 100.0], dim=1).flatten(1)
+        if output_buffers is not None:
+            assert lookups[lid] is output_buffers[lid]
+            torch.testing.assert_close(lookups[lid][:num_local_tokens], expected, rtol=0, atol=0)
+            assert torch.all(lookups[lid][num_local_tokens:] == 0)
+        else:
+            assert lookups[lid].shape == (num_local_tokens, 16)
+            torch.testing.assert_close(lookups[lid], expected, rtol=0, atol=0)
+
+
+def test_prepare_engram_skips_batch_all_gather_when_dp_gt_1(monkeypatch):
+    """When dp_size > 1, Host-UVA falls back to per-layer embed_gathered."""
+    import vllm_ascend.models.deepseek_v41.model as dsv41_model
+
+    class _DpTable:
+        def __init__(self):
+            self.dp_size = 2
+            self.tp_size = 2
+            self.part_n_hash_cols = 2
+            self.n_hash_cols = 4
+            self.dim = 4
+            self.embed_calls = 0
+
+        def embed_gathered(self, gathered: torch.Tensor, num_tokens: int, **kwargs) -> torch.Tensor:
+            self.embed_calls += 1
+            return torch.ones((num_tokens, self.n_hash_cols, self.dim), dtype=torch.bfloat16)
+
+    class _FakeHashState:
+        use_slot_cache = False
+
+        @staticmethod
+        def ensure_cache() -> bool:
+            return True
+
+        def __call__(self, input_ids, *args, **kwargs):
+            return torch.zeros((input_ids.shape[0], 2, 4), dtype=torch.int64)
+
+    tables = {1: _DpTable(), 14: _DpTable()}
+    layers = [SimpleNamespace(engram=None) for _ in range(15)]
+    for lid, tbl in tables.items():
+        layers[lid] = SimpleNamespace(engram=SimpleNamespace(embed_tokens=tbl))
+
+    model = object.__new__(dsv41_model.DeepseekV41Model)
+    model.has_engram = True
+    model.layers = layers
+    model.config = SimpleNamespace(engram_layer_ids=(1, 14), image_token_id=-1, image_pad_token_id=-2)
+    model._engram_use_packed_wkv = False
+    model._engram_remote_reader = None
+    model._engram_edp_buffer = None
+    model.engram_dp_shared_memory = False
+    model.engram_hash = _FakeHashState()
+
+    monkeypatch.setattr(
+        dsv41_model,
+        "tensor_model_parallel_all_gather",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not batch when dp_size > 1")),
+    )
+    monkeypatch.setattr(dsv41_model, "gather_engram_hashes", lambda h, dp_shared_memory=False: h)
+    monkeypatch.setattr(dsv41_model, "engram_dead_mask", lambda ids, *a: torch.zeros_like(ids, dtype=torch.bool))
+
+    lookups, _ = model.prepare_engram(
+        torch.tensor([1, 2], dtype=torch.int64),
+        positions=torch.arange(2, dtype=torch.int64),
+        lookback_token_ids=torch.full((1, 2), -1, dtype=torch.int64),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+    )
+    assert all(t.embed_calls == 1 for t in tables.values())
+    assert set(lookups.keys()) == {1, 14}

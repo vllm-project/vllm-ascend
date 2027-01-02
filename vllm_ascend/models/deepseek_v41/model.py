@@ -30,6 +30,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
 )
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -2109,6 +2110,33 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 direct = output_buffers is not None and tables[0].dp_size == 1 and tables[0].tp_size == 1
                 if not direct:
                     batch_values = reader.lookup_layers(tables, gathered, cpu_hashes)
+            if (
+                reader is None
+                and len(tables) > 1
+                and all(t.dp_size == 1 and t.tp_size > 1 for t in tables)
+                and len({(t.tp_size, t.part_n_hash_cols, t.dim, t.n_hash_cols) for t in tables}) == 1
+            ):
+                # Merge per-layer lookups of local tables (Host-UVA, HBM, MemFabric offload)
+                # into one TP all_gather when dp=1, tp>1.
+                count = hashes.shape[0]
+                part_cols = tables[0].part_n_hash_cols
+                dim = tables[0].dim
+                stacked = torch.empty((len(tables) * count, part_cols, dim), dtype=torch.bfloat16, device=device)
+                stacked_view = stacked.view(len(tables), count, part_cols, dim)
+                for slot, table in enumerate(tables):
+                    table.lookup(gathered[:count, slot], stacked_view[slot])
+                gathered_all = tensor_model_parallel_all_gather(stacked, dim=1).unflatten(0, (len(tables), count))
+                for slot, (layer_id, table) in enumerate(zip(layer_ids, tables)):
+                    values = gathered_all[slot, :, : table.n_hash_cols].flatten(1)
+                    if output_buffers is None:
+                        lookups[layer_id] = values
+                    else:
+                        output_buffers[layer_id][: values.shape[0]].copy_(values)
+                        output_buffers[layer_id][values.shape[0] : output_tokens].zero_()
+                        lookups[layer_id] = output_buffers[layer_id]
+                    if ready_events is not None:
+                        ready_events[layer_id].record(torch.npu.current_stream())
+                return lookups, mask if mask_output_buffer is None else mask_output_buffer
             for slot, (layer_id, table) in enumerate(zip(layer_ids, tables)):
                 lookup_options = {} if cpu_hashes is None else {"cpu_ids": cpu_hashes[:, slot]}
                 direct = output_buffers is not None and table.dp_size == 1 and table.tp_size == 1
