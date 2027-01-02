@@ -16,9 +16,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.models.qwen3 import Qwen3MLP
 from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3DecoderLayer,
-    DFlashQwen3ForCausalLM,
     DFlashQwen3Model,
     _resolve_layer_attention,
+)
+from vllm.model_executor.models.qwen3_dflash2 import (
+    DFlash2Qwen3ForCausalLM as UpstreamDFlash2Qwen3ForCausalLM,
 )
 from vllm.model_executor.models.qwen3_dflash2 import (
     DFlashGroupedConv as UpstreamDFlashGroupedConv,
@@ -409,7 +411,7 @@ class DFlash2Qwen3MLAModel(DFlash2Qwen3Model):
         store_mla_draft_context_kv(self.layers, self.hidden_norm(context_states), cos, sin, context_slot_mapping)
 
 
-class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
+class DFlash2Qwen3ForCausalLM(UpstreamDFlash2Qwen3ForCausalLM):
     # vLLM #52816 likewise routes the draft model through this class factory.
     model_cls = DFlash2Qwen3Model
 
@@ -457,6 +459,9 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             raise ValueError("DFlash2 requires an unquantized target LM head for candidate TopK.")
 
         candidate_count = self.model.candidate_selector.top_k if top_k is None else top_k
+        if getattr(self.lm_head, "use_vocab_group", False):
+            return self.candidate_logits_processor.get_top_k_tokens(self.lm_head, hidden_states, candidate_count)
+
         num_rows = hidden_states.shape[0]
         hidden_states = _maybe_gather_lm_head_hidden_states(
             hidden_states, self.lm_head, self.lmhead_tp_candidate_capacity

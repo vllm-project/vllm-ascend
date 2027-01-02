@@ -31,6 +31,8 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     AscendVocabParallelEmbedding,
     VocabParallelMode,
     _resolve_vocab_parallel_plan,
+    requires_draft_vocab_dp_sync,
+    supports_draft_vocab_dp_graph,
 )
 
 
@@ -960,3 +962,46 @@ def test_tied_embedding_uses_lmhead_exchange(monkeypatch):
         processor = AscendLogitsProcessor(vocab_size=8)
         logits = processor._get_logits(torch.ones(1, 2), layer)
     assert logits.shape == (1, 8)
+
+
+def test_upstream_vocab_exchange(monkeypatch):
+    from vllm.config import VllmConfig
+    from vllm.model_executor.layers import logits_processor
+    from vllm.model_executor.layers import vocab_parallel_embedding as vocab
+
+    config = VllmConfig()
+    pc = config.parallel_config
+    if not hasattr(pc, "has_cross_dp_tp"):
+        pytest.skip("Requires vLLM vocabulary groups")
+    pc.data_parallel_size = 2
+    pc.tensor_parallel_group_sizes = {"embed_tokens": 2, "lm_head": 2}
+    config.model_config = None
+    group = SimpleNamespace(world_size=2, rank_in_group=0)
+    group.all_gather = lambda x, dim: torch.cat((x, x), dim=dim)
+    group.reduce_scatter = lambda x, dim: x.chunk(2, dim=dim)[0]
+    group.all_to_all_single = lambda x: x
+    # CPU tests call the upstream implementation behind the PrivateUse1 op.
+    monkeypatch.setattr(torch.ops.vllm, "embed_across_ranks", vocab._embed_across_ranks)
+    monkeypatch.setattr(vocab, "peek_tp_group_for_parallel_group", lambda name: group)
+    monkeypatch.setattr(vocab, "get_tp_group", lambda name=None: group if name else SimpleNamespace(world_size=1))
+    monkeypatch.setattr(vocab, "get_token_group", lambda name: group)
+    monkeypatch.setattr(vocab, "get_dp_subgroup", lambda name: group)
+    monkeypatch.setattr(vocab, "get_pcp_tp_group", lambda: None)
+    with set_current_vllm_config(config):
+        embedding = AscendVocabParallelEmbedding(128, 8, prefix="model.embed_tokens")
+        head = AscendParallelLMHead(128, 8, prefix="lm_head")
+        processor = AscendLogitsProcessor(128)
+    assert embedding.use_vocab_group and head.use_vocab_group
+    assert requires_draft_vocab_dp_sync(embedding, head)
+    assert supports_draft_vocab_dp_graph(embedding, head)
+    with (
+        torch.inference_mode(),
+        vocab.embedding_step_capacity_context(3),
+        logits_processor.lmhead_step_capacity_context(3),
+    ):
+        embedding.weight.fill_(1)
+        head.weight.fill_(2)
+        hidden = embedding(torch.tensor([2, 5]))
+        torch.testing.assert_close(hidden, torch.ones(2, 8))
+        torch.testing.assert_close(processor(head, hidden), torch.full((2, 128), 16.0))
+        assert processor(head, hidden[:0]).shape == (0, 128)

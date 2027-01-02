@@ -1,0 +1,8 @@
+pr: 29621
+entries:
+  - category: feature
+    text: >-
+      On vLLM builds with speculative vocabulary sharding, Ascend draft
+      decoding can use the target model's sharded token embedding and LM head
+      configured with `-tp.embed_tokens` and `-tp.lm_head`. Use matching
+      tensor parallel sizes for the draft and target models.

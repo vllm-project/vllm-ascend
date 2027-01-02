@@ -4,6 +4,7 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -17,6 +18,19 @@ import vllm_ascend.ops.vocab_parallel_embedding as vocab_module
 import vllm_ascend.worker.v2.pcp_manager as pcp_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as spec_module
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+
+
+@pytest.mark.parametrize("top_k,expected", [(None, 4), (2, 2)])
+def test_dflash2_vocab_group_uses_requested_candidate_count(top_k, expected):
+    head = SimpleNamespace(use_vocab_group=True, quant_method=UnquantizedEmbeddingMethod())
+    hidden = torch.eye(2)
+    model = SimpleNamespace(
+        lm_head=head,
+        model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=4)),
+        candidate_logits_processor=Mock(),
+    )
+    model_module.DFlash2Qwen3ForCausalLM.compute_candidates(model, hidden, top_k=top_k)
+    model.candidate_logits_processor.get_top_k_tokens.assert_called_once_with(head, hidden, expected)
 
 
 @pytest.mark.parametrize("pcp_enabled", [False, True])
