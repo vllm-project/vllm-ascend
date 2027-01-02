@@ -1,0 +1,6 @@
+pr: 26862
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect answers to image questions with Gemma 4 Unified on Ascend,
+      including cases where the model misidentified the color of a solid image.
