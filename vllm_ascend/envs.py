@@ -90,6 +90,16 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Smallest buffer (bytes) that may use real NPU UVA when
+    # PYTORCH_NPU_ALLOC_CONF enables ``pinned_mem_register:True``. Ascend kernels
+    # reach UVA host memory only with block-wide accesses: a scalar access or an
+    # atomic to host memory faults the AI core and can hang the device, and the
+    # sampler reads per-request state one element at a time. Buffers below this
+    # floor therefore stay device-resident, while the large cold all-token-id
+    # table is mapped and its device footprint reclaimed. Unset: 256 MiB, parsed
+    # by ``patch_uva``. Valid range: >= 0; 0 maps every buffer (unsafe for
+    # sampling).
+    "VLLM_ASCEND_UVA_MIN_BYTES": lambda: os.getenv("VLLM_ASCEND_UVA_MIN_BYTES", None),
 }
 
 # end-env-vars-definition
