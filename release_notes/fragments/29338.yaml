@@ -1,0 +1,8 @@
+pr: 29338
+entries:
+  - category: feature
+    text: >-
+      On Ascend A2, you can call `quantize_and_pack_kv_cache` in eager mode
+      to export selected DeepSeek V4.1 KV rows as MXFP4 or MXFP8 without
+      changing the prefill cache.
+      Packing requires an explicit call and leaves default KV transfers unchanged.
