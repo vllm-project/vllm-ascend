@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Byte-level P(DCP/PCP) -> D(HiSparse, DCP=1) pull and layerwise push tests over CPU buffers."""
 
+import ctypes
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
@@ -12,7 +13,14 @@ import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.utils.math_utils import cdiv
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheGroupRole,
+    MambaSpec,
+    MLAAttentionSpec,
+)
 
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_sending
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_kv_sharing import (
@@ -24,14 +32,19 @@ from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_kv_sharing import (
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_push_dcp import metadata as push_metadata
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
+    _HiSparseDestinationCaches,
     _HiSparsePDWorker,
     _HiSparsePullThread,
     _MemFabricPushWorker,
+    validate_hisparse_pd_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker, transport
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeMetadataThread
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import ReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import _MemFabricPullWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
+from vllm_ascend.hisparse.indexer_pool import IndexerManager
 
 from .helpers import (
     make_group,
@@ -136,7 +149,7 @@ class TestPrefillDCPToDecodeHiSparse:
         config: KVCacheConfig,
         block_size: int,
         *,
-        worker_cls: type[_MemFabricPullWorker] = _MemFabricPullWorker,
+        worker_cls: type[MooncakeBaseConnectorWorker] = _MemFabricPullWorker,
         tp_rank: int = 0,
         tp_size: int = 1,
         dcp_rank: int = 0,
@@ -144,7 +157,7 @@ class TestPrefillDCPToDecodeHiSparse:
         producer: bool = False,
         model_config: SimpleNamespace | None = None,
         static_forward_context: dict[str, SimpleNamespace] | None = None,
-    ) -> _MemFabricPullWorker:
+    ) -> MooncakeBaseConnectorWorker:
         worker = object.__new__(worker_cls)
         worker.kv_cache_config = config
         worker.engine_id = "engine-p" if producer else "engine-d"
@@ -446,6 +459,7 @@ class TestPrefillDCPToDecodeHiSparse:
         (2, 2, 4, 1, True, (22,), 5, 22, 16, 4, (0, 1)),  # Cross-stripe prefix (dcp_rank=1) + rotating 2 layers
         (4, 1, 4, 4, False, (19, 22), 1, 22, 20, 4, (1,)),  # Replicated Indexer and empty final stripes
         (2, 2, 2, 2, True, (19, 22), 1, 22, 20, 4, (1,)),
+        (2, 2, 4, 4, True, (19, 22), 1, 22, 20, 4, (1,)),  # Full PCP+DCP=4 with replicated Indexer and split KV
         (2, 2, 4, 1, False, (4,), 1, 4, 2, 4, (1,)),  # Single global page [1, 3) owned only by rank 0
         (2, 2, 2, 1, False, (22,), 1, 22, 20, 8, (1,)),  # Multi-block stripe: rank 0 boundaries, rank 1 interior
         (2, 2, 2, 1, False, (17,), 0, 17, 16, 4, (1,)),  # Block-aligned boundaries [0, 16)
@@ -606,3 +620,162 @@ def test_push_offloaded_dcp_to_hisparse(
                 )
     np.testing.assert_array_equal(destination, expected)
     assert sum(writes) == np.count_nonzero(expected != UNWRITTEN)
+
+
+def test_push_dcp4_to_hisparse_packed_indexer_and_kda_end_to_end(request, monkeypatch):
+    """Push two chunks to a shared Host, packed C8 pages and the final KDA checkpoint."""
+    bs, pages_per_slab, num_blocks, page_stride = 4, 4, 2, 16
+    pcp, tp, dcp, prefix, prompt, external = 2, 2, 4, 1, 22, 20
+    layers = ["model.layers.0.attn", "model.layers.0.indexer", "model.layers.1.kda"]
+    main, indexer, kda = layers
+    host_spec = MLAAttentionSpec(block_size=bs, num_kv_heads=1, head_size=2, dtype=torch.uint8)
+    idx_spec = replace(
+        make_sfa_indexer_spec(bs, 1), head_size=1, dtype=torch.int8, scale_dim=1, scale_dtype=torch.float16
+    )
+    d_mamba = MambaSpec(block_size=bs, shapes=((2, 4, 2), (2, 2, 2)), dtypes=(torch.uint8, torch.uint8))
+    p_mamba = replace(d_mamba, shapes=((1, 4, 2), (1, 2, 2)))
+
+    def buffer(*shape):
+        return torch.full(shape, UNWRITTEN, dtype=torch.uint8)
+
+    d_host = buffer(7, 1, bs, 2)
+    d_idx = [buffer(num_blocks * pages_per_slab, page_stride) for _ in range(tp)]
+    d_states = [buffer(num_blocks, 64) for _ in range(tp)]
+    packed = IndexerManager.config(blocks_per_slab=pages_per_slab, other_blocks=1)
+    groups = [
+        KVCacheGroupSpec([main], host_spec, host_resident=True, role="hisparse_source"),
+        KVCacheGroup({indexer: idx_spec}, packed, bs, role="hisparse_indexer"),
+        KVCacheGroup({kda: d_mamba}, MambaManager.config(), bs),
+    ]
+    storage = {main: d_host, indexer: d_idx[0], kda: d_states[0]}
+    config = make_kv_cache_config(num_blocks, groups, storage, host_num_blocks=len(d_host))
+    config.hisparse_shared_host_pool = True
+
+    # Register real D views before the sender fixture stubs out base registration.
+    metadata = {}
+    for rank, pages in enumerate(d_idx):
+        worker = TestPrefillDCPToDecodeHiSparse._make_pd_worker(
+            config, bs, worker_cls=_HiSparseDestinationCaches, tp_rank=rank, tp_size=tp
+        )
+        worker.engine_id = "d"
+        worker.kv_transfer_config.kv_connector_extra_config["use_layerwise"] = True
+        worker._cache_kind = validate_hisparse_pd_config(worker.kv_transfer_config, config)
+        worker._register_transfer_buffers = MagicMock()
+        key = pages[:, :bs].view(torch.int8)
+        scale = pages[:, bs : 3 * bs].view(torch.float16)
+        state = d_states[rank][:, : d_mamba.page_size_bytes]
+        worker.register_kv_caches(
+            {main: d_host, indexer: (key[:, :, None, None], scale[:, :, None, None]), kda: state[:, None, None, :]}
+        )
+        worker._set_host_handshake_layout()
+        metadata[rank] = worker.xfer_handshake_metadata
+
+    thread = MooncakeMetadataThread.__new__(MooncakeMetadataThread)
+    thread.engine_id, thread.pp_size, thread.pcp_size, thread.tp_size, thread.use_kv_pp = "d", 1, 1, tp, False
+    pp = thread._merge_metadata_by_pp_rank(metadata)[0]
+    assert (pp.num_blocks, pp.block_size, pp.cp_kv_cache_interleave_size) == (num_blocks, bs, bs)
+    assert metadata[0].block_size_scales == [[1], [1, 1], [1, 1]]
+    assert metadata[1].block_size_scales == [[1, 1], [1, 1]]
+    assert pp.block_strides[1] == [page_stride, page_stride]
+    assert pp.block_lens[1] == [bs, 2 * bs]
+    remote = make_metadata_groups(engine_id="d", tp_size=tp, pp_metadata=pp)
+    push_worker = request.getfixturevalue("push_worker")
+    monkeypatch.setattr(MooncakePushConnectorWorker, "_get_remote_metadata", lambda _self, _params: remote)
+
+    # Every logical Indexer ID is outside the physical ID range, across both slabs.
+    p_blocks, host_blocks, index_blocks = (3, 1, 2), (5, 2, 1, 6, 3, 4), (2, 5, 3, 7, 4, 6)
+    assert min(index_blocks) >= pp.num_blocks
+    destinations = (d_host, *d_idx, *d_states)
+    writes = []
+    for rank, dcp_rank in enumerate(vllm_dcp_ranks_by_worker(tp, pcp, dcp)):
+        p_main, p_key, p_scale = buffer(4, bs, 2), buffer(4, bs), buffer(4, bs, 2)
+        conv, recurrent = buffer(2, 1, 4, 2), buffer(2, 1, 2, 2)
+        sources = ((p_main,), (p_key, p_scale), (conv, recurrent))
+        sizes = [[part[0].nbytes for part in layer] for layer in sources]
+
+        def mock_rdma_copy(_session, src, dst, lengths, buffers=sources):
+            contains = _TestDCPToHiSparsePullEngine.contains
+            for s, t, n in zip(src, dst, lengths, strict=True):
+                assert any(contains(buf, s, n) for layer in buffers for buf in layer)
+                assert any(contains(buf, t, n) for buf in destinations)
+                ctypes.memmove(int(t), int(s), int(n))
+                writes.append(int(n))
+            return 0
+
+        sender = _MemFabricPushWorker(push_worker.vllm_config, "p", None)
+        sender.tp_size, sender.pcp_size, sender.dcp_size = tp, pcp, dcp
+        sender.tp_rank, sender.pcp_rank = divmod(rank, pcp)
+        sender.dcp_rank, sender.delay_free = dcp_rank, False
+        sender._shared_layer_indices = {main: 0, indexer: 0, kda: 1}
+        sender.kv_cache_specs = [host_spec, idx_spec, p_mamba]
+        sender.kv_cache_config = SimpleNamespace(
+            kv_cache_groups=[make_group(host_spec), KVCacheGroup({kda: p_mamba}, MambaManager.config(), bs)]
+        )
+        sender.layer_name_to_spec_index = {name: i for i, name in enumerate(layers)}
+        sender.transfer_metadata = make_transfer_metadata(
+            layer_names=layers,
+            group_indices=[0, 0, 1],
+            layer_block_sizes=[bs] * 3,
+            block_size_scales=[[1], [1, 1], [1, 1]],
+            block_shapes=[[(bs, 2)], [(bs, 1), (bs, 1)], list(p_mamba.shapes)],
+            base_addrs=[[part.data_ptr() for part in layer] for layer in sources],
+            block_lens=sizes,
+            block_strides=sizes,
+            cp_kv_cache_interleave_size=bs,
+            indexer_replication_sizes=[0, 1, 0],
+        )
+        sender.engine.batch_transfer_sync_write.side_effect = mock_rdma_copy
+        sender._send_done = MagicMock(return_value=True)
+        sender.register_kv_caches({})
+        try:
+            for start, end in ((0, 12), (12, prompt)):
+                meta = push_metadata(start, end, prompt=prompt, prefix=prefix)
+                meta.push_send_requests["p-request"] = replace(
+                    meta.push_send_requests["p-request"],
+                    local_block_ids=(p_blocks, (1,)),
+                    remote_block_ids=(host_blocks, index_blocks, (1,)),
+                    remote_num_external_tokens=external,
+                    num_external_tokens=0,
+                )
+                sender.start_load_kv(meta)
+                for tok in range(start, end):
+                    page, row = divmod(tok, bs)
+                    if page % dcp == dcp_rank:
+                        blk = p_blocks[page // dcp]
+                        p_main[blk, row, 0], p_main[blk, row, 1] = tok + 1, tok + 33
+                        p_key[blk, row] = tok + 65
+                        p_scale[blk, row, 0], p_scale[blk, row, 1] = tok + 97, tok + 129
+                sender.save_kv_layer(main)
+                before = [slab.clone() for slab in d_states]
+                if end == prompt:
+                    conv[1] = torch.arange(8, dtype=torch.uint8).view(1, 4, 2) + 128 + rank * 16
+                    recurrent[1] = torch.arange(4, dtype=torch.uint8).view(1, 2, 2) + 192 + rank * 16
+                sender.save_kv_layer(kda)
+                sender.wait_for_layer_reuse(0)
+                sender.wait_for_layer_reuse(1)
+                sender.wait_for_save()
+                if end < prompt:
+                    assert all(torch.equal(s, b) for s, b in zip(d_states, before, strict=True))
+            test_push_sending.wait_for_completions(sender)
+            assert sender._send_done.call_count == 2
+            assert all(call.args[1] is None for call in sender._send_done.call_args_list)
+        finally:
+            sender.shutdown()
+
+    exp_host, exp_idx = torch.full_like(d_host, UNWRITTEN), torch.full_like(d_idx[0], UNWRITTEN)
+    for tok in range(prefix, prefix + external):
+        page, row = divmod(tok, bs)
+        exp_host[host_blocks[page], 0, row, 0], exp_host[host_blocks[page], 0, row, 1] = tok + 1, tok + 33
+        target = exp_idx[index_blocks[page]]
+        target[row], target[bs + 2 * row], target[bs + 2 * row + 1] = tok + 65, tok + 97, tok + 129
+    assert torch.equal(d_host, exp_host)
+    assert all(torch.equal(pages, exp_idx) for pages in d_idx)
+
+    for d_tp, state in enumerate(d_states):
+        expected = torch.full_like(state, UNWRITTEN)
+        for shard in range(pcp):
+            rank = d_tp * pcp + shard
+            expected[1, shard * 8 : (shard + 1) * 8] = torch.arange(8) + 128 + rank * 16
+            expected[1, 16 + shard * 4 : 16 + (shard + 1) * 4] = torch.arange(4) + 192 + rank * 16
+        assert torch.equal(state, expected)
+    assert sum(writes) == sum(int((b != UNWRITTEN).sum()) for b in destinations)

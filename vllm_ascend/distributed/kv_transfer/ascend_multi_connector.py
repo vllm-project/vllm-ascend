@@ -46,18 +46,13 @@ if TYPE_CHECKING:
 
 def _validate_hisparse_decode_topology(config: "VllmConfig") -> None:
     """Check the Decode parent before Core constructs any child connectors."""
-    from vllm_ascend.hisparse.host_pool import uses_memfabric_pd, validate_hisparse_pd_order
+    from vllm_ascend.hisparse.config import hisparse_decode_topology_error
+    from vllm_ascend.hisparse.host_pool import validate_hisparse_pd_order
 
     transfer = config.kv_transfer_config
     assert transfer is not None
-    children = transfer.kv_connector_extra_config["connectors"]
-    if transfer.kv_connector_module_path or any(child.get("kv_connector_module_path") for child in children):
-        raise ValueError("HiSparse Decode capacity requires built-in connectors")
-    if not uses_memfabric_pd(transfer):
-        raise ValueError("HiSparse Decode requires a supported PD transport with transfer_backend=memfabric")
-    # Core derives the parent role from all children, including HiSparse.
-    if transfer.is_kv_producer:
-        raise ValueError("HiSparse Decode capacity requires consumer-only children")
+    if error := hisparse_decode_topology_error(transfer):
+        raise ValueError(error)
     validate_hisparse_pd_order(config)
 
 

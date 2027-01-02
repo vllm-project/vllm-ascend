@@ -1,0 +1,11 @@
+pr: 29389
+entries:
+  - category: feature
+    text: >-
+      Users can now combine PCP/DCP, layerwise MemCache KV pooling and CPU
+      offloading on Prefill with HiSparse and data parallelism on Decode
+      for Kimi-K3.1-Pro. Set `transfer_backend` to `memfabric` and
+      `use_layerwise` to `true` on both MooncakeConnectorV2 endpoints.
+      Layerwise Push is disabled by default.
+    model: Kimi-K3.1-Pro
+    hardware: [A3, A5]

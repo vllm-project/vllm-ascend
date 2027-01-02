@@ -177,6 +177,24 @@ def test_hybrid_hisparse_connector_admission_and_indexer_packing():
         )
         assert builder.get_kv_cache_groups(runtime, inputs)[1] == expected
 
+    def pd_indexer(*, outer_role="kv_consumer", role="kv_consumer", module=None, **extra):
+        hs = dict(kv_connector="HiSparseConnector", kv_role="kv_consumer", kv_connector_module_path=module)
+        mc = dict(kv_connector="MooncakeConnectorV2", kv_role=role, kv_connector_extra_config=extra)
+        runtime.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector", kv_role=outer_role, kv_connector_extra_config={"connectors": [hs, mc]}
+        )
+        return builder.get_kv_cache_groups(runtime, inputs)[1]
+
+    # MultiConnector derives the effective role from its children.
+    push = dict(transfer_backend="memfabric", use_layerwise=True)
+    assert pd_indexer(**push) == indexer
+    assert pd_indexer(outer_role="kv_producer", **push) == indexer
+    assert pd_indexer(transfer_backend="memfabric", use_layerwise=False) == offload_indexer
+    assert pd_indexer(use_layerwise=True) == offload_indexer
+    assert pd_indexer(module="vllm_ascend.hisparse.connector", **push) == offload_indexer
+    for role in ("kv_producer", "kv_both"):
+        assert pd_indexer(role=role, **push) == offload_indexer
+
     runtime.kv_transfer_config = _transfer_config("AscendStoreConnector")
     store_groups = builder.get_kv_cache_groups(runtime, inputs)
 
@@ -638,3 +656,33 @@ def test_packed_indexer_shared_tail_allocation_and_delayed_free():
     assert pool.device.get_num_free_blocks() == free - 1
     pool.device.free_blocks(held)
     assert pool.device.get_num_free_blocks() == free
+
+
+def test_packed_indexer_external_alloc_records_physical_slabs_and_reuses_tail():
+    manager = _packed_indexer(2)
+    pool = manager.block_pool
+    # Virtual prefill records the new slab once. Async Push owns its writes.
+    for request, record in (("virt", True), ("push", False)):
+        free = pool.device.get_num_free_blocks()
+        manager.allocate_external_computed_blocks(request, 0, 256, record_for_zeroing=record)
+        first, second = manager.req_to_blocks[request]
+        assert first.block_id // 2 == second.block_id // 2
+        assert pool.device.get_num_free_blocks() == free - 1
+        assert manager.take_new_block_ids() == ([first.block_id // 2] if record else [])
+        pool.device.free_blocks(manager.pop_blocks_for_free(request))
+
+    # A 71-token suffix fits beside the cached prefix without allocating or clearing a slab.
+    prefix = manager.allocate_new_blocks("p", 128, 128)
+    _cache_indexer_pages(pool, prefix, [b"p"])
+    manager.take_new_block_ids()
+    manager.new_step_starts()
+    assert manager.get_num_blocks_to_allocate("ext", 199, prefix, 128, 128, 199) == 0
+    free_before = pool.device.get_num_free_blocks()
+    manager.add_local_computed_blocks("ext", prefix, 128, 0)
+    manager.allocate_external_computed_blocks("ext", 128, 71, record_for_zeroing=True)
+    assert pool.device.get_num_free_blocks() == free_before
+    assert manager.req_to_blocks["ext"][1].block_id == prefix[0].block_id + 1
+    assert manager.take_new_block_ids() == []
+
+    for rid in ("p", "ext"):
+        pool.device.free_blocks(manager.pop_blocks_for_free(rid))

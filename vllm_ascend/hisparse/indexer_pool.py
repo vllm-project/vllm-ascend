@@ -4,7 +4,9 @@
 
 TODO: Switch to Core once per-group blocks_per_slab covers admission,
 prefix reuse, eviction and zeroing (vllm-project/vllm#71224). Keep the Ascend
-views in binding.py and verify them against Core's block ID mapping.
+views in binding.py and verify them against Core's block ID mapping. Remove
+allocate_external_computed_blocks once the pinned Core supports packed KV
+imports, after checking APC tail reuse and no slab zeroing on async Push.
 """
 
 from __future__ import annotations
@@ -221,12 +223,33 @@ class IndexerManager(SingleTypeKVCacheManager):
         new_pages = cdiv(num_tokens, self.block_size) - len(blocks)
         return self.block_pool.slabs_needed(new_pages, blocks[-1] if blocks else None, new_computed_blocks)
 
-    def allocate_new_blocks(self, request_id: str, num_tokens: int, num_tokens_main_model: int) -> list[KVCacheBlock]:
-        blocks = self.req_to_blocks[request_id]
-        count = cdiv(num_tokens, self.block_size) - len(blocks)
+    def _allocate_pages(
+        self, blocks: list[KVCacheBlock], count: int, *, record_for_zeroing: bool
+    ) -> list[KVCacheBlock]:
         if count <= 0:
             return []
-        zero_ids = self.new_block_ids if self.records_new_block_ids else None
+        zero_ids = self.new_block_ids if (self.records_new_block_ids and record_for_zeroing) else None
         pages = self.block_pool.get_new_blocks(count, blocks[-1] if blocks else None, zero_ids)
         blocks.extend(pages)
         return pages
+
+    def allocate_external_computed_blocks(
+        self,
+        request_id: str,
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+        record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
+    ) -> None:
+        if num_external_computed_tokens <= 0:
+            return
+
+        req_blocks = self.req_to_blocks[request_id]
+        total = num_local_computed_tokens + num_external_computed_tokens
+        count = cdiv(total, self.block_size) - len(req_blocks)
+        self._allocate_pages(req_blocks, count, record_for_zeroing=record_for_zeroing)
+
+    def allocate_new_blocks(self, request_id: str, num_tokens: int, num_tokens_main_model: int) -> list[KVCacheBlock]:
+        blocks = self.req_to_blocks[request_id]
+        count = cdiv(num_tokens, self.block_size) - len(blocks)
+        return self._allocate_pages(blocks, count, record_for_zeroing=True)

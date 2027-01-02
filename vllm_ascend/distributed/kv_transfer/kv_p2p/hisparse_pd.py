@@ -57,6 +57,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.hisparse.indexer_pool import IndexerManager
 from vllm_ascend.hisparse.utils import is_pooled_hisparse_indexer
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.utils import get_kv_cache_tensor_layers
@@ -1010,7 +1011,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             case _HiSparseCacheKind.POOLED:
                 self._bind_pooled_destination_caches(caches, device_groups, context)
             case _HiSparseCacheKind.SFA:
-                self._bind_indexer_caches(caches, device_groups, context)
+                self._bind_sfa_destination_caches(caches, device_groups, context)
         self._host_pool_regions = {
             cache.untyped_storage().data_ptr(): cache.untyped_storage().nbytes() for cache in source_parts
         }
@@ -1027,6 +1028,20 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
                         manager_size = getattr(context[name], "hisparse_manager_block_size", parts[0].shape[1])
                         self._indexer_pages_per_block[name] = manager_size // parts[0].shape[1]
                     caches[name] = [cache[::stride] for cache in parts]
+            if _is_packed_indexer_group(group):
+                # Packed IDs address logical pages directly, regardless of the backing slab stride.
+                self._indexer_pages_per_block.update(dict.fromkeys(group.layer_names, 1))
+
+    def _bind_sfa_destination_caches(self, caches, device_groups, context) -> None:
+        groups = list(device_groups)
+        self._bind_indexer_caches(caches, groups, context)
+        for group in groups:
+            if group.role == "hisparse_indexer" or _is_packed_c8_window(group):
+                continue
+            for name, spec in group.kv_cache_specs.items():
+                if isinstance(spec, MambaSpec) and isinstance(caches[name], torch.Tensor):
+                    # KDA shares a strided slab. Register the same per-state views as the model.
+                    caches[name] = spec.split_states(caches[name])
 
     @staticmethod
     def _bind_pooled_destination_caches(caches, device_groups, context) -> None:
@@ -1367,10 +1382,39 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig, *, qsa
     elif cache_kind is _HiSparseCacheKind.POOLED:
         _validate_pooled_state_transfer(kv_cache_config)
     else:
+        # Layerwise Push sends the final KDA checkpoint through Mooncake's Mamba path.
+        # Pull only understands packed C8 windows and single-page Indexer layout after Indexer.
+        push = transfer.get_from_extra_config("use_layerwise", False)
+        if _is_packed_indexer_group(transferable[1]) and not push:
+            raise ValueError("Packed HiSparse Indexer PD transfer requires layerwise Push")
         for group in transferable[2:]:
-            if group.host_resident or not _is_packed_c8_window(group):
+            if group.host_resident:
+                raise ValueError("Mooncake memfabric supports only device transfer groups after Indexer")
+            if _is_packed_c8_window(group):
+                continue
+            if (
+                push
+                and issubclass(group.manager_cls, MambaManager)
+                and group.kv_cache_specs
+                and all(isinstance(spec, MambaSpec) for spec in group.kv_cache_specs.values())
+            ):
+                continue
+            if not push:
                 raise ValueError("Mooncake memfabric supports only packed C8 window transfer groups after Indexer")
+            raise ValueError(
+                "Only device packed C8 window or Mamba state transfer groups may follow the Indexer in HiSparse Push"
+            )
+        if push and any(
+            not group.enable_kv_transfer and issubclass(group.manager_cls, MambaManager)
+            for group in kv_cache_config.kv_cache_groups
+        ):
+            raise ValueError("HiSparse Push requires state transfer for every recurrent layer")
     return cache_kind
+
+
+def _is_packed_indexer_group(group) -> bool:
+    manager_cls = getattr(group, "manager_cls", None)
+    return isinstance(manager_cls, type) and issubclass(manager_cls, IndexerManager)
 
 
 def _validate_pooled_state_transfer(kv_cache_config: KVCacheConfig) -> None:

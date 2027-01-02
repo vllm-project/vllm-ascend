@@ -263,18 +263,20 @@ def hisparse_indexer_transfer_views(caches: Sequence[torch.Tensor], layer: Any) 
 
 
 def prepare_hisparse_zero_views(groups, layers):
-    """Expose expanded C8 blocks to the zeroer without changing attention bindings."""
+    """Expose logical HiSparse blocks to the zeroer without changing attention bindings."""
     context = layers.copy()
     zero_groups = []
     for group in groups:
         expanded = []
         for name in group.layer_names:
             layer = layers[name]
-            manager_size = getattr(layer, "hisparse_manager_block_size", None)
-            if manager_size is not None and manager_size > layer.kv_cache[0].shape[1]:
-                expanded.append(name)
-                context[name] = SimpleNamespace(kv_cache=hisparse_indexer_transfer_views(layer.kv_cache, layer))
-        if not expanded:
+            if getattr(layer, "hisparse_block_stride", 1) <= 1:
+                continue
+            cache = layer.kv_cache
+            parts = (cache,) if isinstance(cache, torch.Tensor) else cache
+            context[name] = SimpleNamespace(kv_cache=hisparse_indexer_transfer_views(parts, layer))
+            expanded.append(name)
+        if not expanded or not group.kernel_block_stride:
             zero_groups.append(group)
             continue
         # Manager views already span the full payload. Core must not remap them again.
