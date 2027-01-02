@@ -1,0 +1,11 @@
+pr: 26151
+entries:
+  - category: feature
+    text: >-
+      Added NPU graph capture for the Qwen3-ASR audio encoder: with
+      `cudagraph_mm_encoder: true` in the compilation config, the audio
+      tower's transformer layers replay from a captured NPU graph, cutting
+      encoder-side kernel-launch overhead on the time-to-first-token path.
+      Batches that do not fit a captured budget fall back to eager
+      execution, and leaving the flag off keeps the previous fully eager
+      encoder behavior.
