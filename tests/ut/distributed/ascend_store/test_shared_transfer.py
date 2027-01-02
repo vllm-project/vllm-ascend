@@ -234,6 +234,24 @@ def step(*requests):
     return meta
 
 
+@pytest.mark.parametrize(
+    "role, layerwise, eager, expected",
+    [
+        ("kv_producer", True, True, True),
+        ("kv_producer", False, True, False),
+        ("kv_producer", True, False, False),
+        ("kv_consumer", True, True, False),
+    ],
+)
+def test_automatic_layer_write_coalescing(role, layerwise, eager, expected):
+    pool, _ = transfer(MemoryBackend(), 2, 0, layerwise, True, enforce_eager=eager, kv_role=role)
+    try:
+        assert bool(pool.io._write_bases) is expected
+        assert not pool.io._read_bases
+    finally:
+        pool.close()
+
+
 def test_shared_registration_uses_native_memcache_buffer_interface():
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 

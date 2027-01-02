@@ -1,0 +1,8 @@
+pr: 28489
+entries:
+  - category: performance
+    text: >-
+      LayerwisePoolConnector automatically combines contiguous writes on layerwise
+      producers to reduce transfer descriptors. In `kv_connector_extra_config`,
+      set `producer_save_layers` to group layer saves or enable `producer_prefix_overlap`
+      to overlap publication with the next prefill step.

@@ -344,14 +344,13 @@ def _disjoint_buffer_owners(caches, shared_slots=None):
 class SharedPoolTransfer:
     def __init__(self, worker):
         self.worker = worker
-        extra = worker.vllm_config.kv_transfer_config.kv_connector_extra_config
+        transfer_config = worker.vllm_config.kv_transfer_config
+        extra = transfer_config.kv_connector_extra_config
+        role = getattr(transfer_config, "kv_role", None)
         self.layerwise = shared_pool_uses_layerwise(worker.vllm_config)
         self.io = MemcacheStoreLayoutIO(worker.m_store, int(extra.get("store_lease_ttl_ms", 600000)))
-        self._coalesce_prefix_reads = (
-            extra.get("coalesce_prefix_reads", False)
-            and self.layerwise
-            and worker.vllm_config.kv_transfer_config.kv_role == "kv_producer"
-        )
+        self._layerwise_producer = self.layerwise and role == "kv_producer"
+        self._coalesce_prefix_reads = self._layerwise_producer and extra.get("coalesce_prefix_reads", False)
         self.layouts = {}
         self.draft_layouts = {}
         self.request_states = {}
@@ -365,14 +364,16 @@ class SharedPoolTransfer:
         self.step = None
         self.completed_events = {}
         self.layer_bundles = {}
+        self._pending_owners: set[str] = set()
+        self._pending_count = 0
+        self._pending_sessions = ()
+        self._group_size = 1
+        self._hold_for_prefix: list[StoreLayerTask] | None = None
+        self._submitted_owners: set[str] | None = None
         self._executing_owner = None
         self._registered = False
         self._sender = None
-        self._prefetch_enabled = (
-            extra.get("shared_pool_prefetch", False)
-            and self.layerwise
-            and worker.vllm_config.kv_transfer_config.kv_role == "kv_producer"
-        )
+        self._prefetch_enabled = self._layerwise_producer and extra.get("shared_pool_prefetch", False)
         self._prefetch_groups: tuple[frozenset[str], ...] = ()
         self._prefetch_depth = 2
         self._prefetch_order: tuple[frozenset[str], ...] = ()
@@ -387,10 +388,7 @@ class SharedPoolTransfer:
         self._prefetch_events = {}
         self._prefetch_copy_lock = threading.Lock()
         self._lookup_executor = None
-        if (
-            extra.get("parallel_prefix_group_lookup", False)
-            and worker.vllm_config.kv_transfer_config.kv_role == "kv_producer"
-        ):
+        if extra.get("parallel_prefix_group_lookup", False) and role == "kv_producer":
             self._lookup_executor = ThreadPoolExecutor(
                 max_workers=2, initializer=worker.m_store.set_device, thread_name_prefix="pool-lookup"
             )
@@ -431,6 +429,8 @@ class SharedPoolTransfer:
         )
         if self._coalesce_prefix_reads:
             self.io.set_coalesced_read_regions(self.regions)
+        if self._layerwise_producer:
+            self.io.set_coalesced_write_regions(self.regions, worker.tp_rank)
         layouts = [layout for _, layout, _ in self.prefix_layouts()] + [
             layout for _, layout in self.request_state_layouts()
         ]
@@ -676,7 +676,7 @@ class SharedPoolTransfer:
             if plan.key in missing
         )
 
-    def prepare_step(self, metadata, *, skip_unallocated=False):
+    def prepare_step(self, metadata, *, skip_unallocated=False, before_write=None):
         if self.step is metadata:
             return
         if self.loads or self.saves:
@@ -692,6 +692,8 @@ class SharedPoolTransfer:
                             if request.event_id is not None:
                                 self.completed_events[request.event_id] = 1
                             continue
+                        if before_write is not None:
+                            before_write(plans)
                         # Recheck the remaining keys immediately before allocation.
                         session = self.io.begin(plans, writing=True)
                     except BatchResultShapeError as exc:
@@ -887,6 +889,23 @@ class SharedPoolTransfer:
         sessions = tuple(session for _, session in self.saves) + tuple(extra_sessions)
         if not sessions:
             return owner
+        if self._pending_sessions and tuple(map(id, sessions)) != tuple(map(id, self._pending_sessions)):
+            self._flush_save_group()
+        self._pending_owners.update(self.layer_bundles.get(owner, (owner,)))
+        self._pending_count += 1
+        self._pending_sessions = sessions
+        if self._pending_count >= self._group_size:
+            self._flush_save_group()
+        return owner
+
+    def _flush_save_group(self):
+        if not self._pending_count:
+            return
+        sessions = self._pending_sessions
+        owners = frozenset(self._pending_owners)
+        self._pending_sessions = ()
+        self._pending_owners.clear()
+        self._pending_count = 0
         if self._sender is None:
             worker = self.worker
             self._sender = KVCacheStoreLayerSendingThread(
@@ -906,11 +925,15 @@ class SharedPoolTransfer:
         self._sender.raise_if_failed()
         event = torch.npu.Event()
         event.record()
-        self._sender.add_request(
-            StoreLayerTask(event, self.io, sessions, frozenset(self.layer_bundles.get(owner, (owner,))))
-        )
+        if self._submitted_owners is not None:
+            self._submitted_owners.update(owners)
+        task = StoreLayerTask(event, self.io, sessions, owners)
+        if self._hold_for_prefix is None:
+            self._sender.add_request(task)
+        else:
+            # Do not let the preceding queue drain wait on the next step.
+            self._hold_for_prefix.append(task)
         self._sender.raise_if_failed()
-        return owner
 
     def drain_saves(self):
         # KDA and circular pages are live views, not private snapshots. Drain
@@ -920,6 +943,7 @@ class SharedPoolTransfer:
 
     def finish_step(self):
         try:
+            self._flush_save_group()
             self._drain_prefetch()
             self.drain_saves()
             for request, session in self.loads:
@@ -1013,6 +1037,9 @@ class SharedPoolTransfer:
         return 0
 
     def _abort_all(self):
+        self._pending_count = 0
+        self._pending_sessions = ()
+        self._pending_owners.clear()
         errors = []
         try:
             self._drain_prefetch()

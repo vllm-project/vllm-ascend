@@ -1411,6 +1411,41 @@ For disk config, eviction watermarks, and other UBS IO parameters, see the [DRAM
 - For each process, we recommend `50` GB in standalone mode and `10` GB in embedded mode.
 - To use L2.5 memory caching, increase `ubsio.mem.size_in_gb` within the limit and adjust [ubsio.wcache.evict_water_level](https://gitcode.com/Ascend/memcache/wiki/DRAM%20+%20SSD%20%E5%A4%9A%E7%BA%A7%E6%B1%A0%E5%8C%96%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md#ubsiowcacheevict_water_level).
 
+### Tuning shared-pool prefill and decode
+
+For `LayerwisePoolConnector` with the MemCache backend, add the following entries
+to the producer's existing `kv_connector_extra_config`. These options target eager
+layerwise prefill. Keep the existing model-specific
+`cache_prefix` and producer `store_tp_size`.
+
+```json
+{
+  "use_layerwise": true,
+  "producer_save_layers": 3,
+  "producer_prefix_overlap": true
+}
+```
+
+Layerwise producers automatically combine contiguous source and destination
+ranges within a single object, owner and registered buffer. This also applies
+when submitting one layer at a time. By default, each submission covers one
+layer and prefix publication is synchronous.
+
+- `producer_save_layers` accepts integers from 1 through 64. Larger groups reduce
+  submissions but delay the first send. The last group can be shorter.
+- `producer_prefix_overlap` lets the producer publish a batch of full chunks
+  and any accompanying tails while the next write-only step runs. That step
+  may contain more full chunks, including chunks from other requests. Only
+  one publication can be in flight. Conflicting write keys or source block
+  IDs force a join before allocation. Output delivery waits for publication.
+  Use PP=1 and ensure the next forward cannot overwrite in-flight sources
+  outside the planned writes. There is no per-layer wait for previous saves.
+
+On the decode side, set `poll_pd_receive` (default `false`) to `true` to poll for background
+receives in the V2 model runner. This requires a bulk consumer with
+`background_pd_receive=true`, `use_layerwise=false` and `save_decode_cache=false`.
+The producer and consumer can enable their respective optimizations independently.
+
 ## Scenario 3: Yuanrong Backend
 
 ### Configuration Examples

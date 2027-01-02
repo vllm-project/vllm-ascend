@@ -72,6 +72,17 @@ class MambaCopyKVConnector(KVConnector):
     def post_forward(self, finished_req_ids: set[str], *args: Any, **kwargs: Any) -> "KVConnectorOutput | None":
         return self._connector.post_forward(finished_req_ids, *args, **kwargs)
 
+    def next_poll_time(self) -> float | None:
+        return self._connector.next_poll_time()
+
+    def poll(self) -> None:
+        self._connector.poll()
+
+    def transfer_results_taker(self) -> Callable[["ModelRunnerOutput"], None] | None:
+        # A polling connector defers completed receives to the async output.
+        # The wrapper must forward both halves of the protocol.
+        return self._connector.transfer_results_taker()
+
     def no_forward(self, scheduler_output: "SchedulerOutput") -> "ModelRunnerOutput":
         # No state preprocessing or model execution on this path.
         return self._connector.no_forward(scheduler_output)

@@ -61,37 +61,62 @@ class MemcacheStoreLayoutIO:
         self._read_bases: tuple[int, ...] = ()
         self._read_ends: tuple[int, ...] = ()
 
-    def set_coalesced_read_regions(self, regions):
-        spans = sorted((base, base + size) for base, size in regions.items() if base > 0 and size > 0)
-        self._read_bases = tuple(base for base, _ in spans)
-        self._read_ends = tuple(end for _, end in spans)
+        self._write_bases = ()
+        self._write_ends = ()
+        self._write_batches = self._write_logical = self._write_submitted = 0
 
-    def _coalesced_read_vectors(self, session, batch):
-        gvas, addresses = [], []
-        sizes: list[int] = []
-        previous_object = -1
-        previous_owner = None
-        previous_offset_end = previous_address_end = registered_end = 0
-        for index, _, part in batch:
-            address = part.address_at(session.plans[index].block_id)
+    @staticmethod
+    def _region_bounds(regions):
+        spans = sorted((base, base + size) for base, size in regions.items() if base > 0 and size > 0)
+        return tuple(base for base, _ in spans), tuple(end for _, end in spans)
+
+    def set_coalesced_read_regions(self, regions):
+        self._read_bases, self._read_ends = self._region_bounds(regions)
+
+    def set_coalesced_write_regions(self, regions, rank):
+        self._write_bases, self._write_ends = self._region_bounds(regions)
+        self._write_rank = rank
+
+    def _coalesced_vectors(self, batch, *, read_session=None):
+        if read_session is None:
+            bases, ends = self._write_bases, self._write_ends
+        else:
+            bases, ends = self._read_bases, self._read_ends
+        # Keep both sides contiguous within one session, object, owner and registered buffer.
+        gvas, addresses, sizes = [], [], []
+        previous = None
+        previous_index = previous_owner = None
+        address_end = offset_end = region_end = 0
+        for row in batch:
+            if read_session is None:
+                session, i, _, part = row
+            else:
+                session = read_session
+                i, _, part = row
+            address = part.address_at(session.plans[i].block_id)
             end = address + part.size
             if (
-                index == previous_object
+                session is previous
+                and i == previous_index
                 and part.owner == previous_owner
-                and part.offset == previous_offset_end
-                and address == previous_address_end
-                and end <= registered_end
+                and part.offset == offset_end
+                and address == address_end
+                and end <= region_end
             ):
                 sizes[-1] += part.size
             else:
-                region = bisect_right(self._read_bases, address) - 1
-                registered_end = self._read_ends[region] if region >= 0 else 0
-                gvas.append(session.gvas[index] + part.offset)
+                region = bisect_right(bases, address) - 1
+                region_end = ends[region] if region >= 0 else 0
+                gvas.append(session.gvas[i] + part.offset)
                 addresses.append(address)
                 sizes.append(part.size)
-            previous_object, previous_owner = index, part.owner
-            previous_offset_end, previous_address_end = part.offset + part.size, end
+                previous, previous_index, previous_owner = session, i, part.owner
+            address_end, offset_end = end, part.offset + part.size
         return gvas, addresses, sizes
+
+    def _write_vectors(self, batch):
+        gvas, addresses, sizes = self._coalesced_vectors(batch)
+        return np.asarray(gvas, np.uint64), np.asarray(addresses, np.uint64), np.asarray(sizes, np.int64)
 
     def batch_is_exist(self, keys: list[str]) -> list[int]:
         # Allocation alone is not a hit: only published objects are readable.
@@ -230,17 +255,34 @@ class MemcacheStoreLayoutIO:
             entries.extend((session, i, j, part) for i, j, part in self._pending_ranges(session, owners))
         for start in range(0, len(entries), self.max_segments):
             batch = entries[start : start + self.max_segments]
-            result = send(
-                np.fromiter(
-                    (session.gvas[i] + part.offset for session, i, _, part in batch), dtype=np.uint64, count=len(batch)
-                ),
-                np.fromiter(
-                    (part.address_at(session.plans[i].block_id) for session, i, _, part in batch),
-                    dtype=np.uint64,
-                    count=len(batch),
-                ),
-                np.fromiter((part.size for _, _, _, part in batch), dtype=np.int64, count=len(batch)),
-            )
+            if self._write_bases:
+                vectors = self._write_vectors(batch)
+                result = send(*vectors)
+                self._write_batches += 1
+                self._write_logical += len(batch)
+                self._write_submitted += len(vectors[0])
+                if self._write_batches == 1 or self._write_batches % 512 == 0:
+                    logger.info(
+                        "Shared PUT vectors rank=%d batches=%d logical=%d submitted=%d",
+                        self._write_rank,
+                        self._write_batches,
+                        self._write_logical,
+                        self._write_submitted,
+                    )
+            else:
+                result = send(
+                    np.fromiter(
+                        (session.gvas[i] + part.offset for session, i, _, part in batch),
+                        dtype=np.uint64,
+                        count=len(batch),
+                    ),
+                    np.fromiter(
+                        (part.address_at(session.plans[i].block_id) for session, i, _, part in batch),
+                        dtype=np.uint64,
+                        count=len(batch),
+                    ),
+                    np.fromiter((part.size for _, _, _, part in batch), dtype=np.int64, count=len(batch)),
+                )
             if result != 0:
                 raise RuntimeError(f"MemCache copy failed: result={result}")
             for session, i, j, _ in batch:
@@ -254,7 +296,7 @@ class MemcacheStoreLayoutIO:
         for start in range(0, len(selected), self.max_segments):
             batch = selected[start : start + self.max_segments]
             if coalesce:
-                vectors = self._coalesced_read_vectors(session, batch)
+                vectors = self._coalesced_vectors(batch, read_session=session)
             else:
                 vectors = (
                     [session.gvas[i] + part.offset for i, _, part in batch],
