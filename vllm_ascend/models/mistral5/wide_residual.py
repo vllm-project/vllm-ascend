@@ -2,6 +2,8 @@
 import torch
 from vllm import envs
 from vllm.models.mistral.mistral5.nvidia.wide_residual import (  # type: ignore[import-not-found]
+    WideRead,
+    WideReadResult,
     WideResidualConnection,
     WideResidualReadout,
 )
@@ -47,3 +49,43 @@ class AscendWideResidualConnection(WideResidualConnection):
     def read(self, hidden_states: torch.Tensor) -> torch.Tensor:
         output = _try_flash_readout(hidden_states, self.read_logit, self.num_residuals)
         return super().read(hidden_states) if output is None else output
+
+    def write_and_read(
+        self,
+        hidden_states: torch.Tensor,
+        update: torch.Tensor,
+        extra_update: torch.Tensor | None,
+        reads: tuple[WideRead, ...],
+        *,
+        reduce_update: bool = False,
+    ) -> tuple[torch.Tensor, tuple[WideReadResult, ...]]:
+        if (
+            reduce_update
+            or envs.VLLM_BATCH_INVARIANT
+            or hidden_states.device.type != "npu"
+            or hidden_states.dtype not in (torch.bfloat16, torch.float32)
+            or update.dtype != torch.bfloat16
+            or self.num_residuals != 3
+            or not 1 <= len(reads) <= 2
+            or not all(read.norm.weight.dtype == torch.bfloat16 for read in reads)
+            or not is_950()
+        ):
+            return super().write_and_read(
+                hidden_states, update, extra_update, reads, reduce_update=reduce_update
+            )
+
+        args = [
+            (read.readout.read_logit, read.norm.weight, read.norm.variance_epsilon, True, False)
+            for read in reads
+        ]
+        streams, *outputs = torch.ops.vllm.mistral5_fused_wide_write_read_rms_norm(
+            hidden_states,
+            update,
+            extra_update,
+            self.write_logit,
+            self.retention_logit,
+            self.max_forget,
+            *args[0],
+            *(args[1] if len(args) == 2 else (None, None, 0.0, False, False)),
+        )
+        return streams, tuple((outputs[i * 3], outputs[i * 3]) for i in range(len(reads)))
