@@ -532,11 +532,40 @@ def test_flashmla_recompute_routes_single_token_prompt_as_decode(monkeypatch, re
     )
 
     with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, None)):
-        gathered, _ = runner.gather_batch_req_state(SimpleNamespace(), False)
+        gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
 
     np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, [recompute, False, True])
     np.testing.assert_array_equal(gathered.is_prefilling_np, [True, True, True])
     assert not gathered.decode_graph_eligible
+    assert uniform is None
+
+
+@pytest.mark.parametrize("recompute", [False, True])
+@pytest.mark.parametrize(
+    ("computed", "scheduled", "prefill_lens", "draft_tokens", "expected_uniform"),
+    [
+        pytest.param([0], [6], [1], 5, 6, id="single-token-prompt-with-spec-padding"),
+        pytest.param([0, 16], [6, 6], [1, 16], 5, 6, id="single-token-prompt-with-decode"),
+        pytest.param([0, 16], [1, 6], [1, 16], 0, None, id="non-uniform-query-lens"),
+    ],
+)
+def test_flashmla_recompute_single_token_prompt_preserves_decode_graph(
+    monkeypatch, recompute, computed, scheduled, prefill_lens, draft_tokens, expected_uniform
+):
+    runner = _make_runner()
+    runner._target_uses_flashmla = True
+    runner.vllm_config.attention_config = AttentionConfig(backend="FLASHMLA_MEGA_ATTN_DSV41")
+    state = _make_batch_state(computed, scheduled, prefill_lens, draft_tokens=draft_tokens)
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.model_runner.is_pd_decode_recompute_scheduler_enabled", lambda _: recompute
+    )
+
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, None)):
+        gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
+
+    assert gathered.decode_graph_eligible is recompute
+    assert uniform == (expected_uniform if recompute else None)
+    assert gathered.prefill_runs_as_decode_np[gathered.req_ids.index("req-0")] == recompute
 
 
 def test_no_zeroer_before_cache_initialization():

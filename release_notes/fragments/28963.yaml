@@ -1,0 +1,6 @@
+pr: 28963
+entries:
+  - category: bugfix
+    text: Fixed single-token prompts falling back from FULL_DECODE_ONLY ACLGraph to eager execution on DeepSeek-V4.1 FlashMLA PD decode workers with recompute_scheduler_enable enabled, preventing associated eager-path NPU runtime failures.
+    model: DeepSeek-V4.1
+    hardware: [A5]

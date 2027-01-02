@@ -1041,20 +1041,16 @@ class NPUModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
+        recompute_uniform_token_count = False
         if self.pcp_manager is not None:
             batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
-
-            if batch_state is not None and batch_state.prefill_runs_as_decode_np is not None:
-                max_query_len = int(batch_state.num_scheduled_tokens.max())
-                uniform_token_count = get_uniform_decode_token_count(
-                    len(batch_state.req_ids),
-                    batch_state.num_tokens,
-                    max_query_len,
-                    batch_state.decode_graph_eligible,
-                )
+            recompute_uniform_token_count = (
+                batch_state is not None and batch_state.prefill_runs_as_decode_np is not None
+            )
         # The PD consumer recomputes the last prompt token as decode. A one-token
         # prompt has no computed prefix, so the upstream tail mask misses it.
-        # Mark it before FlashMLA orders the batch so decode-only fused WoA/WoB can handle it.
+        # Mark it before FlashMLA orders the batch so decode-only fused WoA/WoB
+        # and FULL_DECODE_ONLY ACL graph dispatch can handle it as decode.
         if (
             batch_state is not None
             and batch_state.has_prefill
@@ -1073,11 +1069,21 @@ class NPUModelRunner(GPUModelRunner):
             )
             tail_mask = batch_state.prefill_runs_as_decode_np
             if single_token_prompt.any():
+                updated_tail_mask = single_token_prompt if tail_mask is None else tail_mask | single_token_prompt
+                decode_graph_eligible = bool((updated_tail_mask | ~batch_state.is_prefilling_np).all())
                 batch_state = batch_state._replace(
-                    prefill_runs_as_decode_np=(
-                        single_token_prompt if tail_mask is None else tail_mask | single_token_prompt
-                    ),
+                    prefill_runs_as_decode_np=updated_tail_mask,
+                    decode_graph_eligible=decode_graph_eligible,
                 )
+                recompute_uniform_token_count = True
+        if recompute_uniform_token_count and batch_state is not None:
+            max_query_len = int(batch_state.num_scheduled_tokens.max())
+            uniform_token_count = get_uniform_decode_token_count(
+                len(batch_state.req_ids),
+                batch_state.num_tokens,
+                max_query_len,
+                batch_state.decode_graph_eligible,
+            )
         if self._target_uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
             req_ids = batch_state.req_ids
