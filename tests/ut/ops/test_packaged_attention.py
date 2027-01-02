@@ -136,11 +136,74 @@ def test_attention_dispatches_to_cann(monkeypatch, return_lse, quant_mode, expec
     assert args[1] == expected_quant_mode
     assert kwargs["ori_kv"] is kv
     assert kwargs["rope_head_dim"] == 64
+    assert kwargs["cmp_ratio"] == 1
     assert kwargs["layout_q"] == "TND"
     assert kwargs["layout_kv"] == "PA_BBND"
     assert kwargs["return_softmax_lse"] is return_lse
     assert out is output
     assert out_lse is lse
+
+
+def test_attention_and_metadata_forward_cmp_ratio_for_sharded_heads(monkeypatch):
+    attn_calls = Mock(
+        return_value=(
+            torch.empty((3, 8, 512), dtype=torch.bfloat16, device="meta"),
+            torch.empty((0,), dtype=torch.float32, device="meta"),
+        )
+    )
+    meta_calls = Mock(return_value=torch.empty((1024,), dtype=torch.int32, device="meta"))
+    monkeypatch.setattr(ops, "_get_cann_mqsmla_op", lambda: attn_calls)
+    monkeypatch.setattr(ops, "_get_cann_mqsmla_metadata_op", lambda: meta_calls)
+
+    ori = torch.empty((3, 1), dtype=torch.int32, device="meta")
+    cmp = torch.empty((3, 1), dtype=torch.int32, device="meta")
+    meta_out = ops._mixed_quant_sparse_flash_mla_metadata_impl(
+        ori,
+        cmp,
+        num_heads_q=8,
+        num_heads_kv=1,
+        head_dim=512,
+        quant_mode=1,
+        batch_size=1,
+        ori_topk=128,
+        cmp_topk=512,
+        cmp_ratio=2,
+    )
+    assert meta_out.shape == (1024,)
+    assert meta_calls.call_args.args == (8, 1, 512, 1)
+    assert meta_calls.call_args.kwargs["cmp_ratio"] == 2
+
+    q = torch.empty((3, 8, 512), dtype=torch.bfloat16, device="meta")
+    kv = torch.empty((2, 128, 1, 544), dtype=torch.uint8, device="meta")
+    ops._mixed_quant_sparse_flash_mla_impl(
+        q,
+        ori_kv=kv,
+        quant_mode=1,
+        softmax_scale=0.5,
+        cmp_ratio=2,
+        return_softmax_lse=False,
+    )
+    assert attn_calls.call_args.args[1] == 4
+    assert attn_calls.call_args.kwargs["cmp_ratio"] == 2
+
+    # Exercise torch.library custom op schema and fake registration with cmp_ratio=2.
+    fake_meta = ops.mixed_quant_sparse_flash_mla_metadata(
+        ori,
+        cmp,
+        num_heads_q=8,
+        num_heads_kv=1,
+        head_dim=512,
+        quant_mode=1,
+        cmp_ratio=2,
+    )
+    fake_out, fake_lse = ops.mixed_quant_sparse_flash_mla(
+        q,
+        ori_kv=kv,
+        quant_mode=1,
+        cmp_ratio=2,
+    )
+    assert fake_meta.shape == (1024,)
+    assert fake_out.shape == q.shape and fake_lse.shape == (0,)
 
 
 def test_metadata_dispatches_to_cann(monkeypatch):
@@ -169,6 +232,7 @@ def test_metadata_dispatches_to_cann(monkeypatch):
     assert kwargs["batch_size"] == 4
     assert kwargs["ori_topk"] == 512
     assert kwargs["cmp_topk"] == 2048
+    assert kwargs["cmp_ratio"] == 1
     assert kwargs["layout_q"] == "TND"
     assert kwargs["layout_kv"] == "PA_BBND"
     assert out.shape == (1024,)
