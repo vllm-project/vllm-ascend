@@ -3,9 +3,8 @@
 """HCCL transport for upstream sparse weight transfer engines."""
 
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -30,11 +29,7 @@ from vllm.distributed.weight_transfer.sparse_nccl_engine import (
 )
 
 from vllm_ascend.distributed.weight_transfer import hccl_common
-from vllm_ascend.distributed.weight_transfer.hccl_engine import (
-    HCCLWeightTransferEngine,
-    HCCLWeightTransferInitInfo,
-)
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.distributed.weight_transfer.hccl_common import HCCLWeightTransferInitInfo
 
 __all__ = [
     "SparseWeightPatch",
@@ -110,14 +105,20 @@ class SparseHCCLTrainerInitInfo(SparseNCCLTrainerInitInfo):
 
 
 class SparseHCCLWeightTransferEngine(SparseNCCLWeightTransferEngine):
-    _stateless_init_process_group = staticmethod(hccl_common.stateless_init_process_group)
     init_info_cls = HCCLWeightTransferInitInfo
     update_info_cls = SparseHCCLWeightTransferUpdateInfo
     model_update_group: "PyHcclCommunicator | None"
 
     def init_transfer_engine(self, init_info: HCCLWeightTransferInitInfo) -> None:
         self._validate_model_support()
-        HCCLWeightTransferEngine.init_transfer_engine(self, init_info)
+        self.shutdown()
+        with torch.npu.device(self.device):
+            self.model_update_group = hccl_common.worker_init_process_group(
+                init_info, self.parallel_config, torch.accelerator.current_device_index()
+            )
+        if init_info.use_load_plan:
+            self.shutdown()
+            raise NotImplementedError("Sparse HCCL does not support use_load_plan")
 
     def _validate_model_support(self) -> None:
         if self.parallel_config.pipeline_parallel_size > 1:
@@ -159,44 +160,22 @@ class SparseHCCLTrainerWeightTransferEngine(SparseNCCLTrainerWeightTransferEngin
     @classmethod
     def trainer_init(
         cls,
-        init_info: SparseHCCLTrainerInitInfo,
+        init_info: SparseNCCLTrainerInitInfo,
         *,
         client: VLLMWeightSyncClient,
         source: WeightSource | None = None,
     ) -> "SparseHCCLTrainerWeightTransferEngine":
-        if not vllm_version_is("0.36.0") and getattr(init_info, "use_load_plan", False):
+        # Only newer upstream sparse trainers expose the load-plan option.
+        if getattr(init_info, "use_load_plan", False):
             if not init_info.metadata:
                 raise ValueError("Sparse HCCL use_load_plan requires metadata")
             raise NotImplementedError("Sparse HCCL does not support use_load_plan")
 
-        engine = cls(client=client, source=source, is_sender=init_info.is_sender)
-        if not vllm_version_is("0.36.0"):
-            engine._apply_pause_config(init_info)
-        if not engine.is_sender:
-            return engine
-        worker_init_info = HCCLWeightTransferInitInfo(
-            master_address=init_info.master_address,
-            master_port=init_info.master_port,
-            rank_offset=1,
-            world_size=init_info.world_size,
-        )
+        return super().trainer_init(init_info, client=client, source=source)
 
-        with ExitStack() as cleanup:
-            cleanup.callback(engine.shutdown)
-            # Trainer and workers must enter HCCL initialization concurrently.
-            with (
-                nullcontext() if vllm_version_is("0.36.0") else engine._pause_for_init(),
-                ThreadPoolExecutor(max_workers=1) as exe,
-            ):
-                future = exe.submit(
-                    engine.client.init_weight_transfer_engine,
-                    asdict(worker_init_info),
-                )
-                engine.model_update_group = hccl_common.trainer_init(init_info, rank=init_info.rank)
-                future.result()
-            cleanup.pop_all()
-
-        return engine
+    @staticmethod
+    def _open_trainer_endpoint(init_info: SparseNCCLTrainerInitInfo) -> "PyHcclCommunicator":
+        return hccl_common.trainer_init(init_info, rank=init_info.rank)
 
     def _broadcast_chunk(self, patches: list[SparseWeightPatch]) -> None:
         from vllm_ascend.worker.v2.utils import torch_cuda_wrapper

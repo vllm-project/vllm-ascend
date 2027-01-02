@@ -39,7 +39,6 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_broadcast_consumer,
     packed_broadcast_producer,
 )
-from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
@@ -97,8 +96,6 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
 
     init_info_cls = HCCLWeightTransferInitInfo
     update_info_cls = HCCLWeightTransferUpdateInfo
-    # Tests and alternate HCCL transports can swap the group constructor.
-    _stateless_init_process_group = staticmethod(hccl_common.stateless_init_process_group)
 
     def init_transfer_engine(self, init_info: HCCLWeightTransferInitInfo) -> None:  # type: ignore[override]
         """Open the trainer<->worker HCCL group and remember the wire params.
@@ -107,11 +104,7 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
         from "left to the update", which is what legacy trainers rely on.
         """
         self.shutdown()
-        # v0.32 has no metadata cache in the parent; initialize it here for both
-        # versions and never reuse metadata across transfer sessions.
-        self._last_hccl_update_info: dict[torch.nn.Module, HCCLWeightTransferUpdateInfo] = {}
-        if init_info.world_size < 2:
-            raise ValueError("HCCL weight transfer requires at least one trainer and one worker")
+        self.rank_offset = init_info.rank_offset
         self._init_info = init_info
         # Preserve the parent's handshake attributes, resetting omitted values
         # on re-init. _wire_params still supports legacy per-update overrides.
@@ -124,17 +117,9 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
         self.packed_num_buffers = (
             init_info.packed_num_buffers if init_info.packed_num_buffers is not None else DEFAULT_PACKED_NUM_BUFFERS
         )
-        # Unique rank across data-parallel groups; the trainer occupies the
-        # ranks before `rank_offset`.
-        parallel = self.parallel_config
-        rank = parallel.data_parallel_index * parallel.world_size + parallel.rank + init_info.rank_offset
         with torch.npu.device(self.device):
-            group = self._stateless_init_process_group(
-                init_info.master_address,
-                init_info.master_port,
-                rank,
-                init_info.world_size,
-                device=torch.accelerator.current_device_index(),
+            group = hccl_common.worker_init_process_group(
+                init_info, self.parallel_config, torch.accelerator.current_device_index()
             )
             self.model_update_group = group
 
@@ -207,10 +192,11 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
         # Upstream main omits unchanged metadata after the first update. Keep
         # the cache model-specific, while resolving this round's wire params
         # above independently of the cached parameter metadata.
+        key = (self.model, update_info.src)
         if update_info.names:
-            self._last_hccl_update_info[self.model] = update_info
+            self._last_update_info[key] = update_info
         else:
-            update_info = self._last_hccl_update_info.get(self.model, update_info)
+            update_info = self._last_update_info.get(key, update_info)
 
         # The worker is handed an explicit NPU device, so bind it before touching
         # any stream: the packed helpers resolve the ambient device.
@@ -243,6 +229,7 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
         self._plan = self._plan_metadata = self._plan_manifest = None
         # PyHcclCommunicator releases its comm through `close()`, not `destroy()`.
         group, self.model_update_group = getattr(self, "model_update_group", None), None
+        self._last_update_info.clear()
         if group is not None:
             group.close()
 
@@ -261,6 +248,7 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
         client: VLLMWeightSyncClient,
         source: WeightSource,
         is_sender: bool = True,
+        rank: int = 0,
         device: torch.device | None = None,
         packed: bool = True,
         packed_buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
@@ -270,6 +258,7 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
             client=client,
             source=source,
             is_sender=is_sender,
+            rank=rank,
             packed=packed,
             packed_buffer_size_bytes=packed_buffer_size_bytes,
             packed_num_buffers=packed_num_buffers,
@@ -283,8 +272,6 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
         self.model_update_group = None
         self._state = "ready"
 
-    # Mirror NCCLTrainerWeightTransferEngine.trainer_init orchestration until
-    # upstream exposes a hook for the endpoint opener and worker init-info type.
     @classmethod
     def trainer_init(  # type: ignore[override]
         cls,
@@ -301,11 +288,12 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
             client=client,
             source=source,
             is_sender=init_info.is_sender,
+            rank=init_info.rank,
             packed=init_info.packed,
             packed_buffer_size_bytes=init_info.packed_buffer_size_bytes,
             packed_num_buffers=init_info.packed_num_buffers,
         )
-        if not vllm_version_is("0.36.0"):
+        if hasattr(engine, "_apply_pause_config"):
             engine._apply_pause_config(init_info)
         plan_meta = source.metadata if init_info.use_load_plan else None
         if plan_meta is not None:
@@ -313,8 +301,7 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
             cls._broadcast_plan(plan_meta)
             engine._plan_manifest = build_manifest(plan_meta)
         # Only the sender joins the trainer-to-worker group and drives the
-        # inference side; the other trainer ranks just join the trainer-side
-        # collectives in `_broadcast`.
+        # inference side. Other ranks join the source gathers in the upstream send loop.
         if not engine.is_sender:
             return engine
         # Upstream's `NCCLTrainerInitInfo` has no `rank_offset`: the single
@@ -335,7 +322,7 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
         executor = ThreadPoolExecutor(max_workers=1)
         try:
             # Keep the HCCL warmup collective separate from live inference.
-            with nullcontext() if vllm_version_is("0.36.0") else engine._pause_for_init():
+            with engine._pause_for_init() if hasattr(engine, "_pause_for_init") else nullcontext():
                 future = executor.submit(client.init_weight_transfer_engine, worker_init_payload(worker_init_info))
                 engine.model_update_group = hccl_common.trainer_init(init_info, rank=init_info.rank)
                 future.result()
@@ -364,7 +351,10 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
         if self._state != "ready":
             raise RuntimeError(f"HCCL trainer is {self._state}; create a new engine before sending again")
         try:
-            super().send_weights()
+            # Non-senders participate in upstream's source gathers without
+            # entering _broadcast. Bind their device for those collectives too.
+            with torch.npu.device(self.device):
+                super().send_weights()
         except BaseException:
             self._state = "failed"
             with suppress(Exception):
@@ -380,10 +370,8 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
         """
         with torch.npu.device(self.device):
             if not self.is_sender:
-                # Non-sender trainer ranks hold no HCCL communicator. They
-                # still have to replay the source so the trainer-side
-                # gather (an FSDP `full_tensor()`, say) keeps every rank in
-                # the collective; only the rank-0 sender ships weights.
+                # Legacy callers can construct a non-sender without a rank.
+                # trainer_init passes the rank, so upstream drains those gathers.
                 source = self.source
                 if source is not None:
                     for _ in source.iter_full():
