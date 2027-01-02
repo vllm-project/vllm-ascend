@@ -1,0 +1,12 @@
+pr: 28264
+entries:
+  - category: performance
+    text: >-
+      Batch-invariant attention now uses contiguous planar K/V cache views for
+      exclusive, unpadded full-attention layers when KV transfer is disabled,
+      eliminating per-layer full-cache HBM copies in batch-invariant FIA. On a
+      single Ascend 910C die (colocated BF16, block_size=128, FULL_DECODE_ONLY
+      ACLGraph), this improves output throughput by 6.28x on Qwen3-0.6B
+      (32 concurrent requests) and 2.48x on Qwen2.5-7B (16 concurrent requests)
+      while preserving 100% bitwise batch invariance (max |delta| = 0.0).
+    hardware: [A3]
