@@ -110,6 +110,14 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # When set, extend the default ACL graph capture sizes beyond decode batch
+    # sizes with power-of-two prefill buckets up to max_num_batched_tokens,
+    # so prefill-shaped batches can replay captured graphs as well.
+    # Opt-in: capture time and device memory scale with the largest bucket.
+    # Prefer additional_config.enable_prefill_aclgraph; this env var is the fallback.
+    "VLLM_ASCEND_ENABLE_PREFILL_ACLGRAPH": lambda: (
+        os.getenv("VLLM_ASCEND_ENABLE_PREFILL_ACLGRAPH", "0").lower() in ("1", "true", "yes", "on")
+    ),
 }
 
 # end-env-vars-definition

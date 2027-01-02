@@ -9,7 +9,7 @@ from vllm.v1.attention.selector import AttentionSelectorConfig  # type: ignore
 
 from tests.ut.base import TestBase
 from vllm_ascend.ascend_forward_context import MoECommType, override_mrv2_in_profile_run
-from vllm_ascend.platform import NPUPlatform
+from vllm_ascend.platform import NPUPlatform, extend_capture_sizes_for_prefill
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     COMPRESSED_TENSORS_METHOD,
@@ -1010,3 +1010,168 @@ class TestNPUPlatform(TestBase):
             self.platform.get_static_graph_wrapper_cls(),
             "vllm_ascend.compilation.acl_graph.ACLGraphWrapper",
         )
+
+
+class TestPrefillAclGraphCapture(TestBase):
+    def setUp(self):
+        self._enable_sp_patch = patch("vllm_ascend.utils.enable_sp", return_value=False)
+        self._enable_sp_patch.start()
+        self.platform = NPUPlatform()
+        self.platform.supported_quantization[:] = ["ascend", "compressed-tensors"]
+
+    def tearDown(self):
+        self._enable_sp_patch.stop()
+
+    def test_extend_capture_sizes_for_prefill_adds_pow2_buckets(self):
+        self.assertEqual(
+            extend_capture_sizes_for_prefill([1, 2, 4, 8], 64),
+            [1, 2, 4, 8, 16, 32, 64],
+        )
+        self.assertEqual(
+            extend_capture_sizes_for_prefill([1, 2, 4, 8], 4096)[-6:],
+            [128, 256, 512, 1024, 2048, 4096],
+        )
+
+    def test_extend_capture_sizes_for_prefill_noop_cases(self):
+        self.assertEqual(extend_capture_sizes_for_prefill([1, 2, 4, 8], 8), [1, 2, 4, 8])
+        self.assertEqual(extend_capture_sizes_for_prefill([1, 2, 4, 8], None), [1, 2, 4, 8])
+        self.assertEqual(extend_capture_sizes_for_prefill([], 4096), [])
+        # non power-of-two decode max: 24 -> next bucket 32
+        self.assertEqual(
+            extend_capture_sizes_for_prefill([1, 2, 4, 8, 16, 24], 64),
+            [1, 2, 4, 8, 16, 24, 32, 64],
+        )
+
+    @patch("vllm_ascend.platform.refresh_block_size")
+    @patch("vllm_ascend.platform.get_ascend_device_type", return_value=AscendDeviceType.A3)
+    @patch("vllm_ascend.platform.enable_sp", return_value=False)
+    @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
+    def test_check_and_update_config_extends_default_capture_sizes_full_and_piecewise(
+        self,
+        mock_auto_detect,
+        _mock_enable_sp,
+        _mock_device_type,
+        _mock_refresh_block_size,
+    ):
+        self._check_and_update_config_extends_default_capture_sizes(CUDAGraphMode.FULL_AND_PIECEWISE)
+
+    @patch("vllm_ascend.platform.refresh_block_size")
+    @patch("vllm_ascend.platform.get_ascend_device_type", return_value=AscendDeviceType.A3)
+    @patch("vllm_ascend.platform.enable_sp", return_value=False)
+    @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
+    def test_check_and_update_config_extends_default_capture_sizes_piecewise(
+        self,
+        mock_auto_detect,
+        _mock_enable_sp,
+        _mock_device_type,
+        _mock_refresh_block_size,
+    ):
+        self._check_and_update_config_extends_default_capture_sizes(CUDAGraphMode.PIECEWISE)
+
+    def _check_and_update_config_extends_default_capture_sizes(self, graph_mode):
+        vllm_config = TestNPUPlatform.mock_vllm_config()
+        vllm_config.additional_config = {"enable_prefill_aclgraph": True}
+        vllm_config.scheduler_config.max_num_seqs = 8
+        vllm_config.scheduler_config.max_num_batched_tokens = 512
+        vllm_config.compilation_config.max_cudagraph_capture_size = None
+        vllm_config.compilation_config.cudagraph_capture_sizes = None
+        vllm_config.compilation_config.mode = CompilationMode.VLLM_COMPILE
+        vllm_config.compilation_config.cudagraph_mode = graph_mode
+        vllm_config.compilation_config.custom_ops = []
+        vllm_config.model_config.enforce_eager = False
+        vllm_config.model_config.enable_sleep_mode = True
+        vllm_config.model_config.is_encoder_decoder = False
+        vllm_config.parallel_config.decode_context_parallel_size = 1
+        vllm_config.parallel_config.prefill_context_parallel_size = 1
+        vllm_config.parallel_config.tensor_parallel_size = 1
+        vllm_config.parallel_config.worker_cls = "manual"
+        vllm_config.parallel_config.cp_kv_cache_interleave_size = 1
+        vllm_config.cache_config.block_size = 1
+        self.platform.apply_config_platform_defaults(vllm_config)
+        vllm_config._set_cudagraph_sizes = MagicMock(
+            side_effect=lambda: setattr(vllm_config.compilation_config, "cudagraph_capture_sizes", [1, 2, 4, 8])
+        )
+
+        self.platform.check_and_update_config(vllm_config)
+
+        self.assertEqual(
+            vllm_config.compilation_config.cudagraph_capture_sizes,
+            [1, 2, 4, 8, 16, 32, 64, 128, 256, 512],
+        )
+        self.assertEqual(vllm_config.compilation_config.max_cudagraph_capture_size, 512)
+
+    @patch("vllm_ascend.platform.refresh_block_size")
+    @patch("vllm_ascend.platform.get_ascend_device_type", return_value=AscendDeviceType.A3)
+    @patch("vllm_ascend.platform.enable_sp", return_value=False)
+    @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
+    def test_check_and_update_config_keeps_default_sizes_when_disabled(
+        self,
+        mock_auto_detect,
+        _mock_enable_sp,
+        _mock_device_type,
+        _mock_refresh_block_size,
+    ):
+        vllm_config = TestNPUPlatform.mock_vllm_config()
+        vllm_config.additional_config = {"enable_prefill_aclgraph": False}
+        vllm_config.scheduler_config.max_num_seqs = 8
+        vllm_config.scheduler_config.max_num_batched_tokens = 8192
+        vllm_config.compilation_config.max_cudagraph_capture_size = None
+        vllm_config.compilation_config.cudagraph_capture_sizes = None
+        vllm_config.compilation_config.mode = CompilationMode.VLLM_COMPILE
+        vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+        vllm_config.compilation_config.custom_ops = []
+        vllm_config.model_config.enforce_eager = False
+        vllm_config.model_config.enable_sleep_mode = True
+        vllm_config.model_config.is_encoder_decoder = False
+        vllm_config.parallel_config.decode_context_parallel_size = 1
+        vllm_config.parallel_config.prefill_context_parallel_size = 1
+        vllm_config.parallel_config.tensor_parallel_size = 1
+        vllm_config.parallel_config.worker_cls = "manual"
+        vllm_config.parallel_config.cp_kv_cache_interleave_size = 1
+        vllm_config.cache_config.block_size = 1
+        self.platform.apply_config_platform_defaults(vllm_config)
+        vllm_config._set_cudagraph_sizes = MagicMock(
+            side_effect=lambda: setattr(vllm_config.compilation_config, "cudagraph_capture_sizes", [1, 2, 4, 8])
+        )
+
+        self.platform.check_and_update_config(vllm_config)
+
+        self.assertEqual(vllm_config.compilation_config.cudagraph_capture_sizes, [1, 2, 4, 8])
+
+    @patch("vllm_ascend.platform.refresh_block_size")
+    @patch("vllm_ascend.platform.get_ascend_device_type", return_value=AscendDeviceType.A3)
+    @patch("vllm_ascend.platform.enable_sp", return_value=False)
+    @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
+    def test_check_and_update_config_skips_extension_for_decode_only_graph(
+        self,
+        mock_auto_detect,
+        _mock_enable_sp,
+        _mock_device_type,
+        _mock_refresh_block_size,
+    ):
+        vllm_config = TestNPUPlatform.mock_vllm_config()
+        vllm_config.additional_config = {"enable_prefill_aclgraph": True}
+        vllm_config.scheduler_config.max_num_seqs = 8
+        vllm_config.scheduler_config.max_num_batched_tokens = 8192
+        vllm_config.compilation_config.max_cudagraph_capture_size = None
+        vllm_config.compilation_config.cudagraph_capture_sizes = None
+        vllm_config.compilation_config.mode = CompilationMode.VLLM_COMPILE
+        vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+        vllm_config.compilation_config.custom_ops = []
+        vllm_config.model_config.enforce_eager = False
+        vllm_config.model_config.enable_sleep_mode = True
+        vllm_config.model_config.is_encoder_decoder = False
+        vllm_config.parallel_config.decode_context_parallel_size = 1
+        vllm_config.parallel_config.prefill_context_parallel_size = 1
+        vllm_config.parallel_config.tensor_parallel_size = 1
+        vllm_config.parallel_config.worker_cls = "manual"
+        vllm_config.parallel_config.cp_kv_cache_interleave_size = 1
+        vllm_config.cache_config.block_size = 1
+        self.platform.apply_config_platform_defaults(vllm_config)
+        vllm_config._set_cudagraph_sizes = MagicMock(
+            side_effect=lambda: setattr(vllm_config.compilation_config, "cudagraph_capture_sizes", [1, 2, 4, 8])
+        )
+
+        self.platform.check_and_update_config(vllm_config)
+
+        self.assertEqual(vllm_config.compilation_config.cudagraph_capture_sizes, [1, 2, 4, 8])
