@@ -1,0 +1,7 @@
+pr: 28192
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an off-by-one rounding error in INT8 attention cache values and
+      quantized indexer queries near half-integer boundaries. The correction
+      applies automatically when using these INT8 paths.

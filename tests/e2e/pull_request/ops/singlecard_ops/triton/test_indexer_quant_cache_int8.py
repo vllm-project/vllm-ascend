@@ -106,6 +106,21 @@ def assert_matches_native(cache, x, host_slots, initial):
         torch.testing.assert_close(backing.cpu(), expected_backing, rtol=0, atol=0)
 
 
+@torch.inference_mode()
+def test_indexer_quant_cache_half_step():
+    # Sweep all BF16 significands at one exponent. Half-peak values are
+    # sensitive to rounding in both the scale and the normalized quotient.
+    peak = torch.arange(128, 256, dtype=torch.float32) / 128
+    x = torch.zeros(128, 128, dtype=torch.bfloat16)
+    x[:, 0], x[:, 1], x[:, 2] = peak, peak / 2, -peak / 2
+    scale = x.float().abs().amax(dim=1) / 127.0
+    expected = (x.float() / scale[:, None]).round().to(torch.int8)
+    key, scales, _ = make_cache(paired=False)
+    indexer_quant_cache_int8(key, scales, x.npu(), torch.arange(128, device="npu"))
+    torch.testing.assert_close(scales[0, :, 0, 0].cpu(), scale.half(), rtol=0, atol=0)
+    torch.testing.assert_close(key[0, :, 0].cpu(), expected, rtol=0, atol=0)
+
+
 def snapshot(cache):
     key, scale, backing = cache
     return backing.cpu().clone() if backing is not None else (key.cpu().clone(), scale.cpu().clone())
