@@ -823,11 +823,15 @@ class CpuAlloc:
                     execute_command(["systemctl", "stop", "irqbalance"])
 
         sq_irqs = []
-        with open("/proc/interrupts") as f:
-            for line in f:
-                if "sq_send_trigger_irq" in line:
-                    irq = line.split(":")[0].strip()
-                    sq_irqs.append(irq)
+        try:
+            with open("/proc/interrupts") as f:
+                for line in f:
+                    if "sq_send_trigger_irq" in line:
+                        irq = line.split(":")[0].strip()
+                        sq_irqs.append(irq)
+        except OSError as e:
+            logger.warning("[irq] failed to read /proc/interrupts: %s. action: skip IRQ binding.", e)
+            return
 
         npu = self.current_npu
         cpus = self.npu_cpu_pool[npu]
@@ -858,8 +862,12 @@ class CpuAlloc:
 
         try:
             npu_irq_list = sorted(os.listdir(f"/sys/bus/pci/devices/{pci_addr}/msi_irqs/"), key=lambda x: int(x))
-        except FileNotFoundError:
-            logger.warning("The msi_irqs folder cannot be found. pci_addr=%s. ", pci_addr)
+        except OSError as e:
+            logger.warning(
+                "[irq] failed to list msi_irqs for pci_addr=%s: %s. action: skip IRQ binding.",
+                pci_addr,
+                e,
+            )
             return
 
         sq_irq, cq_irq = "", ""
@@ -881,10 +889,31 @@ class CpuAlloc:
             cq_irq,
             cq_cpu,
         )
-        with open(f"/proc/irq/{sq_irq}/smp_affinity", "w") as f:
-            f.write(self.cpu_to_mask(sq_cpu))
-        with open(f"/proc/irq/{cq_irq}/smp_affinity", "w") as f:
-            f.write(self.cpu_to_mask(cq_cpu))
+        try:
+            with open(f"/proc/irq/{sq_irq}/smp_affinity", "w") as f:
+                f.write(self.cpu_to_mask(sq_cpu))
+        except OSError as e:
+            logger.warning(
+                "[irq] failed to write smp_affinity for NPU%s (SQ IRQ %s): %s. action: skip IRQ binding.",
+                npu,
+                sq_irq,
+                e,
+            )
+            return
+
+        try:
+            with open(f"/proc/irq/{cq_irq}/smp_affinity", "w") as f:
+                f.write(self.cpu_to_mask(cq_cpu))
+        except OSError as e:
+            logger.warning(
+                "[irq] failed to write smp_affinity for NPU%s (CQ IRQ %s): %s. "
+                "SQ IRQ %s affinity was already updated; CQ binding skipped.",
+                npu,
+                cq_irq,
+                e,
+                sq_irq,
+            )
+            return
 
     def run_all(self, *, migrate_memory: bool = True) -> None:
         if not self.build_cpu_pools():

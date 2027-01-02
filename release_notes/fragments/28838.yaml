@@ -1,0 +1,7 @@
+pr: 28838
+entries:
+  - category: bugfix
+    text: >-
+      vllm-ascend no longer aborts CPU binding when `/proc/interrupts` cannot be
+      read or IRQ `smp_affinity` cannot be written in a restricted container;
+      it logs a warning and skips only IRQ binding.
