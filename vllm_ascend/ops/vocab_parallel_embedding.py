@@ -44,6 +44,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     pad_vocab_size,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
@@ -57,6 +58,9 @@ from vllm_ascend.utils import (
     lmhead_tp_enable,
     lmhead_tp_pad_rows,
 )
+
+if HAS_TRITON:
+    from vllm_ascend.ops.triton.fused_vocab_parallel_embed import fused_vocab_parallel_embed_lookup
 
 
 class VocabParallelMode(Enum):
@@ -431,26 +435,50 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             output = torch.ops.vllm.all_reduce(output, reduce_group.unique_name)
         return output
 
+    def _can_use_fused_triton_embed(self, input_: torch.Tensor) -> bool:
+        return (
+            HAS_TRITON
+            and self.tp_size > 1
+            and not torch.compiler.is_compiling()
+            and self.shard_indices.added_vocab_start_index == self.shard_indices.added_vocab_end_index
+            and hasattr(self, "weight")
+            and self.weight.ndim == 2
+            and self.weight.device.type == "npu"
+            and input_.device.type == "npu"
+            and self.weight.stride(1) == 1
+            and self.weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and self.weight.shape[1] % 256 == 0
+            and isinstance(self.quant_method, UnquantizedEmbeddingMethod)
+        )
+
     def _forward_standard(self, input_):
-        if self.tp_size > 1:
-            # Build the mask.
-            masked_input, input_mask = self._mask_input_for_vocab_range(
+        if self._can_use_fused_triton_embed(input_):
+            output_parallel = fused_vocab_parallel_embed_lookup(
                 input_,
+                self.weight,
                 self.shard_indices.org_vocab_start_index,
                 self.shard_indices.org_vocab_end_index,
-                self.shard_indices.num_org_vocab_padding,
-                self.shard_indices.added_vocab_start_index,
-                self.shard_indices.added_vocab_end_index,
             )
         else:
-            masked_input = input_
-        # Get the embeddings.
-        output_parallel = self.quant_method.embedding(self, masked_input.long())
-        # Mask the output embedding.
-        if self.tp_size > 1:
-            output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-        else:
-            return output_parallel
+            if self.tp_size > 1:
+                # Build the mask.
+                masked_input, input_mask = self._mask_input_for_vocab_range(
+                    input_,
+                    self.shard_indices.org_vocab_start_index,
+                    self.shard_indices.org_vocab_end_index,
+                    self.shard_indices.num_org_vocab_padding,
+                    self.shard_indices.added_vocab_start_index,
+                    self.shard_indices.added_vocab_end_index,
+                )
+            else:
+                masked_input = input_
+            # Get the embeddings.
+            output_parallel = self.quant_method.embedding(self, masked_input.long())
+            # Mask the output embedding.
+            if self.tp_size > 1:
+                output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
+            else:
+                return output_parallel
 
         reduce_group = self.output_reduce_group
         if reduce_group is None or reduce_group.world_size == 1:
