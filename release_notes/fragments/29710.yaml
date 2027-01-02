@@ -1,0 +1,6 @@
+pr: 29710
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a checkpoint loading error in DeepSeek-V4-Flash-Vision-Exp when images
+      are disabled or the vision tower is on another pipeline stage.
