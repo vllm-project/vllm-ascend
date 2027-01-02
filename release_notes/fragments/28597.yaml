@@ -1,0 +1,10 @@
+pr: 28597
+entries:
+  - category: performance
+    text: >-
+      DFlash2 speculative decoding on Ascend now fuses candidate transition
+      scoring with sequential draft selection. On one Atlas A3 device across
+      1-32 requests (154,880-token vocabulary, rank 128, 7 speculative steps,
+      top-16 candidates), selector scoring and sampling latency dropped from
+      292.9-301.5 us to 81.1-82.1 us.
+    hardware: [A2, A3, A5]

@@ -19,6 +19,7 @@ class AscendLiLiCorrSpeculator(LiLiCorrSpeculator, AscendDFlash2Speculator):
     """Keep upstream LiLiCorr scoring and reuse Ascend DFlash2 runtime guards."""
 
     _lmhead_tp_sample_draft_supported = False
+    _generate_draft = LiLiCorrSpeculator._generate_draft
 
     def prepare_context_anchor(
         self,
