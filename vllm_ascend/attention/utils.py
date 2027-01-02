@@ -96,6 +96,8 @@ def iter_pcp_segment_ranges(segments: list[Any], query_start_loc_np: np.ndarray)
 # Native npu_attention_update accepts at most 16 output/LSE pairs.
 ATTENTION_UPDATE_MAX_INPUTS = 16
 SFA_QSFA_TILE_SIZE = 128
+
+FP4_KV_QUANT_GROUP_SIZE = 16
 MLAPO_MAX_SUPPORTED_TOKENS = 1024
 # CANN checks N1 for each non-quantized FlashMLA call, including the
 # local query and the gathered history query under DCP.
@@ -407,6 +409,21 @@ class PagedAttentionGraphParam:
 
     def __iter__(self):
         return iter(self.params)
+
+
+def get_sfa_fp4_packed_head_dim(kv_lora_rank: int, group_size: int = FP4_KV_QUANT_GROUP_SIZE) -> int:
+    """Bytes of one packed FP4 NoPE latent row.
+
+    ``kv_compress_epilog(quant_mode="nope_rope_fp4_bf16")`` stores each token
+    as ``kv_lora_rank / 2`` FLOAT4_E2M1 bytes followed by one bf16 scale per
+    FP4 group. NoPE models have no RoPE lanes in the row.
+    """
+    if kv_lora_rank % group_size:
+        raise ValueError(
+            f"kv_lora_rank must be divisible by the FP4 group size for the packed FP4 cache, "
+            f"got {kv_lora_rank=} and {group_size=}."
+        )
+    return kv_lora_rank // 2 + (kv_lora_rank // group_size) * get_dtype_size(torch.bfloat16)
 
 
 @lru_cache(maxsize=1)

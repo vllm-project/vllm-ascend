@@ -39,6 +39,15 @@ def _using_sparse_sfa_c8(vllm_config, model_config) -> bool:
     return model_uses_sfa_sparse(model_config) or model_uses_kpool_indexer(model_config)
 
 
+def _using_sparse_sfa_fp4(vllm_config, model_config) -> bool:
+    """Mirror AscendConfig.enable_sparse_sfa_fp4 gating at config time."""
+    if getattr(vllm_config.cache_config, "cache_dtype", None) != "fp4":
+        return False
+    from vllm_ascend.utils import model_uses_kpool_indexer
+
+    return model_uses_kpool_indexer(model_config)
+
+
 def _using_kv_store(vllm_config) -> bool:
     """
     Check whether AscendStoreConnector is used.
@@ -76,7 +85,7 @@ def verify_and_update_config(cls, vllm_config) -> None:
     cache_config = vllm_config.cache_config
     model_config = vllm_config.model_config
     index_kpool = _get_sparse_index_kpool(model_config)
-    if index_kpool is not None:
+    if index_kpool is not None and not _using_sparse_sfa_fp4(vllm_config, model_config):
         parallel_config = vllm_config.parallel_config
         if cache_config.cache_dtype == "auto":
             kv_cache_dtype = model_config.dtype
