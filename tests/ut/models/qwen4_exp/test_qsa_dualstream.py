@@ -254,8 +254,6 @@ def test_constructed_merged_projection_fallback_matches_separate_weights(
     monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: False)
     monkeypatch.setattr(qsa, "can_share_qsa_quant_input", lambda _: rotary_layout != "interleaved")
     monkeypatch.setattr(qsa.current_platform, "opaque_attention_op", lambda: False)
-    monkeypatch.setattr(qsa, "_encode_layer_name", lambda name: name)
-    monkeypatch.setattr(qsa, "_resolve_layer_name", lambda name: name)
     monkeypatch.setattr(
         qsa, "get_forward_context", lambda: SimpleNamespace(no_compile_layers={layer.layer_name: layer})
     )

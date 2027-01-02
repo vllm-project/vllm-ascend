@@ -14,6 +14,7 @@ from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
 from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
@@ -652,7 +653,7 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
             assert mask.tolist() == (
                 [True, True, False, False, False, False] if compact else [True, False, True, False, False, False]
             )
-            assert inner.moe_layer_index == 21
+            assert inner.moe_layer_index == (21 if vllm_version_is("0.36.0") else 0)
             inner.moe_layer_index += 19
             if fail:
                 raise RuntimeError("decoder failure")

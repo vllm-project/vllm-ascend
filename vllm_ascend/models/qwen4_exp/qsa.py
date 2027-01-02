@@ -46,7 +46,6 @@ from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import (
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     canonicalize_singleton_dim_strides,
     direct_register_custom_op,
@@ -109,7 +108,7 @@ from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_k
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows
 from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader, normalize_mxfp_v_scale
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
-from vllm_ascend.utils import attention_calculation_stream
+from vllm_ascend.utils import attention_calculation_stream, vllm_version_is
 
 from .attention_dispatch import QSARequestPlan, build_qsa_request_plan, dispatch_qsa_attention
 from .c8_formats import (
@@ -183,6 +182,11 @@ from vllm_ascend.ops.triton.qwen4_exp import qsa as _qsa_kernels
 
 from .qsa_dcp import QSAGatherBatch, qsa_gather_batches, reserve_qsa_gather_workspace
 from .topk_buffer import share_topk_buffer
+
+if vllm_version_is("0.36.0"):
+    from vllm.utils.torch_utils import _encode_layer_name
+else:
+    from vllm.utils.torch_utils import LayerName as _encode_layer_name
 
 # The optional bundle extends these wrappers with source_row_map. Keep that
 # capability-gated ABI at this boundary rather than changing the base kernels.

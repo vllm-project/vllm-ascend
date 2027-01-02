@@ -29,7 +29,7 @@ from vllm_ascend.attention.dsa_v41 import (
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, apply_prefill_as_decode_mask
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.ops.triton.decoder_replay import gather_replay_batch
-from vllm_ascend.utils import shared_expert_dp_enabled, should_skip_allreduce_across_dp_group
+from vllm_ascend.utils import shared_expert_dp_enabled, should_skip_allreduce_across_dp_group, vllm_version_is
 from vllm_ascend.worker.device_metadata import DeviceMetadataTask
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
@@ -762,8 +762,9 @@ class DecoderReplayState:
                 is_padding=padding,
             ):
                 context = get_forward_context()
-                # The replay tail continues the outer forward's MoE dispatch order.
-                context.moe_layer_index = outer.moe_layer_index
+                if vllm_version_is("0.36.0"):
+                    # The replay tail continues the outer forward's MoE dispatch order.
+                    context.moe_layer_index = outer.moe_layer_index
                 replay_mask = context.additional_kwargs.get("mc2_mask")
                 if replay_mask is not None:
                     replay_mask[self.num_actual_tokens :].fill_(False)

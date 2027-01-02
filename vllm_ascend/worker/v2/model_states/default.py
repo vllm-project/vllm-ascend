@@ -52,7 +52,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reset_sparse_kv_offload_request_owners,
     update_sparse_kv_offload_metadata,
 )
-from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
+from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group, vllm_version_is
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
@@ -407,9 +407,9 @@ class AscendModelState(DefaultModelState):
             slot_mapping=slot_mapping,
             is_padding=outer.is_padding,
         ):
-            # Carry the MoE layer cursor into the new replay context.
-            inner = get_forward_context()
-            inner.moe_layer_index = outer.moe_layer_index
+            if vllm_version_is("0.36.0"):
+                # Carry the MoE layer cursor into the new replay context.
+                get_forward_context().moe_layer_index = outer.moe_layer_index
             yield
 
     def remove_request(self, req_id: str) -> None:
