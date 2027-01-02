@@ -2902,6 +2902,66 @@ at::Tensor restore_tensor(uintptr_t ptr_val, const std::vector<int64_t>& shape,
   return torch::from_blob(reinterpret_cast<void*>(ptr_val), shape, options);
 }
 
+
+#if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS)
+std::tuple<at::Tensor, at::Tensor> npu_add_rms_norm_qkv(
+    const at::Tensor& x,
+    const at::Tensor& residual,
+    const at::Tensor& gamma,
+    const at::Tensor& weight,
+    double eps)
+{
+    constexpr int64_t kMaxHidden = 2048;
+    constexpr int64_t kVectorCores = 40;
+    constexpr int64_t kMaxRowsPerBlock = 512;
+    TORCH_CHECK(x.dim() == 2 && x.size(0) == 1,
+                "npu_add_rms_norm_qkv currently supports single-token decode (T=1) only");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && residual.scalar_type() == at::kBFloat16 &&
+                gamma.scalar_type() == at::kBFloat16 && weight.scalar_type() == at::kBFloat16,
+                "npu_add_rms_norm_qkv requires bfloat16 tensors");
+    TORCH_CHECK(x.is_contiguous() && residual.is_contiguous() && gamma.is_contiguous() && weight.is_contiguous(),
+                "npu_add_rms_norm_qkv requires contiguous tensors");
+    const int64_t hidden = x.size(1);
+    TORCH_CHECK(hidden > 0 && hidden <= kMaxHidden && hidden % 16 == 0,
+                "npu_add_rms_norm_qkv requires hidden size a multiple of 16 and <= 2048");
+    TORCH_CHECK(residual.numel() == hidden && gamma.numel() == hidden,
+                "npu_add_rms_norm_qkv expects residual and gamma with hidden elements");
+    TORCH_CHECK(weight.dim() == 2 && weight.size(1) == hidden,
+                "npu_add_rms_norm_qkv expects weight shape [total_out, hidden]");
+    const int64_t total_out = weight.size(0);
+    TORCH_CHECK(total_out > 0 && total_out % 16 == 0,
+                "npu_add_rms_norm_qkv requires total_out to be a positive multiple of 16");
+    int64_t block_dim = total_out / 16;
+    if (block_dim > kVectorCores) {
+        block_dim = kVectorCores;
+    }
+    int64_t rows_per_block = (total_out + block_dim - 1) / block_dim;
+    rows_per_block = (rows_per_block + 15) & ~static_cast<int64_t>(15);
+    TORCH_CHECK(rows_per_block <= kMaxRowsPerBlock,
+                "npu_add_rms_norm_qkv does not support total_out=", total_out);
+    TORCH_CHECK(x.device().is_privateuseone() &&
+                residual.device() == x.device() && gamma.device() == x.device() &&
+                weight.device() == x.device(),
+                "npu_add_rms_norm_qkv requires all tensors to be on the same NPU device");
+
+    auto residual_out = at::empty_like(x);
+    auto qkv_out = at::empty({1, total_out}, x.options());
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    add_rms_norm_qkv_impl(
+        stream,
+        x.data_ptr(),
+        residual.data_ptr(),
+        gamma.data_ptr(),
+        weight.data_ptr(),
+        residual_out.data_ptr(),
+        qkv_out.data_ptr(),
+        static_cast<uint32_t>(hidden),
+        static_cast<uint32_t>(total_out),
+        static_cast<float>(eps));
+    return std::make_tuple(residual_out, qkv_out);
+}
+#endif
+
 #endif
 
 } // namespace vllm_ascend
@@ -3137,6 +3197,10 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);
+    ops.def(
+        "npu_add_rms_norm_qkv(Tensor x, Tensor residual, Tensor gamma, Tensor weight, "
+        "float eps) -> (Tensor, Tensor)");
+    ops.impl("npu_add_rms_norm_qkv", torch::kPrivateUse1, &vllm_ascend::npu_add_rms_norm_qkv);
 #endif
 
     // swap_blocks_batch takes CPU tensors (int64 pointer/size arrays), not NPU
