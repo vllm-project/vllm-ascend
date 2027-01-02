@@ -498,10 +498,10 @@ class NPUWorker(GPUWorker):
         super().update_weights(update_info)
 
     def shutdown(self) -> None:
-        from vllm_ascend.hisparse.urma_prefetch import has_active_resources
+        from vllm_ascend.hisparse.urma.prefetch import has_active_resources
 
         if has_active_resources():
-            from vllm_ascend.hisparse.urma_prefetch import shutdown
+            from vllm_ascend.hisparse.urma.prefetch import shutdown
 
             # Finish graph reads and descriptor work before KV transfer frees the pool.
             shutdown()
@@ -1054,6 +1054,9 @@ class NPUWorker(GPUWorker):
             output.tensors,
             all_gather_group=all_gather_group,
         )
+
+        if self.model_runner.is_pooling_model:
+            return self.model_runner.pool()  # type: ignore
 
         # Model Runner V2 has no kv_connector_output to propagate from
         # non-last PP ranks.

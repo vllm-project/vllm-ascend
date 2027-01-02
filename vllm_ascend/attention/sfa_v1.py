@@ -29,7 +29,6 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 import vllm_ascend.ops.tilelang.qsfa.packed_fp8_attention as tilelang_qsfa
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.attention import dsa_attn_kv_plan
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
@@ -60,6 +59,7 @@ from vllm_ascend.attention.utils import (
     notify_kv_cache_written,
     split_decodes_and_prefills,
     wait_for_kv_layer_from_connector,
+    write_paged_cache,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
@@ -192,21 +192,6 @@ def _view_cache_as_operator_pages(cache: torch.Tensor, block_size: int) -> torch
         return cache.view(-1, block_size, *cache.shape[2:])
     except RuntimeError as err:
         raise ValueError("Sparse MLA oversized storage pages must support a zero-copy operator-page view.") from err
-
-
-def _write_paged_cache(cache: torch.Tensor, updates: torch.Tensor, slots: torch.Tensor) -> None:
-    """Write flat token updates into a paged [pages, page_size, 1, width] cache.
-
-    Contiguous caches flatten into a 2D row table for DeviceOperator.scatter_cache;
-    block-strided caches delegate to dsa_attn_kv_plan.write_dsa_cache without copying.
-    """
-    if cache.is_contiguous():
-        DeviceOperator.scatter_cache(cache.view(-1, updates.shape[-1]), slots.view(-1, 1), updates)
-        return
-    if cache.element_size() == updates.element_size() == 1 and cache.dtype != torch.int8:
-        dsa_attn_kv_plan.write_dsa_cache(cache.view(torch.int8), updates.view(torch.int8), slots)
-    else:
-        dsa_attn_kv_plan.write_dsa_cache(cache, updates, slots)
 
 
 def sparse_mla(
@@ -982,6 +967,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     ) = None
     # None in the KV lane means this layer borrows the cache.
     prepare_native_inputs_hook: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor | None]] | None = None
+    prefill_sfa_hook: Callable[..., torch.Tensor | None] | None = None
     use_mistral_k_rope: bool = False
 
     def __init__(
@@ -1599,7 +1585,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             cache = kv_cache[0]
             write_slots = slots[: values.shape[0]]
             values = values.to(cache.dtype)
-            _write_paged_cache(cache, values, write_slots)
+            write_paged_cache(cache, values, write_slots)
             return None, None
         B = kv_no_split.shape[0]
         N = self.num_kv_heads
@@ -1969,6 +1955,20 @@ class AscendSFAImpl(MLAAttentionImpl):
                 )
                 if output is not None:
                     return output
+        if self.prefill_sfa_hook is not None and attn_metadata.num_prefills:
+            output = self.prefill_sfa_hook(
+                self,
+                ql_nope,
+                q_pe,
+                kv_cache,
+                topk_indices,
+                attn_metadata,
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+                block_table=block_table,
+            )
+            if output is not None:
+                return output
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,
@@ -2022,7 +2022,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         packed_head_dim = self.sfa_qsfa_packed_kv_head_dim
         assert packed_kv.shape[-1] == packed_head_dim
         packed_kv = packed_kv.view(-1, packed_head_dim)
-        _write_paged_cache(kv_cache[0], packed_kv, slot_mapping_sfa[: packed_kv.shape[0]])
+        write_paged_cache(kv_cache[0], packed_kv, slot_mapping_sfa[: packed_kv.shape[0]])
 
     def _sync_pcp_kv_cache(self, kv_cache: tuple[torch.Tensor, ...], attn_metadata: M) -> None:
         local_slots = attn_metadata.pcp_prolog_local_slots
@@ -2042,7 +2042,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         gathered = group.all_gather(packed, dim=0)
         if self.enable_sparse_sfa_c8:
             # C8 packs K, RoPE and scales in one row. Preserve the raw bytes even with FP8 storage.
-            _write_paged_cache(main_cache[0].view(torch.int8), gathered, global_slots)
+            write_paged_cache(main_cache[0].view(torch.int8), gathered, global_slots)
             return
 
         k_nope, k_pe = gathered.split([kv_cache[0].shape[-1], kv_cache[1].shape[-1]], dim=-1)

@@ -501,9 +501,9 @@ vllm serve Qwen/Qwen3-8B \
   --speculative-config '{"method":"dspark","model":"deepseek-ai/dspark_qwen3_8b_block7","num_speculative_tokens":7}'
 ```
 
-On 950DT, GLM with a compatible GQA draft can use CANN FlashAttn.
+On 950DT, GLM with a compatible GQA draft can use CANN Flash Attention.
 Compatible MLA drafts can use FlashMLA. Both paths require FP16 or BF16
-queries and an unquantized draft KV cache. FlashAttn pads 192-wide GQA heads
+queries and an unquantized draft KV cache. Flash Attention pads 192-wide GQA heads
 to 256, using one third more draft KV cache memory for those heads. MLA
 drafts fall back to FIA if the FlashMLA query-head layout is unsupported.
 
