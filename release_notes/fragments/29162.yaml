@@ -1,0 +1,7 @@
+pr: 29162
+entries:
+  - category: other
+    text: >-
+      When an EPLB worker reports a HIXL failure, peers now identify the
+      lowest group rank that reported an error. Check that worker's log
+      for the original exception.
