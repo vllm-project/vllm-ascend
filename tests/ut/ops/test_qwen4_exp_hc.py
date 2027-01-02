@@ -326,19 +326,6 @@ def test_hc_mix_prefill_layout(monkeypatch, prefill):
     cast.assert_called_once_with(block, hc.ACL_FORMAT_FRACTAL_ND)
 
 
-def test_hc_mix_trace(monkeypatch, prefill):
-    # Short batches can share a graph with prefill. Only inspect static metadata here.
-    inputs = _mix_inputs(512)
-    op = Mock()
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    monkeypatch.setattr(hc, "is_internal_npu_format", Mock(side_effect=AssertionError("physical query in trace")))
-    monkeypatch.setattr(torch.ops.vllm, "qwen4_exp_ascend_hc_combine_mix", op, raising=False)
-    assert hc.try_hc_combine_mix(*inputs) is op.return_value
-    inputs[4].shape = (260, 8192)  # Unpadded gate rows.
-    assert hc.try_hc_combine_mix(*inputs) is None
-    op.assert_called_once()
-
-
 def test_hc_combine_mix_dynamic_dispatch(monkeypatch, prefill):
     """Use the production row guards and fake shapes with CPU stand-ins for device kernels."""
     assert hc_prefill.TUNING is not None
@@ -362,7 +349,17 @@ def test_hc_combine_mix_dynamic_dispatch(monkeypatch, prefill):
     op = torch.library.custom_op(
         "hc_compile_test::combine_mix", hc._hc_combine_mix, mutates_args=(), device_types="cpu"
     )
-    op.register_fake(hc._hc_combine_mix_fake)
+
+    def fake_combine_mix(residual, block_output, injection, gamma, down, up, eps):
+        del gamma, eps
+        rows = residual.shape[0]
+        return (
+            residual.new_empty(residual.shape),
+            residual.new_empty((rows, block_output.shape[1])),
+            residual.new_empty((rows, injection.shape[1] if down.shape[0] > up.shape[1] else 0)),
+        )
+
+    op.register_fake(fake_combine_mix)
 
     @torch.compile(backend="eager", fullgraph=True, dynamic=True)
     def run(*inputs):
@@ -456,3 +453,44 @@ def test_final_norm_validates_block_rows_before_launch(monkeypatch, wrapper, row
     combined, normalized = wrapper(residual, block, None, torch.ones(8), 1e-6, 4)
     assert combined.shape == normalized.shape == residual.shape
     assert len(kernel.launches) == int(rows > 0)
+
+
+@pytest.mark.parametrize("is_npu", [True, False], ids=["npu", "cpu"])
+@pytest.mark.parametrize(
+    ("wrapper_name", "npu_target", "args_factory"),
+    [
+        ("grouped_gemma_rmsnorm", "_grouped_gemma_rmsnorm", lambda t: (t, t, 1e-6, 4)),
+        ("hc_silu", "_hc_silu", lambda t: (t, 4)),
+        ("hc_gate_mix", "_hc_gate_mix", lambda t: (t, t, 4)),
+        ("hc_combine", "_hc_combine", lambda t: (t, t, None, 4)),
+        ("hc_combine_norm", "_hc_combine_norm", lambda t: (t, t, None, t, 1e-6, 4)),
+        ("combine_final", "_hc_combine_final", lambda t: (t, t, None, 4)),
+    ],
+)
+def test_hc_public_wrappers_dispatch_by_device(monkeypatch, wrapper_name, npu_target, args_factory, is_npu):
+    sentinel_npu = torch.ones(1)
+    sentinel_cpu = -torch.ones(1)
+    npu_impl = Mock(return_value=sentinel_npu)
+    monkeypatch.setattr(hc, npu_target, npu_impl)
+    for name in (
+        "_fallback_grouped_gemma_rmsnorm",
+        "_fallback_hc_gate_mix",
+        "_fallback_hc_combine",
+        "_fallback_hc_combine_final",
+    ):
+        monkeypatch.setattr(hc, name, Mock(return_value=sentinel_cpu))
+
+    x = SimpleNamespace(device=SimpleNamespace(type="npu")) if is_npu else torch.ones(8)
+    result = getattr(hc, wrapper_name)(*args_factory(x))
+    if is_npu:
+        assert result is sentinel_npu
+        npu_impl.assert_called_once()
+        return
+
+    npu_impl.assert_not_called()
+    if wrapper_name == "hc_silu":
+        torch.testing.assert_close(result, torch.nn.functional.silu(x / 4))
+    elif wrapper_name == "hc_combine_norm":
+        assert result[0] is sentinel_cpu and result[1] is sentinel_cpu
+    else:
+        assert result is sentinel_cpu

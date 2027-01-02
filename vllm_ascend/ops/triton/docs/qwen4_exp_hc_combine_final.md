@@ -10,7 +10,7 @@
   1. On NPU, the wrapper checks the residual width, block-output and injection shapes, inner strides, and common device; it allocates an output matching the residual.
   2. Eligible A3/A5 prefill rows use one Triton program per row. Other inputs use the row-pair path or a general grid over token rows, HC streams and 1024-element tiles.
   3. Each program loads residual and block values, promotes them to FP32, optionally multiplies the block by its final stream weight, adds the residual, and stores in the residual dtype.
-  4. Empty row batches return the empty output without launching a kernel. CPU callers use the Torch reference fallback; the NPU path uses the registered `PrivateUse1` custom op.
+  4. Empty row batches return the empty output without launching a kernel. CPU callers use the Torch reference fallback; the NPU path calls the Triton wrapper directly.
 
 ### A3/A5 prefill
 
@@ -54,7 +54,7 @@ on A3 and A5, including grouped RMSNorm. A2 keeps its existing dispatch.
 - Inputs must be rank 2, with `residual.shape == [M, C * H]`, `block_output.shape == [B, H]` for `0 <= B <= M`, and, when present, `injection.shape == [M, C]`. Partial block-output rows select the general path, which masks the missing block-output loads to zero.
 - `hc_count` must be positive and divide the residual width. `residual`, `block_output`, and optional `injection` must have unit inner stride.
 - The result is out-of-place and has the residual dtype. Arithmetic is performed in FP32 before the final store.
-- The model path is inference-only. The registered fake implementation supplies output metadata for graph tracing. No Triton warmup registration is used.
+- The model path is inference-only. The wrapper allocates and returns the output tensor directly without custom-op registration or fake metadata. No Triton warmup registration is used.
 - `GROUP_DIM`, `HC_COUNT`, `HAS_INJECTION`, and `BLOCK_SIZE` are compile-time parameters of the general path. The tested Qwen4Exp configurations use four streams of width 2048 or 2560. The grid depends on the row count. Input pointer dtypes, optional weights and compiler or device settings can affect Triton cache reuse. The operator does not use autotuning.
 
 ## Origin and Differences
