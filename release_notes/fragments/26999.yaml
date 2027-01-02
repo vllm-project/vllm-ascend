@@ -1,0 +1,11 @@
+pr: 26999
+entries:
+  - category: performance
+    text: >-
+      Adapted hierarchical draft LM heads (enabled by `use_ordered_embeddings`
+      in Gemma4 and NemotronH MTP checkpoints) with a fused Triton-Ascend sparse
+      scorer on Ascend NPUs. On Ascend A3, fused scoring eliminates the
+      intermediate `[T, K, H]` gathered weight allocation (saving up to 5.25 GiB
+      peak HBM at batch size 64 for `H=5376, K=4096, BF16`) and runs 3.8x-7.5x
+      faster than eager scoring across batch sizes 1-64 under ACL Graph replay.
+    hardware: [A2, A3, A5]
