@@ -54,6 +54,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 _SLOT_MAPPING_ROW_CACHE_SIZE = 32
@@ -112,6 +113,7 @@ class AscendModelState(DefaultModelState):
     # non-zero calibration state pages and excludes oversized calibration batches.
     c2_calibration: "C2Calibration | None" = None
     device_metadata: "TargetDeviceMetadata | None" = None
+    center_expert_pool: CenterExpertPool | None = None
     _slot_mapping_rows: dict[int, tuple[torch.Tensor, tuple[torch.Tensor, ...]]] | None = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
     # earlier methods before prepare_attn() or skip upstream DefaultModelState.
@@ -158,7 +160,8 @@ class AscendModelState(DefaultModelState):
         self._offload_live_req_ids: Collection[str] = ()
         self._offload_draft_attn_groups: list[list[AttentionGroup]] = []
         self._offload_draft_layer_names: set[str] = set()
-        sparse_cfg = get_ascend_config().sparse_kv_offload_config
+        ascend_config = get_ascend_config()
+        sparse_cfg = ascend_config.sparse_kv_offload_config
         if sparse_cfg.enabled:
             self._offload_request_identity = RequestIdentityRegistry(
                 on_wrap=lambda: reset_sparse_kv_offload_request_owners(self.vllm_config)
@@ -192,6 +195,7 @@ class AscendModelState(DefaultModelState):
                 )
                 self._offload_request_states = CopySfaRequestStates()
         self._initialize_decoder_replay()
+        self.center_expert_pool = CenterExpertPool.maybe_create(self, ascend_config)
 
     def _initialize_decoder_replay(self) -> None:
         self.decoder_replay: AscendDecoderReplayLayers | None = getattr(self.model, "decoder_replay_layers", None)
@@ -519,6 +523,8 @@ class AscendModelState(DefaultModelState):
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
         model_inputs.update(self.prepare_engram_inputs(input_batch, req_states))
+        if self.center_expert_pool is not None:
+            self.center_expert_pool.prepare(input_batch, is_dummy=self.kvpp_is_dummy_run or input_batch.is_dummy)
         return model_inputs
 
     def prepare_engram_inputs(self, input_batch, req_states) -> dict[str, Any]:

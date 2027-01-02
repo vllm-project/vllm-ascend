@@ -17,7 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 from collections.abc import Callable, Hashable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -222,11 +222,12 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
+        pool = getattr(model_state, "center_expert_pool", None)
         model = ModelWithContext(model, device_metadata=metadata)
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {"pp_handler": pp_handler}
         try:
-            with communicator_switch():
+            with communicator_switch(), pool.capture() if pool is not None else nullcontext():
                 super().capture(
                     model,
                     model_state,

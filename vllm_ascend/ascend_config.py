@@ -738,6 +738,14 @@ class ExpertOffloadConfig:
         return self
 
 
+@config(config=ConfigDict(frozen=True))
+class ExpertPoolConfig:
+    """Expert pooling for speculative verification with resident MoE weights."""
+
+    protected_positions: int = Field(ge=1)
+    suffix_experts: int = Field(ge=0)
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -869,6 +877,7 @@ class AscendConfig:
                 },
                 "decoder_append_prefill_enable": false
             },
+            "expert_pool_config": null,
             "sparse_kv_offload_config": {
                 "enabled": false,
                 "topk_buffer_size": -1,
@@ -997,6 +1006,7 @@ class AscendConfig:
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
+    expert_pool_config: ExpertPoolConfig | None = None
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
@@ -1027,6 +1037,8 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_inputs(self):
+        if self.expert_pool_config is not None and self.expert_offload_config.enabled:
+            raise ValueError("expert_pool_config cannot be combined with enabled expert offload")
         if self.force_eplb_peak_to_mean > 1.0 and not self.enable_force_eplb:
             raise ValueError("force_eplb_peak_to_mean > 1 requires enable_force_eplb=true")
         if self.weight_nz_mode not in (0, 1, 2):
@@ -1068,6 +1080,17 @@ class AscendConfig:
 
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
+        if self.expert_pool_config is not None and not is_draft_config_context():
+            if vc.model_config is None or not vc.model_config.is_moe:
+                raise ValueError("expert_pool_config requires a MoE target model")
+            if vc.speculative_config is None or (vc.speculative_config.num_speculative_tokens or 0) <= 0:
+                raise ValueError("expert_pool_config requires speculative decoding")
+            if vc.cache_config.enable_prefix_caching:
+                logger.warning_once(
+                    "With expert_pool_config enabled, prefix caching may reuse KV states from speculative "
+                    "verification that differ from those computed by a fresh prefill of the same prefix. "
+                    "This can change generated outputs. Use --no-enable-prefix-caching to avoid this reuse."
+                )
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):

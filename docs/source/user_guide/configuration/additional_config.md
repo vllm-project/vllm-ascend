@@ -80,6 +80,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `expert_pool_config` | dict or null | `null` | Restrict expert choices during speculative verification with resident MoE weights. See <a href="#expert_pool_config">expert_pool_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 | `ascend_log_path`                   | str  | `"~/ascend/log/vllm_ascend"` | Deprecated: use `ascend_log_config` with `config_enabled: true` instead; this option will be removed in a future release. Directory for vLLM Ascend service log files when `ascend_log_config.config_enabled` is `false` (the default). Files are named `vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log`. Keep this path on local disk. See [Unified output directory](unified_output_directory.md#unified-output-directory) for the full logging layout and examples. |
 | `ascend_log_config`                 | dict | `{}`    | Ascend service file-log writer selection and settings. `config_enabled` selects the legacy writer or the configurable writer; the optional `file` object controls `enable`, `path`, `level`, `max_bytes`, and `backup_count`. See <a href="#ascend_log_config">ascend_log_config</a>. |
@@ -169,6 +170,23 @@ profiling, and incompatible routers use native routing.
 
 For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
+
+<span id="expert_pool_config"></span>**expert_pool_config**
+
+With Model Runner V2, expert pooling can speed up speculative decoding for MoE
+models by using fewer distinct experts during verification. It requires expert
+weights to stay on the NPUs and is incompatible with expert offload. Set both
+fields to `1` for [P1E1](https://github.com/vllm-project/vllm-ascend/blob/d54504cd8c76939dd8ad3c1b04f6413d0415bd08/vllm_ascend/ops/triton/docs/center_expert_pool.md#configuration-and-batch-layout).
+Unsupported layers and batches keep native routing. **Pooling can change outputs
+and accuracy.** A rejected draft can affect an earlier token's routing, so reusing
+that token's cached KV states may yield different results from a fresh prefill.
+The server warns at startup if prefix caching is enabled. Use
+`--no-enable-prefix-caching` to avoid this reuse.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `protected_positions` | int | Required | Number of leading positions that keep their native Top-K and contribute all K experts, including the anchor. Must be at least 1. |
+| `suffix_experts` | int | Required | Candidates each later position contributes before selecting its full Top-K from the pool. Zero is valid. |
 
 <span id="engram_config"></span>**engram_config: local storage and shared pools**
 

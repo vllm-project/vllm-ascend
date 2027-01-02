@@ -8,32 +8,8 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from vllm_ascend.ops.triton.deepseek_expert_pool import CONTRIBUTOR, RESTRICTED, TOP_K, UNRESTRICTED, route_experts
-
-
-def build_roles(
-    *, query_start_loc, draft_counts, is_prefilling, padded_rows: int, protected_positions: int
-) -> np.ndarray:
-    roles: np.ndarray = np.full(padded_rows, UNRESTRICTED, dtype=np.int32)
-    if draft_counts is None:
-        return roles
-    for req, drafts in enumerate(draft_counts):
-        if is_prefilling[req]:
-            continue
-        begin, end = map(int, query_start_loc[req : req + 2])
-        if not drafts:
-            # A real one-token decode already needs these experts. Let it
-            # contribute without allowing padding or unrelated rows to vote.
-            if end - begin == 1:
-                roles[begin:end] = CONTRIBUTOR
-            continue
-        start = end - int(drafts) - 1
-        if not 0 <= begin <= start < end <= padded_rows:
-            raise ValueError("DSpark verification segment exceeds the scheduled query")
-        split = min(start + protected_positions, end)
-        roles[start:split] = CONTRIBUTOR
-        roles[split:end] = RESTRICTED
-    return roles
+from vllm_ascend.model_executor.expert_pool import RESTRICTED, UNRESTRICTED, allocate_workspace, build_roles, copy_roles
+from vllm_ascend.ops.triton.deepseek_expert_pool import TOP_K, route_experts
 
 
 def supports_router(layer) -> bool:
@@ -88,16 +64,12 @@ class DSparkExpertPool:
             is_prefilling=prefilling,
             padded_rows=self.num_rows,
             protected_positions=self.protected_positions,
+            include_single_decode=True,
         )
         self.active = bool(np.any(values == RESTRICTED))
         self.has_native_rows = self.active and bool(np.any(values[: batch.num_tokens] == UNRESTRICTED))
         if self.active:
-            source = torch.from_numpy(values)
-            # Stage each submission independently so a later step cannot
-            # overwrite host memory while an asynchronous copy is pending.
-            if self.roles.device.type == "npu":
-                source = source.pin_memory()
-            self.roles[: self.num_rows].copy_(source, non_blocking=True)
+            copy_roles(self.roles, values)
 
     def prepare(self, batch) -> None:
         drafts = None if batch.has_prefill else batch.num_draft_tokens_per_req
@@ -116,14 +88,10 @@ class DSparkExpertPool:
             raise ValueError("DSpark routing requires aligned FP32 logits and one row per prepared token role")
         if rows > self.workspace_rows:
             # Large eager decode batches can have many shapes.
-            raw_scores = torch.empty_like(logits, memory_format=torch.contiguous_format)
-            votes = torch.empty(experts, dtype=torch.int32, device=logits.device)
+            raw_scores, votes = allocate_workspace(rows, experts, logits.device)
         else:
             if experts not in self.workspaces:
-                self.workspaces[experts] = (
-                    torch.empty((self.workspace_rows, experts), dtype=logits.dtype, device=logits.device),
-                    torch.empty(experts, dtype=torch.int32, device=logits.device),
-                )
+                self.workspaces[experts] = allocate_workspace(self.workspace_rows, experts, logits.device)
             raw_scores, votes = self.workspaces[experts]
             raw_scores = raw_scores[:rows]
         bias = router.e_score_correction_bias

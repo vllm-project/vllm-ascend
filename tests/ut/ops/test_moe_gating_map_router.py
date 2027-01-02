@@ -189,7 +189,7 @@ def test_parent_fallback_does_not_mark_ids_as_mapped():
     router, logits, _ = make_router()
     with (
         patch.object(router, "is_fused_supported", return_value=False),
-        patch.object(module.AscendGroupedTopKRouter, "_compute_routing", return_value=(None, None)) as fallback,
+        patch.object(module.AscendGroupedTopKRouter, "_compute_native_routing", return_value=(None, None)) as fallback,
         patch.object(torch.ops._C_ascend, "moe_gating_top_k_hash", create=True) as op,
     ):
         router._compute_routing(logits, logits, None)
@@ -198,9 +198,16 @@ def test_parent_fallback_does_not_mark_ids_as_mapped():
     assert not router._use_gating_top_k_with_map
 
 
+@pytest.mark.parametrize("sentinel", [0, -1])
+def test_disabled_image_sentinel_keeps_text_tokens_eligible_for_pooling(sentinel):
+    router, _, _ = make_router(bias_vl=torch.ones(2048), image_sentinel_lo=sentinel)
+    assert router.native_only_token_range is None
+
+
 @pytest.mark.parametrize("vision_supported", [False, True])
 def test_vision_branch_selects_mapping_once(hardware_profile, vision_supported):
-    router, logits, table = make_router(bias_vl=torch.ones(2048))
+    router, logits, table = make_router(bias_vl=torch.ones(2048), image_sentinel_lo=1000)
+    assert router.native_only_token_range == (1000, 1005)
     hardware_profile.supports.side_effect = lambda capability: (
         capability != module.HardwareCapability.MOE_GATING_TOP_K_HASH_VISION or vision_supported
     )

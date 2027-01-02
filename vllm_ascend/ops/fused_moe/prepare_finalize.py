@@ -38,6 +38,7 @@ import vllm_ascend.models.common.ops.sequence_parallel  # noqa: F401
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.fused_moe import AscendMoELoRAContext, local_token_slots, prepare_lora_indices
+from vllm_ascend.model_executor.expert_pool import ExpertPoolState
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
 from vllm_ascend.quantization.quant_type import QuantType
@@ -96,6 +97,10 @@ class PrepareAndFinalize(ABC):
                 - optional per-token scale for quantized path
         """
         raise NotImplementedError("Prepare not implemented.")
+
+    def expert_pool_roles(self, state: ExpertPoolState, rows: int) -> torch.Tensor | None:
+        """Align verification roles with the prepared logits, or keep native routing."""
+        return None
 
     def finalize(
         self,
@@ -208,6 +213,20 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
             padded_hidden_states_shape=padded_hidden_states_shape,
             pertoken_scale=None,
         )
+
+    def expert_pool_roles(self, state: ExpertPoolState, rows: int) -> torch.Tensor | None:
+        # Already-sharded inputs (including DeepGEMM) have no global row offsets.
+        if self.replace_allreduce or _EXTRA_CTX.moe_comm_type is not MoECommType.ALLTOALL:
+            return None
+        total = max(self.num_tokens, self.tp_size)
+        if total >= state.roles.numel() or self.tp_size != state.token_shards:
+            return None
+        # Match the uneven tensor_split in prepare. Padding already has neutral roles.
+        size, remainder = divmod(total, self.tp_size)
+        if rows != size + (self.tp_rank < remainder):
+            return None
+        start = self.tp_rank * size + min(self.tp_rank, remainder)
+        return state.roles[start : start + rows]
 
     def pad_and_split_input_ids(
         self,
@@ -416,6 +435,17 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
             # Return the original SP shard to the residual/shared-expert path.
             return hidden_states[: self.num_tokens]
         return super().finalize(hidden_states, reduce_results, padded_hidden_states_shape)
+
+    def expert_pool_roles(self, state: ExpertPoolState, rows: int) -> torch.Tensor | None:
+        # With sequence parallelism MC2 pads each existing shard independently.
+        valid = self.num_tokens if self.replace_allreduce else rows
+        start = self.tp_rank * valid
+        if self.tp_size != state.token_shards or not 0 <= valid <= rows <= state.local_padding_roles.numel():
+            return None
+        roles = state.roles[start : start + valid]
+        if valid < rows:
+            roles = torch.cat((roles, state.local_padding_roles[: rows - valid]))
+        return roles
 
     def pad_and_split_input_ids(
         self,
@@ -699,6 +729,13 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             padded_hidden_states_shape=None,
             pertoken_scale=pertoken_scale,
         )
+
+    def expert_pool_roles(self, state: ExpertPoolState, rows: int) -> torch.Tensor | None:
+        # Only replicated inputs have the same rows as the worker's local batch.
+        moe = self.moe_config
+        if state.token_shards != 1 or moe.is_sequence_parallel or moe.dp_size > 1 or moe.pcp_size > 1:
+            return None
+        return state.roles[:rows] if rows < state.roles.numel() else None
 
     def all_gather_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Align token ids with the rows produced by :meth:`prepare`.
