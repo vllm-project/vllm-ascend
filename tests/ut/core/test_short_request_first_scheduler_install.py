@@ -205,19 +205,27 @@ def test_long_promotion_keeps_workload_without_scanning_tallied_queue():
         assert tally.summary().num_prefill_requests == 0
 
 
-def test_tallied_long_queue_ignores_stale_bulk_cancel_after_id_reuse():
+@pytest.mark.parametrize(
+    "policy, length, computed", [("fcfs", 1024, 0), ("fcfs", 64, 0), ("sjf", 64, 0), ("fcfs", 64, 16), ("sjf", 64, 16)]
+)
+def test_tallied_queue_ignores_stale_bulk_cancel_after_id_reuse(policy, length, computed):
     tally = QueuedWorkloadTally()
-    queue = install_short_request_first_waiting_queue(make_scheduler(tally=tally), threshold=256, long_max_wait_ms=100)
+    queue = install_short_request_first_waiting_queue(
+        make_scheduler(tally=tally), threshold=256, long_max_wait_ms=100, short_queue_policy=policy
+    )
     cancelled = make_request("same", 512)
-    replacement = make_request("same", 1024)
+    replacement = make_request("same", length, computed=computed)
     queue.add_request(cancelled)
     queue.remove_requests([cancelled])
     queue.add_request(replacement)
     queue.remove_requests([cancelled])
+    assert list(queue) == [replacement]
     assert replacement in queue
-    assert tally.summary().sum_prefill_tokens == 1024
+    if not computed:
+        assert tally.summary().sum_prefill_tokens == length
     queue.remove_request(replacement)
-    assert tally.summary().num_prefill_requests == 0
+    assert not queue
+    assert tally.summary().num_prefill_requests == tally.summary().num_decode_requests == 0
 
 
 def test_install_is_idempotent():
