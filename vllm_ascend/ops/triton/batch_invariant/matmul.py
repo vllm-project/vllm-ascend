@@ -17,6 +17,8 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import math
+
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -132,6 +134,9 @@ def matmul_persistent(x, y, bias=None):
 
     # Allocate output tensor (same data type as x)
     output = torch.empty((M, N), dtype=x.dtype, device=x.device)
+    # Skip launching a zero-grid kernel when either output matrix dimension is empty.
+    if M == 0 or N == 0:
+        return output
 
     # Define block sizes (can be adjusted based on hardware)
     BLOCK_M, BLOCK_N, BLOCK_K = 128, 128, 64
@@ -355,20 +360,37 @@ def mm_batch_invariant(a, b):
 
 
 def bmm_batch_invariant(a, b, *, out=None):
-    # Batched matrix multiply: (B, M, K) x (B, K, N) -> (B, M, N)
-    # Process each batch separately with our persistent kernel
-    if a.ndim == 3 and b.ndim == 3:
-        results = []
-        for i in range(a.shape[0]):
-            results.append(matmul_persistent(a[i], b[i]))
-        result = torch.stack(results, dim=0)
-
-        if out is not None:
-            out.copy_(result)
-            return out
-        return result
-    else:
+    if not (a.ndim == 3 and b.ndim == 3):
         raise ValueError(f"bmm_batch_invariant expects 3D tensors, got shapes {a.shape} and {b.shape}")
+    if a.shape[0] != b.shape[0]:
+        raise ValueError(f"Batch dimensions of tensors must match, but got {a.shape[0]} and {b.shape[0]}.")
+    if a.shape[2] != b.shape[1]:
+        raise ValueError(f"Incompatible inner dimensions for matmul: got {a.shape} and {b.shape}.")
+    if a.dtype != b.dtype:
+        raise ValueError(f"Incompatible dtypes: got {a.dtype} and {b.dtype}.")
+
+    batch, m, _ = a.shape
+    n = b.shape[2]
+    if out is not None:
+        if out.shape != (batch, m, n):
+            raise ValueError(f"out tensor has incorrect shape: expected {(batch, m, n)}, got {tuple(out.shape)}")
+        if out.dtype != a.dtype or out.device != a.device:
+            raise ValueError(
+                f"out tensor mismatch: expected dtype={a.dtype}, device={a.device}, "
+                f"got dtype={out.dtype}, device={out.device}"
+            )
+
+    # Return directly for empty batches or matrices to avoid torch.stack([])
+    # and zero-grid Triton launches.
+    if batch == 0 or m == 0 or n == 0:
+        result = torch.empty((batch, m, n), dtype=a.dtype, device=a.device)
+    else:
+        result = torch.stack([matmul_persistent(a[i], b[i]) for i in range(batch)], dim=0)
+
+    if out is not None:
+        out.copy_(result)
+        return out
+    return result
 
 
 def addmm_batch_invariant(input_, a, b, *, beta=1, alpha=1):
@@ -380,61 +402,37 @@ def addmm_batch_invariant(input_, a, b, *, beta=1, alpha=1):
 
 
 def matmul_batch_invariant(a, b, *, out=None):
-    # torch.matmul can handle various dimensions
-    # For 2D x 2D, it's the same as matmul
     if a.ndim == 2 and b.ndim == 2:
-        result = matmul_persistent(a, b)
-        if out is not None:
-            out.copy_(result)
-            return out
-        return result
-    elif a.ndim == 3 and b.ndim == 3:
-        # Handle batched case like bmm
-        return bmm_batch_invariant(a, b, out=out)
-    elif a.ndim == 3 and b.ndim == 2:
-        # Handle 3D x 2D: common for linear layers
-        # (batch, seq, hidden) @ (hidden, out) -> (batch, seq, out)
-        # Reshape to 2D, do mm, reshape back
-        batch, seq, hidden = a.shape
+        result = mm_batch_invariant(a, b)
+    elif a.ndim >= 2 and b.ndim == 2:
+        # Flatten leading dimensions into a single 2D matrix multiplication.
+        batch_dims = a.shape[:-1]
+        hidden = a.shape[-1]
+        out_dim = b.shape[-1]
         a_2d = a.reshape(-1, hidden)
-        result_2d = matmul_persistent(a_2d, b)
-        result = result_2d.reshape(batch, seq, -1)
-        if out is not None:
-            out.copy_(result)
-            return out
-        return result
-    elif a.ndim == 2 and b.ndim == 3:
-        # Handle 2D x 3D: (M, K) @ (B, K, N) -> (B, M, N)
-        # By broadcasting `a` to 3D, we can reuse the batched matrix
-        # multiplication logic.
-        a_expanded = a.unsqueeze(0).expand(b.shape[0], -1, -1)
-        return bmm_batch_invariant(a_expanded, b, out=out)
-    elif a.ndim == 4 and b.ndim == 4:
-        # Handle 4D attention tensors: [batch, heads, seq, dim]
-        # Reshape to 3D, process, reshape back
-        batch, heads, seq_a, dim_a = a.shape
-        _, _, dim_b, seq_b = b.shape
-
-        # Reshape to [batch*heads, seq_a, dim_a]
-        a_3d = a.reshape(batch * heads, seq_a, dim_a)
-        b_3d = b.reshape(batch * heads, dim_b, seq_b)
-
-        # Do batched matmul
+        result_2d = mm_batch_invariant(a_2d, b)
+        result = result_2d.reshape(batch_dims + (out_dim,))
+    elif a.ndim >= 2 and b.ndim >= 3:
+        # Broadcast leading batch dimensions and delegate to 3D batched matmul.
+        if a.ndim == 2:
+            a = a.unsqueeze(0)
+        broadcast_shape = torch.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+        a = a.expand(broadcast_shape + a.shape[-2:])
+        b = b.expand(broadcast_shape + b.shape[-2:])
+        batch_dim = math.prod(broadcast_shape)
+        a_3d = a.reshape(batch_dim, a.shape[-2], a.shape[-1])
+        b_3d = b.reshape(batch_dim, b.shape[-2], b.shape[-1])
         result_3d = bmm_batch_invariant(a_3d, b_3d)
-
-        # Reshape back to [batch, heads, seq_a, seq_b]
-        result = result_3d.reshape(batch, heads, seq_a, seq_b)
-
-        if out is not None:
-            out.copy_(result)
-            return out
-        return result
+        result = result_3d.reshape(broadcast_shape + (a.shape[-2], b.shape[-1]))
     else:
         raise ValueError(
-            f"matmul_batch_invariant currently only supports 2D x 2D, 3D x 3D, "
-            f"3D x 2D, 2D x 3D, and 4D x 4D, "
-            f"got shapes {a.shape} and {b.shape}"
+            f"matmul_batch_invariant requires both inputs be at least 2D, got shapes {a.shape} and {b.shape}"
         )
+
+    if out is not None:
+        out.copy_(result)
+        return out
+    return result
 
 
 def linear_batch_invariant(input_, weight, bias=None):

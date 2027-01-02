@@ -234,6 +234,7 @@ def test_matmul_wrappers_2d_precision(dtype):
         pytest.param((3, 7, 65), (65, 17), id="3d-by-2d"),
         pytest.param((7, 65), (3, 65, 17), id="2d-by-3d"),
         pytest.param((2, 3, 7, 65), (2, 3, 65, 17), id="4d-by-4d"),
+        pytest.param((2, 1, 7, 65), (3, 65, 17), id="4d-by-3d-cross-broadcast"),
     ],
 )
 def test_matmul_batch_invariant_supported_shapes(dtype, a_shape, b_shape):

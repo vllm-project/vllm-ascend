@@ -14,6 +14,7 @@
 # This file is a part of the vllm-ascend project.
 #
 # type: ignore
+import math
 import os
 from unittest.mock import MagicMock, patch
 
@@ -22,10 +23,51 @@ import torch
 
 # Now import the module under test
 import vllm_ascend.batch_invariant as batch_invariant
+from vllm_ascend.ops.triton.batch_invariant import matmul
 
 
 class TestBatchInvariant:
     """Complete test suite for batch_invariant.py"""
+
+    @pytest.mark.parametrize(
+        ("a_shape", "b_shape", "use_out"),
+        [
+            ((2, 1, 3, 4), (3, 4, 5), True),
+            ((3, 4), (2, 3, 4, 5), False),
+            ((2, 3, 4, 5), (5, 6), False),
+            ((0, 3, 4), (1, 4, 5), False),
+        ],
+    )
+    @patch.object(matmul, "matmul_persistent", torch.mm)
+    def test_matmul_batch_invariant_broadcast(self, a_shape, b_shape, use_out):
+        a = torch.arange(math.prod(a_shape), dtype=torch.float32).reshape(a_shape)
+        b = torch.arange(math.prod(b_shape), dtype=torch.float32).reshape(b_shape)
+        expected = torch.matmul(a, b)
+        out = torch.full_like(expected, torch.nan) if use_out else None
+
+        actual = matmul.matmul_batch_invariant(a, b, out=out)
+        if use_out:
+            assert actual is out
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_bmm_and_matmul_validation_and_empty_inputs(self):
+        a, b = torch.ones(2, 3, 4), torch.ones(2, 4, 5)
+        for x, y, out, match in [
+            (a[:1], b, None, "Batch dimensions"),
+            (a, b[:, :3], None, "inner dimensions"),
+            (a, b.double(), None, "dtypes"),
+            (a[:1], b[:1], torch.empty(2, 3, 5), "out tensor has incorrect shape"),
+            (a, b, torch.empty(2, 3, 5, dtype=torch.float64), "out tensor mismatch"),
+        ]:
+            with pytest.raises(ValueError, match=match):
+                matmul.bmm_batch_invariant(x, y, out=out)
+        with pytest.raises(ValueError, match="at least 2D"):
+            matmul.matmul_batch_invariant(a[0, 0], b[0])
+
+        out = torch.empty(0, 3, 5)
+        assert matmul.bmm_batch_invariant(a[:0], b[:0]).shape == out.shape
+        assert matmul.bmm_batch_invariant(a[:0], b[:0], out=out) is out
+        assert matmul.matmul_persistent(torch.empty(0, 4), torch.empty(4, 5)).shape == (0, 5)
 
     @patch("vllm_ascend.batch_invariant.HAS_TRITON", False)
     @patch("vllm_ascend.batch_invariant.HAS_ASCENDC_BATCH_INVARIANT", True)
