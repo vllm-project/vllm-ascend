@@ -47,6 +47,140 @@ def test_varlen_conv_disables_cuda_pdl_on_both_vllm_lanes(monkeypatch):
     assert options["PDL_SUPPORTED"] is False
 
 
+def _mock_conv_kernel(monkeypatch, batch, dim):
+    launch = Mock()
+    grid = (batch, (dim + 255) // 256)
+    monkeypatch.setattr(causal_conv1d, "_causal_conv1d_update_kernel", {grid: launch})
+    return launch
+
+
+def test_varlen_conv_mamba2_dim_first_non_spec(monkeypatch):
+    dim, width, blocks = 8, 4, 3
+    launch = _mock_conv_kernel(monkeypatch, batch=2, dim=dim)
+    x = torch.empty((5, dim))
+    conv_state = torch.empty((blocks, dim, 5))
+    weight = torch.empty((dim, width))
+
+    out = causal_conv1d.causal_conv1d_update_npu(
+        x,
+        conv_state,
+        weight,
+        activation="silu",
+        conv_state_indices=torch.tensor([1, 0], dtype=torch.int32),
+        num_accepted_tokens=None,
+        query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
+        max_query_len=3,
+    )
+
+    assert out.shape == x.shape
+    args = launch.call_args.args
+    kwargs = launch.call_args.kwargs
+    assert args[5] is None
+    assert args[8:13] == (2, dim, 3, width - 1, blocks)
+    assert args[14:21] == (
+        x.stride(1),
+        x.stride(0),
+        weight.stride(0),
+        weight.stride(1),
+        conv_state.stride(0),
+        conv_state.stride(1),
+        conv_state.stride(2),
+    )
+    assert kwargs["IS_VARLEN"] is True
+    assert kwargs["IS_SPEC_DECODING"] is False
+    assert kwargs["KERNEL_WIDTH"] == width
+    assert kwargs["NP2_STATELEN"] == 4
+    assert kwargs["PDL_SUPPORTED"] is False
+
+
+def test_varlen_conv_mamba2_dim_first_spec(monkeypatch):
+    dim, width, blocks, max_query_len = 8, 4, 3, 3
+    launch = _mock_conv_kernel(monkeypatch, batch=2, dim=dim)
+    x = torch.empty((5, dim))
+    conv_state = torch.empty((blocks, dim, 5))
+    weight = torch.empty((dim, width))
+    accepted = torch.tensor([2, 1], dtype=torch.int32)
+
+    causal_conv1d.causal_conv1d_update_npu(
+        x,
+        conv_state,
+        weight,
+        activation="silu",
+        conv_state_indices=torch.tensor([1, 0], dtype=torch.int32),
+        num_accepted_tokens=accepted,
+        query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
+        max_query_len=max_query_len,
+    )
+
+    args = launch.call_args.args
+    kwargs = launch.call_args.kwargs
+    assert args[5] is accepted
+    assert args[11] == (width - 1) + (max_query_len - 1)
+    assert kwargs["IS_VARLEN"] is True
+    assert kwargs["IS_SPEC_DECODING"] is True
+
+
+def test_varlen_conv_gdn_dim_last_layout(monkeypatch):
+    dim, width, blocks, max_query_len = 8, 4, 3, 3
+    launch = _mock_conv_kernel(monkeypatch, batch=2, dim=dim)
+    x = torch.empty((5, dim))
+    conv_state = torch.empty((blocks, 5, dim))
+    weight = torch.empty((width, dim))
+    accepted = torch.tensor([1, 2], dtype=torch.int32)
+
+    causal_conv1d.causal_conv1d_update_npu(
+        x,
+        conv_state,
+        weight,
+        activation="silu",
+        conv_state_indices=torch.tensor([1, 0], dtype=torch.int32),
+        num_accepted_tokens=accepted,
+        query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
+        max_query_len=max_query_len,
+    )
+
+    args = launch.call_args.args
+    kwargs = launch.call_args.kwargs
+    assert args[11] == (width - 1) + (max_query_len - 1)
+    assert args[16:21] == (
+        weight.stride(1),
+        weight.stride(0),
+        conv_state.stride(0),
+        conv_state.stride(2),
+        conv_state.stride(1),
+    )
+    assert kwargs["IS_VARLEN"] is True
+    assert kwargs["IS_SPEC_DECODING"] is True
+
+
+def test_non_varlen_conv_mamba2_dim_first(monkeypatch):
+    dim, width, blocks = 8, 4, 3
+    launch = _mock_conv_kernel(monkeypatch, batch=2, dim=dim)
+    x = torch.empty((2, dim))
+    conv_state = torch.empty((blocks, dim, 5))
+    weight = torch.empty((dim, width))
+
+    out = causal_conv1d.causal_conv1d_update_npu(
+        x,
+        conv_state,
+        weight,
+        activation="silu",
+        conv_state_indices=torch.tensor([1, 0], dtype=torch.int32),
+    )
+
+    assert out.shape == x.shape
+    args = launch.call_args.args
+    kwargs = launch.call_args.kwargs
+    assert args[11] == width - 1
+    assert args[18:21] == (
+        conv_state.stride(0),
+        conv_state.stride(1),
+        conv_state.stride(2),
+    )
+    assert kwargs["IS_VARLEN"] is False
+    assert kwargs["IS_SPEC_DECODING"] is False
+
+
 @pytest.mark.parametrize("batch_kind", ["prefill", "mixed", "spec", "spec_recover"])
 @pytest.mark.parametrize("backend", ["a5", "a2", "a3", "missing_fla", "other_device", "fp16"])
 def test_chunk32_raw_beta_routing(batch_kind, backend):
