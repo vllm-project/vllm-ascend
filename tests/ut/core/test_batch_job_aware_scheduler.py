@@ -14,7 +14,8 @@ Covers all public and internal components:
 from __future__ import annotations
 
 from collections import deque
-from unittest.mock import MagicMock, PropertyMock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 from vllm.v1.request import Request
@@ -34,6 +35,7 @@ from vllm_ascend.core.batch_job_aware_scheduler import (
     _cdiv,
     _JobStat,
 )
+from vllm_ascend.utils import vllm_version_is
 
 # ===================================================================
 # _cdiv
@@ -458,12 +460,13 @@ class TestBatchJobAwareRequestQueue(TestBase):
         # Mock scheduler with minimal attributes
         self.mock_scheduler = MagicMock()
         self.mock_scheduler.block_size = 16
-        self.mock_scheduler.max_num_scheduled_tokens = 32
-        self.mock_scheduler.num_lookahead_tokens = 0
-        # Mock kv_cache_manager.block_pool.get_num_free_blocks
-        type(self.mock_scheduler).kv_cache_manager = PropertyMock(
-            return_value=MagicMock(block_pool=MagicMock(get_num_free_blocks=MagicMock(return_value=1000)))
-        )
+        self.mock_scheduler.running = []
+        self.get_num_free_blocks = MagicMock(return_value=1000)
+        blocks = SimpleNamespace(get_num_free_blocks=self.get_num_free_blocks)
+        if vllm_version_is("0.36.0"):
+            self.mock_scheduler.kv_cache_manager = SimpleNamespace(block_pool=blocks)
+        else:
+            self.mock_scheduler.kv_cache_manager = blocks
 
         self.job_decode_estimator = JobDecodeEstimator(self.config)
         self.block_reserver = RunningBlockReserver(self.mock_scheduler, self.config)
@@ -682,18 +685,20 @@ class TestBatchJobAwareRequestQueue(TestBase):
                 self.assertEqual(ordered, expected)
 
     def test_admission_budget_zero_when_no_free_blocks(self):
-        type(self.mock_scheduler).kv_cache_manager = PropertyMock(
-            return_value=MagicMock(block_pool=MagicMock(get_num_free_blocks=MagicMock(return_value=0)))
-        )
-        budget = self.queue._admission_budget()
-        self.assertEqual(budget, 0)
+        self.get_num_free_blocks.return_value = 0
+        self.assertEqual(self.queue._admission_budget(), 0)
+
+    def test_admission_budget_uses_current_free_blocks(self):
+        self.mock_scheduler.running = [self._make_request("running")]
+        self.get_num_free_blocks.side_effect = [3, 1]
+        with patch.object(self.block_reserver, "predict", return_value=2):
+            self.assertEqual(self.queue._admission_budget(), 16)
+            self.assertEqual(self.queue._admission_budget(), 0)
 
     def test_find_admittable_returns_none_with_zero_budget(self):
-        type(self.mock_scheduler).kv_cache_manager = PropertyMock(
-            return_value=MagicMock(block_pool=MagicMock(get_num_free_blocks=MagicMock(return_value=0)))
-        )
-        result = self.queue._find_admittable()
-        self.assertIsNone(result)
+        self.queue.add_request(self._make_request("r1#job_name[job1]#"))
+        self.get_num_free_blocks.return_value = 0
+        self.assertIsNone(self.queue._find_admittable())
 
     def test_queue_bool_checks_admittable(self):
         # Empty queue should be falsy
@@ -733,7 +738,6 @@ def test_admits_first_request_without_idle_reserve(scheduler_cls, free_blocks):
     scheduler = create_dyntra_lb_scheduler(config, scheduler_cls=scheduler_cls, num_blocks=free_blocks + 1)
     request = create_request(request_id=1, num_tokens=8, max_tokens=1, block_size=scheduler.block_size)
     assert not scheduler.running
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_blocks
     assert scheduler.waiting._admission_budget() == free_blocks * scheduler.block_size
 
     scheduler.add_request(request)
