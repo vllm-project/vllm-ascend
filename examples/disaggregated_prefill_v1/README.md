@@ -18,7 +18,15 @@ it returns HTTP `503` for non-streaming requests or an error event followed by
 `[DONE]` for streaming requests. The error code is `stop_recompute_unsupported`
 for stop strings or `recompute_unsupported` for other unsupported requests.
 Resend the complete request. Previously streamed content belongs to the
-interrupted response.
+interrupted response. The layerwise proxy does not resume Anthropic Messages or
+OpenAI Responses requests: it returns `recompute_unsupported` as HTTP `503`, or
+as a protocol `error` event (without `[DONE]`) for streaming requests. One case
+goes undetected in both proxies: if D interrupts a streaming Messages request
+right after a complete tool call, vLLM reports a normal `tool_use` stop, and
+later parallel tool calls may be missing.
+
+For Messages and Responses, the layerwise proxy returns D's HTTP status and
+error body when D rejects a request, including for streaming requests.
 
 The `load_balance_proxy_server_example.py` proxy can keep a multi-turn
 conversation on the same prefill endpoint to reuse its prefix cache. Enable

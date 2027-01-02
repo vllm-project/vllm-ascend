@@ -859,7 +859,10 @@ def test_recompute_error_without_response_id(exchange):
             False,
         ),
         ("/messages", {"stop_reason": "end_turn", "content": [{"text": "recomputed"}]}, {}, False),
+        ("/messages", {"stop_reason": "tool_use", "kv_transfer_params": {"recomputed": True}}, {}, True),
         ("/responses", {"stop_reason": "recomputed"}, {}, True),
+        # vLLM's Responses objects have no stop_reason, only the scheduler's marker.
+        ("/responses", {"status": "completed", "kv_transfer_params": {"recomputed": True}}, {}, True),
         ("/responses", {"status": "completed", "output": [{"stop_reason": "recomputed"}]}, {}, False),
         ("/responses", {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}, {}, False),
     ],

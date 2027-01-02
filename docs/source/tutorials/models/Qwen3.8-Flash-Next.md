@@ -2486,7 +2486,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --decoder-ports 18348
     ```
 
-    `load_balance_proxy_layerwise_server_example.py` exposes `GET /healthcheck` and generation routes (`/v1/chat/completions`, `/v1/completions`), not `GET /v1/models`. Query `http://127.0.0.1:18347/v1/models` and `http://127.0.0.1:18348/v1/models` on Prefill and Decode directly, check `http://127.0.0.1:8100/healthcheck` on the proxy, and then send a `/v1/chat/completions` request for `qwen38-pool-pd-slo` through `http://127.0.0.1:8100` before performing the cache-reuse checks below.
+    `load_balance_proxy_layerwise_server_example.py` exposes `GET /healthcheck`, generation routes and `GET /v1/models`, which returns the model list of the first backend that answers. To check both roles, query `http://127.0.0.1:18347/v1/models` and `http://127.0.0.1:18348/v1/models` on Prefill and Decode directly, check `http://127.0.0.1:8100/healthcheck` on the proxy, and then send a `/v1/chat/completions` request for `qwen38-pool-pd-slo` through `http://127.0.0.1:8100` before performing the cache-reuse checks below.
 
 === "950DT products"
 
@@ -2716,7 +2716,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
 
     **Service verification:**
 
-    `load_balance_proxy_layerwise_server_example.py` registers `GET /healthcheck` and generation routes rather than `GET /v1/models`. Query `/v1/models` on Prefill (`18347`) and Decode (`18348`) directly, check `/healthcheck` on the proxy (`8100`, which reports configured Prefill/Decode instance counts), and then verify end-to-end P-to-D generation through `/v1/chat/completions`:
+    `load_balance_proxy_layerwise_server_example.py` registers `GET /healthcheck`, generation routes and `GET /v1/models`, which returns the model list of the first backend that answers. To check both roles, query `/v1/models` on Prefill (`18347`) and Decode (`18348`) directly, check `/healthcheck` on the proxy (`8100`, which reports configured Prefill/Decode instance counts), and then verify end-to-end P-to-D generation through `/v1/chat/completions`:
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
@@ -2730,7 +2730,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
 
 **Verify cache reuse (two-tier DRAM baseline and optional third-tier SSD):**
 
-1. **Service & P-to-D generation:** Query `/health` and `/v1/models` on the Prefill and Decode ports directly, verify the pooling proxy (`http://127.0.0.1:25570` on A2, `http://127.0.0.1:8100/healthcheck` on A3, `http://<LOCAL_SERVICE_IP>:8100/healthcheck` on 950DT — checking that Prefill and Decode instance counts are registered), and send `/v1/chat/completions` through that pooling proxy to confirm valid output and P-to-D transfer. If a benchmark client probes `/v1/models` before sending load, point its model-list check at the Prefill/Decode backend port while keeping inference traffic on the proxy.
+1. **Service & P-to-D generation:** Query `/health` and `/v1/models` on the Prefill and Decode ports directly, verify the pooling proxy (`http://127.0.0.1:25570` on A2, `http://127.0.0.1:8100/healthcheck` on A3, `http://<LOCAL_SERVICE_IP>:8100/healthcheck` on 950DT — checking that Prefill and Decode instance counts are registered), and send `/v1/chat/completions` through that pooling proxy to confirm valid output and P-to-D transfer.
 2. **Two-tier external DRAM reuse (`HBM + DRAM`):** Warm multiple distinct long prefixes so they are written to the pool. To isolate external pool hits from local HBM hits on a dedicated test service, either exceed local HBM retention or reset only local prefix cache after in-flight requests drain (for builds supporting `/reset_prefix_cache?reset_running_requests=false&reset_external=false`), then send requests that reuse those prefixes with new suffixes. Record Prefill-side Prometheus counter deltas (`Δvllm:external_prefix_cache_hits_total / Δvllm:prompt_tokens_total`, tracked separately from local `vllm:prefix_cache_hits_total`; sum across Prefill instances only and exclude Decode P-to-D transfer counters).
 3. **Three-tier SSD eviction and readback (`storage.enabled = true`):** Only applicable when third-tier UBS IO storage is enabled on a dedicated device with positive SSD capacity registered:
    - Write one distinct long prefix `P0` into the pool, then send enough other distinct long prefixes (`P1..Pk`) on an isolated host to push DRAM occupancy past `evict_threshold_high` so `P0` is evicted from both HBM and DRAM to SSD.
@@ -2768,7 +2768,7 @@ Verify generation through `/v1/chat/completions`, using the API address and mode
 | 950DT products long-context PD proxy | `http://<LOCAL_SERVICE_IP>:8087` | `qwen38-flash-next-950-dt-pd` |
 | 950DT products W4A8C8-MXFP pooling layerwise proxy (Section 5.5) | `http://<LOCAL_SERVICE_IP>:8100` | `qwen38-a5-pipeline` |
 
-For PD, first complete the matching startup and proxy checks in [Section 5.2](#52-basic-pd-separation-deployment), [Section 5.3](#53-image-and-text-10k-pd-separation-deployment), [Section 5.4](#54-long-context-pd-separation-deployment), or [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). On A3 and 950DT pooling deployments, `load_balance_proxy_layerwise_server_example.py` (`8100`) provides `/healthcheck` and generation routes rather than `/v1/models`; query `/v1/models` on the Prefill/Decode ports directly. Pooling deployments also require the external DRAM hit check and, when third-tier UBS IO storage is enabled, the SSD eviction/restore check in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool).
+For PD, first complete the matching startup and proxy checks in [Section 5.2](#52-basic-pd-separation-deployment), [Section 5.3](#53-image-and-text-10k-pd-separation-deployment), [Section 5.4](#54-long-context-pd-separation-deployment), or [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). On A3 and 950DT pooling deployments, `load_balance_proxy_layerwise_server_example.py` (`8100`) provides `/healthcheck`, generation routes and `/v1/models`, which returns the model list of the first backend that answers; to check both roles, query `/v1/models` on the Prefill/Decode ports directly. Pooling deployments also require the external DRAM hit check and, when third-tier UBS IO storage is enabled, the SSD eviction/restore check in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool).
 
 ### 6.1 Basic Chat Completion
 

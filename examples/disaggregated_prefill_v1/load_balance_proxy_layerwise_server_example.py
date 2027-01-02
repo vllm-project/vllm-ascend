@@ -12,6 +12,8 @@
 # Features:
 # - Load balances requests to multiple prefiller and decoder servers.
 # - Supports OpenAI-compatible /v1/completions and /v1/chat/completions endpoints.
+# - Forwards Anthropic /v1/messages and OpenAI /v1/responses APIs, and serves
+#   /v1/models from the first backend that answers.
 # - Streams responses from backend servers to clients.
 #
 # Prerequisites:
@@ -66,6 +68,12 @@
 #           "messages": [{"role": "user", "content": "Hello!"}],
 #           "max_tokens": 16
 #         }'
+#
+# Anthropic Messages (/v1/messages) and OpenAI Responses (/v1/responses)
+# requests are forwarded in their own format, without protocol translation, so
+# the backends must serve those APIs. The proxy adds kv_transfer_params, assigns
+# the Responses request_id, and rejects background and previous_response_id.
+# GET /v1/models lists the served models for SDK model discovery.
 #
 # Step 4: Health Check
 # --------------------
@@ -123,6 +131,10 @@ WORKER_STOP_TIMEOUT = 10
 WORKER_POLL_INTERVAL = 0.1
 MAX_PORT = 65535
 PREFILL_KV_WEIGHT = 0.3
+# Anthropic Messages and OpenAI Responses are forwarded in their own wire
+# format instead of going through the OpenAI `choices` parser.
+NATIVE_APIS = ("/messages", "/responses")
+MODELS_TIMEOUT = 3.0
 
 SSE_FRAME_SEPARATOR = re.compile(rb"\r?\n\r?\n")
 
@@ -238,9 +250,9 @@ class StopRecomputeUnsupportedError(RecomputeUnsupportedError):
     code = "stop_recompute_unsupported"
 
 
-class IncompleteNonStreamResponseError(RuntimeError):
-    """Raised when a non-streaming decode backend ends its response without a
-    complete JSON document (empty, sentinel-only or truncated body)."""
+class IncompleteResponseError(RuntimeError):
+    """Raised when the decode backend ends its response without a complete JSON
+    document, or a native stream without a single event."""
 
 
 # Add uvloop for faster event loop if available
@@ -642,7 +654,16 @@ async def send_request_to_service(
         req_data["max_completion_tokens"] = 1
     if "stream_options" in req_data:
         del req_data["stream_options"]
-    headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
+    if endpoint == "/responses":
+        # Responses limits output with max_output_tokens. It also accepts
+        # min_tokens, which keeps P from stopping on EOS.
+        req_data["max_output_tokens"] = 1
+        for key in ("max_tokens", "max_completion_tokens"):
+            req_data.pop(key, None)
+    headers = {
+        "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
+        "X-Request-Id": get_backend_request_id(endpoint, request_id),
+    }
     last_exc = None
     for attempt in range(1, max_retries + 1):
         try:
@@ -670,10 +691,17 @@ async def stream_service_response_with_retry(
     max_retries: int = 3,
     base_delay: float = 0.2,
 ):
-    headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
+    headers = {
+        "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
+        "X-Request-Id": get_backend_request_id(endpoint, request_id),
+    }
     for attempt in range(1, max_retries + 1):
         try:
             async with client.stream("POST", endpoint, json=req_data, headers=headers) as response:
+                if response.is_error:
+                    # The body is unreadable once this context exits, and the
+                    # caller may return it to the client.
+                    await response.aread()
                 response.raise_for_status()
                 first_chunk_sent = False
                 async for chunk in response.aiter_bytes():
@@ -681,6 +709,9 @@ async def stream_service_response_with_retry(
                     yield chunk
                 return  # Success, exit after streaming
         except (httpx.RequestError, httpx.HTTPStatusError) as e:
+            if isinstance(e, httpx.HTTPStatusError) and e.response.is_client_error:
+                # D rejected the request itself, so a retry would fail the same way.
+                raise
             if attempt < max_retries:
                 logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, e)
                 await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
@@ -701,11 +732,66 @@ async def stream_service_response_with_retry(
                     raise e
 
 
+def get_backend_request_id(api, req_id):
+    """Return the request ID sent to vLLM.
+
+    vLLM uses a Responses request ID verbatim as the response ID, so it keeps
+    the usual ``resp_`` prefix.
+    """
+    return f"resp_{req_id}" if api == "/responses" else req_id
+
+
 def get_api_request_id(api, req_id, prompt_idx=0):
+    """Return the request ID that D reports to the metaserver for ``req_id``."""
     if api == "/completions":
         return f"cmpl-{req_id}-{prompt_idx}"
-    elif api == "/chat/completions":
+    elif api in ("/chat/completions", "/messages"):
+        # vLLM serves Anthropic Messages through its Chat Completions path.
         return "chatcmpl-" + req_id
+    elif api == "/responses":
+        # vLLM numbers the engine requests of one Responses request. Only
+        # server-side tool calls create more than the first one.
+        return f"{get_backend_request_id(api, req_id)}_0"
+    raise ValueError(f"Unsupported API: {api}")
+
+
+def is_native_recompute(api: str, payload: dict, req_data: dict) -> bool:
+    """Return whether a Messages or Responses event reports a D recompute."""
+    response = payload.get("response")
+    result = response if isinstance(response, dict) else payload
+    # vLLM's Responses objects have no stop_reason: a recomputed response looks
+    # completed except for the marker RecomputeScheduler sets here.
+    if (result.get("kv_transfer_params") or {}).get("recomputed"):
+        return True
+    if api == "/messages":
+        # Streaming Messages events do not carry kv_transfer_params.
+        result = payload.get("delta") if payload.get("type") == "message_delta" else payload
+        if not isinstance(result, dict):
+            return False
+        # vLLM reports a string stop reason as a stop sequence. Ignore it if the
+        # client itself asked to stop on the literal string.
+        return (
+            result.get("stop_reason") == "stop_sequence"
+            and result.get("stop_sequence") == "recomputed"
+            and "recomputed" not in (req_data.get("stop_sequences") or [])
+        )
+    return False
+
+
+def encode_native_stream_error(api: str, error_code: str, sequence_number: int) -> bytes:
+    """Encode a terminal error event in the client's streaming protocol."""
+    message = "Streaming generation failed"
+    if api == "/messages":
+        event = {"type": "error", "error": {"type": "api_error", "message": f"{message} ({error_code})"}}
+    else:
+        event = {
+            "type": "error",
+            "code": error_code,
+            "message": message,
+            "param": None,
+            "sequence_number": sequence_number,
+        }
+    return b"event: error\n" + encode_response(event, True)
 
 
 def get_api_request_ids(api, req_id, req_data):
@@ -749,6 +835,10 @@ async def _handle_completions(api: str, request: Request):
     decoder_idx: int | None = None
     decoder_score: float
     stream_owns_cleanup = False
+    native = api in NATIVE_APIS
+    # Set once D's first event arrives. Until then a native stream can still
+    # answer with D's HTTP status instead of a 200.
+    native_stream_started = False
 
     async def cleanup() -> None:
         nonlocal decoder_idx, cleanup_request_id
@@ -762,10 +852,29 @@ async def _handle_completions(api: str, request: Request):
 
     try:
         req_data = await request.json()
+        if api == "/responses":
+            # D must start before P, and stored response history is local to
+            # one backend instance, so neither can be served across P/D.
+            for param in ("background", "previous_response_id"):
+                if req_data.get(param):
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": {
+                                "message": f"PD proxy does not support {param}.",
+                                "type": "invalid_request_error",
+                                "code": "unsupported_parameter",
+                            }
+                        },
+                    )
         req_body = await request.body()
         request_length = len(req_body)
         request_id: str = await proxy_state.next_req_id()
         cleanup_request_id = request_id
+        if api == "/responses":
+            # vLLM takes the Responses request ID from the body. Override any
+            # client value so D's metaserver callback finds this request.
+            req_data["request_id"] = get_backend_request_id(api, request_id)
         request_ids_api = get_api_request_ids(api, request_id, req_data)
         proxy_state.register_request_batch(request_id, request_ids_api, req_data, request_length, api)
         req_data["kv_transfer_params"] = {
@@ -796,7 +905,7 @@ async def _handle_completions(api: str, request: Request):
             origin_max_tokens = 16
 
         async def generate_stream():
-            nonlocal cleanup_request_id
+            nonlocal cleanup_request_id, native_stream_started
             attempt_id = request_id
             public_response_id = None
             generated_token = ""
@@ -809,6 +918,8 @@ async def _handle_completions(api: str, request: Request):
             # a frame with choices ever arrived are tracked per decoder attempt.
             received_document = False
             final_document = None
+            # A Responses error event continues the stream's sequence numbers.
+            next_sequence_number = 0
             try:
                 while retry:
                     retry = False
@@ -828,12 +939,34 @@ async def _handle_completions(api: str, request: Request):
                     )
                     async with aclosing(iter_response_frames(gen)) as frames:
                         async for frame in frames:
+                            if native and stream_flag and not native_stream_started:
+                                if frame.payload is None:
+                                    continue  # A comment or [DONE] is not an event.
+                                native_stream_started = True
+                                yield b""  # Consumed below, before the response head is sent.
                             if frame.payload is None:
                                 if stream_flag:
                                     yield frame.raw
                                 continue
                             chunk_json = frame.payload
                             chunk = frame.raw
+                            if native:
+                                # Forward native events unchanged, keeping SSE
+                                # event lines. Text continuation after recompute
+                                # is only implemented for Chat and Completions.
+                                if is_native_recompute(api, chunk_json, req_data):
+                                    raise RecomputeUnsupportedError(
+                                        "Generation was interrupted by recompute; Messages and Responses "
+                                        "cannot be resumed. Please resend the complete request."
+                                    )
+                                if stream_flag:
+                                    if isinstance(chunk_json.get("sequence_number"), int):
+                                        next_sequence_number = chunk_json["sequence_number"] + 1
+                                    yield chunk
+                                else:
+                                    received_document = True
+                                    final_document = chunk_json
+                                continue
                             changed = False
                             if public_response_id is None:
                                 public_response_id = chunk_json.get("id")
@@ -977,10 +1110,10 @@ async def _handle_completions(api: str, request: Request):
                             # EOF arrived before any complete document: the decode
                             # backend returned an empty, sentinel-only or truncated
                             # body. Surface an upstream error instead of an empty 200.
-                            raise IncompleteNonStreamResponseError(
+                            raise IncompleteResponseError(
                                 f"decode backend returned no complete non-streaming response for request {request_id}"
                             )
-            except IncompleteNonStreamResponseError:
+            except IncompleteResponseError:
                 # Propagate so the caller can answer with a 502 instead of an
                 # empty 200 body.
                 raise
@@ -1002,9 +1135,15 @@ async def _handle_completions(api: str, request: Request):
                     # the error here would answer with a truncated JSON body, or
                     # an empty 200 when the response never started, so surface it.
                     raise
+                if native and not native_stream_started:
+                    raise
                 error_code = e.code if isinstance(e, RecomputeUnsupportedError) else "500"
                 # The exception text stays server-side (logged above); the
                 # client gets a static message so no internal detail leaks out.
+                if native:
+                    # Native streams end with a protocol error event, not [DONE].
+                    yield encode_native_stream_error(api, error_code, next_sequence_number)
+                    return
                 yield encode_response(
                     {"error": {"message": "Streaming generation failed", "type": "server_error", "code": error_code}},
                     True,
@@ -1021,7 +1160,14 @@ async def _handle_completions(api: str, request: Request):
                 await cleanup()
 
         if stream_flag:
-            response = CompletionStreamingResponse(generate_stream(), cleanup)
+            stream = generate_stream()
+            if native:
+                # Wait for D to accept the request before committing the 200.
+                if await anext(stream, None) is None:
+                    raise IncompleteResponseError(
+                        f"decode backend closed the stream before the first event for request {request_id}"
+                    )
+            response = CompletionStreamingResponse(stream, cleanup)
             stream_owns_cleanup = True
             return response
         # Non-streaming: assemble the single JSON document and return it with a
@@ -1031,6 +1177,23 @@ async def _handle_completions(api: str, request: Request):
             full_response += chunk
         return Response(content=full_response, media_type="application/json")
     except Exception as e:
+        # Already logged by generate_stream. SDK clients branch on the status,
+        # so return D's own error instead of a generic 500.
+        if native and isinstance(e, httpx.HTTPStatusError):
+            return Response(
+                content=e.response.content, status_code=e.response.status_code, media_type="application/json"
+            )
+        if native and isinstance(e, httpx.RequestError):
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "message": f"Decode backend request to {api} failed",
+                        "type": "upstream_error",
+                        "code": "decode_backend_unavailable",
+                    }
+                },
+            )
         import traceback
 
         exc_info = sys.exc_info()
@@ -1050,7 +1213,7 @@ async def _handle_completions(api: str, request: Request):
                     }
                 },
             )
-        if isinstance(e, IncompleteNonStreamResponseError):
+        if isinstance(e, IncompleteResponseError):
             return JSONResponse(
                 status_code=502,
                 content={
@@ -1079,6 +1242,54 @@ async def handle_completions(request: Request):
 @with_cancellation
 async def handle_chat_completions(request: Request):
     return await _handle_completions("/chat/completions", request)
+
+
+@app.post("/v1/messages")
+@with_cancellation
+async def handle_anthropic_messages(request: Request):
+    return await _handle_completions("/messages", request)
+
+
+@app.post("/v1/responses")
+@with_cancellation
+async def handle_openai_responses(request: Request):
+    return await _handle_completions("/responses", request)
+
+
+def is_model_list(payload: object) -> bool:
+    """Return whether ``payload`` is a non-empty OpenAI model list."""
+    models = payload.get("data") if isinstance(payload, dict) else None
+    return (
+        isinstance(models, list)
+        and bool(models)
+        and all(isinstance(model, dict) and isinstance(model.get("id"), str) for model in models)
+    )
+
+
+@app.get("/v1/models")
+async def handle_models():
+    """Return the first valid model list that a backend answers with."""
+    headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"}
+    for server in proxy_state.prefillers + proxy_state.decoders:
+        try:
+            response = await server.client.get("/models", headers=headers, timeout=MODELS_TIMEOUT)
+            response.raise_for_status()
+            # json() raises a ValueError for an empty or malformed body.
+            if not is_model_list(response.json()):
+                raise ValueError("response is not a model list")
+            return Response(content=response.content, media_type="application/json")
+        except (httpx.RequestError, httpx.HTTPStatusError, ValueError) as e:
+            logger.warning("GET /models from %s failed: %s", server.url, e)
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": {
+                "message": "All backend instances failed to serve /v1/models",
+                "type": "upstream_error",
+                "code": "models_unavailable",
+            }
+        },
+    )
 
 
 @app.get("/healthcheck")
