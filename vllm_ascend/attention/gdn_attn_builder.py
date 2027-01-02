@@ -1070,10 +1070,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         layout_key = self._get_decode_layout_key(
             common_attn_metadata, num_decode_draft_tokens_cpu, num_accepted_tokens, num_actual_reqs
         )
-        # Preserve padding normalization and its current query Tensor before
-        # reusing a host layout. Captured inputs can be overwritten by other
-        # executions even when the next batch has the same host shape.
-        if self.use_full_cuda_graph and self.use_spec_decode:
+        # A valid key rules out negative draft counts on real requests.
+        # Only a padded suffix can still need FIA query normalization.
+        all_rows_spec = layout_key is not None and (
+            num_actual_reqs is None or num_actual_reqs == common_attn_metadata.num_reqs
+        )
+        if self.use_full_cuda_graph and self.use_spec_decode and not all_rows_spec:
             common_attn_metadata = _remove_spec_graph_padding_queries(
                 common_attn_metadata,
                 num_decode_draft_tokens_cpu,

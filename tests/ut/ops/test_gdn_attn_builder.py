@@ -1145,7 +1145,13 @@ def test_decode_layout_reuse_respects_padding_changes():
         common.seq_lens_cpu_upper_bound[count:] = 0
         drafts = torch.tensor([3] * count + [-1] * (2 - count), dtype=torch.int32)
         accepted = torch.tensor([count, count], dtype=torch.int32)
-        metadata = builder.build(0, common, accepted, drafts, num_actual_reqs=count)
+        with patch.object(
+            ascend_gdn_attn_builder,
+            "_remove_spec_graph_padding_queries",
+            wraps=ascend_gdn_attn_builder._remove_spec_graph_padding_queries,
+        ) as normalize:
+            metadata = builder.build(0, common, accepted, drafts, num_actual_reqs=count)
+        assert normalize.call_count == int(count < common.num_reqs)
         assert metadata.num_accepted_tokens.tolist() == [count] * count + [1] * (2 - count)
         assert metadata.spec_query_start_loc.tolist() == [min(i, count) * 4 for i in range(3)]
         assert builder._decode_layout_metadata is not None
