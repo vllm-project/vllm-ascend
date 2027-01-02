@@ -1,0 +1,4 @@
+pr: 28067
+entries:
+  - category: performance
+    text: Improved host-offloaded Engram table startup on Ascend by reading checkpoint rows directly from the safetensors files instead of copying through the memory mapping.
