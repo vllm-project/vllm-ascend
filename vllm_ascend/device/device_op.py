@@ -46,6 +46,11 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
+_MEGA_MHC_HC_MULT = 4
+_MEGA_MHC_MIN_HIDDEN_SIZE = 16
+_MEGA_MHC_MAX_HIDDEN_SIZE = 16384
+_MEGA_MHC_HIDDEN_ALIGNMENT = 16
+_MEGA_MHC_SINKHORN_ITERS = 20
 
 
 class _IndexerKVFormat(NamedTuple):
@@ -110,8 +115,48 @@ def _mistral_ssmax(query: torch.Tensor, ssmax: SSMaxInputs) -> torch.Tensor:
     return query * scale
 
 
+class MhcPostCombInputs(NamedTuple):
+    """Post/comb state without a delayed pre mix, with optional split-path norm quantization."""
+
+    post: torch.Tensor
+    comb: torch.Tensor
+    hc_mult: int
+    post_scale: float
+    use_mega_mhc: bool
+    norm_linear: torch.nn.Module | None = None
+
+
+def _cann_mega_mhc(x, residual, mixes, projection, scale, base, weight, rms_eps, norm_eps, hc_eps, iterations):
+    from cann_ops_transformer.ops import mega_mhc
+
+    # CANN also returns an optional delayed pre mix and two quantization outputs.
+    residual, post, comb, _, hidden, _, _ = mega_mhc(
+        x,
+        residual,
+        mixes.post,
+        projection,
+        scale,
+        base,
+        weight,
+        comb_res_mix=mixes.comb,
+        rms_norm_eps=rms_eps,
+        hc_norm_eps=norm_eps,
+        hc_pre_eps=hc_eps,
+        inner_precise=1,  # HF32 projection
+        hc_mult=mixes.hc_mult,
+        hc_post_scale=mixes.post_scale,
+        sinkhorn_eps=hc_eps,
+        num_sinkhorn_iters=iterations,
+        output_mode=0,
+    )
+    return residual, hidden, post, comb, None
+
+
 def _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre):
     residual = hc_post(x, residual, mixes.post, mixes.comb)
+    if isinstance(mixes, MhcPostCombInputs):
+        post, comb, hidden = hc_pre(residual, projection, scale, base, norm=norm, norm_linear=mixes.norm_linear)
+        return (residual, hidden, post, comb, None), None, None
     if hc_pre is None:
         # Keep the original FFN Post / next-layer Attention Pre execution order.
         return (residual, None, mixes.post, mixes.comb, mixes.pre), None, None
@@ -350,6 +395,36 @@ class BaseDeviceAdaptor:
             topk,
         )
 
+    @staticmethod
+    def cann_megamhc_fallback_reason(
+        *,
+        hc_mult: int,
+        hidden_size: int,
+        iterations: int,
+        norm_eps: float,
+        hc_eps: float,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> str | None:
+        return "requires A5 hardware capability"
+
+    @staticmethod
+    @torch.inference_mode()
+    def prepare_mhc_norm(norm: torch.nn.Module) -> None:
+        """Refresh the norm-owned cache without changing graph-captured addresses."""
+        cached = getattr(norm, "_mhc_weight_fp32", None)
+        if (
+            cached is None
+            or cached.dtype != torch.float32
+            or cached.shape != norm.weight.shape
+            or cached.device != norm.weight.device
+            or not cached.is_contiguous()
+        ):
+            weight = norm.weight.detach().to(dtype=torch.float32, copy=True).contiguous()
+            norm.register_buffer("_mhc_weight_fp32", weight, persistent=False)
+        else:
+            cached.copy_(norm.weight)
+
     @classmethod
     def megamhc(
         cls,
@@ -375,7 +450,8 @@ class BaseDeviceAdaptor:
         # The A2/A3 kernel specializes the post-mix layout for DeepSeek V4.1 Flash.
         if (
             # TODO(#28480): Optimize HcPostPreNorm for disaggregated PD before enabling fusion here.
-            is_disaggregated
+            isinstance(mixes, MhcPostCombInputs)
+            or is_disaggregated
             or x.shape[0] == 0
             or residual.shape[1:] != (4, 5120)
             or iterations < 1
@@ -1356,6 +1432,70 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     native_dcp_indexer = True
     _mega_mhc_ops = None
 
+    @staticmethod
+    @torch.inference_mode()
+    def cann_megamhc_fallback_reason(
+        *,
+        hc_mult: int,
+        hidden_size: int,
+        iterations: int,
+        norm_eps: float,
+        hc_eps: float,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> str | None:
+        if hc_mult != _MEGA_MHC_HC_MULT:
+            return f"requires hc_mult=4, got {hc_mult}"
+        if not (
+            _MEGA_MHC_MIN_HIDDEN_SIZE <= hidden_size <= _MEGA_MHC_MAX_HIDDEN_SIZE
+            and hidden_size % _MEGA_MHC_HIDDEN_ALIGNMENT == 0
+        ):
+            return f"unsupported hidden_size {hidden_size}"
+        if iterations != _MEGA_MHC_SINKHORN_ITERS:
+            return f"requires 20 Sinkhorn iterations, got {iterations}"
+        if dtype != torch.bfloat16:
+            return f"requires BF16 activations, got {dtype}"
+        if not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMHC):
+            return "requires A5 hardware capability"
+        if device.type != "npu":
+            return f"requires NPU weights, got {device}"
+
+        def zeros(*shape, dtype=torch.float32):
+            return torch.zeros(shape, device=device, dtype=dtype)
+
+        # Warm up the actual wrapper before graph capture. Older CANN versions
+        # register the same schema but reject 20 iterations at workspace planning.
+        try:
+            mix_size = hc_mult * (hc_mult + 2)
+            _cann_mega_mhc(
+                zeros(1, hidden_size, dtype=dtype),
+                zeros(1, hc_mult, hidden_size, dtype=dtype),
+                MhcPostCombInputs(zeros(1, hc_mult, 1), zeros(1, hc_mult, hc_mult), hc_mult, 2.0, True),
+                zeros(mix_size, hc_mult * hidden_size),
+                zeros(3),
+                zeros(mix_size),
+                zeros(hidden_size),
+                norm_eps,
+                norm_eps,
+                hc_eps,
+                iterations,
+            )
+        except (ImportError, NotImplementedError) as exc:
+            return f"cann_ops_transformer.mega_mhc unavailable: {exc}"
+        except torch.OutOfMemoryError:
+            raise
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            # Do not mask allocation, device or unrelated failures as a missing operator.
+            message = str(exc).lower().replace("_", "")
+            if "megamhc" in message and ("has no attribute" in message or "not found" in message):
+                return f"cann_ops_transformer.mega_mhc unavailable: {exc}"
+            if not any(
+                key in message for key in ("aclnnmegamhcgetworkspacesize", "numsinkhorniters", "sinkhorn iterations")
+            ):
+                raise
+            return f"CANN MegaMhc rejected {iterations} Sinkhorn iterations: {exc}"
+        return None
+
     @classmethod
     def megamhc(
         cls,
@@ -1377,7 +1517,27 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         deepgemm_enabled: bool = False,
         can_pack_qkv=None,
     ):
-        """Use DeepGEMM on A5, with optional packed QKV output."""
+        """Dispatch post/comb inputs to CANN and delayed pre mixes to DeepGEMM with optional packed QKV."""
+        if isinstance(mixes, MhcPostCombInputs):
+            weight = getattr(norm, "_mhc_weight_fp32", None)
+            if (
+                not mixes.use_mega_mhc
+                or iterations != _MEGA_MHC_SINKHORN_ITERS
+                or weight is None
+                or weight.dtype != torch.float32
+                or not (x.dtype == residual.dtype == torch.bfloat16)
+                or x.numel() == 0
+                or not all(
+                    t.is_contiguous() for t in (x, residual, mixes.post, mixes.comb, projection, scale, base, weight)
+                )
+            ):
+                return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+            # The downstream dense MXFP8 linear quantizes BF16 inputs itself.
+            # Only the split path uses norm_linear for fused norm + quantization.
+            outputs = _cann_mega_mhc(
+                x, residual, mixes, projection, scale, base, weight, norm.variance_epsilon, norm_eps, hc_eps, iterations
+            )
+            return outputs, None, None
         if not deepgemm_enabled or not (x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16):
             return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
 

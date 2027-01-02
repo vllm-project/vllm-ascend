@@ -4,9 +4,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 import torch_npu
+from vllm.model_executor.kernels.mhc.torch import mhc_pre_torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.device_op import A5DeviceAdaptor, MhcPostCombInputs
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.glm5next.model import Glm5NextDecoderLayer
 from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
 
 # The A5 hardware profile does not enable RUNTIME_CUSTOM_OPS, so enable_custom_op()
@@ -561,3 +564,76 @@ def test_npu_hc_pre_v3_matches_cpu_reference() -> None:
             required_pass_rate=required_pass_rate,
         )
     torch.npu.empty_cache()
+
+
+def test_glm_hc_pre_zero_iterations_keeps_initial_normalization():
+    layer = Glm5NextDecoderLayer.__new__(Glm5NextDecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.n, layer.mhc_sinkhorn_iterations = HC_MULT, 0
+    layer.rms_norm_eps, layer.hc_eps, layer.mhc_post_mult_value = NORM_EPS, HC_EPS, 2.0
+    inputs = _make_hc_pre_inputs((4, HC_MULT, HIDDEN_SIZE))
+    _, expected, _ = mhc_pre_torch(*inputs, NORM_EPS, HC_EPS, HC_EPS, 2.0, 0)
+    _, comb, _ = layer.hc_pre(*(value.npu() for value in inputs))
+    torch.testing.assert_close(comb.cpu(), expected, atol=AUX_DIFF_THRESHOLD, rtol=0)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="CANN MegaMhc requires A5")
+@torch.inference_mode()
+def test_post_comb_mhc_graph_replays_after_norm_reload():
+    adapter = A5DeviceAdaptor
+    device = torch.device("npu", torch.npu.current_device())
+    reason = adapter.cann_megamhc_fallback_reason(
+        hc_mult=HC_MULT,
+        hidden_size=HIDDEN_SIZE,
+        iterations=HC_SINKHORN_ITERS,
+        norm_eps=NORM_EPS,
+        hc_eps=HC_EPS,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    if reason:
+        pytest.skip(reason)
+
+    def unexpected_split(*args, **kwargs):
+        pytest.fail("eligible post/comb inputs must use the fused path")
+
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        residual, fn, scale, base = (value.npu() for value in _make_hc_pre_inputs((4, HC_MULT, HIDDEN_SIZE)))
+        x = residual[:, 0].contiguous()
+        post = torch.ones(4, HC_MULT, 1, device=device, dtype=torch.float32)
+        comb = torch.eye(HC_MULT, device=device, dtype=torch.float32).repeat(4, 1, 1)
+        mixes = MhcPostCombInputs(post, comb, HC_MULT, 2.0, True)
+        norm = torch.nn.Module()
+        norm.weight = torch.nn.Parameter(torch.ones(HIDDEN_SIZE, dtype=x.dtype, device=device))
+        norm.variance_epsilon = NORM_EPS
+        adapter.prepare_mhc_norm(norm)
+
+        def run():
+            outputs, _, _ = adapter.megamhc(
+                x,
+                residual,
+                mixes,
+                fn,
+                scale,
+                base,
+                norm,
+                NORM_EPS,
+                HC_EPS,
+                HC_SINKHORN_ITERS,
+                hc_post=unexpected_split,
+                hc_pre=unexpected_split,
+            )
+            return outputs[1]
+
+        before = run()
+        stream.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            captured = run()
+        norm.weight.fill_(0.5)
+        adapter.prepare_mhc_norm(norm)
+        graph.replay()
+        torch.testing.assert_close(captured.cpu(), run().cpu(), atol=0, rtol=0)
+        assert not torch.equal(before.cpu(), captured.cpu())

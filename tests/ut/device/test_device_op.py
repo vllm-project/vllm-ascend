@@ -16,6 +16,49 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
+def test_mega_mhc_probe_checks_requested_sinkhorn_contract(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_ascend.device.device_op.get_current_hardware_profile",
+        lambda: get_hardware_profile(AscendDeviceType.A5),
+    )
+
+    npu = SimpleNamespace(type="npu")
+
+    def probe(adapter, iterations, dtype=torch.bfloat16, device=npu):
+        return adapter.cann_megamhc_fallback_reason(
+            hc_mult=4, hidden_size=4096, iterations=iterations, norm_eps=1e-5, hc_eps=2e-6, dtype=dtype, device=device
+        )
+
+    zeros = torch.zeros
+
+    def allocate(shape, *, device, dtype):
+        assert device is npu
+        return zeros(shape, dtype=dtype)
+
+    monkeypatch.setattr(torch, "zeros", allocate)
+    assert probe(BaseDeviceAdaptor, 20)
+    assert probe(Ascend310PDeviceAdaptor, 20)
+    assert probe(A5DeviceAdaptor, 0)
+    assert probe(A5DeviceAdaptor, 7)
+    assert probe(A5DeviceAdaptor, 20, torch.float16)
+    for device in ("cpu", "meta"):
+        assert probe(A5DeviceAdaptor, 20, device=torch.device(device))
+
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", None)
+    assert "unavailable" in probe(A5DeviceAdaptor, 20)
+    # Older CANN registers the op but rejects the fused Sinkhorn path.
+    op = mock.Mock(side_effect=RuntimeError("unsupported numSinkhornIters"))
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", SimpleNamespace(mega_mhc=op))
+    reason = probe(A5DeviceAdaptor, 20)
+    assert reason and "20 Sinkhorn iterations" in reason
+    op.side_effect = torch.OutOfMemoryError("out of memory")
+    with pytest.raises(torch.OutOfMemoryError):
+        probe(A5DeviceAdaptor, 20)
+    op.side_effect = None
+    op.return_value = (None,) * 7
+    assert probe(A5DeviceAdaptor, 20) is None
+
+
 @pytest.mark.parametrize("registered", [True, False])
 @pytest.mark.parametrize("adapter", [BaseDeviceAdaptor, Ascend310PDeviceAdaptor])
 def test_megamhc_custom_op_availability(registered, adapter, monkeypatch):
