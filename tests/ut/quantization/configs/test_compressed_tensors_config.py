@@ -1,3 +1,4 @@
+from unittest import skipIf
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -5,12 +6,14 @@ from vllm.config.quantization import resolve_quantization_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLinearMethod
+from vllm.model_executor.models.utils import WeightsMapper
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import COMPRESSED_TENSORS_W8A8_CONFIG
 from vllm_ascend.quantization.configs.compressed_tensors_config import AscendCompressedTensorsConfig
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
+from vllm_ascend.utils import vllm_version_is
 
 
 class TestAscendCompressedTensorsQuanType(TestBase):
@@ -21,6 +24,35 @@ class TestAscendCompressedTensorsQuanType(TestBase):
             quant_format="",
             config={},
         )
+
+    def test_mapper_preserves_class_and_ignore_selectors(self):
+        layer = torch.nn.Linear(2, 2)
+        scheme = self.config.target_scheme_map["Linear"]
+        self.config.ignore = ["lm_head", "layers.0.mlp.up_proj", r"re:.*\.gate_proj$"]
+
+        self.config.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix={"": "model."}))
+
+        self.assertIs(self.config.get_scheme_dict(layer, "model.layers.0.mlp.down_proj"), scheme)
+        for name in ("lm_head", "model.layers.0.mlp.up_proj", "model.layers.0.mlp.gate_proj"):
+            with self.subTest(name=name):
+                self.assertIsNone(self.config.get_scheme_dict(layer, name))
+
+    @skipIf(vllm_version_is("0.34.0"), "Regex prefix rewriting requires vLLM #66342")
+    def test_mapper_renames_regex_targets_and_visual_exclusions(self):
+        layer = torch.nn.Linear(2, 2)
+        text_scheme: dict[str, object] = {}
+        default_scheme = self.config.target_scheme_map["Linear"]
+        self.config.target_scheme_map[r"re:^model\.language_model\.layers\.\d+\.mlp\.down_proj$"] = text_scheme
+        self.config.ignore = [r"re:model\.visual\..*"]
+        mapper = WeightsMapper(
+            orig_to_new_prefix={"model.visual.": "visual.", "model.language_model.": "language_model.model."}
+        )
+
+        self.config.apply_vllm_mapper(mapper)
+
+        self.assertIsNone(self.config.get_scheme_dict(layer, "visual.blocks.0.mlp.linear_fc1"))
+        self.assertIs(self.config.get_scheme_dict(layer, "language_model.model.layers.1.mlp.down_proj"), text_scheme)
+        self.assertIs(self.config.get_scheme_dict(layer, "language_model.model.layers.1.mlp.up_proj"), default_scheme)
 
     def _make_weight_quant(self, num_bits=8, strategy="channel", dynamic=False, symmetric=True, group_size=None):
         mock = MagicMock()

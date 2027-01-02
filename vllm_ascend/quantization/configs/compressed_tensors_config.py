@@ -28,6 +28,7 @@ from vllm.logger import logger
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig, QuantizeMethodBase
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import CompressedTensorsConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     find_matched_target,
     is_activation_quantization_format,
@@ -504,5 +505,13 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         return input_quant_none and is_4_bits and is_group and is_static
 
     def apply_vllm_mapper(self, hf_to_vllm_mapper: "WeightsMapper"):
-        self.target_scheme_map = hf_to_vllm_mapper.apply_dict(self.target_scheme_map)
-        self.ignore = hf_to_vllm_mapper.apply_list(self.ignore)
+        # Selectors include module classes and regexes as well as weight paths.
+        # Use the installed vLLM's mapping rules without changing Ascend's schemes.
+        selectors = CompressedTensorsConfig(
+            target_scheme_map=self.target_scheme_map,
+            ignore=self.ignore,
+            quant_format=self.quant_format,
+        )
+        selectors.apply_vllm_mapper(hf_to_vllm_mapper)
+        self.target_scheme_map = selectors.target_scheme_map
+        self.ignore = selectors.ignore
