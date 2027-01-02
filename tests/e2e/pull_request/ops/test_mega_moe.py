@@ -1,11 +1,16 @@
 """A5 MegaMoe weight/activation integration and latency comparison.
 
-Requires eight idle A5 NPUs and a CANN package with SiTU MegaMoe support.
+Requires eight idle A5 NPUs and CANN support for the selected MegaMoe mode.
 Source the CANN environment and set the HCCL/GLOO interface before running:
 
     torchrun --nproc_per_node=8 test_mega_moe.py --tokens 4 32 256 512
     torchrun --nproc_per_node=8 test_mega_moe.py --tokens 256 --graph
     torchrun --nproc_per_node=8 test_mega_moe.py --tokens 2048 --input-scale 10
+
+BF16 SwiGLU with rectangular (Qwen4) and square (DeepSeek-V4-Flash) W13:
+
+    torchrun --nproc_per_node=8 test_mega_moe.py --bf16 --experts 256 --hidden 2048 --intermediate 512 --topk 8
+    torchrun --nproc_per_node=8 test_mega_moe.py --bf16 --experts 256 --hidden 4096 --intermediate 2048 --topk 6
 
 Use a fresh process for each graph shape to isolate CANN/HCCL graph lifetime.
 Defaults retain 28 local experts and the routed FFN dimensions of an EP32
@@ -24,11 +29,17 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 import torch_npu
-from cann_ops_nn import situ_mx_quant
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+from vllm_ascend.ops.fused_moe import routed_experts
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 from vllm_ascend.ops.fused_moe.moe_comm_method import FusedMC2CommImpl
-from vllm_ascend.ops.fused_moe.moe_utils import load_cann_mega_moe_ops, select_mega_moe_activation_kwargs
+from vllm_ascend.ops.fused_moe.moe_mlp import _apply_situ
+from vllm_ascend.ops.fused_moe.moe_utils import (
+    _get_cann_mega_moe_quant_settings,
+    load_cann_mega_moe_ops,
+    select_mega_moe_activation_kwargs,
+)
 from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
 from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4
 from vllm_ascend.quantization.quant_type import QuantType
@@ -37,7 +48,34 @@ from vllm_ascend.utils import bootstrap_custom_op_env
 MC2_REFERENCE_TOKENS = 256
 
 
+def prepare_bf16_weights(layer, activation):
+    # Take an independent GMM reference before the production loader touches the checkpoint.
+    baseline = SimpleNamespace(
+        w13_weight=layer.w13_weight.detach().transpose(1, 2).contiguous(),
+        w2_weight=layer.w2_weight.detach().transpose(1, 2).contiguous(),
+        w13_weight_scale=None,
+        w2_weight_scale=None,
+    )
+    layer.expert_placement_strategy = "linear"
+    layer.is_draft_layer = False
+    method = object.__new__(routed_experts.AscendUnquantizedFusedMoEMethod)
+    method.moe = SimpleNamespace(has_bias=False, activation=MoEActivation.from_str(activation))
+    config = SimpleNamespace(model_config=SimpleNamespace(runner_type="generate"))
+    with (
+        patch.object(routed_experts, "get_current_vllm_config", return_value=config),
+        patch.object(routed_experts, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=1)),
+        patch.object(routed_experts, "use_cann_megamoe", return_value=True),
+        patch.object(routed_experts, "_EXTRA_CTX", SimpleNamespace(use_mega_moe=True)),
+    ):
+        method.process_weights_after_loading(layer)
+        payload = method.get_fused_mc2_weights(layer)
+    assert len(payload.w1) == len(payload.w2) == 1
+    assert payload.w1[0] is layer.w13_weight and payload.w2[0] is layer.w2_weight
+    return baseline, layer, payload
+
+
 def main():
+    """Compare CANN MegaMoe with MC2 dispatch, two grouped matmuls and MC2 combine."""
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--experts", type=int, default=224)
     p.add_argument("--hidden", type=int, default=3584)
@@ -45,10 +83,12 @@ def main():
     p.add_argument("--topk", type=int, default=16)
     p.add_argument("--tokens", type=int, nargs="+", default=[4, 32, 256, 512])
     p.add_argument("--repeats", type=int, default=20)
-    p.add_argument("--activation", choices=["situ", "silu"], default="situ")
+    p.add_argument("--bf16", action="store_true", help="Use unquantized BF16 experts instead of W4A8MXFP.")
+    p.add_argument("--activation", choices=["situ", "silu"])
     p.add_argument("--graph", action="store_true")
     p.add_argument("--input-scale", type=float, default=1.0)
     a = p.parse_args()
+    a.activation = a.activation or ("silu" if a.bf16 else "situ")
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
@@ -59,10 +99,12 @@ def main():
     mega_group._get_backend(torch.device("npu")).get_hccl_comm_name(rank)
     torch.manual_seed(20260928 + rank)
     torch.npu.manual_seed_all(20260928 + rank)
-    # The standalone reference needs SiTU even when the platform disables the
-    # generic custom-op capability on A5. Import after selecting the device.
-    bootstrap_custom_op_env()
-    importlib.import_module("vllm_ascend.vllm_ascend_C")
+    if not a.bf16:
+        # Load quantized activation kernels only after selecting the device.
+        bootstrap_custom_op_env()
+        importlib.import_module("vllm_ascend.vllm_ascend_C")
+        if a.activation == "situ":
+            from cann_ops_nn import situ_mx_quant
     allocate, mega = load_cann_mega_moe_ops()
     act_kwargs = select_mega_moe_activation_kwargs(
         mega,
@@ -75,6 +117,9 @@ def main():
     )
 
     def make_weights(out_dim, in_dim):
+        if a.bf16:
+            shape = (a.experts // world, out_dim, in_dim)
+            return torch.randn(shape, device="npu", dtype=torch.bfloat16) / in_dim**0.5, None
         weights, scales = [], []
         for _ in range(a.experts // world):
             source = torch.randn((out_dim, in_dim), device="npu", dtype=torch.bfloat16) / in_dim**0.5
@@ -90,11 +135,15 @@ def main():
         for name, dims in (("w13", (2 * a.intermediate, a.hidden)), ("w2", (a.hidden, a.intermediate))):
             w, scale = make_weights(*dims)
             layer.register_parameter(name + "_weight", torch.nn.Parameter(w, requires_grad=False))
-            layer.register_parameter(name + "_weight_scale", torch.nn.Parameter(scale, requires_grad=False))
+            if scale is not None:
+                layer.register_parameter(name + "_weight_scale", torch.nn.Parameter(scale, requires_grad=False))
+        if a.bf16:
+            return prepare_bf16_weights(layer, a.activation)
         baseline = torch.nn.Module()
         for name, value in layer.named_parameters():
             baseline.register_parameter(name, torch.nn.Parameter(value.clone(), requires_grad=False))
         method = object.__new__(w4a8_mxfp4.AscendW4A8MXFPDynamicFusedMoEMethod)
+        method.use_expert_weight_list = False
         with patch.object(w4a8_mxfp4, "get_current_vllm_config", return_value=None):
             with patch.object(w4a8_mxfp4, "use_cann_megamoe", return_value=False):
                 method.process_weights_after_loading(baseline)
@@ -108,16 +157,29 @@ def main():
     mega_layer.mega_moe_activation_kwargs = act_kwargs
     w1, s1 = baseline_layer.w13_weight, baseline_layer.w13_weight_scale
     w2, s2 = baseline_layer.w2_weight, baseline_layer.w2_weight_scale
+    quant_type = QuantType.NONE if a.bf16 else QuantType.W4A8MXFP
+    dispatch_mode, dispatch_dtype, _ = _get_cann_mega_moe_quant_settings(quant_type)
+    mxfp_args = {}
+    dispatch_args = {}
+    if not a.bf16:
+        dispatch_args["y_dtype"] = torch.float8_e4m3fn
+        mxfp_args = dict(
+            mxfp_act_quant_type=torch.float8_e4m3fn,
+            mxfp_weight_quant_type=torch_npu.float4_e2m1fn_x2,
+            mxfp_scale_dtype=torch_npu.float8_e8m0fnu,
+            mxfp_per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+            mxfp_use_bf16=True,
+        )
     buffer = allocate(
         mega_group,
         a.experts,
         max(a.tokens),
         a.topk,
         a.hidden,
-        2 * a.intermediate,
+        a.intermediate,
         max_recv_token_num=min(65536, max(a.tokens) * world * min(a.topk, a.experts // world)),
-        dispatch_quant_mode=4,
-        dispatch_quant_out_dtype=24,
+        dispatch_quant_mode=dispatch_mode,
+        dispatch_quant_out_dtype=dispatch_dtype,
     )
     # Instantiate only the integration endpoint: no model runner or checkpoint is
     # required. The unit tests separately cover FusedMC2CommImpl.__init__ binding.
@@ -134,16 +196,29 @@ def main():
             hidden_states=x,
             topk_ids=ids,
             topk_weights=probs,
-            quant_type=QuantType.W4A8MXFP,
+            quant_type=quant_type,
             layer=mega_layer,
-            mxfp_act_quant_type=torch.float8_e4m3fn,
-            mxfp_weight_quant_type=torch_npu.float4_e2m1fn_x2,
-            mxfp_scale_dtype=torch_npu.float8_e8m0fnu,
-            mxfp_per_token_scale_dtype=torch_npu.float8_e8m0fnu,
-            mxfp_use_bf16=True,
             activation=a.activation,
+            **mxfp_args,
         )
         return comm._apply_cann_mega_moe(inp, weights, is_decode_only_node=False)
+
+    def grouped_matmul(x, weight, counts, token_scale, weight_scale):
+        quant_args = {}
+        if not a.bf16:
+            if token_scale.ndim == 2:
+                token_scale = token_scale.reshape(token_scale.shape[0], -1, 2)
+            quant_args = dict(
+                antiquant_scale=[weight_scale],
+                per_token_scale=[token_scale],
+                per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+                x_dtype=torch.float8_e4m3fn,
+                weight_dtype=torch_npu.float4_e2m1fn_x2,
+                output_dtype=torch.bfloat16,
+            )
+        return torch_npu.npu_grouped_matmul(
+            x=[x], weight=[weight], split_item=2, group_type=0, group_list=counts, group_list_type=1, **quant_args
+        )[0]
 
     def decomposed_chunk(x, ids, probs):
         expanded, scale, assist, counts, ep_counts, tp_counts, expanded_scales = (
@@ -156,55 +231,30 @@ def main():
                 global_bs=0,
                 expert_token_nums_type=1,
                 scales=None,
-                quant_mode=4,
+                quant_mode=dispatch_mode,
                 group_ep=name,
                 ep_world_size=world,
                 ep_rank_id=rank,
                 comm_alg="",
                 tp_world_size=1,
                 tp_rank_id=0,
-                y_dtype=torch.float8_e4m3fn,
                 expert_scales=probs,
+                **dispatch_args,
             )[:7]
         )
-        if scale.ndim == 2:
-            scale = scale.reshape(scale.shape[0], -1, 2)
-        mm1 = torch_npu.npu_grouped_matmul(
-            x=[expanded],
-            weight=[w1],
-            antiquant_scale=[s1],
-            per_token_scale=[scale],
-            per_token_scale_dtype=torch_npu.float8_e8m0fnu,
-            split_item=2,
-            group_type=0,
-            group_list=counts,
-            group_list_type=1,
-            x_dtype=torch.float8_e4m3fn,
-            weight_dtype=torch_npu.float4_e2m1fn_x2,
-            output_dtype=torch.bfloat16,
-        )[0]
-        if a.activation == "situ":
+        mm1 = grouped_matmul(expanded, w1, counts, scale, s1)
+        if a.bf16:
+            activated = (
+                _apply_situ(mm1, beta=4.0, linear_beta=25.0) if a.activation == "situ" else torch_npu.npu_swiglu(mm1)
+            )
+            act_scale = None
+        elif a.activation == "situ":
             activated, act_scale = situ_mx_quant(x=mm1, beta=4.0, linear_beta=25.0, activate_left=True, dst_type=36)
         else:
             activated, act_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
                 mm1, topk_weight=None, group_index=counts, dst_type=torch.float8_e4m3fn, quant_mode=2, clamp_value=0.0
             )
-        if act_scale.ndim == 2:
-            act_scale = act_scale.reshape(act_scale.shape[0], -1, 2)
-        mm2 = torch_npu.npu_grouped_matmul(
-            x=[activated],
-            weight=[w2],
-            antiquant_scale=[s2],
-            per_token_scale=[act_scale],
-            per_token_scale_dtype=torch_npu.float8_e8m0fnu,
-            split_item=2,
-            group_type=0,
-            group_list=counts,
-            group_list_type=1,
-            x_dtype=torch.float8_e4m3fn,
-            weight_dtype=torch_npu.float4_e2m1fn_x2,
-            output_dtype=torch.bfloat16,
-        )[0]
+        mm2 = grouped_matmul(activated, w2, counts, act_scale, s2)
         y = torch_npu.npu_moe_distribute_combine_v2(
             expand_x=mm2,
             expert_ids=ids,
@@ -275,6 +325,8 @@ def main():
             reference, reference_counts = decomposed(x, ids, probs)
             output, counts = fused(x, ids, probs)
             torch.npu.synchronize()
+            assert output.shape == reference.shape == x.shape
+            assert output.dtype == reference.dtype == torch.bfloat16
             ref, out = reference.cpu().double(), output.cpu().double()
             relative_rmse = ((out - ref).square().mean() / ref.square().mean()).sqrt().item()
             cosine = torch.nn.functional.cosine_similarity(out.flatten(), ref.flatten(), dim=0).item()

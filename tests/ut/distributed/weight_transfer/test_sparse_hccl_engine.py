@@ -129,26 +129,30 @@ def test_checkpoint_loader_views_unwind_all_layers(monkeypatch, failure):
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_checkpoint_loader_view_preserves_storage_and_restores_layout(monkeypatch, fail):
+@pytest.mark.parametrize("hidden", [3, 8, 4], ids=["rectangular", "square-w13", "square-w2"])
+@pytest.mark.parametrize("transposed", [True, False], ids=["ordinary", "stacked"])
+def test_checkpoint_loader_view_preserves_storage_and_restores_layout(monkeypatch, fail, hidden, transposed):
     monkeypatch.setattr("torch_npu.get_npu_format", lambda parameter: 2, raising=False)
     layer = torch.nn.Module()
-    layer.w13_weight = torch.nn.Parameter(torch.zeros(2, 3, 8))
-    layer.w2_weight = torch.nn.Parameter(torch.zeros(2, 4, 3))
+    w13_shape = (2, hidden, 8) if transposed else (2, 8, hidden)
+    w2_shape = (2, 4, hidden) if transposed else (2, hidden, 4)
+    layer.w13_weight = torch.nn.Parameter(torch.zeros(w13_shape, dtype=torch.bfloat16))
+    layer.w2_weight = torch.nn.Parameter(torch.zeros(w2_shape, dtype=torch.bfloat16))
     addresses = [p.data_ptr() for p in layer.parameters()]
     try:
         with torch.no_grad(), _checkpoint_weight_loader_view(layer):
-            assert layer.w13_weight.shape == (2, 8, 3)
-            assert layer.w2_weight.shape == (2, 3, 4)
+            assert layer.w13_weight.shape == (2, 8, hidden)
+            assert layer.w2_weight.shape == (2, hidden, 4)
             layer.w13_weight[1, 7, 2] = 9
             layer.w2_weight[0, 2, 3] = 5
             if fail:
                 raise RuntimeError("loader failed")
     except RuntimeError:
         assert fail
-    assert layer.w13_weight.shape == (2, 3, 8)
-    assert layer.w2_weight.shape == (2, 4, 3)
-    assert layer.w13_weight[1, 2, 7] == 9
-    assert layer.w2_weight[0, 3, 2] == 5
+    assert layer.w13_weight.shape == w13_shape
+    assert layer.w2_weight.shape == w2_shape
+    assert layer.w13_weight[(1, 2, 7) if transposed else (1, 7, 2)] == 9
+    assert layer.w2_weight[(0, 3, 2) if transposed else (0, 2, 3)] == 5
     assert [p.data_ptr() for p in layer.parameters()] == addresses
 
 

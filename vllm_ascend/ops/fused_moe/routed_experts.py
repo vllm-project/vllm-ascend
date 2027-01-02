@@ -25,6 +25,7 @@ from vllm.distributed.utils import is_weak_contiguous
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, FusedMoERouter, RoutedExperts
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -137,6 +138,30 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     def supports_fused_activation(self, activation) -> bool:
         return False
 
+    def _validate_stacked_bf16_megamoe(self, layer) -> None:
+        # CANN assumes contiguous expert IDs per rank. Check the layer's placement after vLLM's fallback.
+        if layer.expert_placement_strategy != "linear":
+            raise ValueError("Ascend 950 BF16 MegaMoE requires linear expert placement.")
+
+        # CANN applies router weights after the FFN and defaults to SwiGLU.
+        supported_activations = (
+            MoEActivation.SILU,
+            MoEActivation.SITU,
+            MoEActivation.SWIGLUOAI,
+            MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+        )
+        if (
+            self.moe.has_bias
+            or layer.w13_weight.dtype != torch.bfloat16
+            or layer.w2_weight.dtype != torch.bfloat16
+            or getattr(layer, "apply_router_weight_on_input", False)
+            or self.moe.activation not in supported_activations
+        ):
+            raise ValueError(
+                "Ascend 950 A16W16 MegaMoE requires bias-free BF16 experts, output routing weights "
+                "and a supported SwiGLU or SiTU activation. Set enable_fused_mc2=0 to use ordinary MoE."
+            )
+
     def process_weights_after_loading(self, layer):
         super(UnquantizedFusedMoEMethod, self).process_weights_after_loading(layer)
         if is_weights_pre_processed():
@@ -157,14 +182,23 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                     )
             return
 
+        force_nz = split_experts = False
+        if get_ascend_config().enable_fused_mc2:
+            if not use_cann_megamoe(get_current_vllm_config()):
+                force_nz = True
+            elif not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_STACKED_BF16):
+                split_experts = True
+            elif not layer.is_draft_layer:
+                self._validate_stacked_bf16_megamoe(layer)
+                return
+
         # Keep expert-aware loaders attached for later online weight updates.
-        enable_fused_mc2 = get_ascend_config().enable_fused_mc2
         # TODO: Revisit how this check is structured. For example, decide whether to
         # reuse storage in the same place that chooses the expert weight format.
         for name in ("w13_weight", "w2_weight"):
             weight = getattr(layer, name)
             transposed = transpose_expert_weight_last_two_dims(self._maybe_pad_weight(weight.data))
-            if weight.shape != transposed.shape and (enable_fused_mc2 or _should_trans_nz(transposed)):
+            if weight.shape != transposed.shape and (force_nz or split_experts or _should_trans_nz(transposed)):
                 # NZ packing reads the NPU storage's base shape. Reusing the
                 # pre-transpose storage here would pack a rectangular matrix
                 # with its old dimensions.
@@ -173,32 +207,15 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 # Preserve the storage used by captured graphs across direct reloads.
                 replace_parameter(layer, name, transposed)
 
-        # TODO: Current dispatch_ffn_combine/mega_moe fusion operator ONLY supports NZ format.
-        # Therefore, we must cast weights to NZ when fusion is enabled.
-        # Once the underlying dispatch_ffn_combine/mega_moe operator is updated to support
-        # ND format (or other formats), remove this specific 'if' check and the forced
-        # npu_format_cast. At that point, the operator should be able to handle weights
-        # in their native format without explicit casting here.
-        if enable_fused_mc2:
-            use_megamoe = use_cann_megamoe(get_current_vllm_config())
-            if not use_megamoe:
-                layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)
-                layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, ACL_FORMAT_FRACTAL_NZ)
-            if use_megamoe:
-                if use_megamoe and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
-                    logger.warning_once(
-                        "Unquantized MoE weights are not supported by the A5 mega moe "
-                        "(FUSED_MC2) operator. Falling back to the original MoE "
-                        "computation for this layer."
-                    )
-                    layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
-                    layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
-                else:
-                    layer.w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]
-                    layer.w2_weight_list = [weight.clone() for weight in layer.w2_weight.data.unbind(dim=0)]
-                    del layer.w13_weight
-                    del layer.w2_weight
-                    torch.npu.empty_cache()
+        if force_nz:
+            layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)
+            layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, ACL_FORMAT_FRACTAL_NZ)
+        elif split_experts:
+            layer.w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]
+            layer.w2_weight_list = [weight.clone() for weight in layer.w2_weight.data.unbind(dim=0)]
+            del layer.w13_weight
+            del layer.w2_weight
+            torch.npu.empty_cache()
         else:
             layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
             layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
@@ -456,9 +473,12 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.return_with_event = False
 
         runner_type = getattr(vllm_config.model_config, "runner_type", None)
+        # A same-checkpoint reload can run under the target config without the MRV2 draft context.
+        is_mrv2_draft = get_mrv2_draft_routing_config() is not None
+        self.is_draft_layer = runner_type == "draft" or is_mrv2_draft
         if runner_type is None:
             logger.warning_once("The runner_type is not set when initializing the model config in the prefill stage")
-        elif runner_type == "draft" and get_mrv2_draft_routing_config() is None:
+        elif runner_type == "draft" and not is_mrv2_draft:
             draft_model_config = vllm_config.speculative_config.draft_model_config
             draft_model_config.draft_moe_quant_type = self.quant_type
 
