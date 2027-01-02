@@ -154,8 +154,10 @@ def prepare_kv_cache_copy_pages(
 
 
 def _cow_request_blocks(request):
-    packed = getattr(request, "packed_block_ids", None)
-    return request.block_ids if packed is None else packed
+    # On newer requests block_ids lazily converts packed_block_ids to lists.
+    if hasattr(request, "packed_block_ids"):
+        return request.packed_block_ids
+    return getattr(request, "block_ids", None)
 
 
 def capture_prefill_tails(output: SchedulerOutput, config: KVCacheConfig) -> dict[tuple[str, int], dict[int, int]]:
@@ -179,7 +181,7 @@ def capture_prefill_tails(output: SchedulerOutput, config: KVCacheConfig) -> dic
         if grant <= 0 or end >= request.prompt_len or output.scheduled_spec_decode_tokens.get(rid):
             continue
         tables = _cow_request_blocks(request)
-        if len(tables) != len(config.kv_cache_groups):
+        if tables is None or len(tables) != len(config.kv_cache_groups):
             continue
         by_source: dict[int, int] = {}
         for gid, size, scratch in groups:
@@ -416,7 +418,10 @@ def _can_split_kv_copy_pages(full: list[torch.Tensor], selected: Iterable[torch.
         if (view.data_ptr(), view.shape, view.stride(), view.element_size()) in exact:
             continue
         lo, hi, pitch = bounds(view)
-        if not any(pitch == step and left <= lo < hi <= right for left, right, step in parents):
+        if not any(
+            pitch == parent_pitch and parent_lo <= lo < hi <= parent_hi
+            for parent_lo, parent_hi, parent_pitch in parents
+        ):
             return False
     return True
 

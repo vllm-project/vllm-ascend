@@ -790,6 +790,9 @@ def test_cow_prefill_tail_uses_live_column_once(grouped_copy_runner, monkeypatch
         "conflict",
         "gap",
         "spec",
+        "missing-table",
+        "null-table",
+        "null-packed-table",
     ],
 )
 def test_cow_prefill_tail_falls_back(grouped_copy_runner, monkeypatch, case):
@@ -826,6 +829,13 @@ def test_cow_prefill_tail_falls_back(grouped_copy_runner, monkeypatch, case):
         second.scheduled_cached_reqs.new_block_ids = [([], [2])]
     elif case == "spec":
         first.scheduled_spec_decode_tokens = {"reader": [3]}
+    elif case == "missing-table":
+        del first.scheduled_new_reqs[0].packed_block_ids
+    elif case == "null-table":
+        del first.scheduled_new_reqs[0].packed_block_ids
+        first.scheduled_new_reqs[0].block_ids = None
+    elif case == "null-packed-table":
+        first.scheduled_new_reqs[0].packed_block_ids = None
 
     runner.update_requests(first)
     if case == "gap":
