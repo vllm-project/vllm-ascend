@@ -70,7 +70,13 @@ def test_target_capture_orders_pcp_input_reuse(case):
         speculator.prefill_cudagraph_manager.needs_capture.return_value = case != "no_graphs"
     manager.model_runner = SimpleNamespace(speculator=speculator)
 
+    update_input_batch = MagicMock()
+
     def capture(*args, **kwargs):
+        if vllm_version_is("0.36.0"):
+            assert "update_input_batch_hook" not in kwargs
+        else:
+            assert kwargs["update_input_batch_hook"] is update_input_batch
         manager.capture_stream = capture_stream
 
     with (
@@ -78,7 +84,17 @@ def test_target_capture_orders_pcp_input_reuse(case):
         patch.object(aclgraph_utils, "communicator_switch", return_value=nullcontext()),
         patch.object(torch, "npu", create=True) as npu,
     ):
-        manager.capture(torch.nn.Identity(), SimpleNamespace(), None, None, None, [], None, pcp_manager=pcp_manager)
+        manager.capture(
+            torch.nn.Identity(),
+            SimpleNamespace(),
+            None,
+            None,
+            None,
+            [],
+            None,
+            pcp_manager=pcp_manager,
+            update_input_batch_hook=update_input_batch,
+        )
 
     wait_stream = npu.current_stream.return_value.wait_stream
     if case == "shared":
