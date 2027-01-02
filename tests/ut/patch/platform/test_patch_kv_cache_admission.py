@@ -6,16 +6,17 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.kv_cache_utils import KVCacheBlock, get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     FullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.request import Request
 
 from vllm_ascend.core.kv_cache_compat import (
@@ -308,4 +309,135 @@ def test_prefill_end_argument_preserves_allocation_semantics(capped, expected):
             "request", 200000, (), 102400, 0, 200000, apply_admission_cap=capped, prefill_end=200000
         )
         == expected
+    )
+
+
+def _make_same_step_kv_cache_manager(num_blocks: int, block_size: int, same_step_hits: bool) -> KVCacheManager:
+    init_none_hash(sha256)
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    attn_group = KVCacheGroup({"attn": spec}, FullAttentionManager.config(), block_size)
+    conv_group = KVCacheGroup(
+        {"conv": spec},
+        SlidingWindowManager.config(sliding_window=4, same_step_hits=same_step_hits),
+        block_size,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[attn_group, conv_group],
+    )
+    return KVCacheManager(
+        kv_cache_config,
+        max_model_len=8192,
+        scheduler_block_size=block_size,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+
+
+def _make_hashed_request(
+    request_id: str,
+    prompt_token_ids: list[int],
+    block_size: int,
+    *,
+    skip_reading_prefix_cache: bool = False,
+) -> Request:
+    block_hasher = get_request_block_hasher(block_size, sha256)
+    return Request(
+        request_id=request_id,
+        prompt_token_ids=prompt_token_ids,
+        sampling_params=SamplingParams(max_tokens=1, skip_reading_prefix_cache=skip_reading_prefix_cache),
+        pooling_params=None,
+        block_hasher=block_hasher,
+    )
+
+
+@pytest.mark.parametrize("same_step_hits", [True, False])
+def test_sliding_window_same_step_hits(same_step_hits: bool):
+    block_size = 16
+    manager = _make_same_step_kv_cache_manager(num_blocks=30, block_size=block_size, same_step_hits=same_step_hits)
+    prompt = list(range(3 * block_size + 5))
+    first = _make_hashed_request("0", prompt, block_size)
+    copy = _make_hashed_request("1", prompt, block_size)
+
+    manager.new_step_starts()
+    blocks, num_computed, _ = manager.get_computed_blocks(first)
+    assert manager.allocate_slots(first, len(prompt), num_computed, blocks) is not None
+
+    blocks, num_computed, _ = manager.get_computed_blocks(copy)
+    assert num_computed == 3 * block_size
+    allocated = manager.allocate_slots(copy, len(prompt) - num_computed, num_computed, blocks)
+    assert (allocated is not None) == same_step_hits
+
+    if not same_step_hits:
+        manager.new_step_starts()
+        blocks, num_computed, _ = manager.get_computed_blocks(copy)
+        assert manager.allocate_slots(copy, len(prompt) - num_computed, num_computed, blocks) is not None
+
+
+def test_sliding_window_same_step_duplicate_keeps_warm_hit():
+    block_size = 16
+    manager = _make_same_step_kv_cache_manager(num_blocks=40, block_size=block_size, same_step_hits=False)
+    prompt = list(range(3 * block_size + 5))
+
+    warm = _make_hashed_request("warm", prompt, block_size)
+    manager.new_step_starts()
+    blocks, num_computed, _ = manager.get_computed_blocks(warm)
+    assert manager.allocate_slots(warm, len(prompt), num_computed, blocks) is not None
+    warm_conv_block = manager.get_blocks(warm.request_id).blocks[1][2]
+    assert warm_conv_block.block_hash is not None
+
+    manager.new_step_starts()
+    skip_read = _make_hashed_request("skip_read", prompt, block_size, skip_reading_prefix_cache=True)
+    blocks, num_computed, _ = manager.get_computed_blocks(skip_read)
+    assert num_computed == 0
+    assert manager.allocate_slots(skip_read, len(prompt), num_computed, blocks) is not None
+    dup_conv_block = manager.get_blocks(skip_read.request_id).blocks[1][2]
+    assert dup_conv_block.block_id != warm_conv_block.block_id
+    assert dup_conv_block.block_hash == warm_conv_block.block_hash
+
+    reader = _make_hashed_request("reader", prompt, block_size)
+    blocks, num_computed, _ = manager.get_computed_blocks(reader)
+    assert num_computed == 3 * block_size
+    assert blocks.blocks[1][-1].block_id == warm_conv_block.block_id
+    assert manager.allocate_slots(reader, len(prompt) - num_computed, num_computed, blocks) is not None
+
+    manager.evict_blocks({warm_conv_block.block_id})
+    deferred = _make_hashed_request("deferred", prompt, block_size)
+    blocks, num_computed, _ = manager.get_computed_blocks(deferred)
+    assert num_computed == 3 * block_size
+    assert blocks.blocks[1][-1].block_id == dup_conv_block.block_id
+    assert manager.allocate_slots(deferred, len(prompt) - num_computed, num_computed, blocks) is None
+
+
+def test_sliding_window_same_step_deferral_not_clamped_by_admission_cap():
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=2)
+    spec = AttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    group = KVCacheGroup({"layer": spec}, SlidingWindowManager.config(sliding_window=8, same_step_hits=False), 2)
+    manager = SlidingWindowManager(
+        block_pool=pool,
+        kv_cache_group=group,
+        enable_caching=True,
+        kv_cache_group_id=0,
+        scheduler_block_size=2,
+        max_admission_blocks_per_request=4,
+    )
+    # Existing request already holds exclusive blocks so remaining_admission_blocks
+    # is small (2 < num_gpu_blocks + 1); same-step hit deferral must still return
+    # the sentinel num_gpu_blocks + 1 without being clamped.
+    manager.req_to_blocks["request"] = [KVCacheBlock(block_id=1, ref_cnt=1), KVCacheBlock(block_id=2, ref_cnt=1)]
+    same_step_hit = KVCacheBlock(block_id=3, ref_cnt=1)
+    manager.cached_block_ids_this_step.add(same_step_hit.block_id)
+
+    assert (
+        manager.get_num_blocks_to_allocate(
+            "request",
+            10,
+            [same_step_hit],
+            4,
+            2,
+            10,
+            apply_admission_cap=True,
+        )
+        == pool.num_gpu_blocks + 1
     )
