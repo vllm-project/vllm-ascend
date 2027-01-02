@@ -65,14 +65,14 @@ def compact_a8c4_cache_views(caches):
             raise ValueError("Compact A8C4 requires disjoint blocks and BF16-aligned storage")
         data = torch.as_strided(
             raw,
-            (blocks, tokens, heads, A8C4_PACKED_BYTES_PER_HEAD),
-            (stride, heads * A8C4_PACKED_BYTES_PER_HEAD, A8C4_PACKED_BYTES_PER_HEAD, 1),
+            (blocks, heads, tokens, A8C4_PACKED_BYTES_PER_HEAD),
+            (stride, tokens * A8C4_PACKED_BYTES_PER_HEAD, A8C4_PACKED_BYTES_PER_HEAD, 1),
             start,
         )
         scale = torch.as_strided(
             raw.view(torch.bfloat16),
-            (blocks, tokens, heads, A8C4_SCALES_PER_HEAD),
-            (stride // A8C4_SCALE_BYTES, heads * A8C4_SCALES_PER_HEAD, A8C4_SCALES_PER_HEAD, 1),
+            (blocks, heads, tokens, A8C4_SCALES_PER_HEAD),
+            (stride // A8C4_SCALE_BYTES, tokens * A8C4_SCALES_PER_HEAD, A8C4_SCALES_PER_HEAD, 1),
             (start + data_bytes) // A8C4_SCALE_BYTES,
         )
         views.append((data, scale))
@@ -157,11 +157,6 @@ def _store_fp4_head(
     values,
     data,
     scales,
-    slot,
-    ROW_HEADS: tl.constexpr,
-    DATA_BLOCK: tl.constexpr,
-    SCALE_BLOCK: tl.constexpr,
-    TOKENS_PER_PAGE: tl.constexpr = A8C4_TOKENS_PER_PAGE,
     PACKED_BYTES: tl.constexpr = A8C4_PACKED_BYTES_PER_HEAD,
     SCALES_PER_HEAD: tl.constexpr = A8C4_SCALES_PER_HEAD,
     GROUP_SIZE: tl.constexpr = A8C4_QUANT_GROUP_SIZE,
@@ -170,10 +165,8 @@ def _store_fp4_head(
     code, scale = _fp4_codes(x)
     pair = code.reshape(PACKED_BYTES, 2)
     packed = tl.sum(pair << (tl.arange(0, 2)[None, :] * 4), axis=1).to(tl.uint8)
-    row = slot % TOKENS_PER_PAGE
-    block = slot // TOKENS_PER_PAGE
-    tl.store(data + block * DATA_BLOCK + row * ROW_HEADS * PACKED_BYTES + tl.arange(0, PACKED_BYTES), packed)
-    tl.store(scales + block * SCALE_BLOCK + row * ROW_HEADS * SCALES_PER_HEAD + tl.arange(0, SCALES_PER_HEAD), scale)
+    tl.store(data + tl.arange(0, PACKED_BYTES), packed)
+    tl.store(scales + tl.arange(0, SCALES_PER_HEAD), scale)
 
 
 @triton.jit
@@ -186,9 +179,12 @@ def _store_fp4(
     DATA_BLOCK: tl.constexpr,
     SCALE_BLOCK: tl.constexpr,
     HEAD_DIM: tl.constexpr = A8C4_HEAD_DIM,
+    TOKENS_PER_PAGE: tl.constexpr = A8C4_TOKENS_PER_PAGE,
     PACKED_BYTES: tl.constexpr = A8C4_PACKED_BYTES_PER_HEAD,
     SCALES_PER_HEAD: tl.constexpr = A8C4_SCALES_PER_HEAD,
 ):
+    block = slot // TOKENS_PER_PAGE
+    token = slot % TOKENS_PER_PAGE
     # Quantize one head per tile. The Ascend lowering of a multi-head tile
     # broadcasts FP4 magnitudes across packed bytes; the one-head tile is exact.
     for head in tl.static_range(HEADS):
@@ -196,8 +192,9 @@ def _store_fp4(
             one = values
         else:
             one = tl.gather(values, tl.full((1, HEAD_DIM), head, tl.int32), axis=0)
+        row = head * TOKENS_PER_PAGE + token
         _store_fp4_head(
-            one, data + head * PACKED_BYTES, scales + head * SCALES_PER_HEAD, slot, HEADS, DATA_BLOCK, SCALE_BLOCK
+            one, data + block * DATA_BLOCK + row * PACKED_BYTES, scales + block * SCALE_BLOCK + row * SCALES_PER_HEAD
         )
 
 

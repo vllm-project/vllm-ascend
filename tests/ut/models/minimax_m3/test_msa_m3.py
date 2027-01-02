@@ -4097,6 +4097,46 @@ def test_sparse_impl_resets_reused_metadata_before_warmup_or_capture() -> None:
     assert cache_sizes == [0, 1, 0, 1]
 
 
+@pytest.mark.parametrize("tp,compact", [(1, True), (2, True), (4, True), (8, True), (1, False), (2, False)])
+def test_head_major_gbsa_metadata_matches_decode(tp, compact, mock_gbsa_ops, monkeypatch):
+    from vllm_ascend.models.minimax_m3.fp8_wire_cache import fp8_bnbd_views
+    from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import compact_a8c4_cache_views
+
+    monkeypatch.setattr(
+        msa_m3_npu_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    heads = max(1, 4 // tp)
+    pages = torch.empty(2, 2, 128, heads, 80 if compact else 128, dtype=torch.float8_e4m3fn)
+    scales = None
+    if compact:
+        (k, ks), (v, vs) = compact_a8c4_cache_views(pages.unbind())
+        assert ks.shape[1:3] == vs.shape[1:3] == (heads, 128)
+        scales = (ks, vs)
+    else:
+        k, v = fp8_bnbd_views(pages.unbind())
+    metadata, attention = mock_gbsa_ops
+    q = torch.empty(1, 64 // tp, 128, dtype=torch.float8_e4m3fn)
+    output = torch.empty(q.shape, dtype=torch.bfloat16)
+    attention.return_value = (torch.zeros_like(output), None)
+    minimax_m3_sparse_attn_decode_npu(
+        q,
+        (k, v),
+        torch.zeros(heads, 1, 16, dtype=torch.int32),
+        torch.zeros(1, 1, dtype=torch.int32),
+        torch.ones(1, dtype=torch.int32),
+        heads,
+        128**-0.5,
+        output,
+        1,
+        dequant_scale=scales,
+    )
+    assert k.shape[1:3] == v.shape[1:3] == (heads, 128)
+    for op in (metadata, attention):
+        assert op.call_args.kwargs["layout_kv"] == "PA_BNBD"
+        assert op.call_args.kwargs["quant_mode"] == (8 if compact else 5)
+        assert op.call_args.kwargs["softmax_precision"] == 0
+
+
 @pytest.mark.parametrize("prequantized", [False, True])
 def test_sparse_attn_decode_npu_uses_fp8_inputs_without_unsupported_scales(
     mock_gbsa_ops: tuple[MagicMock, MagicMock],

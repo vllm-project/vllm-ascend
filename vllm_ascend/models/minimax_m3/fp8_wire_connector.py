@@ -1,21 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Producer-only export view for MiniMax M3 native FP8 prefill."""
+"""MiniMax M3 pull views for native FP8 prefill and multi-head decode."""
 
 from copy import copy
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector import MooncakeSFACompatibleConnector
 
-from .fp8_wire_cache import create_cache, wire_capacity
+from .fp8_wire_cache import create_cache, needs_head_views, wire_capacity
+
+
+class _HeadPullConsumer(MooncakePullConnector):
+    def register_kv_caches(self, kv_caches):
+        from .fp8_wire import head_transfer_views
+
+        assert self.connector_worker is not None
+        super().register_kv_caches(head_transfer_views(self.connector_worker, kv_caches))
 
 
 class MooncakeConnectorV2(MooncakePullConnector):
-    """Keep the configured V2 name for factory and MultiConnector metrics lookup.
+    """Keep the V2 factory name and isolate producer-only cache management."""
 
-    The base connector sees a normal pull producer. Only this model-owned
-    entry point knows which layers export a separate, bounded page table.
-    """
+    def __new__(cls, vllm_config, role, kv_cache_config):
+        if vllm_config.kv_transfer_config.kv_role == "kv_consumer":
+            return _HeadPullConsumer(vllm_config, role, kv_cache_config)
+        return super().__new__(cls)
 
     def __init__(self, vllm_config, role, kv_cache_config):
         transfer = vllm_config.kv_transfer_config
@@ -37,12 +46,15 @@ class MooncakeConnectorV2(MooncakePullConnector):
     def register_kv_caches(self, kv_caches):
         # Keep device code out of the scheduler process. MultiConnector passes
         # the same dictionary to every child, including the native FP8 store.
-        from .fp8_wire import WireWriter
+        from .fp8_wire import WireWriter, head_transfer_views
 
         assert self.connector_worker is not None
         writer, view = WireWriter.prepare(self.connector_worker, self.capacity, kv_caches)
+        split_heads = needs_head_views(self.connector_worker.vllm_config)
+        if split_heads:
+            view = head_transfer_views(self.connector_worker, view)
         super().register_kv_caches(view)
-        writer.finalize_layout(super().get_handshake_metadata())
+        writer.finalize_layout(super().get_handshake_metadata(), split_heads=split_heads)
         self.writer = writer
 
     def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):

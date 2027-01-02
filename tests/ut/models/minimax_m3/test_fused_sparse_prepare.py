@@ -201,6 +201,54 @@ def test_m3_wire_default_skips_unsupported_configs(monkeypatch, unsupported):
     assert wire_capacity(transfer) == 0
 
 
+@pytest.mark.parametrize("pooled,decode_tp", [(False, 1), (False, 2), (True, 1)])
+@pytest.mark.parametrize("eager,pages", [(False, None), (True, 0), (True, None)])
+def test_multi_head_pull_producer_dispatch(monkeypatch, pooled, decode_tp, eager, pages):
+    config = _wire_producer_config(monkeypatch, pooled=pooled, normalized=True, pages=pages)
+    config.model_config.enforce_eager = eager
+    extra = config.kv_transfer_config.kv_connector_extra_config
+    if pooled:
+        extra = extra["connectors"][0]["kv_connector_extra_config"]
+    extra["decode"] = {"tp_size": decode_tp}
+    if eager and pages is None:
+        configure_kv_transfer(config)
+        assert wire_capacity(config.kv_transfer_config) == 2049
+    else:
+        with pytest.raises(ValueError, match="MiniMax multi-head Pull"):
+            configure_kv_transfer(config)
+
+
+@pytest.mark.parametrize("heads", [2, 4])
+def test_multi_head_pull_registration_preserves_partial_pages(heads):
+    from vllm_ascend.models.minimax_m3.fp8_wire import head_transfer_views
+
+    worker = Mock()
+    worker.vllm_config.compilation_config.static_forward_context = {
+        "middle": SimpleNamespace(main_kv_cache_format="a8c4"),
+        "outer": SimpleNamespace(main_kv_cache_format="fp8_bnbd"),
+    }
+    # Keep disjoint K/V planes and padding between consecutive physical pages.
+    storage = torch.zeros(2, 2, heads * 128 * 128 + 32, dtype=torch.uint8)
+    for layer, width, components in (("middle", 80, (64, 16)), ("outer", 128, (128,))):
+        storage.zero_()
+        expected = torch.zeros_like(storage)
+        planes = storage[:, :, : heads * 128 * width].view(torch.float8_e4m3fn).view(2, 2, 128, heads, width)
+        views = head_transfer_views(worker, {layer: planes.unbind()})[layer]
+        assert len(views) == 2 * len(components)
+        for i, view in enumerate(views):
+            plane, component = divmod(i, len(components))
+            size = components[component]
+            assert view.dtype == {64: torch.uint8, 16: torch.bfloat16, 128: torch.float8_e4m3fn}[size]
+            assert view.stride(0) * view.element_size() == storage.stride(1)
+            base = sum(components[:component]) * heads * 128
+            for head in range(heads):
+                marker = 1 + i * heads + head
+                view[1, head, :79].view(torch.uint8).fill_(marker)
+                offset = base + head * 128 * size
+                expected[plane, 1, offset : offset + 79 * size] = marker
+        assert torch.equal(storage, expected)
+
+
 @pytest.mark.parametrize("sequences,chunk,expected", [(1, 128, 1041), (8, 16640, 1041), (128, 16384, 8065)])
 def test_wire_window_fits_one_prompt_and_bounds_batch_memory(monkeypatch, sequences, chunk, expected):
     config = _wire_producer_config(monkeypatch, pooled=False, normalized=True)
@@ -320,11 +368,16 @@ def test_compact_views_follow_layer_cache_lifetime(stacked):
     torch.nn.Module.__init__(layer)
 
     def bind():
-        cache = torch.empty((2, 1, 128, 1, 80), dtype=torch.float8_e4m3fn)
+        cache = torch.empty((2, 2, 128, 2, 80), dtype=torch.float8_e4m3fn)
         layer.kv_cache = cache if stacked else list(cache.unbind())
         views = minimax_m3.cached_compact_a8c4_cache_views(layer, layer.kv_cache)
         assert views is minimax_m3.cached_compact_a8c4_cache_views(layer, layer.kv_cache)
-        assert views[0][0].data_ptr() == cache.data_ptr()
+        # Each page stores both heads' codes followed by both heads' BF16 scales.
+        for plane, (codes, scales) in zip(cache, views, strict=True):
+            assert codes.data_ptr() == plane.data_ptr()
+            page = plane[1].data_ptr()
+            assert codes[1, 1, 0].data_ptr() == page + 128 * 64
+            assert scales[1, 1, 0].data_ptr() == page + 2 * 128 * 64 + 128 * 16
         return weakref.ref(cache.untyped_storage())
 
     first = bind()
@@ -335,7 +388,8 @@ def test_compact_views_follow_layer_cache_lifetime(stacked):
     assert second() is None
 
 
-def test_wire_registration_advertises_compact_buffers_only_for_selected_layers():
+@pytest.mark.parametrize("split_heads", [False, True])
+def test_wire_registration_advertises_compact_buffers_only_for_selected_layers(split_heads):
     from vllm_ascend.models.minimax_m3 import fp8_wire
 
     capacity = 4
@@ -361,19 +415,23 @@ def test_wire_registration_advertises_compact_buffers_only_for_selected_layers()
     assert value.data_ptr() == key.data_ptr() + key[0].nbytes
     assert key.stride(0) == value.stride(0) == 2 * key[0].nbytes
 
+    if split_heads:
+        view = fp8_wire.head_transfer_views(worker, view)
+        assert [t.data_ptr() - storage.data_ptr() for t in view["middle"]] == [0, 8192, 10240, 18432]
+    components = view["middle"]
     metadata = SimpleNamespace(
         layer_names=["outer", "middle"],
         group_indices=[0, 0],
-        block_size_scales=[[1, 1], [0, 0]],
-        block_lens=[[16384, 16384], [10240, 10240]],
-        block_strides=[[16384, 16384], [key.stride(0), value.stride(0)]],
+        block_size_scales=[[1, 1], [0] * len(components)],
+        block_lens=[[16384, 16384], [t[0].nbytes for t in components]],
+        block_strides=[[16384, 16384], [t.stride(0) * t.element_size() for t in components]],
     )
-    writer.finalize_layout(metadata)
+    writer.finalize_layout(metadata, split_heads=split_heads)
     assert metadata.group_indices == [0, 1]
-    assert metadata.block_size_scales == [[1, 1], [1, 1]]
-    metadata.block_strides[1] = [10240, 10240]  # Reject the old planar stride.
+    assert metadata.block_size_scales == [[1, 1], [1] * len(components)]
+    metadata.block_strides[1] = [10240] * len(components)  # Reject the old planar stride.
     with pytest.raises(ValueError, match="incompatible transfer page"):
-        writer.finalize_layout(metadata)
+        writer.finalize_layout(metadata, split_heads=split_heads)
 
 
 def test_store_completion_does_not_release_pending_pull_pages():
