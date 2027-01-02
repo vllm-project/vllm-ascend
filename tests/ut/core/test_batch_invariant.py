@@ -22,6 +22,7 @@ import torch
 
 # Now import the module under test
 import vllm_ascend.batch_invariant as batch_invariant
+from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
 
 
 class TestBatchInvariant:
@@ -236,6 +237,55 @@ class TestBatchInvariant:
             else:  # disabled, or enabled without any backend
                 mock_override.assert_not_called()
                 mock_enable.assert_not_called()
+
+
+class TestSoftmaxBatchInvariant:
+    """Unit tests for softmax_batch_invariant numerical stability and edge cases."""
+
+    def test_fp16_large_vocab_no_overflow(self):
+        """FP16 sum(exp(x)) must not overflow to +inf when dim > 65504."""
+        x = torch.zeros((2, 70000), dtype=torch.float16)
+        actual = softmax_batch_invariant(x, dim=-1)
+        expected = torch.softmax(x, dim=-1)
+
+        assert actual.dtype == torch.float16
+        assert torch.isfinite(actual).all()
+        assert torch.allclose(actual.float().sum(dim=-1), torch.ones(2), atol=2e-2)
+        assert torch.allclose(actual.float(), expected.float(), atol=1e-5, rtol=1e-2)
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_large_vocab_random_logits_matches_torch_softmax(self, dtype):
+        torch.manual_seed(42)
+        x = (torch.randn((2, 128256), dtype=torch.float32) * 0.2).to(dtype)
+        actual = softmax_batch_invariant(x, dim=-1)
+        expected = torch.softmax(x, dim=-1)
+
+        assert actual.dtype == dtype
+        assert torch.isfinite(actual).all()
+        assert torch.allclose(actual.float().sum(dim=-1), torch.ones(2), atol=2e-2)
+        assert torch.allclose(actual.float(), expected.float(), atol=1e-4, rtol=2e-2)
+
+    def test_dtype_options_and_fp64_preserved(self):
+        x_fp16 = torch.zeros((2, 70000), dtype=torch.float16)
+        actual_h2f = softmax_batch_invariant(x_fp16, dim=-1, dtype=True)
+        assert actual_h2f.dtype == torch.float32
+        assert torch.allclose(actual_h2f.sum(dim=-1), torch.ones(2), atol=1e-4)
+
+        x_bf16 = torch.randn((2, 1025), dtype=torch.bfloat16)
+        actual_f32 = softmax_batch_invariant(x_bf16, dim=-1, dtype=torch.float32)
+        assert actual_f32.dtype == torch.float32
+        assert torch.allclose(actual_f32, torch.softmax(x_bf16, dim=-1, dtype=torch.float32), atol=1e-5, rtol=1e-5)
+
+        x_fp64 = torch.tensor([[1.0, 2.0, 3.0]], dtype=torch.float64)
+        actual_f64 = softmax_batch_invariant(x_fp64, dim=-1)
+        assert actual_f64.dtype == torch.float64
+        assert torch.allclose(actual_f64, torch.softmax(x_fp64, dim=-1), atol=1e-12, rtol=1e-12)
+
+    def test_empty_tensor(self):
+        x = torch.empty((2, 0), dtype=torch.float16)
+        actual = softmax_batch_invariant(x, dim=-1)
+        assert actual.shape == (2, 0)
+        assert actual.dtype == torch.float16
 
 
 if __name__ == "__main__":
