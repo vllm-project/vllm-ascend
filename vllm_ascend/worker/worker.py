@@ -868,14 +868,6 @@ class NPUWorker(GPUWorker):
         # Override torch_peak_increase with the pre-graph-capture value to
         # avoid double-counting graph pool memory as activation memory.
         profile_result.torch_peak_increase = profile_torch_peak - profile_result.before_profile.torch_peak
-        if self.vllm_config.attention_config.hisparse_config is None:
-            profile_result.non_kv_cache_memory = (
-                profile_result.non_torch_increase + profile_result.torch_peak_increase + profile_result.weights_memory
-            )
-        else:
-            # Reuse Core's measured total, including owners retained from an
-            # earlier profile. Preserve this authority for startup suggestions.
-            self._hisparse_profiled_non_kv_memory = profile_result.non_kv_cache_memory
 
         # Save per-category memory for use in compile_or_warm_up_model() (step 5).
         self.peak_activation_memory = profile_result.torch_peak_increase
@@ -891,7 +883,15 @@ class NPUWorker(GPUWorker):
             "To fix this, ensure consistent GPU memory allocation or "
             "isolate vLLM in its own container."
         )
-        self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
+        if self.vllm_config.attention_config.hisparse_config is None:
+            # The device delta includes weights and persistent runner buffers.
+            # Add only the part of the pre-capture peak that has since been freed.
+            profile_result.transient_peak_headroom = max(
+                0, profile_torch_peak - profile_result.after_profile.torch_allocated
+            )
+            profile_result.non_kv_cache_memory = profile_result.total_consumed + profile_result.transient_peak_headroom
+        self._profiled_non_kv_memory = profile_result.non_kv_cache_memory
+        self.available_kv_cache_memory_bytes = self.requested_memory - self._profiled_non_kv_memory
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
             self.available_kv_cache_memory_bytes,
         )
@@ -1288,20 +1288,18 @@ class NPUWorker(GPUWorker):
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
         # pre-specified) so that peak_activation_memory etc. are available.
-        # non_kv_memory already includes NPU graph memory, so the suggestion
-        # accounts for all measured memory categories. A 150 MiB buffer is kept
+        # Add graph memory once to the pre-capture total. Keep a 150 MiB buffer
         # because memory_profiling may slightly underestimate non-torch
         # allocations (ACL context, HCCL buffers, driver layer, etc.).
         if self.cache_config.kv_cache_memory_bytes is None and hasattr(self, "peak_activation_memory"):
             redundancy_buffer = 150 * (1 << 20)  # 150 MiB safety margin
-            non_kv_memory = (
-                self.model_runner.model_memory_usage
-                + self.peak_activation_memory
-                + self.non_torch_memory
-                + npugraph_memory_bytes
-            )
-            if self.vllm_config.attention_config.hisparse_config is not None:
-                non_kv_memory = self._hisparse_profiled_non_kv_memory + npugraph_memory_bytes
+            non_kv_before_capture = getattr(self, "_profiled_non_kv_memory", None)
+            if non_kv_before_capture is None:
+                # Workers that override profiling may only expose category totals.
+                non_kv_before_capture = (
+                    self.model_runner.model_memory_usage + self.peak_activation_memory + self.non_torch_memory
+                )
+            non_kv_memory = non_kv_before_capture + npugraph_memory_bytes
             self.npugraph_memory_bytes = npugraph_memory_bytes
             suggested_to_requested = int(self.requested_memory) - non_kv_memory - redundancy_buffer
             suggested_to_gpu_limit = int(self.init_snapshot.free_memory) - non_kv_memory - redundancy_buffer
@@ -1316,6 +1314,8 @@ class NPUWorker(GPUWorker):
                 f"for weights, {format_gib(self.peak_activation_memory)} GiB for peak "
                 f"activation, {format_gib(self.non_torch_memory)} GiB for non-torch "
                 f"memory, {format_gib(npugraph_memory_bytes)} GiB for NPU graph memory. "
+                f"Non-KV memory used for sizing: {format_gib(non_kv_before_capture)} GiB before graph capture, "
+                f"{format_gib(non_kv_memory)} GiB including NPU graph memory. "
                 f"Replace gpu_memory_utilization with "
                 f"`--kv-cache-memory={suggested_to_requested}` "
                 f"({format_gib(suggested_to_requested)} GiB) to fit into requested "
