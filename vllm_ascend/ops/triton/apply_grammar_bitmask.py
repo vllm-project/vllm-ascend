@@ -24,6 +24,8 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTens
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.triton_utils import (
@@ -33,6 +35,7 @@ from vllm_ascend.ops.triton.triton_utils import (
 )
 
 _DEFAULT_BLOCK_SIZE = 8192
+_BLOCKS_PER_GROUP = 4
 
 
 @triton.jit(do_not_specialize=["total_tasks"])
@@ -94,6 +97,61 @@ def _apply_grammar_bitmask_kernel_impl(
         blocked = ((packed_bitmask[:, None] & bit_mask[None, :]) == 0).reshape(BLOCK_SIZE)
         negative_inf = tl.full((BLOCK_SIZE,), -float("inf"), values.dtype)
         tl.store(ptrs, tl.where(blocked, negative_inf, values), mask=valid)
+
+
+@triton.jit(do_not_specialize=["total_tasks"])
+def _apply_grouped_grammar_bitmask_kernel(
+    logits_ptr,
+    logits_stride,
+    logits_indices_ptr,
+    cu_num_logits_ptr,
+    bitmask_ptr,
+    bitmask_stride,
+    vocab_size,
+    total_tasks,
+    NUM_VOCAB_BLOCKS: tl.constexpr,
+    MASK_STRIDE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCKS_PER_SHARD: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    shards_per_row = tl.cdiv(NUM_VOCAB_BLOCKS, BLOCKS_PER_SHARD)
+    grouped_tasks = (total_tasks // NUM_VOCAB_BLOCKS) * shards_per_row
+    tasks_per_program = grouped_tasks // num_programs
+    remainder = grouped_tasks % num_programs
+    task_start = pid * tasks_per_program + tl.minimum(pid, remainder)
+    task_end = task_start + tasks_per_program + tl.where(pid < remainder, 1, 0)
+    num_words = (vocab_size + 31) // 32
+    bit_mask = tl.full((32,), 1, tl.int32) << tl.arange(0, 32)
+
+    for task_id in tl.range(task_start, task_end):
+        bitmask_idx = task_id // shards_per_row
+        first_block = (task_id % shards_per_row) * BLOCKS_PER_SHARD
+        mapping_idx = tl.load(logits_indices_ptr + bitmask_idx)
+        req_idx = mapping_idx // MASK_STRIDE
+        position_idx = mapping_idx % MASK_STRIDE
+        logits_idx = tl.load(cu_num_logits_ptr + req_idx)
+        num_req_logits = tl.load(cu_num_logits_ptr + req_idx + 1) - logits_idx
+        logits_idx += position_idx
+
+        if position_idx < num_req_logits:
+            for i in tl.static_range(BLOCKS_PER_SHARD):
+                block_id = first_block + i
+                if block_id < NUM_VOCAB_BLOCKS:
+                    bitmask_offset = block_id * (BLOCK_SIZE // 32) + tl.arange(0, BLOCK_SIZE // 32)
+                    packed_bitmask = tl.load(
+                        bitmask_ptr + bitmask_idx * bitmask_stride + bitmask_offset,
+                        mask=bitmask_offset < num_words,
+                        other=0,
+                    )
+                    block_offset = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                    ptrs = logits_ptr + logits_idx * logits_stride + block_offset
+                    valid = block_offset < vocab_size
+                    values = tl.load(ptrs, mask=valid, other=0)
+                    blocked = ((packed_bitmask[:, None] & bit_mask[None, :]) == 0).reshape(BLOCK_SIZE)
+                    negative_inf = tl.full((BLOCK_SIZE,), -float("inf"), values.dtype)
+                    tl.store(ptrs, tl.where(blocked, negative_inf, values), mask=valid)
 
 
 def _select_block_size(num_masks: int, vocab_size: int, dtype: torch.dtype) -> int:
@@ -196,11 +254,34 @@ class _GrammarBitmaskKernel(AscendTritonJitKernel["_GrammarBitmaskKernel.Compile
 _GRAMMAR_BITMASK_KERNEL = _GrammarBitmaskKernel()
 
 
+class _GroupedGrammarBitmaskKernel(_GrammarBitmaskKernel):
+    kernel = _apply_grouped_grammar_bitmask_kernel
+
+    def get_warmup_keys(self, vllm_config, mask_stride):
+        if vllm_config.scheduler_config.max_num_seqs * mask_stride < 512:
+            return []
+        return [
+            key
+            for key in super().get_warmup_keys(vllm_config, mask_stride)
+            if key.dtype in (torch.bfloat16, torch.float32)
+            and cdiv(key.vocab_size, key.block_size) >= _BLOCKS_PER_GROUP
+        ]
+
+    def launch(self, launch_spec, inputs):
+        grid, args = launch_spec
+        return super().launch((grid, (*args, _BLOCKS_PER_GROUP)), inputs)
+
+
+_GROUPED_GRAMMAR_BITMASK_KERNEL = _GroupedGrammarBitmaskKernel()
+
+
 def register_grammar_bitmask_warmup(runner) -> None:
     worker = getattr(runner, "structured_outputs_worker", None)
     if worker is None or get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.COMPATIBILITY:
         return
     _GRAMMAR_BITMASK_KERNEL.register_warmup(runner.vllm_config, worker.mask_stride)
+    if get_ascend_device_type() == AscendDeviceType.A2:
+        _GROUPED_GRAMMAR_BITMASK_KERNEL.register_warmup(runner.vllm_config, worker.mask_stride)
 
 
 def apply_grammar_bitmask_npu(
@@ -230,7 +311,17 @@ def apply_grammar_bitmask_npu(
     init_device_properties_triton()
     if BLOCK_SIZE == _DEFAULT_BLOCK_SIZE:
         BLOCK_SIZE = _select_block_size(num_masks, vocab_size, logits_ptr.dtype)
-    return _GRAMMAR_BITMASK_KERNEL(
+    kernel = _GRAMMAR_BITMASK_KERNEL
+    # Adaptive verification can reserve more mask positions than there are logits.
+    if (
+        num_masks >= 512
+        and cdiv(vocab_size, BLOCK_SIZE) >= _BLOCKS_PER_GROUP
+        and num_masks * 3 >= logits_ptr.shape[0] * 4
+        and logits_ptr.dtype in (torch.bfloat16, torch.float32)
+        and get_ascend_device_type() == AscendDeviceType.A2
+    ):
+        kernel = _GROUPED_GRAMMAR_BITMASK_KERNEL
+    return kernel(
         logits_ptr,
         logits_stride,
         logits_indices_ptr,
