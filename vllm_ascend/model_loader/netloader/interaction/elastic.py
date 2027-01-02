@@ -46,7 +46,7 @@ def _recv_json_message(sock: socket.socket, max_size: int = 64 * 1024 * 1024) ->
         if buffer.rstrip().endswith((b"}", b"]")):
             try:
                 payload = json.loads(buffer.decode("utf-8"))
-            except json.JSONDecodeError:
+            except (UnicodeDecodeError, json.JSONDecodeError):
                 continue
             if not isinstance(payload, dict):
                 raise RuntimeError(f"Expected JSON object, got {type(payload)}")
@@ -56,7 +56,7 @@ def _recv_json_message(sock: socket.socket, max_size: int = 64 * 1024 * 1024) ->
         raise RuntimeError("Incomplete JSON message received from server")
     try:
         payload = json.loads(buffer.decode("utf-8"))
-    except json.JSONDecodeError as e:
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
         raise RuntimeError("Incomplete JSON message received from server") from e
     if not isinstance(payload, dict):
         raise RuntimeError(f"Expected JSON object, got {type(payload)}")
@@ -73,7 +73,7 @@ def _parse_transfer_shape_manifest(raw_manifest: object) -> dict[str, tuple[int,
     for name, shape in raw_manifest.items():
         if not isinstance(name, str) or not isinstance(shape, list):
             raise RuntimeError(f"Invalid transfer shape entry for {name!r}: {shape!r}")
-        if not all(isinstance(dim, int) and dim >= 0 for dim in shape):
+        if not all(isinstance(dim, int) and not isinstance(dim, bool) and dim >= 0 for dim in shape):
             raise RuntimeError(f"Invalid transfer shape dims for {name}: {shape}")
         manifest[name] = tuple(shape)
     return manifest
@@ -131,6 +131,7 @@ class ElasticClient:
             self.server_addr = ip
             self.server_port = port
 
+            sock: socket.socket | None = None
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 logger.info("Start connection to server: %s:%s", self.server_addr, self.server_port)
