@@ -1,0 +1,6 @@
+pr: 29019
+entries:
+  - category: bugfix
+    text: >-
+      Fixed intermittent DeepSeek V4 HC Pre output corruption on Ascend A3
+      caused by cast-buffer reuse during the K-split pipeline.
