@@ -18,7 +18,10 @@ from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import (
     _rename_packed_weight_parameter,
 )
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
+from vllm_ascend.quantization.utils import (
+    DynamicMXQuantScaleAlg,
+    get_dynamic_mx_quant_round_mode,
+)
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD
 
 
@@ -132,6 +135,45 @@ class TestAscendW4A4MXFP4LinearMethod(TestBase):
         self.assertEqual(padded_x.shape, (2, 544))
         torch.testing.assert_close(padded_x[:, :16], torch.zeros(2, 16))
         torch.testing.assert_close(padded_x[:, 16:], x)
+
+    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.torch_npu")
+    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
+    def test_quantize_input_round_mode_config(self, mock_vllm, mock_npu):
+        mock_npu.float4_e2m1fn_x2 = "float4_e2m1fn_x2"
+        mock_npu.npu_dynamic_mx_quant.return_value = (torch.empty(2, 16, dtype=torch.uint8), torch.empty(2, 1))
+        layer = MagicMock()
+        layer.mxfp4_tp_padding = (0, 0)
+        x = torch.randn(2, 32, dtype=torch.bfloat16)
+
+        # Default keeps "round" for backward compatibility.
+        cfg_default = create_mock_vllm_config()
+        cfg_default.additional_config = {}
+        mock_vllm.return_value = cfg_default
+        scheme_default = AscendW4A4MXFP4DynamicLinearMethod()
+        scheme_default._quantize_input(layer, x)
+        self.assertEqual(mock_npu.npu_dynamic_mx_quant.call_args.kwargs["round_mode"], "round")
+
+        # Configurable via quant_description["round_mode"] = "rint".
+        cfg_desc = create_mock_vllm_config()
+        cfg_desc.quant_config.quant_description["round_mode"] = "rint"
+        mock_vllm.return_value = cfg_desc
+        scheme_rint = AscendW4A4MXFP4DynamicLinearMethod()
+        scheme_rint._quantize_input(layer, x)
+        self.assertEqual(mock_npu.npu_dynamic_mx_quant.call_args.kwargs["round_mode"], "rint")
+
+        # Configurable via additional_config["mxfp4_round_mode"] = "rint" (e.g. compressed-tensors).
+        cfg_add = create_mock_vllm_config()
+        cfg_add.additional_config = {"mxfp4_round_mode": "rint"}
+        mock_vllm.return_value = cfg_add
+        scheme_add = AscendW4A4MXFP4DynamicLinearMethod()
+        scheme_add._quantize_input(layer, x)
+        self.assertEqual(mock_npu.npu_dynamic_mx_quant.call_args.kwargs["round_mode"], "rint")
+
+        # Invalid round_mode raises ValueError.
+        cfg_bad = create_mock_vllm_config()
+        cfg_bad.quant_config.quant_description["round_mode"] = "invalid_mode"
+        with self.assertRaises(ValueError):
+            get_dynamic_mx_quant_round_mode(cfg_bad)
 
 
 class TestAscendW4A4MXFP4MoEMethod(TestBase):
@@ -762,3 +804,36 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         self.assertEqual(out_scale_2d.shape, (4, 2, 2))
         self.assertIs(out_x_3d, existing_x)
         self.assertIs(out_scale_3d, existing_scale_3d)
+
+    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
+    def test_moe_round_mode_propagation(self, mock_vllm):
+        cfg = create_mock_vllm_config()
+        cfg.additional_config = {"mxfp4_round_mode": "rint"}
+        mock_vllm.return_value = cfg
+        scheme = AscendW4A4MXFP4DynamicFusedMoEMethod()
+        self.assertEqual(scheme.round_mode, "rint")
+
+        x = torch.ones((4, 128), dtype=torch.bfloat16)
+        quantized = torch.empty((4, 64), dtype=torch.uint8)
+        raw_scale = torch.empty((4, 4), dtype=torch.uint8)
+
+        with (
+            patch(
+                "vllm_ascend.quantization.utils.get_current_hardware_profile",
+                return_value=get_hardware_profile(AscendDeviceType.A5),
+            ),
+            patch("vllm.forward_context.is_forward_context_available", return_value=False),
+            patch(
+                "vllm_ascend.quantization.methods.base.torch_npu.npu_dynamic_mx_quant",
+                return_value=(quantized, raw_scale),
+            ) as mock_base_quant,
+            patch(
+                "vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.torch_npu.npu_dynamic_mx_quant",
+                return_value=(quantized, raw_scale),
+            ) as mock_act_quant,
+        ):
+            scheme._quant_hidden_states(x, dynamic_scale=None)
+            scheme.apply_act_quant(MagicMock(), x)
+
+        self.assertEqual(mock_base_quant.call_args.kwargs["round_mode"], "rint")
+        self.assertEqual(mock_act_quant.call_args.kwargs["round_mode"], "rint")
