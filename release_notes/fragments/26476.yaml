@@ -1,0 +1,6 @@
+pr: 26476
+entries:
+  - category: bugfix
+    text: >-
+      KV cache transfer now rejects unsupported DCP layouts up front instead of
+      failing later with ZeroDivisionError or silently dropping KV block indices.
