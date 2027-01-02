@@ -109,17 +109,27 @@ class DueBitsBusWorker:
             logger.info("[runtime_guard] bus worker started name=%s", self._name)
 
     def stop(self, *, timeout: float = 2.0) -> None:
+        dropped_slot: _Slot | None = None
         with self._lock:
             if not self._started:
                 return
             self._stopping = True
             # Drop a pending request so the sentinel always fits.
             with suppress(queue.Empty):
-                self._queue.get_nowait()
+                dropped = self._queue.get_nowait()
+                self._queue.task_done()
+                if isinstance(dropped, _Slot):
+                    dropped_slot = dropped
             with suppress(queue.Full):
                 self._queue.put_nowait(_STOP)
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
+            thread = self._thread
+        if dropped_slot is not None and not dropped_slot.done.is_set():
+            dropped_slot.result = MergedBusResult(
+                error=RuntimeError("DueBitsBusWorker stopped before processing request")
+            )
+            dropped_slot.done.set()
+        if thread is not None:
+            thread.join(timeout=timeout)
         with self._lock:
             self._thread = None
             self._started = False
@@ -135,8 +145,11 @@ class DueBitsBusWorker:
             if self._inflight is not None and not self._inflight.done.is_set():
                 raise RuntimeError("DueBitsBusWorker queue depth is 1; drain the previous wave before submit")
             slot = _Slot(request=request)
+            try:
+                self._queue.put_nowait(slot)
+            except queue.Full as exc:
+                raise RuntimeError("DueBitsBusWorker queue is full; drain the previous wave before submit") from exc
             self._inflight = slot
-        self._queue.put(slot)
 
     def poll_ready(self) -> bool:
         """True when the inflight wave has a result (or nothing inflight)."""
