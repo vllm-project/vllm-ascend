@@ -458,7 +458,7 @@ presets:
       href: "https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html"
       key: dsv4-a3-w8a8-pd
     image:
-      vllm: "quay.io/ascend/vllm-ascend:v0.34.0rc1-a3"
+      vllm: "quay.io/ascend/vllm-ascend:v0.35.0rc1-a3"
     # The A3 lane runs one DEP pool per node: prefill DP4 x TP4 (16/4) and decode
     # DP16 x TP1 (16/1) derive from the roles, so the single-node DEP flags in
     # the variant's extra_args dedupe to the per-role values below.
@@ -553,14 +553,14 @@ presets:
               prefill: { dp_size: 4, tp_size: 4 }
               decode: { dp_size: 16, tp_size: 1 }
     runbook: |
-      Configured for Atlas 800T A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+      Configured for Atlas 800T A3 with `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3`
 
       ## Deployment
 
       ### Topology
 
       One prefill node and one decode node, both 16-die Atlas 800T A3 and both on
-      `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` with the ModelSlim W8A8-MTP
+      `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3` with the ModelSlim W8A8-MTP
       weights pulled through ModelScope. The prefill pool enables shared-expert
       DP and raises
       `HCCL_BUFFSIZE` to 2560; the decode pool caps `--max-num-batched-tokens` at
@@ -589,6 +589,8 @@ presets:
 
       Prefill: 1 node, topo DP4 × TP4; Decode: 1 node, topo DP16 × TP1. The proxy routes requests across the
       HTTP endpoints while Mooncake transfers KV blocks between roles. `--max-model-len` caps the context at
-      1048576 tokens. `--speculative-config` selects mtp with 1 draft token. `--kv-cache-dtype auto` applies
-      to the main KV cache. The Lightning Indexer uses INT8. Expert parallelism distributes the MoE experts
-      across devices.
+      1048576 tokens. `--speculative-config` selects mtp with 1 draft token. Keep `"enforce_eager": true` in
+      `--speculative-config`: with `method="mtp"` and `enable_adaptive_verification` off, it is required for
+      the dummy-run DP sync guard (vllm-project/vllm-ascend#26622) to clear stale `uniform_token_count`.
+      `--kv-cache-dtype auto` applies to the main KV cache. The Lightning Indexer uses INT8. Expert parallelism
+      distributes the MoE experts across devices.
