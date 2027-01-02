@@ -73,16 +73,16 @@ def _make_wrapper(
     ],
 )
 @pytest.mark.parametrize(
-    ("is_prefill", "capturing", "capture_safe_route", "native_route"),
+    ("is_prefill", "capturing", "expected_route"),
     [
-        (False, False, "decode", "decode"),
-        (False, True, "decode", "decode"),
-        (True, False, "prefill", "prefill"),
-        (True, True, "decode", "prefill"),
+        (False, False, "decode"),
+        (False, True, "decode"),
+        (True, False, "prefill"),
+        (True, True, "decode"),
     ],
 )
 def test_punica_init_selects_backend_and_capture_dispatch(
-    device_type, max_lora_rank, backend, is_prefill, capturing, capture_safe_route, native_route
+    device_type, max_lora_rank, backend, is_prefill, capturing, expected_route
 ) -> None:
     with (
         patch(
@@ -111,7 +111,6 @@ def test_punica_init_selects_backend_and_capture_dispatch(
     assert wrapper.sgmv_shrink is backend.sgmv_shrink
     assert wrapper.sgmv_expand_slice is backend.sgmv_expand_slice
     wrapper.is_prefill = is_prefill
-    expected_route = native_route if backend is lora_ops else capture_safe_route
     with (
         patch.object(wrapper, "_in_graph_mode", return_value=capturing),
         patch("vllm_ascend.lora.punica_npu._lora_is_capturing", return_value=capturing),

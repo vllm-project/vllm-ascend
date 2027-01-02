@@ -51,8 +51,8 @@ def test_bgmv_expand_uses_full_output_width_and_drops_add_inputs() -> None:
 
 def test_bgmv_expand_slice_forwards_offset_and_size() -> None:
     expand = Mock(return_value=None)
-    inputs = torch.ones(2, 8)
-    weights = torch.ones(3, 4, 8)
+    inputs = torch.ones(2, 4)
+    weights = torch.ones(3, 4, 4)
     output = torch.zeros(2, 12)
     indices = torch.tensor([0, 1])
     with _patch_c_ascend(bgmv_expand=expand):
@@ -61,6 +61,97 @@ def test_bgmv_expand_slice_forwards_offset_and_size() -> None:
             is output
         )
     expand.assert_called_once_with(inputs, weights, indices, output, 4, 4)
+
+
+@pytest.mark.parametrize("use_sgmv", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("add_inputs", [True, False])
+def test_expand_falls_back_to_torch_ops_when_slice_smaller_than_rank(
+    use_sgmv: bool, dtype: torch.dtype, add_inputs: bool
+) -> None:
+    kernel_mock = Mock(side_effect=AssertionError("custom kernel must not be called when rank > slice_size"))
+    sgmv_py_mock = Mock(side_effect=AssertionError("unsized torch_ops.sgmv_expand_slice must not be called"))
+    rank, slice_offset, slice_size = 16, 8, 4
+    # Non-uniform seq_len [2, 1] -> 3 tokens (2 on adapter 0, 1 on inactive -1)
+    inputs = torch.arange(3 * rank, dtype=torch.float32).reshape(3, rank) * 0.01
+    weights = torch.ones(2, 1, slice_size, rank, dtype=dtype)
+    weights[1].fill_(2.0)
+    output = torch.full((3, slice_offset + slice_size), 1.0, dtype=dtype)
+    seq_indices = torch.tensor([0, -1], dtype=torch.int64)
+    tok_indices = torch.tensor([0, 0, -1], dtype=torch.int64)
+    seq_start = torch.tensor([0, 2], dtype=torch.int64)
+    seq_len = torch.tensor([2, 1], dtype=torch.int64)
+
+    with (
+        _patch_c_ascend(bgmv_expand=kernel_mock, sgmv_expand=kernel_mock),
+        patch.object(lora_ops.torch_ops, "sgmv_expand_slice", sgmv_py_mock),
+    ):
+        if use_sgmv:
+            res = lora_ops.sgmv_expand_slice(
+                inputs,
+                weights,
+                output,
+                seq_start,
+                seq_len,
+                seq_indices,
+                2,
+                2,
+                3,
+                slice_offset,
+                slice_size,
+                add_inputs=add_inputs,
+            )
+        else:
+            res = lora_ops.bgmv_expand_slice(
+                inputs, weights, output, tok_indices, slice_offset, slice_size, add_inputs=add_inputs
+            )
+    assert res is output
+    kernel_mock.assert_not_called()
+    sgmv_py_mock.assert_not_called()
+    torch.testing.assert_close(output[:, :slice_offset], torch.ones(3, slice_offset, dtype=dtype))
+    base = 1.0 if add_inputs else 0.0
+    for row in (0, 1):
+        expected = base + inputs[row].to(dtype) @ weights[0, 0].t()
+        torch.testing.assert_close(output[row, slice_offset:], expected, atol=2e-2, rtol=2e-2)
+    # Inactive (-1) row remains unchanged for both add_inputs=True and add_inputs=False
+    torch.testing.assert_close(output[2, slice_offset:], torch.ones(slice_size, dtype=dtype), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("use_sgmv", [False, True])
+@pytest.mark.parametrize("add_inputs", [True, False])
+def test_expand_full_falls_back_to_torch_ops_when_output_smaller_than_rank(use_sgmv: bool, add_inputs: bool) -> None:
+    kernel_mock = Mock(side_effect=AssertionError("custom kernel must not be called when rank > output_size"))
+    sgmv_py_mock = Mock(side_effect=AssertionError("unsized torch_ops.sgmv_expand must not be called"))
+    rank, out_dim = 16, 4
+    inputs = torch.ones(3, rank, dtype=torch.float32) * 0.1
+    weights = torch.ones(2, 1, out_dim, rank, dtype=torch.bfloat16)
+    output = torch.full((3, out_dim), 3.0, dtype=torch.bfloat16)
+    seq_indices = torch.tensor([0, -1], dtype=torch.int64)
+    tok_indices = torch.tensor([0, 0, -1], dtype=torch.int64)
+    seq_start = torch.tensor([0, 2], dtype=torch.int64)
+    seq_len = torch.tensor([2, 1], dtype=torch.int64)
+
+    with (
+        _patch_c_ascend(bgmv_expand=kernel_mock, sgmv_expand=kernel_mock),
+        patch.object(lora_ops.torch_ops, "sgmv_expand", sgmv_py_mock),
+    ):
+        if use_sgmv:
+            res = lora_ops.sgmv_expand(
+                inputs, weights, output, seq_start, seq_len, seq_indices, 2, 2, 3, add_inputs=add_inputs
+            )
+        else:
+            res = lora_ops.bgmv_expand(inputs, weights, output, tok_indices, add_inputs=add_inputs)
+    assert res is output
+    kernel_mock.assert_not_called()
+    sgmv_py_mock.assert_not_called()
+    exp_val = 4.6 if add_inputs else 1.6
+    torch.testing.assert_close(
+        output[:2],
+        torch.full((2, out_dim), exp_val, dtype=torch.bfloat16),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    torch.testing.assert_close(output[2], torch.full((out_dim,), 3.0, dtype=torch.bfloat16), atol=0, rtol=0)
 
 
 def test_sgmv_wrappers_drop_unused_batch_metadata() -> None:
@@ -191,3 +282,35 @@ def test_lora_linear_skips_when_wrapper_no_lora(single_lora_slot: bool) -> None:
         torch.testing.assert_close(y, expected, rtol=0, atol=0)
     finally:
         lora_ops._LORA_WRAPPERS.pop(wrapper_id, None)
+
+
+def test_sgmv_expand_narrow_output_slices_padded_batch() -> None:
+    inputs = torch.ones((6, 8), dtype=torch.float32)
+    lora_b = torch.ones((1, 4, 8), dtype=torch.float32)
+    seq_lens = torch.tensor([1, 3], dtype=torch.long)
+    lora_indices = torch.tensor([0, -1], dtype=torch.long)
+    seq_starts = torch.tensor([0, 1], dtype=torch.long)
+
+    out_full = torch.zeros((6, 4), dtype=torch.float32)
+    out_slice = torch.zeros((6, 8), dtype=torch.float32)
+    seen: list[tuple[int, int, list[int]]] = []
+
+    def _fake_bgmv_expand(inp, _w, out, idx, add_inputs=False):
+        seen.append((inp.size(0), out.size(0), idx.tolist()))
+        out.fill_(1.0)
+
+    def _fake_bgmv_expand_slice(inp, _w, out, idx, slice_offset, slice_size, add_inputs=False):
+        seen.append((inp.size(0), out.size(0), idx.tolist()))
+        out[:, slice_offset : slice_offset + slice_size].fill_(2.0)
+
+    with (
+        patch.object(lora_ops.torch_ops, "bgmv_expand", side_effect=_fake_bgmv_expand),
+        patch.object(lora_ops.torch_ops, "bgmv_expand_slice", side_effect=_fake_bgmv_expand_slice),
+    ):
+        lora_ops.sgmv_expand(inputs, lora_b, out_full, seq_starts, seq_lens, lora_indices, 2, 3, 4)
+        lora_ops.sgmv_expand_slice(inputs, lora_b, out_slice, seq_starts, seq_lens, lora_indices, 2, 3, 4, 2, 4)
+        lora_ops.sgmv_expand(inputs, lora_b, out_full, seq_starts, seq_lens, lora_indices, 0, 0, 0)
+
+    assert seen == [(4, 4, [0, -1, -1, -1]), (4, 4, [0, -1, -1, -1])]
+    assert torch.all(out_full[:4] == 1.0) and torch.all(out_full[4:] == 0.0)
+    assert torch.all(out_slice[:4, 2:6] == 2.0) and torch.all(out_slice[4:] == 0.0)

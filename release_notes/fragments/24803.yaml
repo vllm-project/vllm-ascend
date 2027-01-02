@@ -1,0 +1,11 @@
+pr: 24803
+entries:
+  - category: feature
+    text: >-
+      Users can now serve Qwen4Exp text and multimodal models with LoRA
+      adapters (`--enable-lora`, disabled by default) on Ascend A3 and A5,
+      including HyperConnection, sequence-parallel projection, and MoE router
+      gate adapters while excluding MTP speculative layers (`mtp.*`) from
+      LoRA wrapping.
+    model: qwen4-exp
+    hardware: [A3, A5]

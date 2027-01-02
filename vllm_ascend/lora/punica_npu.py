@@ -234,7 +234,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
     def _in_graph_mode(self) -> bool:
         try:
-            return torch.npu.is_current_stream_capturing()
+            return torch.npu.is_current_stream_capturing() is True
         except Exception:
             return False
 
@@ -245,10 +245,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             # Standalone TP projections and embeddings may be traced before
             # capture. A fixed segment count can miss new segments on replay.
             return not (torch.compiler.is_compiling() or _lora_is_capturing())
-        # Torch SGMV uses repeat_interleave without output_size, which needs
-        # synchronization to determine the output shape. During capture, use
-        # Torch BGMV with the existing per-token indices. Eager still uses SGMV.
-        return not (self._use_torch_ops and self._in_graph_mode())
+        # During ACLGraph capture, SGMV captures static per-request metadata
+        # slices (seq_len_tensor[:cap_reqs] / lora_indices_per_batch[:cap_reqs])
+        # and Torch SGMV hits an unsized repeat_interleave sync. Always fall
+        # back to per-token BGMV during graph capture; eager still uses SGMV.
+        return not self._in_graph_mode()
 
     def _apply_expand(
         self,

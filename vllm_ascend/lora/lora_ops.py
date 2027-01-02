@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.lora.ops import torch_ops
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
@@ -56,6 +57,9 @@ def bgmv_expand(
     lora_indices_tensor: torch.Tensor,
     add_inputs: bool = True,
 ):
+    if inputs.size(1) > output_tensor.size(1):
+        torch_ops.bgmv_expand(inputs, lora_b_weights, output_tensor, lora_indices_tensor, add_inputs=add_inputs)
+        return output_tensor
     torch.ops._C_ascend.bgmv_expand(
         inputs,
         lora_b_weights,
@@ -76,6 +80,17 @@ def bgmv_expand_slice(
     slice_size: int,
     add_inputs: bool = True,
 ):
+    if inputs.size(1) > slice_size:
+        torch_ops.bgmv_expand_slice(
+            inputs,
+            lora_b_weights,
+            output_tensor,
+            lora_indices_tensor,
+            slice_offset,
+            slice_size,
+            add_inputs=add_inputs,
+        )
+        return output_tensor
     torch.ops._C_ascend.bgmv_expand(
         inputs, lora_b_weights, lora_indices_tensor, output_tensor, slice_offset, slice_size
     )
@@ -111,6 +126,19 @@ def sgmv_expand(
     token_nums: int,
     add_inputs: bool = False,
 ):
+    if inputs.size(1) > output_tensor.size(1):
+        if token_nums <= 0:
+            return output_tensor
+        # Slice to unpadded token_nums so padded eager batches match seq_len_tensor.sum().
+        token_indices = torch.repeat_interleave(lora_indices_tensor, seq_len_tensor, output_size=token_nums)
+        torch_ops.bgmv_expand(
+            inputs[:token_nums],
+            lora_b_weights,
+            output_tensor[:token_nums],
+            token_indices,
+            add_inputs=add_inputs,
+        )
+        return output_tensor
     torch.ops._C_ascend.sgmv_expand(
         inputs,
         lora_b_weights,
@@ -137,6 +165,21 @@ def sgmv_expand_slice(
     slice_size: int,
     add_inputs: bool = False,
 ):
+    if inputs.size(1) > slice_size:
+        if token_nums <= 0:
+            return output_tensor
+        # Slice to unpadded token_nums so padded eager batches match seq_len_tensor.sum().
+        token_indices = torch.repeat_interleave(lora_indices_tensor, seq_len_tensor, output_size=token_nums)
+        torch_ops.bgmv_expand_slice(
+            inputs[:token_nums],
+            lora_b_weights,
+            output_tensor[:token_nums],
+            token_indices,
+            slice_offset,
+            slice_size,
+            add_inputs=add_inputs,
+        )
+        return output_tensor
     torch.ops._C_ascend.sgmv_expand(
         inputs, lora_b_weights, lora_indices_tensor, seq_len_tensor, output_tensor, slice_offset, slice_size
     )
