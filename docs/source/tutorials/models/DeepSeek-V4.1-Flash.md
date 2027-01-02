@@ -23,14 +23,14 @@ one eighth of DeepSeek-V4-Flash. The model accepts text and images and supports
 a continuously adjustable reasoning effort from 1 to 100.
 
 This guide covers single-node, multi-node, Prefill-Decode (PD) disaggregated,
-and KV Cache Pool deployment on A2 and A3 servers and 950DT&950PR products.
+and KV Cache Pool deployment on A2 and A3 servers and 950 products.
 
 A2 and A3 support W4A8 and W8A8 weights; W4A8 is recommended for
-performance and used in the examples below. The 950DT&950PR examples use
+performance and used in the examples below. The examples for 950 products use
 the official `DeepSeek-V4.1-Flash-1214` MXFP checkpoint.
 
-The recommended 1P1D configuration for
-950DT&950PR products uses DP8/TP1/EP8 for both Prefill and Decode.
+The recommended 1P1D configuration for 950 products uses DP8/TP1/EP8
+for both Prefill and Decode.
 See [Section 5.3](#53-1p1d-pd-disaggregated-deployment) for PD disaggregation
 and [Section 5.4.1](#541-memcache-kv-cache-pool) for the same deployment
 with a three-tier Memcache KV cache pool.
@@ -55,7 +55,7 @@ The following table summarizes the hardware-specific configurations.
 | --- | --- | --- | --- |
 | A2 | Ascend W4A8 or W8A8; model runner V2 | Two nodes, DP4/TP1/PCP4 | Two nodes (W4A8): Prefill DP4/TP1/PCP2 and Decode DP8/TP1; four nodes (W8A8): Prefill DP4/TP4 and Decode DP8/TP2; optional Memcache KV Cache Pool (W4A8). |
 | A3 | Ascend W4A8, INT8 Engram storage; model runner V2 | One node, DP4/TP4 | Two nodes: Prefill DP4/PCP4/TP1 and Decode DP16/TP1; SWA bounded replay and MegaMoE on Prefill; optional Memcache pooling. |
-| 950DT&950PR products | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role. Prefill uses EPLB and SWA bounded replay. Optional [three-tier Memcache pooling](#541-memcache-kv-cache-pool). See also [experimental Mooncake pooling](#deepseek-v41-950dt-mooncake-pool). |
+| 950DT&950PR Products | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role. Prefill uses EPLB and SWA bounded replay. Optional [three-tier Memcache pooling](#541-memcache-kv-cache-pool). See also [experimental Mooncake pooling](#deepseek-v41-950dt-mooncake-pool). |
 
 The A2 configurations in this guide also use W4A8 weights and model runner
 V2. The PD configuration uses Mooncake KV transfer, DP4/TP1/PCP2 on the
@@ -95,7 +95,7 @@ W4A8; W8A8 alternatives and their PD layouts are listed in the table.
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A3 series (64GB × 16) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 and Decode DP8/TP2. |
 | `DeepSeek-V4.1-Flash-1214-w4a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 2 nodes for PD (1 Prefill + 1 Decode) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8) | Recommended for A2. For PD, use Prefill DP4/TP1/PCP2 and Decode DP8/TP1. |
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 4 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 (two nodes) and Decode DP8/TP2 (two nodes). |
-| `DeepSeek-V4.1-Flash-1214` (official MXFP) | 950DT&950PR products (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
+| `DeepSeek-V4.1-Flash-1214` (official MXFP) | 950DT&950PR Products (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
 
 For A2/A3, you can also use [msModelSlim](https://github.com/Ascend/msmodelslim)
 to prepare a compatible W8A8 checkpoint from the official weights.
@@ -121,10 +121,10 @@ interfaces, and the service ports must not be blocked.
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Select the tab for the target hardware. A2, A3, and 950DT&950PR products use
+Select the tab for the target hardware. A2, A3, and 950 products use
 separate images.
 
-=== "950DT&950PR products"
+=== "950 products"
 
     Prepare Ascend HDK `{{ release_hdk_version_a5 }}` on each host and verify
     the driver and firmware with `npu-smi info`. See the
@@ -282,8 +282,8 @@ For normal serving and accuracy evaluation, use the original deployment commands
 
 #### 5.1.2 Hardware Compatibility for Ascend 950 NPUs {: #950-36-core-patch }
 
-The following requirements apply to the DeepSeek-V4.1-Flash-1214 DP8 examples for 950DT&950PR
-products in [Section 5.3](#53-1p1d-pd-disaggregated-deployment) and
+The following requirements apply to the DeepSeek-V4.1-Flash-1214 DP8 examples
+for 950 products in [Section 5.3](#53-1p1d-pd-disaggregated-deployment) and
 [Section 5.4.1](#541-memcache-kv-cache-pool). The core count refers to the
 number of Cube cores per NPU (`cube_core_num`).
 
@@ -308,7 +308,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
 ### 5.2 Single-Node Colocated Deployment {: #52-single-node-colocated-deployment }
 
-=== "950DT&950PR products"
+=== "950 products"
 
     950PR and 950DT use the same configuration.
 
@@ -472,7 +472,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 }
 </style>
 
-=== "950DT&950PR products"
+=== "950 products"
 
     #### DP8 Prefill and DP8 Decode {: #950dt-dp8-prefill-and-dp8-decode }
 
@@ -1205,7 +1205,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     [Default (CANN) templates](#950-cann-dp8) for both roles, including the
     [Memcache templates](#950-cann-pool) if you use PCP8 with pooling.
 
-    ###### 950DT PCP Prefill (Experimental)
+    ###### PCP Prefill (Experimental) {: #950dt-pcp-prefill-experimental }
 
     For long prompts, PCP can distribute one Prefill request across all eight
     NPUs. Starting from the [Default (CANN) Prefill template](#950-cann-prefill), make these changes:
@@ -1257,7 +1257,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     See the [Context Parallel guide](../../user_guide/feature_guide/context_parallel.md)
     for PCP details.
 
-    ###### 950DT Decode with Wide Expert Parallelism
+    ###### Decode with Wide Expert Parallelism {: #950dt-decode-with-wide-expert-parallelism }
 
     For higher Decode performance, evaluate a wider EP group across multiple
     Decode servers. Two eight-NPU Decode servers can form DP16/TP1/EP16 while
@@ -2171,7 +2171,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
 Select the tab for the target hardware.
 
-=== "950DT&950PR products"
+=== "950 products"
 
     #### 5.4.1 Memcache KV Cache Pool {: #541-memcache-kv-cache-pool }
 
@@ -3721,7 +3721,7 @@ Select the tab for the target hardware.
       node. `world_size` is the maximum number of LocalServices, not the DP
       size.
 
-#### 5.4.4 Mooncake KV Cache Pool on 950DT {: #deepseek-v41-950dt-mooncake-pool }
+#### 5.4.4 Mooncake KV Cache Pool on 950 products {: #deepseek-v41-950dt-mooncake-pool }
 
 Start with the [Default (CANN) DP8 templates](#950-cann-dp8)
 and the [DP launcher](#prepare-the-950dt-dp-launcher).
@@ -3729,9 +3729,9 @@ This two-node example uses the original MXFP checkpoint,
 eight NPUs per node and block size 128. `MooncakeConnectorV2` transfers KV from
 Prefill to Decode. A second connector, `AscendStoreConnector`, lets Prefill
 save and load prefixes layer by layer in Mooncake Store. This layerwise
-configuration is experimental on 950DT.
+configuration is experimental on 950 products.
 
-When creating the 950DT containers on both nodes, follow the
+When creating the containers on both nodes, follow the
 [Mooncake environment preparation](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#environment-preparation).
 Expose `/dev/ummu` and `/dev/uburma` and mount the host's `/usr/bin/urma_admin`,
 `/etc/hccn.conf`, `/lib/route.conf` and `/etc/hccl_rootinfo.json` at the same paths.
@@ -3776,7 +3776,7 @@ export MOONCAKE_CONFIG_PATH="$HOME/dsv41-pd/mooncake.json"
 export PYTHONHASHSEED=0
 ```
 
-**Configure the two roles.** In each 950DT template, replace the existing
+**Configure the two roles.** In each template, replace the existing
 `--kv-transfer-config` value with the JSON for that role. For this pool
 verification run, set `--no-enable-prefix-caching` on both roles so repeated
 requests exercise the external pool. Keep `--swa-bounded-replay` on Prefill
@@ -3816,8 +3816,8 @@ Decode:
 }
 ```
 
-**Verify a pool hit.** Launch Decode, Prefill and the proxy using the 950DT
-commands in [Section 5.3](#53-1p1d-pd-disaggregated-deployment). After all
+**Verify a pool hit.** Launch Decode, Prefill and the proxy using the commands
+for 950 products in [Section 5.3](#53-1p1d-pd-disaggregated-deployment). After all
 backend endpoints pass `/health`, run the check on an idle pool. Record the
 master's counters, then send a request with a fresh prefix longer than one block.
 
@@ -4203,7 +4203,7 @@ Keep the following options in the serving command:
 --enable-auto-tool-choice
 ```
 
-### 10.2 Which shared Engram table is still registering on 950DT&950PR products?
+### 10.2 Which shared Engram table is still registering on 950 products? {: #102-which-shared-engram-table-is-still-registering-on-950dt950pr-products }
 
 With `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'`, these
 events come only from the local `SharedUvaBuffer` path, where DP or PCP peers
@@ -4297,5 +4297,5 @@ for your vLLM Ascend release. For example, the v0.30.0 commands omit both flags.
   `FULL_DECODE_ONLY` ACL Graph with DSpark draft graph execution enabled.
 - Production performance qualification and task-level accuracy evaluation are
   not complete.
-- On 950DT&950PR products, verify external prefix hits on Prefill for the selected pool backend:
+- On 950 products, verify external prefix hits on Prefill for the selected pool backend:
   [Memcache](#5414-start-the-proxy-and-verify-pooling) or [Mooncake Store](#deepseek-v41-950dt-mooncake-pool).
