@@ -1037,6 +1037,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                 split_decodes_and_prefills(
                     common_attn_metadata,
                     decode_threshold=self.decode_threshold,
+                    treat_short_extends_as_decodes=not getattr(common_attn_metadata, "pcp_partitioned", False),
                 )
             )
             self.common_ratio_to_sas_metadata["num_decodes"] = self.num_decodes
@@ -1508,6 +1509,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
+                treat_short_extends_as_decodes=not getattr(common_attn_metadata, "pcp_partitioned", False),
             )
         )
         num_reqs = common_attn_metadata.num_reqs
