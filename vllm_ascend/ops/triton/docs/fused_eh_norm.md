@@ -14,7 +14,7 @@
   ```
 
 - **Algorithm flow** (processed row by row, independently):
-  1. Launch one Triton program per token, with a block padded to the next power of two of the hidden size.
+  1. Launch `min(N, 65535)` Triton programs (returning early for `N == 0`), each striding over token rows with `int64` pointer offsets and a block padded to the next power of two of the hidden size.
   2. Mask out padded channels and zero the embedding at position zero. Previous hidden states are not position-masked.
   3. Normalize the two inputs independently, using their respective weights and the same epsilon by default; `hidden_eps` can supply a distinct second epsilon.
   4. Store the normalized embedding and hidden state side by side, casting to the embedding dtype.
@@ -41,7 +41,7 @@ The first six parameters are required; the keyword-only options have defaults.
 - All tensor inputs must be on the same NPU. The wrapper checks matching activation shapes; callers ensure compatible weights and devices.
 - The test contract uses matching floating-point dtypes and finite values. Mixed floating-point dtypes are not covered.
 - The two activation tensors may have different row and channel strides. Position and weight strides must be one.
-- Test coverage uses positive `N` and `H`; empty batches are not covered.
+- Empty batches (`N == 0`) return an empty `[0, 2H]` tensor without launching a kernel; large batches (`N > 65535`) stride across tokens within the 65535 Ascend 1D grid limit using `int64` token offsets to avoid `int32` pointer overflow when `(N - 1) * 2H >= 2^31`.
 - Hidden-size padding is masked and the RMS denominator is `H`, not the padded block width. The block must fit the target device's compilation/resource limits.
 - Forward inference only; no autograd backward implementation is provided.
 - Graph-mode support: not validated by the added tests, which exercise eager execution.
@@ -63,7 +63,8 @@ The test imports the operator from its new location and compares NPU results wit
 - Checks include output shape/dtype/device, zero embedding output at position zero, zero input rows, and preservation of input activations.
 - Tolerances follow the existing normalization tests: `(rtol, atol)` is `(2e-3, 2e-2)` for fp16, `(2e-2, 5e-2)` for bf16, and `(1e-4, 1e-4)` for fp32.
 - The single HY4 BF16 B32 case additionally exercises no position masking, different epsilons and non-unit column strides through `test_hy4_dfly_dual_rms_concat.py`.
-- The JIT key includes input/weight dtypes, hidden width, input column strides, position-mask presence and compiler fusion mode. Epsilons are runtime scalars; token count only changes the grid.
+- Additional boundary tests cover empty batches (`N == 0`, returning `[0, 2H]` without launching a kernel) and long-context grid-striding (`N = 65540 > 65535`).
+- The JIT key includes input/weight dtypes, hidden width (`H`, `BLOCK`), input column strides (`EMBEDS_COL_STRIDE`, `PREV_COL_STRIDE`), position-mask presence (`HAS_POSITIONS`) and compiler fusion mode (`enable_fp_fusion`). Row strides (`embeds_stride`, `prev_stride`, `out_stride`) and `num_tokens` are marked `do_not_specialize`, and epsilons are runtime floats, so varying batch sizes and strided views trigger zero runtime recompilation.
 - These are NPU tests. Syntax/lint validation on a CPU host does not establish kernel correctness; run the following command in a configured Ascend environment.
 
 ```bash

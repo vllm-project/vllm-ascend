@@ -77,3 +77,53 @@ def test_fused_eh_norm_matches_reference(dtype, strided_rows, positions_list, hi
     assert torch.count_nonzero(actual_cpu[positions == 0, :hidden_size]) == 0
     torch.testing.assert_close(embeds_npu.cpu(), embeds, rtol=0, atol=0)
     torch.testing.assert_close(previous_npu.cpu(), previous_hidden, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@torch.inference_mode()
+def test_fused_eh_norm_empty_batch_npu():
+    """Verify N == 0 returns an empty [0, 2H] NPU tensor without launching a kernel."""
+    hidden_size = 64
+    positions = torch.empty(0, dtype=torch.int64, device="npu")
+    embeds = torch.empty((0, hidden_size), dtype=torch.bfloat16, device="npu")
+    previous_hidden = torch.empty((0, hidden_size), dtype=torch.bfloat16, device="npu")
+    enorm_w = torch.ones(hidden_size, dtype=torch.bfloat16, device="npu")
+    hnorm_w = torch.ones(hidden_size, dtype=torch.bfloat16, device="npu")
+
+    out = fused_eh_norm(positions, embeds, previous_hidden, enorm_w, hnorm_w, 1e-5)
+    assert out.shape == (0, 2 * hidden_size)
+    assert out.dtype == embeds.dtype
+    assert out.device == embeds.device
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@torch.inference_mode()
+def test_fused_eh_norm_grid_stride_npu():
+    """Verify N > 65535 stays within the 65535 1D grid cap via grid-striding."""
+    num_tokens, hidden_size = 65540, 64
+    torch.manual_seed(13)
+    positions = torch.arange(num_tokens, dtype=torch.int64)
+    embeds = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16)
+    previous_hidden = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16)
+    enorm_w = torch.randn(hidden_size, dtype=torch.bfloat16)
+    hnorm_w = torch.randn(hidden_size, dtype=torch.bfloat16)
+
+    actual = fused_eh_norm(
+        positions.to("npu"),
+        embeds.to("npu"),
+        previous_hidden.to("npu"),
+        enorm_w.to("npu"),
+        hnorm_w.to("npu"),
+        1e-5,
+    ).cpu()
+    # Check both head rows and tail rows past the 65535 grid cap.
+    for sl in (slice(0, 8), slice(65532, num_tokens)):
+        expected = fused_eh_norm_ref(positions[sl], embeds[sl], previous_hidden[sl], enorm_w, hnorm_w, 1e-5)
+        rtol, atol = TOLERANCES[torch.bfloat16]
+        torch.testing.assert_close(actual[sl], expected, rtol=rtol, atol=atol)
