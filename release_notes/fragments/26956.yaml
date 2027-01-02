@@ -1,0 +1,9 @@
+pr: 26956
+entries:
+  - category: feature
+    hardware: [A5]
+    text: >-
+      VLLM_BATCH_INVARIANT=1 now selects stable communication for ordinary
+      unquantized experts across models and recurrent prefill for compatible
+      Gated DeltaNet layers. Qwen4-35B-A3B also uses packed BF16 sparse
+      attention. Packing can increase latency and temporary memory usage.

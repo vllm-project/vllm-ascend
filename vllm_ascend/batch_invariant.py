@@ -17,6 +17,14 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import cache, wraps
+from importlib import import_module
+from inspect import Parameter, signature
+from pkgutil import resolve_name
+from types import FunctionType
 
 import torch
 import torch_npu
@@ -223,8 +231,215 @@ def init_batch_invariance():
             )
             override_envs_for_invariance()
             enable_batch_invariant_mode()
+            install_batch_invariant_bindings()
         else:
             logger.warning(
                 "Batch-invariant mode requested but Triton or AscendC batch-invariant "
                 "ops is not available.skipping batch-invariant initialization."
             )
+
+
+@dataclass(frozen=True)
+class BatchInvariantReplacement:
+    """A consumer attribute, its replacement and optional native identity checks."""
+
+    target: str | tuple[str, ...]
+    name: str
+    impl: Callable
+    expected: str | None = None
+    factory: bool = False
+    optional: bool = False
+    contract: type | None = None
+
+    def owners(self):
+        paths = self.target if isinstance(self.target, tuple) else (self.target,)
+        return tuple(resolve_name(path) for path in paths)
+
+
+def use_batch_invariant_impl(
+    target: str | tuple[str, ...],
+    name: str,
+    *,
+    expected: str | None = None,
+    factory: bool = False,
+    optional: bool = False,
+):
+    """Declare a consumer. A factory wraps one callable or each callable in a dispatch table."""
+
+    def declare(impl):
+        if "__batch_invariant_binding__" in vars(impl):
+            raise ValueError(f"Duplicate batch-invariant declaration for {name}")
+        impl.__batch_invariant_binding__ = BatchInvariantReplacement(
+            target, name, impl, expected=expected, factory=factory, optional=optional
+        )
+        return impl
+
+    return declare
+
+
+def _declarations(providers):
+    for path in providers:
+        provider = import_module(path)
+        for value in vars(provider).values():
+            if isinstance(value, BatchInvariantReplacement):
+                yield value
+            elif isinstance(value, (FunctionType, type)) and value.__module__ == path:
+                # Inherited declarations and imports from other providers do not opt in.
+                declaration = vars(value).get("__batch_invariant_binding__")
+                if declaration is not None:
+                    yield declaration
+
+
+def install_batch_invariant_bindings():
+    """Install ready interfaces in a worker, leaving standalone operator setup isolated."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    if get_current_vllm_config_or_none() is None:
+        return
+
+    from vllm_ascend.ops.batch_invariant import worker_providers
+
+    providers, deferred = worker_providers()
+    _worker_bindings().install_providers(providers, deferred)
+
+
+@cache
+def _worker_bindings():
+    # One registry per interpreter. Only successful publications are remembered.
+    return BatchInvariantBindings()
+
+
+class BatchInvariantBindings:
+    """Install compatible interfaces during serialized worker startup and lazy imports."""
+
+    def __init__(self):
+        self._providers = set()
+        self._installed = {}
+
+    def install_providers(self, providers, deferred=None):
+        fresh = [path for path in providers if path not in self._providers]
+        hooks = {}
+        for module_name, paths in (deferred or {}).items():
+            if module_name not in self._providers:
+                hooks[module_name] = self._lazy_export(module_name, paths)
+            # Preloaded decoders publish together with the shared interfaces.
+            if sys.modules.get(module_name) is not None:
+                fresh.extend(path for path in paths if path not in self._providers)
+
+        self.install(*_declarations(fresh), *hooks.values())
+        self._providers.update(fresh)
+        self._providers.update(hooks)
+
+    def _lazy_export(self, module_name, providers):
+        package = module_name.rpartition(".")[0]
+
+        def wrap(original):
+            @wraps(original)
+            def resolve(name):
+                # Native imports assign the default aliases before the layer is constructed.
+                result = original(name)
+                if sys.modules.get(module_name) is not None:
+                    self.install_providers(providers)
+                return result
+
+            return resolve
+
+        return BatchInvariantReplacement(package, "__getattr__", wrap, factory=True)
+
+    def collect(self, *declarations):
+        """Validate every target before calling a factory, including aliases in other modules."""
+        seen = set(self._installed)
+        jobs = []
+        for decl in declarations:
+            owners, name = decl.owners(), decl.name
+            if not owners:
+                raise ValueError(f"Missing consumer for {name}")
+            if decl.optional and all(name not in vars(owner) for owner in owners):
+                continue
+            original = resolve_name(decl.expected) if decl.expected else vars(owners[0]).get(name)
+            for owner in owners:
+                key = (owner, name)
+                if key in seen:
+                    raise ValueError(f"Duplicate batch-invariant binding for {name}")
+                if name not in vars(owner):
+                    raise AttributeError(f"Missing batch-invariant target {name}")
+                if vars(owner)[name] is not original:
+                    raise RuntimeError(f"Conflicting batch-invariant target {name}")
+                seen.add(key)
+            jobs.append((decl, owners, original))
+
+        pending = {}
+        for decl, owners, original in jobs:
+            candidate = self._bind(decl, original)
+            for owner in owners:
+                pending[owner, decl.name] = (original, candidate)
+        return pending
+
+    @staticmethod
+    def _bind(decl, original):
+        """Build one candidate for all aliases, or one wrapper per dispatch policy."""
+        if decl.factory and isinstance(original, dict):
+            table = {}
+            for policy, selector in original.items():
+                table[policy] = decl.impl(selector)
+                _check_binding(f"{decl.name}[{policy}]", selector, table[policy])
+            return table
+
+        if isinstance(original, (classmethod, staticmethod)) or not callable(original):
+            raise TypeError(f"Unsupported batch-invariant target {decl.name}")
+        contract = decl.contract
+        if contract is not None and not (isinstance(original, type) and issubclass(original, contract)):
+            raise TypeError(f"Incompatible native class for {decl.name}")
+        candidate = decl.impl(original) if decl.factory else decl.impl
+        _check_binding(decl.name, contract if contract is not None else original, candidate)
+        return candidate
+
+    def verify(self):
+        for (owner, name), (candidate, snapshot) in self._installed.items():
+            if vars(owner).get(name) is not candidate or (snapshot is not None and candidate != snapshot):
+                raise RuntimeError(f"Batch-invariant target {name} was replaced after installation")
+
+    def install(self, *declarations):
+        """Recheck live targets after factory execution and roll back this publication on failure."""
+        self.verify()
+        if not declarations:
+            return
+        pending = self.collect(*declarations)
+        for (owner, name), (original, _) in pending.items():
+            if vars(owner).get(name) is not original:
+                raise RuntimeError(f"Conflicting batch-invariant target {name}")
+
+        written = {}
+        try:
+            for (owner, name), (_, candidate) in pending.items():
+                # A dispatch table can also be changed in place.
+                written[owner, name] = (candidate, candidate.copy() if isinstance(candidate, dict) else None)
+                setattr(owner, name, candidate)
+            self._installed.update(written)
+            self.verify()
+        except BaseException:
+            for owner, name in reversed(written):
+                self._installed.pop((owner, name), None)
+                original, candidate = pending[owner, name]
+                if vars(owner).get(name) is candidate:
+                    setattr(owner, name, original)
+            raise
+
+
+def _check_binding(name, native, impl):
+    """Check layer identity or the public Python call contract at binding time."""
+    if isinstance(native, type):
+        if not isinstance(impl, type) or not issubclass(impl, native):
+            raise TypeError(f"{name} requires a subclass of {native.__name__}")
+        return
+    original = signature(native).parameters
+    replacement = signature(impl).parameters
+    expected = [(p.name, p.kind, p.default) for p in original.values()]
+    # Internal tuning options may add optional keyword-only arguments.
+    actual = [
+        (p.name, p.kind, p.default)
+        for p in replacement.values()
+        if p.name in original or p.kind != Parameter.KEYWORD_ONLY or p.default is Parameter.empty
+    ]
+    if actual != expected:
+        raise TypeError(f"Incompatible batch-invariant call signature for {name}")
