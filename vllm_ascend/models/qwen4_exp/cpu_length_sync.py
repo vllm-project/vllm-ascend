@@ -89,6 +89,10 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             AscendGDNFusedAttentionBackend: (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder),
             PleShortConvAttentionBackend: (PleShortConvAttentionMetadataBuilder,),
         }
+        rings_backend = getattr(qsa_indexer, "QSARawKeyRingsBackend", None)
+        rings_builder = getattr(qsa_indexer, "QSARawKeyRingsMetadataBuilder", None)
+        if rings_backend is not None and rings_builder is not None:
+            allowed_builders[rings_backend] = (rings_builder,)
         target_pairs = tuple(
             (group.backend, type(group.get_metadata_builder(0)))
             for cache_groups in runner.attn_groups

@@ -605,12 +605,13 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 for group in groups_with_metadata_builders(attn_groups[group_id])
                 if hasattr(builder := group.get_metadata_builder(0), "mamba_aligned_state_indices")
             ]
-            if aligned_builders:
+            if aligned_builders or getattr(self, "qsa_rings", None) is not None:
                 ctx = self._ensure_align_ctx(kv_cache_config, mamba_group_ids, block_tables)
                 indices = ctx.compute_aligned_state_indices(input_batch.seq_lens, num_reqs)
-                index_views = self._get_aligned_state_index_views(indices)
-                for group_idx, builder in aligned_builders:
-                    builder.mamba_aligned_state_indices = index_views[group_idx]
+                if aligned_builders:
+                    index_views = self._get_aligned_state_index_views(indices)
+                    for group_idx, builder in aligned_builders:
+                        builder.mamba_aligned_state_indices = index_views[group_idx]
 
         model_specific_metadata = MambaHybridAttnMetadata(
             is_prefilling=is_prefilling,

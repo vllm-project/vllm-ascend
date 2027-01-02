@@ -28,11 +28,14 @@ def _build_qsa_token_metadata_kernel(
     logical_positions_ptr,
     visible_blocks_ptr,
     slot_mapping_ptr,
+    ring_block_table_ptr,
+    ring_slot_mapping_ptr,
     query_stride: tl.constexpr,
     seq_stride: tl.constexpr,
     common_slot_stride: tl.constexpr,
     block_table_stride_0: tl.constexpr,
     block_table_stride_1: tl.constexpr,
+    ring_block_table_stride: tl.constexpr,
     num_reqs,
     num_mapped_tokens,
     num_tokens,
@@ -40,6 +43,8 @@ def _build_qsa_token_metadata_kernel(
     storage_block_size: tl.constexpr,
     compress_ratio: tl.constexpr,
     circular_buffer_size: tl.constexpr,
+    ring_size: tl.constexpr,
+    HAS_RING: tl.constexpr,
     num_block_table_columns: tl.constexpr,
     pad_slot: tl.constexpr,
     TOKEN_BLOCK_SIZE: tl.constexpr,
@@ -81,6 +86,8 @@ def _build_qsa_token_metadata_kernel(
     visible = tl.maximum(tl.minimum(logical_position + 1, seq_len), 0)
     visible_blocks = (visible // compress_ratio).to(tl.int32)
     tl.store(visible_blocks_ptr + token_idx, visible_blocks, mask=store_mask)
+    common_slot = tl.load(common_slot_mapping_ptr + token_idx * common_slot_stride, mask=mapped, other=-1)
+    stored = common_slot >= 0
 
     if circular_buffer_size > 0:
         valid = (
@@ -116,13 +123,34 @@ def _build_qsa_token_metadata_kernel(
             mask=valid,
             other=-1,
         ).to(tl.int64)
-        valid &= physical_block >= 0
-        common_slot = tl.load(common_slot_mapping_ptr + token_idx * common_slot_stride, mask=mapped, other=-1)
-        valid &= common_slot >= 0
+        valid &= (physical_block >= 0) & stored
         slot = physical_block * storage_block_size + (compressed_position % storage_block_size)
         tl.store(
             slot_mapping_ptr + token_idx,
             tl.where(valid, slot, pad_slot),
+            mask=store_mask,
+        )
+    if HAS_RING:
+        # Raw-key rings ride in each request's running Mamba state block
+        # (column 0). Dummy batches can name live blocks, so only tokens that
+        # store KV write into the ring.
+        ring_block = tl.load(
+            ring_block_table_ptr + request_idx.to(tl.int64) * ring_block_table_stride,
+            mask=mapped,
+            other=0,
+        ).to(tl.int64)
+        ring_valid = (
+            mapped
+            & stored
+            & (logical_position >= 0)
+            & (token_idx.to(tl.int64) + ring_size >= query_end)
+            & (ring_block > 0)
+        )
+        safe_pos = tl.maximum(logical_position, 0)
+        ring_slot = ring_block * ring_size + (safe_pos % ring_size)
+        tl.store(
+            ring_slot_mapping_ptr + token_idx,
+            tl.where(ring_valid, ring_slot, pad_slot),
             mask=store_mask,
         )
 
@@ -137,6 +165,9 @@ def build_qsa_metadata_ascend(
     storage_block_size: int,
     compress_ratio: int,
     circular_buffer_size: int = 0,
+    ring_block_table: torch.Tensor | None = None,
+    ring_slot_mapping: torch.Tensor | None = None,
+    ring_size: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build QSA indexer metadata on Ascend AIV without AICPU SearchSorted/MaskedFill."""
     num_tokens = common_attn_metadata.num_actual_tokens
@@ -148,6 +179,9 @@ def build_qsa_metadata_ascend(
     num_reqs = common_attn_metadata.query_start_loc.shape[0] - 1
     assert num_reqs > 0
     num_search_steps = max(1, (num_reqs - 1).bit_length())
+    has_ring = ring_block_table is not None and ring_size > 0
+    if has_ring:
+        assert ring_slot_mapping is not None
 
     if num_tokens > 0:
         block_table = common_attn_metadata.block_table_tensor
@@ -162,11 +196,14 @@ def build_qsa_metadata_ascend(
             logical_positions,
             visible_blocks,
             slot_mapping,
+            ring_block_table if has_ring else block_table,
+            ring_slot_mapping if has_ring else slot_mapping,
             common_attn_metadata.query_start_loc.stride(0),
             common_attn_metadata.seq_lens.stride(0),
             common_attn_metadata.slot_mapping.stride(0),
             block_table.stride(0),
             block_table.stride(1),
+            ring_block_table.stride(0) if has_ring else 0,
             num_reqs=num_reqs,
             num_mapped_tokens=num_mapped_tokens,
             num_tokens=num_tokens,
@@ -174,6 +211,8 @@ def build_qsa_metadata_ascend(
             storage_block_size=storage_block_size,
             compress_ratio=compress_ratio,
             circular_buffer_size=circular_buffer_size,
+            ring_size=ring_size if has_ring else 1,
+            HAS_RING=has_ring,
             num_block_table_columns=block_table.shape[1],
             pad_slot=PAD_SLOT_ID,
             TOKEN_BLOCK_SIZE=token_block_size,
