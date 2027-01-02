@@ -537,6 +537,131 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.assertIn("job1", queue._cold_start_reqs)  # job key remains
         self.assertNotIn(r4.request_id, queue._cold_start_reqs["job1"])
 
+    def test_cold_start_budget_not_spent_on_repeated_skip_and_reprepend(self):
+        """Re-enqueuing a skipped request must keep its cold-start status and not spend budget."""
+        r1 = self._make_request("r1#job_name[job1]#")
+        r2 = self._make_request("r2#job_name[job1]#")
+        self.queue.add_request(r1)
+        self.queue.add_request(r2)
+
+        # Simulate upstream scheduler skipping the same request 3 times (pop + prepend_requests)
+        # plus one prepend_request.
+        for _ in range(3):
+            popped = self.queue.pop_request()
+            self.queue.prepend_requests([popped])
+        popped = self.queue.pop_request()
+        self.queue.prepend_request(popped)
+
+        self.assertIn("job1", self.queue._cold_start_reqs)
+        self.assertIn(r1.request_id, self.queue._cold_start_reqs["job1"])
+        self.assertIn(r2.request_id, self.queue._cold_start_reqs["job1"])
+        self.assertIsNotNone(self.queue._get_cold_start_request())
+
+        # 3rd distinct request still receives cold-start priority.
+        r3 = self._make_request("r3#job_name[job1]#")
+        self.queue.add_request(r3)
+        self.assertIn(r3.request_id, self.queue._cold_start_reqs["job1"])
+        self.assertEqual(len(self.queue._job_cold_start_ids["job1"]), self.queue._COLD_START_MIN_SAMPLES)
+
+        # 4th distinct request exceeds budget, and re-enqueuing it does not promote it or grow tracking.
+        r4 = self._make_request("r4#job_name[job1]#")
+        self.queue.add_request(r4)
+        self.assertNotIn(r4.request_id, self.queue._cold_start_reqs["job1"])
+        self.queue.remove_request(r4)
+        self.queue.prepend_requests([r4])
+        self.assertNotIn(r4.request_id, self.queue._cold_start_reqs["job1"])
+        self.assertEqual(len(self.queue._job_cold_start_ids["job1"]), self.queue._COLD_START_MIN_SAMPLES)
+
+    def test_cold_start_priority_preserved_over_regular_job_after_skips(self):
+        """A job skipped repeatedly still beats a higher-LPT regular job for its first N distinct requests."""
+        # Establish a non-cold-start long-decode job that would otherwise win LPT ordering.
+        for _ in range(3):
+            self.job_decode_estimator.observe("job_regular", 512)
+        for i in range(3):
+            r = self._make_request(f"reg{i}#job_name[job_regular]#")
+            self.queue.add_request(r)
+        reg_wait = self._make_request("reg3#job_name[job_regular]#")
+        self.queue.add_request(reg_wait)
+        for _ in range(3):
+            self.queue.pop_request()
+        self.assertNotIn("job_regular", self.queue._cold_start_reqs)
+
+        # New job with 2 requests; skip one 3 times.
+        c1 = self._make_request("c1#job_name[job_cold]#")
+        c2 = self._make_request("c2#job_name[job_cold]#")
+        self.queue.add_request(c1)
+        self.queue.add_request(c2)
+        for _ in range(3):
+            popped = self.queue.pop_request()
+            self.assertIn(popped, (c1, c2))
+            self.queue.prepend_requests([popped])
+
+        # Cold-start requests from job_cold still beat job_regular, and a 3rd distinct request does too.
+        c3 = self._make_request("c3#job_name[job_cold]#")
+        self.queue.add_request(c3)
+        scheduled = [self.queue.pop_request() for _ in range(3)]
+        self.assertEqual({r.request_id for r in scheduled}, {c1.request_id, c2.request_id, c3.request_id})
+        self.assertIs(self.queue.pop_request(), reg_wait)
+
+    def test_cold_start_budget_resets_after_job_bucket_drains(self):
+        """Draining a job bucket clears its cold-start ID set so a later wave gets a fresh budget."""
+        reqs = [self._make_request(f"r{i}#job_name[job1]#") for i in range(4)]
+        for r in reqs:
+            self.queue.add_request(r)
+        self.assertNotIn(reqs[3].request_id, self.queue._cold_start_reqs["job1"])
+
+        self.queue.remove_requests(reqs)
+        self.assertNotIn("job1", self.queue._job_cold_start_ids)
+        self.assertNotIn("job1", self.queue._cold_start_reqs)
+
+        fresh = self._make_request("r_fresh#job_name[job1]#")
+        self.queue.add_request(fresh)
+        self.assertIn(fresh.request_id, self.queue._cold_start_reqs["job1"])
+
+    def test_cold_start_lifetime_across_active_bucket_and_resubmitted_wave(self):
+        """Active job buckets keep their cold-start quota spent across overlapping waves,
+        then reset once the bucket drains so a re-submitted wave gets a fresh quota."""
+        # Wave 1: enqueue 4 requests; first 3 claim the cold-start budget, 4th does not.
+        wave1 = [self._make_request(f"w1_{i}#job_name[job1]#") for i in range(4)]
+        for req in wave1:
+            self.queue.add_request(req)
+
+        # Pop the first 3 cold-start requests (simulating admission + completion in running)
+        # while wave1[3] remains queued so job1's bucket stays active.
+        popped_cold = [self.queue.pop_request() for _ in range(3)]
+        self.assertEqual({r.request_id for r in popped_cold}, {r.request_id for r in wave1[:3]})
+        self.assertIn("job1", self.queue._job_buckets)
+        self.assertNotIn("job1", self.queue._cold_start_reqs)
+        self.assertEqual(len(self.queue._job_cold_start_ids["job1"]), self.queue._COLD_START_MIN_SAMPLES)
+
+        # Overlapping wave while job1's bucket is still non-empty must NOT re-trigger cold-start.
+        overlap_reqs = [self._make_request(f"w1_late_{i}#job_name[job1]#") for i in range(2)]
+        for req in overlap_reqs:
+            self.queue.add_request(req)
+        self.assertNotIn("job1", self.queue._cold_start_reqs)
+        self.assertIsNone(self.queue._get_cold_start_request())
+
+        # A genuinely new job arriving now still preempts job1's active non-cold-start backlog.
+        other_cold = self._make_request("other0#job_name[job2]#")
+        self.queue.add_request(other_cold)
+        self.assertIs(self.queue.pop_request(), other_cold)
+
+        # Drain job1's remaining backlog completely.
+        for _ in range(3):
+            self.queue.pop_request()
+        self.assertNotIn("job1", self.queue._job_buckets)
+        self.assertNotIn("job1", self.queue._job_cold_start_ids)
+
+        # Wave 2 (re-submitted after drain): receives a fresh _COLD_START_MIN_SAMPLES quota.
+        wave2 = [self._make_request(f"w2_{i}#job_name[job1]#") for i in range(4)]
+        for req in wave2:
+            self.queue.add_request(req)
+        self.assertEqual(
+            self.queue._cold_start_reqs["job1"],
+            {r.request_id for r in wave2[:3]},
+        )
+        self.assertNotIn(wave2[3].request_id, self.queue._cold_start_reqs["job1"])
+
     def test_remove_request_decreases_length(self):
         req = self._make_request("r1#job_name[job1]#")
         self.queue.add_request(req)

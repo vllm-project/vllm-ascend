@@ -377,7 +377,12 @@ class BatchJobAwareRequestQueue(RequestQueue):
         - Jobs are classified as LONG/SHORT based on predicted decode length
 
     Scheduling Priority:
-        1. Cold-start requests (first N requests per job) - highest priority
+        1. Cold-start requests (first N distinct requests per active job bucket) - highest priority.
+           The cold-start quota is scoped to the lifetime of the job's non-empty RequestBucket:
+           re-enqueuing an already-counted request after a scheduler skip restores its cold-start
+           priority without spending extra quota; overlapping waves arriving while the bucket stays
+           non-empty use regular scheduling; and once the bucket drains completely, a re-submitted
+           wave receives a fresh cold-start quota.
         2. Regular scheduling based on available tokens:
            - Available tokens > threshold (default 4096): prioritize long decode jobs
            - Available tokens <= threshold: prioritize short decode jobs
@@ -409,10 +414,14 @@ class BatchJobAwareRequestQueue(RequestQueue):
         self._job_name_parser = job_name_parser
         self._config = config
 
-        # Each job has its own RequestBucket
+        # Each job has its own RequestBucket while it has waiting requests.
         self._job_buckets: dict[str, RequestBucket] = {}
+        # Active cold-start request IDs currently waiting in _job_buckets[job_name].
         self._cold_start_reqs: dict[str, set[str]] = {}
-        self._job_req_count: dict[str, int] = {}
+        # Distinct request IDs (up to _COLD_START_MIN_SAMPLES) that have claimed the
+        # cold-start quota for the current lifetime of _job_buckets[job_name]; cleared
+        # when that bucket drains so a newly re-submitted wave gets a fresh quota.
+        self._job_cold_start_ids: dict[str, set[str]] = {}
         self._num_requests: int = 0
         self._peeked: Request | None = None
 
@@ -456,7 +465,7 @@ class BatchJobAwareRequestQueue(RequestQueue):
                     del self._cold_start_reqs[job_name]
             if bucket.is_empty():
                 del self._job_buckets[job_name]
-                self._job_req_count.pop(job_name, None)
+                self._job_cold_start_ids.pop(job_name, None)
 
     def remove_requests(self, requests: Any) -> None:
         for request in requests:
@@ -483,17 +492,28 @@ class BatchJobAwareRequestQueue(RequestQueue):
         return self._job_name_parser.parse(request.request_id)
 
     def _track_cold_start_req(self, request: Request) -> None:
-        """Track a request as a cold-start request if applicable."""
+        """Track *request* as cold-start if within the active job bucket's distinct-request quota.
+
+        At most ``_COLD_START_MIN_SAMPLES`` distinct request IDs are recorded per active
+        ``RequestBucket`` in ``_job_cold_start_ids[job_name]``. While the bucket remains
+        non-empty, later requests beyond those first N distinct IDs do not get cold-start
+        priority even after earlier cold-start requests complete. When the bucket drains
+        in ``remove_request()``, ``_job_cold_start_ids[job_name]`` is cleared so a new wave
+        re-submitted for ``job_name`` receives a fresh cold-start budget.
+        """
         job_name = self._get_job_name(request)
+        cold_start_ids = self._job_cold_start_ids.setdefault(job_name, set())
 
-        if job_name not in self._job_req_count:
-            self._job_req_count[job_name] = 0
-        self._job_req_count[job_name] += 1
+        if request.request_id in cold_start_ids:
+            # Re-enqueue of an already-counted cold-start request (e.g. skipped and
+            # prepended back): restore its active cold-start membership without
+            # spending additional budget.
+            self._cold_start_reqs.setdefault(job_name, set()).add(request.request_id)
+            return
 
-        if self._job_req_count[job_name] <= self._COLD_START_MIN_SAMPLES:
-            if job_name not in self._cold_start_reqs:
-                self._cold_start_reqs[job_name] = set()
-            self._cold_start_reqs[job_name].add(request.request_id)
+        if len(cold_start_ids) < self._COLD_START_MIN_SAMPLES:
+            cold_start_ids.add(request.request_id)
+            self._cold_start_reqs.setdefault(job_name, set()).add(request.request_id)
 
     def _get_or_create_job_bucket(self, job_name: str) -> RequestBucket:
         """Get or create a RequestBucket for a job."""
