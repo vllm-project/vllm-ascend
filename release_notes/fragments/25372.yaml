@@ -1,0 +1,4 @@
+pr: 25372
+entries:
+  - category: bugfix
+    text: Fixed 32-bit integer overflow in MC2 dispatch_ffn_combine workspace size and offset calculations on large workloads across standard, BF16, and W4A8 kernels.

@@ -257,12 +257,12 @@ static ge::graphStatus DispatchFFNCombineW4A8TilingFuncImpl(gert::TilingContext 
     // ptrC/ptrC2 alias reuse: allocate max(N, n2), not N + n2
     // ptrA1Int4/ptrA2Int4 alias reuse: allocate max(K, k2), not K + k2
     // (lifetimes separated by SyncAll barrier after GMM1 loop, same pattern as W8A8 ptrA/ptrPermutedToken)
-    uint64_t cocWorkspace = (info.M + 256 - 1) / 256 * 256 * info.topK * sizeof(int32_t) +
-                            info.worldSize * info.worldSize * info.expertPerRank * sizeof(int32_t) * 2 +
-                            info.maxOutputSize * sizeof(float) * 2 +
-                            info.maxOutputSize * std::max(info.N, n2) * sizeof(int16_t) * 2 +
-                            info.maxOutputSize * std::max(info.K, k2) +
-                            info.worldSize * sizeof(int32_t) * 16;
+    uint64_t cocWorkspace = static_cast<uint64_t>((info.M + 256 - 1) / 256 * 256) * info.topK * sizeof(int32_t) +
+                            static_cast<uint64_t>(info.worldSize) * info.worldSize * info.expertPerRank * sizeof(int32_t) * 2 +
+                            static_cast<uint64_t>(info.maxOutputSize) * sizeof(float) * 2 +
+                            static_cast<uint64_t>(info.maxOutputSize) * std::max(info.N, n2) * sizeof(int16_t) * 2 +
+                            static_cast<uint64_t>(info.maxOutputSize) * std::max(info.K, k2) +
+                            static_cast<uint64_t>(info.worldSize) * sizeof(int32_t) * 16;
 
     workSpaces[0] = SYSTEM_NEED_WORKSPACE + std::max(cocWorkspace, initRoutingWorkspace);
 
