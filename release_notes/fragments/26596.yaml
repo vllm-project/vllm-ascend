@@ -1,0 +1,9 @@
+pr: 26596
+entries:
+  - category: performance
+    text: >-
+      For dedicated pipeline-parallel prefill with asynchronous scheduling, you can select
+      `--scheduler-cls vllm_ascend.core.pipeline_prefill_scheduler.PipelinePrefillAsyncScheduler`
+      to limit each batch according to prompt length. On A3 with MiniMax M3.1 Flash and
+      4K cold inputs at concurrency 32, mean time to first token fell by 33.3%.
+      Throughput varied across runs. The default scheduler is unchanged.
