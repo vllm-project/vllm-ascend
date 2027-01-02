@@ -620,18 +620,26 @@ class AscendW4A8MXFPDSDynamicFusedMoEMethod(AscendW4A8MXFPDynamicFusedMoEMethod)
     model_dtype = None
     quant_type: QuantType = QuantType.W4A8MXFP
 
-    def get_dynamic_quant_param(
-        self, num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
-    ) -> dict[str, Any]:
-        param_dict = {}
-        param_dict["w13_weight_scale"] = torch.empty(
-            num_experts,
-            2 * intermediate_size_per_partition,
-            hidden_sizes // self.group_size,
-            dtype=torch.float8_e8m0fnu,
-        )
+    def process_weights_after_loading(self, layer):
+        # vLLM restores checkpoint parameters on reload, but keeps our layer
+        # flag. Only fresh byte scales need packing again. Expert lists no
+        # longer have batched scale parameters.
+        if getattr(layer, "_mxfp4_transformed", False):
+            scale = getattr(layer, "w13_weight_scale", None)
+            if scale is None or scale.dtype != torch.uint8 or hasattr(layer, "_deepgemm_mega_moe"):
+                return
+            layer._mxfp4_transformed = False
 
-        param_dict["w2_weight_scale"] = torch.empty(
-            num_experts, hidden_sizes, intermediate_size_per_partition // self.group_size, dtype=torch.float8_e8m0fnu
-        )
-        return param_dict
+        # TODO: Remove the byte views when aclnnInplaceZero supports E8M0 on
+        # Ascend 950. Inherit the uint8 allocation so vLLM can zero it during
+        # reload. copy_weight_ preserves the checkpoint's E8M0 bit patterns.
+        for scale in (layer.w13_weight_scale, layer.w2_weight_scale):
+            scale.data = scale.data.view(torch.float8_e8m0fnu)
+        super().process_weights_after_loading(layer)
+
+    def restore_weights_for_rl_loading(self, layer):
+        if not getattr(layer, "_mxfp4_transformed", False):
+            return
+        super().restore_weights_for_rl_loading(layer)
+        for scale in (layer.w13_weight_scale, layer.w2_weight_scale):
+            scale.data = scale.data.view(torch.uint8)
