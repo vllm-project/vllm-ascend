@@ -1,0 +1,13 @@
+pr: 21708
+entries:
+  - category: feature
+    text: >-
+      Added HuggingFace LoRA adapter support for DeepSeek-V4 text and multimodal
+      models (enable with `--enable-lora`, disabled by default), covering
+      attention, indexer, per-expert MoE, and shared-expert projections. Input
+      embedding and LM-head adapters are supported when
+      `--enable-lora-embedding-modules` is enabled; vision tower and aligner
+      weights remain frozen and `--enable-moe-shared-loras` is rejected at
+      startup.
+    model: deepseek-v4
+    hardware: [A3]
