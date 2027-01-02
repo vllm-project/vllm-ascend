@@ -141,20 +141,31 @@ class LocalSimilarityIndex:
             return
         target = int(self._config.max_capacity * self._config.lower_watermark)
         victims = random.sample(list(self.similarity_cache), len(self.similarity_cache) - target)
+        affected_phashes: set[int] = set()
         for mm_hash in victims:
             item = self.similarity_cache.pop(mm_hash)
-            removed = set(item.resized_keys)
-            keys = [key for key in self.phash_to_resized_mm_hashes[item.phash] if key not in removed]
-            if keys:
-                self.phash_to_resized_mm_hashes[item.phash] = keys
+            affected_phashes.add(item.phash)
+        surviving_keys_by_phash: dict[int, list[str]] = {}
+        for item in self.similarity_cache.values():
+            if item.phash not in affected_phashes:
                 continue
-            del self.phash_to_resized_mm_hashes[item.phash]
+            keys = surviving_keys_by_phash.setdefault(item.phash, [])
+            for resized_key in item.resized_keys:
+                if resized_key not in keys:
+                    keys.append(resized_key)
+        for phash in affected_phashes:
+            keys = surviving_keys_by_phash.get(phash)
+            if keys:
+                self.phash_to_resized_mm_hashes[phash] = keys
+                continue
+            self.phash_to_resized_mm_hashes.pop(phash, None)
             if self._config.max_hamming > 0:
-                for band in bands(item.phash):
-                    bucket = self._phash_band_index[band]
-                    bucket.discard(item.phash)
-                    if not bucket:
-                        del self._phash_band_index[band]
+                for band in bands(phash):
+                    bucket = self._phash_band_index.get(band)
+                    if bucket is not None:
+                        bucket.discard(phash)
+                        if not bucket:
+                            del self._phash_band_index[band]
 
     def report_cache_statistics(self, scheduler_id: str, counts: CacheStatistics) -> CacheStatisticsSnapshot:
         return self._statistics.report(scheduler_id, counts)
