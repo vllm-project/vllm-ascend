@@ -306,7 +306,6 @@ class TestPrCiPrepare(unittest.TestCase):
             (200, {"role_name": "custom-writer", "permission": "write"}),
             (200, {"statuses": [{"context": "ci-basic", "state": "success"}]}),
             (201, {}),
-            (200, {"check_runs": []}),
             (201, {}),
         ]
         with mock.patch.object(prep, "gh_request", side_effect=responses):
@@ -345,7 +344,6 @@ class TestPrCiPrepare(unittest.TestCase):
                     (200, self._make_pr(labels=labels)),
                     (200, {"statuses": statuses}),
                     *[(201, {}) for _ in expected],
-                    (200, {"check_runs": []}),
                     (201, {}),
                 ]
                 with mock.patch.object(prep, "gh_request", side_effect=responses) as api:
@@ -354,48 +352,44 @@ class TestPrCiPrepare(unittest.TestCase):
                 self.assertEqual(out["basic_missing"], str("ci-basic" in expected).lower())
                 posts = [call.args for call in api.call_args_list if call.kwargs.get("method") == "POST"]
                 run_url = "https://github.com/o/r/actions/runs/99"
-                self.assertEqual([body["context"] for _, _, body in posts[:-1]], expected)
-                for url, token, body in posts[:-1]:
+                self.assertEqual([body["context"] for _, _, body in posts], [*expected, "ci-gate"])
+                for url, token, body in posts:
                     self.assertTrue(url.endswith("/statuses/abc1234"))
                     self.assertEqual((token, body["state"], body["target_url"]), ("gh-tok", "pending", run_url))
-                gate_url, gate_token, gate = posts[-1]
-                self.assertTrue(gate_url.endswith("/check-runs"))
-                self.assertEqual(
-                    (gate_token, gate["name"], gate["status"], gate["details_url"]),
-                    ("gh-tok", "ci-gate", "queued", run_url),
-                )
+                self.assertEqual(posts[-1][2]["description"], "waiting for required CI suites")
 
-    def test_write_gate_pending_patches_existing_and_falls_back_on_422(self) -> None:
-        existing_run = {
-            "id": 901,
-            "name": "ci-gate",
-            "app": {"slug": "github-actions"},
-            "external_id": prep.GATE_CHECK_EXTERNAL_ID,
-            "status": "in_progress",
-        }
-        # Happy path: PATCHes the existing non-terminal (legacy in_progress) check run
-        methods: list[str] = []
-        responses = iter([(200, {"check_runs": [existing_run]}), (200, {})])
+    def test_write_pending_status_for_gate_context(self) -> None:
+        responses = iter([(201, {})])
+        sent: list[tuple[str, str, dict | None]] = []
 
         def fake_req(url, token, body=None, method=None):
-            methods.append(method or "GET")
+            sent.append((url, token, body))
             return next(responses)
 
         with mock.patch.object(prep, "gh_request", side_effect=fake_req):
-            prep.write_gate_pending("o/r", "abc", "https://example/run/1", "gh-tok")
-        self.assertEqual(methods, ["GET", "PATCH"])
-
-        # Fallback path: PATCH 422 -> POST new check run
-        methods2: list[str] = []
-        responses2 = iter([(200, {"check_runs": [existing_run]}), (422, {}), (201, {})])
-
-        def fake_req2(url, token, body=None, method=None):
-            methods2.append(method or "GET")
-            return next(responses2)
-
-        with mock.patch.object(prep, "gh_request", side_effect=fake_req2):
-            prep.write_gate_pending("o/r", "abc", "https://example/run/1", "gh-tok")
-        self.assertEqual(methods2, ["GET", "PATCH", "POST"])
+            prep.write_pending_status(
+                "o/r",
+                "abc",
+                "ci-gate",
+                "https://example/run/1",
+                "gh-tok",
+                description="waiting for required CI suites",
+            )
+        self.assertEqual(
+            sent,
+            [
+                (
+                    "https://api.github.com/repos/o/r/statuses/abc",
+                    "gh-tok",
+                    {
+                        "state": "pending",
+                        "context": "ci-gate",
+                        "description": "waiting for required CI suites",
+                        "target_url": "https://example/run/1",
+                    },
+                )
+            ],
+        )
 
     def test_cmd_context_validates_title_and_falls_back_to_base_repo(self) -> None:
         base_env = {

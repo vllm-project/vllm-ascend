@@ -432,75 +432,26 @@ def is_run_in_flight(repo: str, run_id: int | None, current_run_id: int, token: 
     return data.get("status") != "completed"
 
 
-GATE_CHECK_EXTERNAL_ID = "vllm-ascend-ci-gate"
-
-
-def write_gate_pending(repo: str, sha: str, target_url: str, token: str) -> None:
-    """Reset the required ci-gate Check Run to queued before new suites run."""
-    output = {
-        "title": "Waiting for the required CI suites to finish",
-        "summary": "Newly triggered PR CI suite(s) are running; `ci-gate` will re-evaluate when they finish.",
-    }
-    lcode, ldata = gh_request(
-        f"{API_ROOT}/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&per_page=100",
-        token,
-    )
-    existing_active = None
-    if lcode == 200 and isinstance(ldata, dict):
-        for cr in sorted(ldata.get("check_runs") or [], key=lambda c: int(c.get("id") or 0), reverse=True):
-            if (
-                cr.get("name") == "ci-gate"
-                and (cr.get("app") or {}).get("slug") == "github-actions"
-                and cr.get("external_id") == GATE_CHECK_EXTERNAL_ID
-                and cr.get("status") in ("queued", "in_progress")
-            ):
-                existing_active = cr
-                break
-
-    # "queued" reads as a static "Queued" badge: nothing of this gate is
-    # executing while the suites run, and it is non-terminal for branch
-    # protection exactly like "in_progress".
-    payload = {
-        "status": "queued",
-        "details_url": target_url,
-        "external_id": GATE_CHECK_EXTERNAL_ID,
-        "output": output,
-    }
-    if existing_active is not None:
-        code, _ = gh_request(
-            f"{API_ROOT}/repos/{repo}/check-runs/{existing_active['id']}",
-            token,
-            payload,
-            method="PATCH",
-        )
-        print(f"ci-gate -> queued (PATCH HTTP {code})")
-        if code == 200:
-            return
-        if code not in (403, 404, 422):
-            raise RuntimeError(f"Failed to update pending check run for ci-gate (HTTP {code})")
-
-    code, _ = gh_request(
-        f"{API_ROOT}/repos/{repo}/check-runs",
-        token,
-        {"name": "ci-gate", "head_sha": sha, **payload},
-        method="POST",
-    )
-    print(f"ci-gate -> queued (POST HTTP {code})")
-    if code != 201:
-        raise RuntimeError(f"Failed to create pending check run for ci-gate (HTTP {code})")
-
-
-def write_pending_status(repo: str, sha: str, context: str, target_url: str, token: str) -> None:
+def write_pending_status(
+    repo: str,
+    sha: str,
+    context: str,
+    target_url: str,
+    token: str,
+    description: str = "suite running",
+) -> None:
     # Written by the prepare job of the run that is about to execute the
     # suite, so "running" (not "queued") is the honest display for the whole
-    # window until publish-suite-status posts the final state.
+    # window until publish-suite-status posts the final state. Commit statuses
+    # avoid the GITHUB_TOKEN check-run check-suite attachment issue, so
+    # ci-gate is published the same way.
     code, _ = gh_request(
         f"{API_ROOT}/repos/{repo}/statuses/{sha}",
         token,
         {
             "state": "pending",
             "context": context,
-            "description": "suite running",
+            "description": description,
             "target_url": target_url,
         },
         method="POST",
@@ -634,7 +585,14 @@ def cmd_resolve(output_path: str) -> int:
     target_url = f"{env['GITHUB_SERVER_URL']}/{repo}/actions/runs/{run_id}"
     for context in missing:
         write_pending_status(repo, head_sha, context, target_url, gh_app_token)
-    write_gate_pending(repo, head_sha, target_url, gh_app_token)
+    write_pending_status(
+        repo,
+        head_sha,
+        "ci-gate",
+        target_url,
+        gh_app_token,
+        description="waiting for required CI suites",
+    )
 
     # The last missing suite determines selection. Basic checks can run alongside it.
     base_out.update(
