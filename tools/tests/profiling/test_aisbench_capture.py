@@ -1,5 +1,6 @@
 """Capture selection and failure propagation through AISBench."""
 
+import ast
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +26,7 @@ def benchmark(tmp_path, monkeypatch):
     trace = Path(target.raw_trace_dir)
     trace.mkdir(parents=True)
     (trace / "raw.bin").write_bytes(b"trace")
-    (tmp_path / "chat.py").write_text("models = [dict(\n    model='model',\n)]\n")
+    (tmp_path / "chat.py").write_text("models = [dict(\n    model = 'model',\n    path='path',\n)]\n")
     (tmp_path / "perf.py").write_text(
         "datasets = [dict(\n    path='data',\n    inferencer=dict(type=GenInferencer),\n)]\n"
     )
@@ -88,6 +89,24 @@ def test_only_selected_benchmarks_use_the_capture_adapter(benchmark, tmp_path, m
         assert "TimedGenInferencer" not in dataset
         benchmark.factory.assert_not_called()
         assert manifest["benchmarks"] == []
+
+
+def test_profiled_configs_preserve_paths(benchmark, tmp_path):
+    benchmark.config.update(dataset_path_local=r"C:\Users\bench\test data", model_path='/models/temperature/model="A"')
+    model = r"C:\temp\new model"
+    with aisbench.AisbenchRunner(model, 8000, benchmark.config):
+        pass
+
+    def config_values(filename):
+        tree = ast.parse((tmp_path / filename).read_text(encoding="utf-8"))
+        return {
+            node.arg: ast.literal_eval(node.value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.keyword) and node.arg in {"model", "path"}
+        }
+
+    assert config_values("perf_custom.py") == {"path": benchmark.config["dataset_path_local"]}
+    assert config_values("chat_custom.py") == {"model": model, "path": benchmark.config["model_path"]}
 
 
 def test_missing_inventory_stops_before_launch(benchmark):

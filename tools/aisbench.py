@@ -50,6 +50,15 @@ AISBENCH_STOP_TIMEOUT_SECONDS = 8
 AISBENCH_ERROR_TAIL_CHARS = 4000
 
 
+def _set_config_paths(content: str, **values: str) -> str:
+    # Emit Python string literals in one pass so neither regex escapes nor
+    # other field substitutions can reinterpret the inserted paths.
+    if not values:
+        return content
+    keys = "|".join(map(re.escape, values))
+    return re.sub(rf"\b({keys})[ \t]*=.*", lambda m: f"{m[1]}={values[m[1]]!r},", content)
+
+
 class AisbenchCleanupError(RuntimeError):
     """A failed cleanup must stop scheduling further benchmark cases."""
 
@@ -326,15 +335,16 @@ class AisbenchRunner:
                 self.dataset_path = os.path.join(self.dataset_path, "textvqa_val.jsonl")
             with open(conf_path, encoding="utf-8") as f:
                 content = f.read()
-            if self._is_synthetic_dataset():
+            synthetic = self._is_synthetic_dataset()
+            if synthetic:
                 content = self._render_synthetic_dataset_conf(content)
-            else:
-                content = re.sub(r"path=.*", f'path="{self.dataset_path}",', content)
             if self.profile_marker is not None:
                 content, replacements = re.subn(r"\btype\s*=\s*GenInferencer\b", "type=TimedGenInferencer", content)
                 if replacements == 0:
                     raise ArtifactError("Unsupported AISBench inferencer type for profiling")
                 content = "from tools.profiling.aisbench_request_marker import TimedGenInferencer\n" + content
+            if not synthetic:
+                content = _set_config_paths(content, path=str(self.dataset_path))
             conf_path_new = os.path.join(DATASET_CONF_DIR, f"{self.dataset_conf}_custom.py")
             with open(conf_path_new, "w", encoding="utf-8") as f:
                 f.write(content)
@@ -343,7 +353,6 @@ class AisbenchRunner:
         conf_path = os.path.join(REQUEST_CONF_DIR, f"{self.request_conf}.py")
         with open(conf_path, encoding="utf-8") as f:
             content = f.read()
-        content = re.sub(r"model=.*", f'model="{self.model}",', content)
         content = re.sub(r"host_port.*", f"host_port={self.port},", content)
         content = re.sub(r"host_ip.*", f'host_ip="{self.host_ip}",', content)
         content = re.sub(r"max_out_len.*", f"max_out_len={self.max_out_len},", content)
@@ -377,7 +386,6 @@ class AisbenchRunner:
                 content,
             )
         if self.task_type == "performance":
-            content = re.sub(r"path=.*", f'path="{self.model_path}",', content)
             content = re.sub(r"request_rate.*", f"request_rate={self.request_rate},", content)
             content = re.sub(r"temperature.*", "temperature=0,", content)
             content = re.sub(r"ignore_eos.*", "ignore_eos=True,", content)
@@ -387,6 +395,10 @@ class AisbenchRunner:
             content = re.sub(r"temperature.*", f"temperature={self.temperature},", content)
         if self.no_pred:
             content = re.sub(r"pred_postprocessor.*", "#pred_postprocessor", content)
+        paths = {"model": self.model}
+        if self.task_type == "performance":
+            paths["path"] = str(self.model_path)
+        content = _set_config_paths(content, **paths)
         conf_path_new = os.path.join(REQUEST_CONF_DIR, f"{self.request_conf}_custom.py")
         with open(conf_path_new, "w", encoding="utf-8") as f:
             f.write(content)
