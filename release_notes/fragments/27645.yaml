@@ -1,0 +1,7 @@
+pr: 27645
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect FP16 linear outputs in batch-invariant mode when large
+      intermediate products overflowed before bias was applied. Bias is now
+      added during FP32 accumulation, with no configuration changes required.

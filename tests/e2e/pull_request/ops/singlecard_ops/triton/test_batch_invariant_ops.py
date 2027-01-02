@@ -106,6 +106,120 @@ def test_linear_persistent_kernel_precision(dtype, m, k, n):
 
 
 @pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float16,
+        torch.bfloat16,
+        pytest.param(
+            torch.float32,
+            marks=pytest.mark.skipif(
+                get_ascend_device_type() == AscendDeviceType.A5,
+                reason="Existing FP32 dot precision exceeds this test's tolerance on some A5 devices",
+            ),
+        ),
+    ],
+)
+def test_linear_persistent_bias_precision(dtype):
+    """Fused bias must match the fp32 reference and remain batch-invariant."""
+    torch.manual_seed(SEED)
+    m, k, n = 17, 65, 131
+    x = (torch.randn((m, k), dtype=torch.float32) * 0.2).to(dtype=dtype, device=DEVICE)
+    weight = (torch.randn((n, k), dtype=torch.float32) * 0.2).to(dtype=dtype, device=DEVICE)
+    bias = (torch.randn((n,), dtype=torch.float32) * 0.1).to(dtype=dtype, device=DEVICE)
+
+    actual = linear_persistent(x, weight, bias)
+    expected = (x.cpu().float() @ weight.cpu().float().T + bias.cpu().float()).to(dtype)
+    assert_kernel_close(actual, expected)
+
+    single = linear_persistent(x[:1], weight, bias)
+    torch.testing.assert_close(single.cpu(), actual[:1].cpu(), rtol=0, atol=0)
+
+    bias_storage = torch.full((n * 2,), torch.nan, dtype=dtype, device=DEVICE)
+    bias_storage[::2] = bias
+    strided_bias = bias_storage[::2]
+    strided_actual = linear_persistent(x, weight, strided_bias)
+    assert_kernel_close(strided_actual, expected)
+
+    empty_m = linear_persistent(x[:0], weight, bias)
+    assert_kernel_close(empty_m, expected[:0])
+    empty_n = linear_persistent(x, weight[:0], bias[:0])
+    assert_kernel_close(empty_n, expected[:, :0])
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+def test_linear_batch_invariant_fp16_bias_overflow():
+    """Bias must be added before the fp32 accumulator is cast to fp16."""
+    x = torch.full((64, 16), 64, dtype=torch.float16, device=DEVICE)
+    weight = torch.full((128, 16), 64, dtype=torch.float16, device=DEVICE)
+    bias = torch.full((128,), -32768, dtype=torch.float16, device=DEVICE)
+
+    actual = linear_batch_invariant(x, weight, bias)
+    expected = (x.cpu().float() @ weight.cpu().float().T + bias.cpu().float()).to(torch.float16)
+
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+def test_linear_batch_invariant_mixed_dtype_bias_compatibility():
+    """Direct calls outside the aten::linear contract keep PyTorch dtype promotion."""
+    x = (torch.randn((7, 65), dtype=torch.float32) * 0.2).to(dtype=torch.float16, device=DEVICE)
+    weight = (torch.randn((131, 65), dtype=torch.float32) * 0.2).to(dtype=torch.float16, device=DEVICE)
+    bias = (torch.randn((131,), dtype=torch.float32) * 0.1).to(dtype=torch.float32, device=DEVICE)
+
+    actual = linear_batch_invariant(x, weight, bias)
+    rounded_product = (x.cpu().float() @ weight.cpu().float().T).to(torch.float16)
+    expected = rounded_product.float() + bias.cpu().float()
+
+    assert actual.dtype == torch.float32
+    assert_kernel_close(actual, expected)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+def test_linear_batch_invariant_broadcast_bias_compatibility():
+    """The fallback must restore leading dimensions before broadcasting bias."""
+    torch.manual_seed(SEED)
+    input_ = (torch.randn((2, 3, 65), dtype=torch.float32) * 0.2).to(dtype=torch.float16, device=DEVICE)
+    weight = (torch.randn((131, 65), dtype=torch.float32) * 0.2).to(dtype=torch.float16, device=DEVICE)
+    bias = (torch.randn((2, 1, 131), dtype=torch.float32) * 0.1).to(dtype=torch.float16, device=DEVICE)
+
+    actual = linear_batch_invariant(input_, weight, bias)
+    expected = (torch.matmul(input_.cpu().float(), weight.cpu().float().T) + bias.cpu().float()).to(torch.float16)
+
+    assert actual.shape == (2, 3, 131)
+    assert_kernel_close(actual, expected)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+def test_linear_persistent_bias_input_validation():
+    """Direct fused calls must reject device and dtype mismatches before launch."""
+    x = torch.randn((7, 65), dtype=torch.float16, device=DEVICE)
+    weight = torch.randn((131, 65), dtype=torch.float16, device=DEVICE)
+    bias = torch.randn((131,), dtype=torch.float16, device=DEVICE)
+
+    with pytest.raises(AssertionError, match="Device mismatch"):
+        linear_persistent(x, weight, bias.cpu())
+    with pytest.raises(AssertionError, match="Dtype mismatch"):
+        linear_persistent(x, weight, bias.float())
+
+
+@pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
 @pytest.mark.parametrize(
@@ -202,7 +316,8 @@ def test_softmax_batch_invariant_numerical_stability(dtype):
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_matmul_wrappers_2d_precision(dtype):
@@ -216,7 +331,7 @@ def test_matmul_wrappers_2d_precision(dtype):
     addmm_actual = addmm_batch_invariant(bias, x, weight.T)
     linear_actual = linear_batch_invariant(x, weight, bias)
     mm_expected = (x.cpu().float() @ weight.cpu().float().T).to(dtype)
-    biased_expected = (mm_expected.float() + bias.cpu().float()).to(dtype)
+    biased_expected = (x.cpu().float() @ weight.cpu().float().T + bias.cpu().float()).to(dtype)
 
     assert_kernel_close(mm_actual, mm_expected)
     assert_kernel_close(addmm_actual, biased_expected)
@@ -308,7 +423,8 @@ def test_softmax_batch_invariant_honors_float32_dtype():
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
