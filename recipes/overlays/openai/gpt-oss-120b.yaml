@@ -1,0 +1,100 @@
+# Source: https://docs.vllm.ai/projects/ascend/en/v0.23.0/tutorials/models/gpt-oss-120b.html
+meta:
+  hardware:
+    ascend_910b: verified
+    ascend_910c: supported
+  default_variant:
+    ascend_910b: ascend_bf16
+    ascend_910c: ascend_bf16
+
+variants:
+  ascend_bf16:
+    model_id: unsloth/gpt-oss-120b-BF16
+    hub: modelscope
+    label: BF16 (Ascend)
+    precision: bf16
+    vram_minimum_gb: 234
+    description: BF16 checkpoint for the historical vLLM Ascend 0.23.0.post1 deployment.
+    supported_hardware: [ascend_910b, ascend_910c]
+    supported_frontends: [python]
+    supported_features: []
+    tp: {ascend_910b: 8, ascend_910c: 4}
+    extra_env:
+      HCCL_OP_EXPANSION_MODE: AIV
+      HCCL_BUFFSIZE: "512"
+      NPU_MEMORY_FRACTION: "0.95"
+      OMP_PROC_BIND: "false"
+      TASK_QUEUE_ENABLE: "1"
+      OMP_NUM_THREADS: "1"
+      TIKTOKEN_ENCODINGS_BASE: /workspace/tiktoken_encodings
+    extra_args:
+      - --served-model-name
+      - gpt-oss-120b-bf16
+      - --port
+      - "8000"
+      - --trust-remote-code
+      - --max-num-seqs
+      - "4"
+      - --gpu-memory-utilization
+      - "0.90"
+      - --max-model-len
+      - "4096"
+      - --max-num-batched-tokens
+      - "4096"
+      - --enable-expert-parallel
+      - --compilation-config
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,3,4]}'
+    hardware_overrides:
+      ascend_910b:
+        extra_env:
+          ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1
+        docker_serve_command: vllm serve
+        install: {pip: false}
+      ascend_910c:
+        extra_env:
+          ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3"
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        docker_serve_command: vllm serve
+        install: {pip: false}
+
+presets:
+  ascend_a2_tp8:
+    label: A2 BF16 TP8
+    hardware: ascend_910b
+    variants: [ascend_bf16]
+    strategy: single_node_tp
+    default: true
+    tp: 8
+  ascend_a3_tp4:
+    label: A3 BF16 TP4
+    hardware: ascend_910c
+    variants: [ascend_bf16]
+    strategy: single_node_tp
+    default: true
+    tp: 4
+
+guide_sections:
+  ascend: |
+    ## Ascend A2 and A3
+
+    vLLM Ascend discontinued GPT-OSS support in v0.30.0. Use the pinned
+    v0.23.0.post1 image and the BF16 checkpoint for this historical deployment.
+    Use eight 64 GB NPUs on A2 or four on A3. The context limit is 4096 tokens.
+    On 910B3, TP4 loaded the BF16 weights but left no room for KV cache
+    blocks at 90% memory utilization. TP8 passed English and Chinese chat
+    requests on one A2 host. The A3 preset follows the historical tutorial.
+
+    Download both Harmony encodings on the host before starting the service:
+
+    ```bash
+    mkdir -p tiktoken_encodings
+    for name in o200k_base cl100k_base; do
+      curl -fL "https://openaipublic.blob.core.windows.net/encodings/$name.tiktoken" -o "tiktoken_encodings/$name.tiktoken"
+    done
+    ```
+
+    Add `-v "$PWD/tiktoken_encodings:/workspace/tiktoken_encodings:ro"` to
+    `docker run`. For a local checkpoint, mount its directory and replace the
+    model ID with its container path. Send requests to `/v1/chat/completions`
+    using the served model name `gpt-oss-120b-bf16`.
