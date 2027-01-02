@@ -133,7 +133,8 @@ def test_npu_worker_reuses_upstream_worker_protocol() -> None:
 
 
 def test_npu_spec_caches_worker_without_upstream_platform_gate(monkeypatch) -> None:
-    spec = NPUOffloadingSpec(_make_config({"cpu_bytes_to_use": 1024}))
+    spec = NPUOffloadingSpec(_make_config({"cpu_bytes_to_use": NPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT}))
+    assert spec.num_chunks == 1
     worker = object()
     create_calls = 0
 
