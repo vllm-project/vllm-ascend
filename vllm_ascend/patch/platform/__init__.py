@@ -53,7 +53,12 @@ import vllm_ascend.patch.platform.patch_preload  # noqa: F401
 #       Upstream builds the scheduler config from scratch, so it lacks the
 #       Ascend annotations the worker cache config carries (the transfer config
 #       and the DSpark context/draft-only group ids).
+#       The builder also lacks worker memory budgets when it forms the groups.
 #    How:
+#       Size eligible private DSpark decode pools before stage projection so
+#       the worker views and scheduler agree on the number of draft pages.
+#       For independent pools, compute startup memory and concurrency from
+#       separate group totals until core supports multiple device pools.
 #       Carry those annotations from the first worker config onto the scheduler
 #       config. The builder's own ``scheduler_metadata_fields`` names the
 #       forwarded fields; an explicit list is the fallback for configs built
@@ -63,8 +68,9 @@ import vllm_ascend.patch.platform.patch_preload  # noqa: F401
 #    Related PR (if no, explain why):
 #       vLLM #71176 exposes the stage plan to both halves of Mooncake.
 #    Future Plan:
-#       Remove this patch once upstream keeps Ascend's scheduler annotations or
-#       the workers stop stamping them.
+#       Move sizing into the builder once it receives profiled memory before
+#       projection. Drop annotation forwarding once upstream preserves those
+#       fields or the workers stop stamping them.
 #       Track removal in https://github.com/vllm-project/vllm-ascend/issues/25940
 #
 # ** File: platform/patch_example_connector.py **
@@ -112,7 +118,10 @@ import vllm_ascend.patch.platform.patch_preload  # noqa: F401
 # by that request; releasing shared blocks does not return capacity to the
 # pool. Uncapped allocation and full-attention managers retain upstream
 # behavior. Main uses upstream's recycling-aware admission calculation.
-# Upstream plan: remove this patch once v0.36.0 support ends.
+# Remove the sliding-window compatibility code once v0.36.0 support ends.
+# On both lanes, Scheduler.__init__ also binds the live prefill reservations
+# to a private DSpark manager only. Core exposes only target-block counts
+# to allocate_slots. Remove this bridge when admission is pool-aware (#29037).
 
 import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F401,E402
 

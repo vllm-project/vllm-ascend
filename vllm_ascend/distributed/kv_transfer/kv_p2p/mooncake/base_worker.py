@@ -34,6 +34,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
+from vllm_ascend.core.dspark_block_pool import DSparkWindowManager
 from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
@@ -711,6 +712,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 group_index = self.layer_name_to_group_index[layer_name]
                 group = self.kv_cache_config.kv_cache_groups[group_index]
                 is_circular = issubclass(group.manager_cls, CircularBufferManager)
+                logical_blocks = self.num_blocks
+                if group.manager_cls is DSparkWindowManager:
+                    logical_blocks = self.kv_cache_config.num_blocks_of(tensor_config)
                 spec_index = self.layer_name_to_spec_index[layer_name]
                 spec = self.kv_cache_specs[spec_index]
                 caches = as_kv_cache_tensors(cache_or_caches)
@@ -765,7 +769,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)
                         block_shapes.append(block_shape)
-                        block_size_scales.append(tensor_num_blocks // self.num_blocks)
+                        if group.manager_cls is DSparkWindowManager and tensor_num_blocks % logical_blocks:
+                            raise ValueError("DSpark transfer view does not match draft capacity")
+                        block_size_scales.append(tensor_num_blocks // logical_blocks)
 
                 layer_names.append(layer_name)
                 # The first component is K. TP grouping uses its head axis;

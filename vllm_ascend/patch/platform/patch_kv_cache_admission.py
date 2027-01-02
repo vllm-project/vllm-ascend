@@ -2,17 +2,34 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Sequence
+from functools import wraps
 
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
 
+from vllm_ascend.core.dspark_block_pool import DSparkWindowManager
 from vllm_ascend.utils import vllm_version_is
 
 _ORIGINAL_GET_NUM_BLOCKS_TO_ALLOCATE = SingleTypeKVCacheManager.get_num_blocks_to_allocate
+_ORIGINAL_SCHEDULER_INIT = Scheduler.__init__
+
+
+@wraps(_ORIGINAL_SCHEDULER_INIT)
+def _init_scheduler(self, *args, **kwargs):
+    _ORIGINAL_SCHEDULER_INIT(self, *args, **kwargs)
+    # TODO: Remove the instance bridge when core passes per-pool headroom
+    # and pending Pull reservations into the single-type managers.
+    for manager in self.kv_cache_manager.coordinator.single_type_managers:
+        if isinstance(manager, DSparkWindowManager):
+            manager.bind_admission(self)
+
+
+Scheduler.__init__ = _init_scheduler  # type: ignore[method-assign]
 
 
 def get_num_blocks_to_allocate(

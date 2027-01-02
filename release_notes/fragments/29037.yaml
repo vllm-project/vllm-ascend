@@ -1,0 +1,12 @@
+pr: 29037
+entries:
+  - category: performance
+    text: >-
+      With LBHNC, INT8 QFA and 4096-token target blocks, Qwen3.6-35B-A3B
+      automatically packs BF16 DSpark sliding windows into 2048-token
+      management blocks. This reduces the active draft blocks for a 4K
+      prompt with seven speculative tokens from 18 to 3 while preserving
+      the 128-token kernel pages. Remove the old `dspark_swa_block_size`
+      setting. For separate draft eviction, set `dspark_independent_block_pool`
+      to `true` in `--additional-config`. Local engines and supported Mooncake
+      pull workers can reserve extra draft blocks within the KV memory budget.

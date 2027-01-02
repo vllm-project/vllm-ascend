@@ -107,6 +107,39 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
             zeroer.warmup(num_kv_blocks)
 
 
+class DSparkBlockZeroer(KVBlockZeroer):
+    """Route a flat scheduler zeroing list to two disjoint ID spaces."""
+
+    def __init__(self, target: KVBlockZeroer, draft: KVBlockZeroer, target_blocks: int, draft_blocks: int) -> None:
+        self.target = target
+        self.draft = draft
+        self._draft_base = target_blocks
+        self._limit = target_blocks + draft_blocks
+
+    def zero_block_ids(self, block_ids: list[int]) -> None:
+        # Validate the full batch before touching either pool. A single
+        # explicit zero clears both null pages. Neither allocator issues it.
+        target_ids = []
+        draft_ids = []
+        for block_id in block_ids:
+            if block_id < 0 or block_id == self._draft_base or block_id >= self._limit:
+                raise IndexError(f"Invalid DSpark zeroing block ID: {block_id}")
+            if block_id < self._draft_base:
+                target_ids.append(block_id)
+                if block_id == 0:
+                    draft_ids.append(0)
+            else:
+                draft_ids.append(block_id - self._draft_base)
+        if target_ids:
+            self.target.zero_block_ids(target_ids)
+        if draft_ids:
+            self.draft.zero_block_ids(draft_ids)
+
+    def warmup(self, num_kv_blocks: int) -> None:
+        self.target.warmup(num_kv_blocks)
+        self.draft.warmup(num_kv_blocks)
+
+
 # TODO(vllm-project/vllm-ascend#24634): Remove once QFA accepts per-channel V scales directly.
 class MXFPVScaleBlockZeroer(KVBlockZeroer):
     """Refill dense MXFP V scales after zeroing recycled shared pages."""

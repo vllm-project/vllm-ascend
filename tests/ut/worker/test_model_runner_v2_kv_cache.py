@@ -458,6 +458,52 @@ def _make_grouped_copy_output(copies, new_tables=(), cached_tables=()):
     )
 
 
+@pytest.mark.parametrize(
+    ("pairs", "target_ids", "expected"),
+    [
+        pytest.param([(1, 2)], [2], [0, 1, 1, 3], id="overlapping-destination"),
+        pytest.param([(1, 2)], [], [0, 1, 1, 3], id="reverse-cow-only-draft-id-visible"),
+        pytest.param([(1, 2), (2, 1)], [1, 2], [0, 2, 1, 3], id="cyclic-fallback"),
+    ],
+)
+@pytest.mark.parametrize("replay", ["inline", "tensor", "sequence"])
+def test_private_dspark_cow_preserves_draft_pages(
+    grouped_copy_runner, monkeypatch, pairs, target_ids, expected, replay
+):
+    from vllm_ascend.core.dspark_block_pool import DSparkWindowManager
+
+    runner = grouped_copy_runner
+    runner.kv_cache_config.kv_cache_groups.append(
+        SimpleNamespace(layer_names=["draft"], manager_cls=DSparkWindowManager)
+    )
+    caches = runner.kv_caches_by_layer
+    draft = caches["draft"] = torch.arange(64, 128).reshape(4 * 16, 1)
+    target = caches["attention"]
+    before, draft_before = target.clone(), draft.clone()
+    tracker = torch.tensor([10, 20, 30, 40], dtype=torch.int32)
+    if replay == "tensor":
+        runner.replayssm_block_copy_tensors = tracker
+    elif replay == "sequence":
+        # A repeated page must not replay a cyclic copy twice.
+        runner.replayssm_block_copy_tensors = [tracker, target, tracker]
+    copies = [KVCacheBlockCopy(*pair) for pair in pairs]
+    output = _make_grouped_copy_output(copies, new_tables=[([], target_ids, [1, 2])])
+
+    def zero_new_pages(self, output):
+        assert output.kv_cache_block_copies is None
+        if len(copies) == 1:
+            target[2].zero_()
+            tracker[2].zero_()
+
+    monkeypatch.setattr(upstream.GPUModelRunner, "update_requests", zero_new_pages)
+    runner.update_requests(output)
+    assert output.kv_cache_block_copies is copies
+    assert torch.equal(target, before[expected])
+    assert torch.equal(draft, draft_before)
+    if replay != "inline":
+        assert tracker.tolist() == [10 * (i + 1) for i in expected]
+
+
 def test_grouped_copy_only_writes_selected_pages(grouped_copy_runner, monkeypatch):
     runner = grouped_copy_runner
     copies = [KVCacheBlockCopy(0, 2), KVCacheBlockCopy(0, 3)]

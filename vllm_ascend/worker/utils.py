@@ -17,6 +17,8 @@ from vllm.v1.worker.utils import (
     select_common_block_size,
 )
 
+from vllm_ascend.core.dspark_block_pool import DSparkWindowManager
+
 
 def copy_kv_cache_blocks_inplace(
     kv_caches: Iterable[torch.Tensor | Sequence[torch.Tensor | None] | None],
@@ -160,18 +162,26 @@ def defer_grouped_kv_cache_copies(
     replay_copy_tensors: Sequence[torch.Tensor] | torch.Tensor | None,
     page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] | None,
 ) -> Iterator[None]:
-    """Leave unsupported copies to the upstream runner and defer direct copies until after zeroing."""
+    """Defer copies until after zeroing and keep target CoW out of private draft storage."""
     copies = scheduler_output.kv_cache_block_copies
+    if not copies or kv_cache_config is None:
+        yield
+        return
+
+    # DSparkWindowManager admits only block-aligned hits and rejects draft
+    # CoW before scheduler output is flattened. Its IDs may nevertheless
+    # coincide with a target destination, including a reverse CoW destination.
+    private_groups = {
+        i
+        for i, group in enumerate(kv_cache_config.kv_cache_groups)
+        if getattr(group, "manager_cls", None) is DSparkWindowManager
+    }
     plan = None
-    if (
-        copies
-        and caches
-        and kv_cache_config is not None
-        and page_views is not None
-        and (replay_copy_tensors is None or len(replay_copy_tensors) == 0)
-    ):
-        plan = _prepare_grouped_kv_cache_copies(scheduler_output, kv_cache_config, caches, page_views, copies)
-    if plan is None:
+    if caches and page_views is not None and (replay_copy_tensors is None or len(replay_copy_tensors) == 0):
+        plan = _prepare_grouped_kv_cache_copies(
+            scheduler_output, kv_cache_config, caches, page_views, copies, private_groups
+        )
+    if plan is None and not private_groups:
         yield
         return
 
@@ -180,6 +190,25 @@ def defer_grouped_kv_cache_copies(
         yield
     finally:
         scheduler_output.kv_cache_block_copies = copies
+    if plan is None:
+        # The upstream fallback copies across every tensor. Keep its snapshot
+        # semantics for cyclic copies, but restrict the views to the target.
+        if not caches:
+            raise RuntimeError("DSpark copy-on-write requires per-layer KV cache views.")
+        target_caches = (
+            caches[name]
+            for i, group in enumerate(kv_cache_config.kv_cache_groups)
+            if i not in private_groups
+            for name in group.layer_names
+        )
+        # Older runners keep ReplaySSM trackers outside the Mamba page.
+        # Resolve aliases together so a cycle cannot replay over a copied view.
+        if isinstance(replay_copy_tensors, torch.Tensor):
+            replay_copy_tensors = (replay_copy_tensors,) if replay_copy_tensors.numel() else ()
+        copy_kv_cache_blocks_inplace(
+            chain(target_caches, replay_copy_tensors or ()), kv_cache_config.num_blocks, copies
+        )
+        return
     for pages, group_copies in plan:
         for view in pages:
             _copy_disjoint_kv_pages(view, group_copies)
@@ -191,6 +220,7 @@ def _prepare_grouped_kv_cache_copies(
     caches: Mapping[str, torch.Tensor | Sequence[torch.Tensor | None] | None],
     page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]],
     copies: Sequence[KVCacheBlockCopy],
+    private_groups: set[int],
 ) -> list[tuple[list[torch.Tensor], list[KVCacheBlockCopy]]] | None:
     sources = {copy.src_block_id for copy in copies}
     destinations = {copy.dst_block_id for copy in copies}
@@ -217,6 +247,8 @@ def _prepare_grouped_kv_cache_copies(
         if tables is None:
             continue
         for group_id, block_ids in enumerate(tables):
+            if group_id in private_groups:
+                continue
             for block_id in destinations.intersection(block_ids):
                 if group_id >= len(cache_groups) or group_by_dst.setdefault(block_id, group_id) != group_id:
                     return None

@@ -82,7 +82,7 @@ class TestSchedulerAnnotationForwarding(unittest.TestCase):
             "_OriginalPlanKVCache",
             return_value=(scheduler, [worker]),
         ) as original:
-            result = patch_kv_cache_owner_map._plan_kv_cache(vllm_config)
+            result = patch_kv_cache_owner_map._plan_kv_cache(vllm_config, [], [], [])
 
         original.assert_called_once()
         self.assertIs(result[0], scheduler)

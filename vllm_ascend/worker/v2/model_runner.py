@@ -79,6 +79,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
+from vllm_ascend.core.dspark_block_pool import DSparkWindowManager
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
@@ -154,6 +155,7 @@ from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_specula
 from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
+    DSparkBlockZeroer,
     MXFPVScaleBlockZeroer,
     communicator_switch,
     prepare_v41_source_rope,
@@ -539,16 +541,40 @@ class NPUModelRunner(GPUModelRunner):
             from vllm_ascend.hisparse.binding import prepare_hisparse_zero_views
 
             groups, layers = prepare_hisparse_zero_views(groups, layers)
-        zeroer = AscendV2KVBlockZeroer(
-            self.device,
-            attn_groups_iter=groups,
-            kernel_block_sizes=self.kernel_block_sizes,
-            static_forward_context=layers,
-            num_blocks=num_blocks,
-            excluded_cache_components=excluded_cache_components,
-        )
+
+        def build_zeroer(selected, capacity=num_blocks):
+            return AscendV2KVBlockZeroer(
+                self.device,
+                attn_groups_iter=selected,
+                kernel_block_sizes=self.kernel_block_sizes,
+                static_forward_context=layers,
+                num_blocks=capacity,
+                excluded_cache_components=excluded_cache_components,
+            )
+
+        private_ids = {
+            i
+            for i, group in enumerate(getattr(self.kv_cache_config, "kv_cache_groups", ()))
+            if getattr(group, "manager_cls", None) is DSparkWindowManager
+        }
+        target = build_zeroer([g for g in groups if g.kv_cache_group_id not in private_ids] if private_ids else groups)
+        # Only the target owns MXFP scales. Restore them after clearing the
+        # target pages, without forwarding any private BF16 draft IDs.
         scale_pages = MXFPScalePages(layers.values(), num_blocks)
-        self.kv_block_zeroer = MXFPVScaleBlockZeroer(zeroer, scale_pages) if scale_pages.layouts else zeroer
+        zeroer = MXFPVScaleBlockZeroer(target, scale_pages) if scale_pages.layouts else target
+        if private_ids:
+            draft_blocks = self.kv_cache_config.num_blocks_per_group(num_blocks)[next(iter(private_ids))]
+            self.kv_block_zeroer = DSparkBlockZeroer(
+                zeroer,
+                build_zeroer(
+                    [g for g in groups if g.kv_cache_group_id in private_ids],
+                    draft_blocks,
+                ),
+                num_blocks,
+                draft_blocks,
+            )
+        else:
+            self.kv_block_zeroer = zeroer
 
     def _initialize_kv_cache_upstream(
         self,
