@@ -339,3 +339,30 @@ guide_sections:
     `VLLM_USE_MODELSCOPE` is left off; stage the weights under `~/.cache/huggingface`
     if you pull inside the container.
 
+
+  coordinator: |
+    ## MindIE-Motor Coordinator on Ascend
+
+    Follow the [Qwen3.5-397B-A17B deployment guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.5-397B-A17B.html) to start the workers. Once their HTTP endpoints are healthy, run the matching command in place of the Ascend Router. Run the Coordinator on the Prefill host.
+
+    ### A3 single-host deployment
+
+    Set `LOCAL_SERVICE_IP` to the address shared by both services.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host "${LOCAL_SERVICE_IP}" --port 8000 \
+        --prefill "${LOCAL_SERVICE_IP}:30060" \
+        --decode "${LOCAL_SERVICE_IP}:30050"
+    ```
+
+    ### 950DT and A2 multi-host deployments
+
+    Set `PREFILL_HOST` and `DECODE_HOST` to the respective worker addresses.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host "${PREFILL_HOST}" --port 8000 \
+        --prefill "${PREFILL_HOST}:30060" \
+        --decode "${DECODE_HOST}:30050"
+    ```
