@@ -1,0 +1,8 @@
+pr: 28612
+entries:
+  - category: performance
+    text: >-
+      Rename the bundled grouped_matmul_swiglu_quant_v2 operator to
+      grouped_matmul_swiglu_quant_v2_vllm so it coexists cleanly with CANN's
+      native WeightNzV2 operator, and route eligible Qwen4Exp W4A8 MoE layers to
+      CANN's native WeightNzV2 kernel when available.

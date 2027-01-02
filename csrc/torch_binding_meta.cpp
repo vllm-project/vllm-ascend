@@ -180,6 +180,32 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_v2_meta(
 
     return std::tuple<at::Tensor, at::Tensor>(output, output_scale);
 }
+
+std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta(
+    const at::Tensor &x, const at::TensorList &weight, const at::TensorList &weight_scale,
+    const c10::optional<at::TensorList> weight_assist_matrix, const c10::optional<at::Tensor> &bias,
+    const at::Tensor &x_scale, const c10::optional<at::Tensor> &smooth_scale, const at::Tensor &group_list,
+    c10::optional<int64_t> dequant_mode, c10::optional<int64_t> dequant_dtype, c10::optional<int64_t> quant_mode,
+    c10::optional<int64_t> quant_dtype, int64_t group_list_type, c10::optional<at::IntArrayRef> tuning_config)
+{
+    (void)weight;
+    (void)weight_assist_matrix;
+    (void)bias;
+    (void)x_scale;
+    (void)smooth_scale;
+    (void)group_list;
+    (void)dequant_mode;
+    (void)dequant_dtype;
+    (void)quant_mode;
+    (void)quant_dtype;
+    (void)group_list_type;
+    (void)tuning_config;
+    auto m = x.sym_size(0);
+    auto n = weight_scale[0].sym_size(weight_scale[0].dim() - 1);
+    at::Tensor output = at::empty_symint(c10::SymDimVector{m, n / c10::SymInt(2)}, x.options().dtype(at::kChar));
+    at::Tensor output_scale = at::empty_symint(c10::SymDimVector{m}, x.options().dtype(at::kFloat));
+    return std::tuple<at::Tensor, at::Tensor>(output, output_scale);
+}
 void dispatch_ffn_combine_meta(
     const at::Tensor& x,
     const at::TensorList& weight1,
@@ -1793,6 +1819,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("grouped_matmul_swiglu_quant_weight_nz_tensor_list", &vllm_ascend::meta::grouped_matmul_swiglu_quant_weight_nz_tensor_list_meta);
     // Grouped matmul swiglu quant v2
     ops.impl("grouped_matmul_swiglu_quant_v2", &vllm_ascend::meta::grouped_matmul_swiglu_quant_v2_meta);
+    ops.impl(
+        "grouped_matmul_swiglu_quant_weight_nz_v2_cann",
+        &vllm_ascend::meta::grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta);
     // Kimi K3 attention residual
     ops.impl("attn_res_fwd", &vllm_ascend::meta::attn_res_fwd_meta);
     ops.impl("causal_conv1d_update_packed_qkv_beta",

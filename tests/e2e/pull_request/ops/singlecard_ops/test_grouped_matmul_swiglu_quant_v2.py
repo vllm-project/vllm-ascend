@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 import torch
 import torch_npu
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -41,11 +43,11 @@ def call_acl(x, weight, weight_scale, x_scale, groups, smooth, limit, key, width
     op = ctypes.CDLL(str(next(p for p in libs if p.is_file() and p.parents[2].name == "custom_transformer")))
     ptr, size, integer = ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int64
     acl.aclCreateTensor.restype = acl.aclCreateTensorList.restype = ptr
-    query = op.aclnnGroupedMatmulSwigluQuantV2GetWorkspaceSize
+    query = op.aclnnGroupedMatmulSwigluQuantV2VllmGetWorkspaceSize
     query.argtypes = (
         [ptr] * 8 + [integer] * 4 + [ptr, ctypes.c_double, ptr, ptr, ctypes.POINTER(size), ctypes.POINTER(ptr)]
     )
-    execute = op.aclnnGroupedMatmulSwigluQuantV2
+    execute = op.aclnnGroupedMatmulSwigluQuantV2Vllm
     execute.argtypes = [ptr, size, ptr, ptr]
     acl_int4, acl_int8, acl_float, acl_int64, acl_uint64 = 29, 2, 0, 9, 10
     tokens = x_scale.numel()
@@ -238,3 +240,79 @@ def test_a8w4_msd_prenz_and_fallback(hidden, width, group_list_type, counts):
     expected_codes = (expected / expected_scales[:, None]).round().to(torch.int8)
     torch.testing.assert_close(scales.cpu(), expected_scales, rtol=0.001, atol=1e-6)
     torch.testing.assert_close(codes.cpu(), expected_codes, rtol=0, atol=0)
+
+
+def test_cann_weight_nz_v2_meta():
+    op = torch.ops._C_ascend.grouped_matmul_swiglu_quant_weight_nz_v2_cann
+    env = ShapeEnv()
+    with FakeTensorMode(shape_env=env):
+        weight = [torch.empty(2, 16, 8, dtype=torch.int32)]
+        scale = [torch.empty(2, 64, dtype=torch.int64)]
+        assist = [torch.empty(2, 64)]
+        for num_tokens in (0, 3, env.create_unbacked_symint()):
+            x = torch.empty(num_tokens, 16, dtype=torch.int8)
+            groups = torch.empty(2, dtype=torch.int64)
+            codes, scales = op(
+                x=x,
+                weight=weight,
+                weight_scale=scale,
+                weight_assist_matrix=assist,
+                bias=None,
+                x_scale=torch.empty(num_tokens),
+                smooth_scale=None,
+                group_list=groups,
+            )
+            assert codes.shape == (num_tokens, 32) and codes.dtype == torch.int8
+            assert scales.shape == (num_tokens,) and scales.dtype == torch.float32
+
+
+@torch.inference_mode()
+def test_cann_weight_nz_v2_vs_vllm_npu_parity():
+    if not torch.npu.is_available() or not torch.ops._C_ascend.is_cann_weight_nz_v2_available():
+        pytest.skip("CANN WeightNzV2 NPU runtime unavailable")
+    num_experts, num_tokens, hidden_size, out_features = 4, 19, 64, 128
+    x = ((torch.arange(num_tokens)[:, None] + torch.arange(hidden_size)) % 5 - 2).to(torch.int8).npu()
+    x_scale = torch.tensor([0.5, 1.0, 2.0], device="npu")[torch.arange(num_tokens, device="npu") % 3]
+    groups = torch.tensor([5, 0, 7, 7], dtype=torch.int64, device="npu")
+    raw_weight = (
+        (
+            torch.arange(num_experts)[:, None, None]
+            + torch.arange(hidden_size)[None, :, None]
+            + torch.arange(out_features)
+        )
+        % 5
+        - 2
+    ).to(torch.int8)
+    weight_nz = torch_npu.npu_format_cast(pack_int4(raw_weight).npu(), ACL_FORMAT_FRACTAL_NZ).view(torch.int32)
+    weight_scale = torch.ones(num_experts, out_features).view(torch.int32).long().npu()
+    assist = torch.full((num_experts, out_features), 8.0, dtype=torch.float32, device="npu")
+    cann_codes, cann_scales = torch.ops._C_ascend.grouped_matmul_swiglu_quant_weight_nz_v2_cann(
+        x=x,
+        weight=[weight_nz],
+        weight_scale=[weight_scale],
+        weight_assist_matrix=[assist],
+        bias=None,
+        x_scale=x_scale,
+        smooth_scale=None,
+        group_list=groups,
+        group_list_type=1,
+    )
+    vllm_codes, vllm_scales = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(
+        x=x,
+        weight=[weight_nz],
+        weight_scale=[weight_scale],
+        x_scale=x_scale,
+        group_list=groups,
+        group_list_type=1,
+        weight_assist_matrix=[assist],
+        swiglu_limit=0.0,
+    )
+    assert cann_codes.dtype == vllm_codes.dtype == torch.int8
+    assert cann_scales.dtype == vllm_scales.dtype == torch.float32
+    assert cann_codes.shape == vllm_codes.shape
+    assert cann_scales.shape == vllm_scales.shape
+    assert torch.equal(cann_codes.cpu(), vllm_codes.cpu())
+    assert torch.equal(
+        cann_scales.cpu().contiguous().view(torch.int32),
+        vllm_scales.cpu().contiguous().view(torch.int32),
+    )
