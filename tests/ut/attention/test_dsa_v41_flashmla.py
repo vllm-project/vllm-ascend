@@ -154,7 +154,7 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
     impl.multistream_dsv4_dsa_overlap = True
     impl.role = SimpleNamespace(is_index_source=False)
     hidden = torch.ones(1, 4)
-    q = torch.ones(1, 1, 4)
+    q = torch.ones(1, 64, 4)
     projected = (hidden, hidden) if path == "projected" else None
     swa = SimpleNamespace(num_actual_tokens=1, num_decodes=0, global_metadata=None, positions=None)
     metadata = SimpleNamespace(swa=swa, rope=lambda *_: (None, None))
@@ -168,7 +168,7 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
     monkeypatch.setattr(impl, "_prepare_compressed_cache", effects.compress)
     monkeypatch.setattr(impl, "_write_swa_cache", effects.write)
 
-    attn = SimpleNamespace(rotary_emb=SimpleNamespace(layername="test"))
+    attn = SimpleNamespace(rotary_emb=SimpleNamespace(layername="test"), n_local_heads=64)
     if projected is not None:
         stream = Mock()
         monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: stream), raising=False)
@@ -821,3 +821,75 @@ def test_decode_replay_prefix_views_cache_multiple_buckets_and_evict():
     rebound = cache.get((replacement,), 4)
     assert rebound is not v4
     assert rebound[0].data_ptr() == replacement.data_ptr()
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_flashmla_tp_pads_sink_and_slices_local_groups(monkeypatch, tp):
+    local_heads = 64 // tp
+    local_groups = 8 // tp
+    padded_heads = dsa_v41_flashmla.get_padded_num_q_heads(local_heads)
+    assert local_heads % 8 == 0
+    assert padded_heads == 64
+    assert dsa_v41_flashmla.get_padded_num_q_heads(65) == 128
+
+    rank = tp - 1
+    monkeypatch.setattr(model, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(model, "get_tensor_model_parallel_rank", lambda: rank)
+    sink = model.make_flashmla_attention_sink(padded_heads)
+    global_sink = torch.arange(padded_heads, dtype=torch.float32)
+    sink.weight_loader(sink, global_sink)
+    expected_sink = torch.full((padded_heads,), -float("inf"))
+    expected_sink[:local_heads] = global_sink[rank * local_heads : (rank + 1) * local_heads]
+    torch.testing.assert_close(sink.data, expected_sink)
+    if local_heads < padded_heads:
+        assert torch.all(torch.isneginf(sink.data[local_heads:]))
+
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    captured = {}
+
+    def kernel(**kwargs):
+        captured.update(kwargs)
+        q = kwargs["q"]
+        groups = kwargs["n_wv_group"]
+        raw = torch.arange(1, groups + 1, dtype=torch.uint8).view(1, groups, 1)
+        values = raw.expand(q.shape[0], -1, 4096).contiguous().view(torch.float8_e4m3fn)
+        scale = torch.arange(groups, dtype=torch.int16).view(1, groups, 1).expand(q.shape[0], groups, 64).clone()
+        return values, scale
+
+    attn = SimpleNamespace(
+        rope_head_dim=64,
+        rotary_emb=SimpleNamespace(flashmla_rope_table=torch.zeros(16, 64)),
+        n_local_heads=local_heads,
+        n_local_groups=local_groups,
+        softmax_scale=0.5,
+        attn_sink=sink,
+    )
+    q_local = torch.randn(3, local_heads, 512, dtype=torch.bfloat16)
+    q = dsa_v41_flashmla.pad_q_heads(q_local, padded_heads)
+    assert q.shape == (3, padded_heads, 512)
+    assert torch.equal(q[:, :local_heads], q_local)
+    assert torch.count_nonzero(q[:, local_heads:]) == 0
+    positions = torch.arange(3, dtype=torch.int32)
+    values, scale = impl._call_fused(kernel, attn, q, positions, k_cache=SimpleNamespace())
+
+    assert captured["q"].shape == (3, padded_heads, 512)
+    assert torch.equal(captured["q"], q)
+    assert captured["n_wv_group"] == 8
+    assert torch.equal(captured["attn_sink"], sink)
+    assert values.shape == (3, local_groups, 4096)
+    assert scale.shape == (3, local_groups, 64)
+    for group in range(local_groups):
+        assert torch.all(values.view(torch.uint8)[:, group] == group + 1)
+        assert torch.all(scale[:, group] == group)
+
+    for invalid_heads, invalid_groups, match in ((12, 1, "multiple of 8"), (32, 8, "local groups")):
+        bad_attn = SimpleNamespace(
+            rope_head_dim=64,
+            rotary_emb=attn.rotary_emb,
+            n_local_heads=invalid_heads,
+            n_local_groups=invalid_groups,
+            softmax_scale=0.5,
+            attn_sink=sink,
+        )
+        with pytest.raises(ValueError, match=match):
+            impl._call_fused(kernel, bad_attn, q, positions)
