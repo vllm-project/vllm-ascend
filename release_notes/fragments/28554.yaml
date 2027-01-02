@@ -1,0 +1,6 @@
+pr: 28554
+entries:
+  - category: bugfix
+    text: >-
+      With dynamic EPLB and the STAIR policy, shutting down a worker now
+      releases the CPU planner process even if the model runner stays in memory.
