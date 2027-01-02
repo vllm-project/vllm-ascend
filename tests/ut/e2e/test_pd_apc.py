@@ -18,32 +18,22 @@ from tests.e2e.common.multi_node.external_dp.external_dp_config import ExternalD
 from tests.e2e.common.prefix_cache_probe import CacheGeometry
 
 CONFIG_DIR = Path(__file__).resolve().parents[2] / "SIT/cases/models/configs/Kimi"
-TRANSFER_CASE = "Kimi-K3.1-Pro-A3-PD-APC-Functional.yaml"
-PERFORMANCE_CASE = "Kimi-K3.1-Pro-A3-PD-APC-Performance.yaml"
+APC_CASE = "Kimi-K3.1-Pro-A3-PD-APC.yaml"
 
 
-@pytest.mark.parametrize(
-    ("name", "scenario"),
-    [
-        (TRANSFER_CASE, "local-and-transfer"),
-        (PERFORMANCE_CASE, "performance"),
-    ],
-)
-def test_pd_apc_case_reuses_original_topology(monkeypatch, name, scenario):
+def test_pd_apc_case_reuses_original_topology(monkeypatch):
     monkeypatch.setenv("CONFIG_BASE_PATH", str(CONFIG_DIR))
-    monkeypatch.setenv("CONFIG_YAML_PATH", name)
+    monkeypatch.setenv("CONFIG_YAML_PATH", APC_CASE)
     assert dp_mode.resolve_dp_load_balancing() == "external"
     ips = ["10.20.0.1", "10.20.0.2"]
     config = ExternalDPConfigLoader.from_yaml(cluster_ips=ips)
     assert config.pd_apc is not None
-    assert config.pd_apc["scenario"] == scenario
-    base_config = ExternalDPConfigLoader.from_yaml(config.pd_apc["base_config"], cluster_ips=ips)
-    assert config.model == base_config.model
-    assert config.nodes == base_config.nodes
-    assert config.launch_templates == base_config.launch_templates
-    assert config.routing == base_config.routing
+    assert pd_apc._selected_scenarios(config.pd_apc) == {"local-and-transfer", "performance"}
+    assert config.npu_per_node == 16
+    assert [node.tp_size for node in config.nodes] == [16, 16]
+    decode_args = config.launch_templates[1].server_cmd_template
+    assert decode_args[decode_args.index("--decode-context-parallel-size") + 1] == "16"
     assert config.benchmark_cases == []
-    assert not base_config.benchmark_cases
     for template in config.launch_templates:
         assert "--speculative-config" not in template.server_cmd_template
 
@@ -64,9 +54,7 @@ def test_pd_apc_case_reuses_original_topology(monkeypatch, name, scenario):
 
 
 def test_pd_performance_primer_preserves_shared_checkpoint():
-    config = ExternalDPConfigLoader.from_yaml(
-        str(CONFIG_DIR / PERFORMANCE_CASE), cluster_ips=["10.20.0.1", "10.20.0.2"]
-    )
+    config = ExternalDPConfigLoader.from_yaml(str(CONFIG_DIR / APC_CASE), cluster_ips=["10.20.0.1", "10.20.0.2"])
     assert config.pd_apc is not None
     options = config.pd_apc["performance_args"]
     pool = list(range(32))
@@ -137,7 +125,7 @@ def test_pd_shared_and_repeat_prompts_reuse_the_same_prefix():
     client = Mock(spec=pd_apc.APCProbeClient)
     client.tokenize.side_effect = tokenize
 
-    config = ExternalDPConfigLoader.from_yaml(str(CONFIG_DIR / TRANSFER_CASE), cluster_ips=["10.20.0.1", "10.20.0.2"])
+    config = ExternalDPConfigLoader.from_yaml(str(CONFIG_DIR / APC_CASE), cluster_ips=["10.20.0.1", "10.20.0.2"])
     p_args = config.launch_templates[0].server_cmd_template
     probes = pd_apc._functional_workload(client, CacheGeometry(True, 768, 768), p_args, 8)
     assert [p.name for p in probes] == ["shared", "repeat"]
@@ -149,9 +137,24 @@ def test_pd_shared_and_repeat_prompts_reuse_the_same_prefix():
     assert probes[1].primer == probes[1].prompt
 
 
-def test_pd_functional_phases_restart_both_nodes_and_compare_same_fixture(monkeypatch, tmp_path):
-    config = ExternalDPConfigLoader.from_yaml(str(CONFIG_DIR / TRANSFER_CASE), cluster_ips=["10.20.0.1", "10.20.0.2"])
-    ranks = RankResolver(config).resolve()
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"scenarios": []},
+        {"scenarios": ["unknown"]},
+        {"scenarios": ["local-and-transfer", "local-and-transfer"]},
+        {"scenarios": ["performance"]},
+        {"scenarios": ["performance"], "scenario": "local-and-transfer"},
+    ],
+)
+def test_invalid_pd_apc_selection_fails_before_launch(options):
+    with pytest.raises(ValueError, match="pd_apc"):
+        pd_apc._selected_scenarios(options)
+
+
+@pytest.fixture
+def paired_servers(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     steps: list[tuple[str, str, int]] = []
     lock = Lock()
 
@@ -162,8 +165,9 @@ def test_pd_functional_phases_restart_both_nodes_and_compare_same_fixture(monkey
 
         def __enter__(self):
             with lock:
-                if self.arm == "off":
-                    assert {node for action, arm, node in steps if action == "stop" and arm == "on"} == {0, 1}
+                previous = {arm for action, arm, _ in steps if action == "start" and arm != self.arm}
+                if previous:
+                    assert {n for action, arm, n in steps if action == "stop" and arm in previous} == {0, 1}
                 steps.append(("start", self.arm, self.node))
             return self
 
@@ -187,14 +191,51 @@ def test_pd_functional_phases_restart_both_nodes_and_compare_same_fixture(monkey
         def wait_ready(self):
             pass
 
+    monkeypatch.setattr(pd_apc, "ExternalDPServerManager", ServerManager)
+    monkeypatch.setattr(pd_apc, "ExternalDPProxyLauncher", ProxyLauncher)
+    monkeypatch.setattr(pd_apc, "wait_ranks_ready", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pd_apc, "wait_http_unready", lambda *_args, **_kwargs: None)
+    return steps
+
+
+@pytest.mark.parametrize("scenario", [None, "local-and-transfer", "performance"])
+def test_pd_apc_shares_services_across_selected_checks(monkeypatch, tmp_path, paired_servers, scenario):
+    config = ExternalDPConfigLoader.from_yaml(str(CONFIG_DIR / APC_CASE), cluster_ips=["10.20.0.1", "10.20.0.2"])
+    assert config.pd_apc is not None
+    if scenario:
+        config.pd_apc.pop("scenarios")
+        config.pd_apc["scenario"] = scenario
+    ranks = RankResolver(config).resolve()
     generated_workload = object()
-    functional_calls = []
+    calls = []
     comparisons = []
 
     def exercise(_config, _prefill, _decode, enabled, *, workload, proxy, **kwargs):
         assert proxy.url_root == "http://10.20.0.1:1999"
-        functional_calls.append((enabled, workload))
+        assert workload is (None if enabled[0] else generated_workload)
+        calls.append(("functional", enabled[0]))
         return generated_workload, {"request": enabled}, {"request": "apcon" if enabled[0] else "apcoff"}
+
+    def geometry(*_args):
+        arm = next(arm for action, arm, node in reversed(paired_servers) if action == "start" and node == 0)
+        return CacheGeometry(arm == "on", 768, 768)
+
+    async def measure(options, **kwargs):
+        enabled = options["apc_enabled"]
+        assert options.get("expected_warm_cache_min") == (13824 if enabled else None)
+        assert kwargs["local_metrics_urls"] == ["http://10.20.0.1:8080"]
+        assert kwargs["external_metrics_urls"] == ["http://10.20.0.2:8080"]
+        calls.append(("performance", enabled))
+        window = {"ttft_p90_ms": 10 if enabled else 20, "tpot_p90_ms": 2, "output_tps": 12}
+        return {
+            "apc_enabled": enabled,
+            "mode": options["mode"],
+            "model": kwargs["model"],
+            "workload": {},
+            "has_external_metrics": True,
+            "usage_cache_source": "prefill",
+            "windows": {"hot": window, "cold": window},
+        }
 
     pulls = []
 
@@ -203,11 +244,8 @@ def test_pd_functional_phases_restart_both_nodes_and_compare_same_fixture(monkey
         return 512
 
     monkeypatch.setattr(pd_apc, "_wait_pull", verify_pull)
-
-    monkeypatch.setattr(pd_apc, "ExternalDPServerManager", ServerManager)
-    monkeypatch.setattr(pd_apc, "ExternalDPProxyLauncher", ProxyLauncher)
-    monkeypatch.setattr(pd_apc, "wait_ranks_ready", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(pd_apc, "wait_http_unready", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pd_apc, "cache_geometry", geometry)
+    monkeypatch.setattr(pd_apc, "run_apc_performance_round", measure)
     monkeypatch.setattr(pd_apc, "_run_functional_arm", exercise)
     monkeypatch.setattr(pd_apc, "assert_same_output", lambda on, off: comparisons.append((on, off)))
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -215,14 +253,50 @@ def test_pd_functional_phases_restart_both_nodes_and_compare_same_fixture(monkey
         for peer in peers:
             peer.result()
 
-    assert functional_calls == [((True, True), None), ((False, False), generated_workload)]
-    assert comparisons == [((True, True), (False, False))]
-    assert pulls == [("on", "apcon"), ("off", "apcoff")]
+    for node in (0, 1):
+        starts = [arm for action, arm, n in paired_servers if action == "start" and n == node]
+        assert starts == (["off", "on"] if scenario == "performance" else ["on", "off"])
+    if scenario is None:
+        assert calls == [("performance", True), ("functional", True), ("performance", False), ("functional", False)]
+    if scenario != "performance":
+        assert comparisons == [((True, True), (False, False))]
+        assert pulls == [("on", "apcon"), ("off", "apcoff")]
+    else:
+        assert not comparisons and not pulls
+    pair = tmp_path / "outputs" / config.test_name / "apc-perf-pair.json"
+    if scenario != "local-and-transfer":
+        assert json.loads(pair.read_text())["ratios"]["hot_ttft_on_off_ratio"] == 0.5
+    else:
+        assert not pair.exists()
+
+
+@pytest.mark.parametrize("failure", ["performance", "pull"])
+def test_combined_failure_releases_the_peer(monkeypatch, tmp_path, paired_servers, failure):
+    config = ExternalDPConfigLoader.from_yaml(str(CONFIG_DIR / APC_CASE), cluster_ips=["10.20.0.1", "10.20.0.2"])
+    ranks = RankResolver(config).resolve()
+
+    async def measure(*_args):
+        if failure == "performance":
+            raise AssertionError("performance failed")
+        return {}
+
+    monkeypatch.setattr(pd_apc, "_run_performance_arm", measure)
+    monkeypatch.setattr(pd_apc, "_run_functional_arm", Mock(return_value=([], {}, {"shared": "marker"})))
+    monkeypatch.setattr(pd_apc, "_wait_pull", Mock(side_effect=AssertionError("pull failed")))
+    failed_node = 0 if failure == "performance" else 1
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        peers = [pool.submit(asyncio.run, pd_apc.run_pd_apc(config, ranks, node, tmp_path, 4)) for node in (0, 1)]
+        with pytest.raises(AssertionError, match=f"{failure} failed"):
+            peers[failed_node].result()
+        with pytest.raises(RuntimeError, match=f"peer node {failed_node} failed: {failure} failed"):
+            peers[1 - failed_node].result()
+    assert {node for action, _, node in paired_servers if action == "stop"} == {0, 1}
+    assert not (tmp_path / "off").exists()
 
 
 @pytest.mark.parametrize("decode_hits", [0, 768])
 def test_pd_shared_probe_distinguishes_prefill_hits_from_decode_transfer(monkeypatch, decode_hits):
-    config = ExternalDPConfigLoader.from_yaml(str(CONFIG_DIR / TRANSFER_CASE), cluster_ips=["10.20.0.1", "10.20.0.2"])
+    config = ExternalDPConfigLoader.from_yaml(str(CONFIG_DIR / APC_CASE), cluster_ips=["10.20.0.1", "10.20.0.2"])
     prefill, decode, proxy = [pd_apc.ProxyServer(host, 8000) for host in ("p", "d", "proxy")]
     clients = {server.url_root: Mock(spec=pd_apc.APCProbeClient) for server in (prefill, decode, proxy)}
     monkeypatch.setattr(pd_apc, "APCProbeClient", lambda server, *_: clients[server.url_root])
