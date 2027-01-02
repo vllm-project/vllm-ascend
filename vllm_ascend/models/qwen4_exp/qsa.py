@@ -94,6 +94,7 @@ except ModuleNotFoundError as exc:
         return False
 
 
+from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import register_qsa_lightning_v2_warmup
 from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_qsa_mxfp4_kv
 from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_store, store_qsa_mxfp8_kv
 from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_idx_k_compress import qsa_indexer_prepare
@@ -580,6 +581,10 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             # Upstream's fused pre-indexer writes BF16 compressed keys directly;
             # AscendQSAIndexer.prepare_topk dispatches qsa_indexer_prepare for INT8 C8 pages.
             self.use_fused_pre_indexer = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        register_qsa_lightning_v2_warmup(self.compress_ratio)
 
     def configure_pcp_cache_backends(self, vllm_config: VllmConfig) -> None:
         # Only the cache owners need new backends. Keep upstream's indexer
