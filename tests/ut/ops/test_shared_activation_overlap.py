@@ -8,6 +8,7 @@ are mocked. Kernel accuracy and actual Cube/Vector overlap require Ascend NPU.
 import ast
 import sys
 import unittest
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
@@ -333,6 +334,71 @@ class TestSharedActivationOverlap(unittest.TestCase):
                         ("shared_quantized", "shared_scale", "bf16") if fused_activation else "prepared_down_input"
                     )
                     shared.part2.assert_called_once_with(submitted.hidden_states, down_input)
+
+    def test_w8a8_router_overlap_exposes_prequantized_input_only_when_safe(self):
+        source = self.root / "vllm_ascend/ops/fused_moe/shared_experts.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendSharedExperts")
+        methods = {
+            "prepare_for_router_overlap",
+            "_prepare_execution_input",
+            "_prepare_gate_up_input",
+            "enqueue_gate_up_after_router",
+            "_wait_for_milestone",
+            "_select_mlp_path",
+        }
+        self.namespace["torch"].int32 = "int32"
+        self.namespace.update(
+            RoutedMoEMilestones=SimpleNamespace,
+            npu_stream_switch=lambda *_a, **_kw: nullcontext(),
+            shared_experts_calculation_stream=lambda: self.stream,
+            has_lora=bool,
+            torch_npu=SimpleNamespace(
+                npu_dynamic_quant=Mock(return_value=("quant_x", "scale")),
+                npu_quant_matmul=Mock(return_value="gate_up"),
+            ),
+        )
+        nodes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name != "AscendSharedExperts"]
+        nodes += [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods]
+        self.load_ast(source, nodes)
+        shared_cls = type("SharedOverlapExecutor", (), {name: self.namespace[name] for name in methods})
+        modes = self.namespace["SharedExpertParallelMode"]
+
+        def run(record=True, mode=modes.SEQUENCE_PARALLEL_SEDP, quant=self.quant_type.W8A8, weight="int8", tokens=4):
+            self.events.clear()
+            self.stream.reset_mock()
+            shared = shared_cls()
+            shared.multistream_overlap, shared.lora_context, shared.quant_type = True, None, quant
+            shared.parallel_mode, shared._supports_a8_int_fused_activation = (lambda: mode), (lambda: True)
+            shared._prepare_linear_input_for_overlap = lambda _layer, x: x
+            shared.part1 = Mock(return_value="gate_up")
+            shared.layer = SimpleNamespace(
+                gate_up_proj=SimpleNamespace(weight=SimpleNamespace(dtype=weight), weight_scale="ws"),
+                down_proj=SimpleNamespace(weight_scale="ds"),
+            )
+            hidden = SimpleNamespace(shape=(tokens, 16))
+            prepared = shared.prepare_for_router_overlap(
+                SimpleNamespace(hidden_states=hidden, is_gathered=False), "r", record
+            )
+            return hidden, prepared, shared.enqueue_gate_up_after_router(prepared, "router_ready")
+
+        hidden, prepared, submitted = run()
+        self.assertEqual(len(self.events), 1)
+        self.assertIs(prepared.prequantized_w8a8, submitted.prequantized_w8a8)
+        self.assertEqual(submitted.prequantized_w8a8, (hidden, "quant_x", "scale", self.events[0]))
+
+        for name, overrides in (
+            ("record_disabled", {"record": False}),
+            ("w4a8_weight", {"weight": "int32"}),
+            ("non_sedp", {"mode": modes.TENSOR_PARALLEL}),
+            ("empty_tokens", {"tokens": 0}),
+            ("non_a8_path", {"quant": self.quant_type.NONE}),
+        ):
+            with self.subTest(case=name):
+                _, prepared, submitted = run(**overrides)
+                self.assertIsNone(prepared.prequantized_w8a8)
+                self.assertIsNone(submitted.prequantized_w8a8)
+                self.stream.record_event.assert_not_called()
 
 
 if __name__ == "__main__":
