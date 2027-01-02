@@ -183,3 +183,64 @@ def test_cache_write_values_scales_invalid_slots_and_graph(cache_dtype, padded, 
             begin = HEAD_DIM + dest * 2 * HEAD_DIM
             expected_tail[begin : begin + 2 * HEAD_DIM] = state_cpu[source]
         torch.testing.assert_close(tail_storage.cpu(), expected_tail, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("speculative", [True, False])
+@torch.inference_mode()
+def test_write_keypool_caches_invalid_indices_at_storage_start(speculative):
+    """Guard invalid dest/slot and gate underflow when buffers begin at storage offset 0."""
+    slab_tail = torch.zeros(32 * 1024 * 1024, dtype=torch.uint8, device="npu")
+    tail_elems = 2 * TAIL_PAGE_ROWS * 2 * HEAD_DIM
+    tail_flat = slab_tail[: tail_elems * 4].view(torch.float32)
+    tail_flat.fill_(17.0)
+    tail = tail_flat.as_strided((2, TAIL_CAPACITY, 2 * HEAD_DIM), (TAIL_PAGE_ROWS * 2 * HEAD_DIM, 2 * HEAD_DIM, 1), 0)
+
+    slab_cache = torch.zeros(32 * 1024 * 1024, dtype=torch.uint8, device="npu")
+    cache_elems = CACHE_BLOCKS * BLOCK_SIZE * HEAD_DIM
+    cache = slab_cache[: cache_elems * 2].view(torch.bfloat16).view(CACHE_BLOCKS, BLOCK_SIZE, 1, HEAD_DIM)
+    cache.fill_(-3.0)
+
+    slab_gate = torch.zeros(32 * 1024 * 1024, dtype=torch.uint8, device="npu")
+    gate = slab_gate[: 6 * HEAD_DIM * 4].view(torch.float32).view(6, HEAD_DIM)
+    key_cpu = torch.arange(6 * HEAD_DIM, dtype=torch.float32).view(6, HEAD_DIM) / 16.0
+    gate_cpu = -key_cpu - 100.0
+    state_cpu = torch.cat((key_cpu, gate_cpu), dim=-1)
+    key = key_cpu.to("npu")
+    gate.copy_(gate_cpu)
+    state = state_cpu.to("npu")
+
+    writes_cpu = torch.tensor([[-1, 0, 2 * TAIL_PAGE_ROWS], [TAIL_CAPACITY, -1, 3]], dtype=torch.int64)
+    state_rows_cpu = torch.tensor([[1, 0, 2], [3, 4, 5]], dtype=torch.int64)
+    pooled_cpu = ((torch.arange(6 * HEAD_DIM, dtype=torch.float32).view(6, HEAD_DIM) % 41) - 20).bfloat16()
+    slots_cpu = torch.tensor([-1, 0, -1, CACHE_BLOCKS * BLOCK_SIZE, 5, BLOCK_SIZE + 2], dtype=torch.int64)
+
+    metadata = SimpleNamespace(pooled_slot_mapping=slots_cpu.to("npu"))
+    tail_metadata = SimpleNamespace(
+        cann_inputs=SimpleNamespace(
+            write_indices=writes_cpu.to("npu"), state_indices=state_rows_cpu.to("npu"), page_rows=TAIL_PAGE_ROWS
+        )
+    )
+    write_keypool_caches(
+        tail,
+        cache,
+        key if speculative else None,
+        gate if speculative else None,
+        pooled_cpu.to("npu"),
+        metadata,
+        tail_metadata,
+        None if speculative else state,
+    )
+    torch.npu.synchronize()
+
+    expected_tail = torch.full((tail_elems,), 17.0, dtype=torch.float32)
+    for row, dest in enumerate(writes_cpu.flatten().tolist()):
+        if 0 <= dest and dest // TAIL_PAGE_ROWS < 2 and dest % TAIL_PAGE_ROWS < TAIL_CAPACITY:
+            src = row if speculative else int(state_rows_cpu.flatten()[row])
+            expected_tail[dest * 2 * HEAD_DIM : (dest + 1) * 2 * HEAD_DIM] = state_cpu[src]
+    torch.testing.assert_close(tail_flat.cpu(), expected_tail, rtol=0, atol=0)
+
+    expected_cache = torch.full((CACHE_BLOCKS, BLOCK_SIZE, 1, HEAD_DIM), -3.0, dtype=torch.bfloat16)
+    for row, slot in enumerate(slots_cpu.tolist()):
+        if 0 <= slot < CACHE_BLOCKS * BLOCK_SIZE:
+            expected_cache[slot // BLOCK_SIZE, slot % BLOCK_SIZE, 0] = pooled_cpu[row]
+    torch.testing.assert_close(cache.cpu(), expected_cache, rtol=0, atol=0)
