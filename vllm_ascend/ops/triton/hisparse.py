@@ -28,6 +28,10 @@ _MAX_PREFILL_REPRESENTATIVE_ROWS = torch.iinfo(torch.int32).max - _PREFILL_REPRE
 _SYNC_REQ_TILE = 256
 _SYNC_SLOT_TILE = 128
 _SYNC_PAGE_TILE = 32
+# The A5 C8 plan has two active INT32 bitmap words, each covering 32 groups of 32 references.
+_URMA_C8_TOPK = 2048
+_URMA_MAX_ROWS = 1024  # Maximum query count in a profiled descriptor bank.
+_URMA_TRACE_SHAPE = (1025, 4)  # One header and 1024 samples of (total, selected, valid_rows, rows).
 
 
 @triton.jit(
@@ -502,9 +506,24 @@ def _write_urma_descriptor_packet(
     tl.store(out32_ptr + SIZES_OFFSET_I32 + pos, tl.where(valid, WIDTH, 0), mask=mask)
 
 
+@triton.jit
+def _write_follower_plan(original_ptr, residual_ptr, row, use_c8, TOPK: tl.constexpr, PLAN_WIDTH: tl.constexpr):
+    offset = row * PLAN_WIDTH
+    cols = offset + tl.arange(0, TOPK)
+    bitmap = offset + TOPK
+    words = bitmap + tl.arange(0, PLAN_WIDTH - TOPK)
+    if use_c8:
+        tl.store(residual_ptr + cols, tl.load(original_ptr + cols))
+        tl.store(residual_ptr + words, tl.load(original_ptr + words))
+    # The bank starts all-hit. Only a previous Host read can require a reset.
+    elif (tl.load(residual_ptr + bitmap) | tl.load(residual_ptr + bitmap + 1)) != 0:
+        tl.store(residual_ptr + cols, -1)
+        tl.store(residual_ptr + words, 0)
+
+
 @triton.jit(
-    do_not_specialize=["h0", "d0", "h1", "d1", "h2", "d2", "zero", "hr0", "dr0", "hr1", "dr1", "hr2", "dr2"],
-    do_not_specialize_on_alignment=["hr0", "dr0", "hr1", "dr1", "hr2", "dr2"],
+    do_not_specialize=["h0", "d0", "h1", "d1", "h2", "d2", "zero", "hr0", "dr0", "hr1", "dr1", "hr2", "dr2", "limit"],
+    do_not_specialize_on_alignment=["hr0", "dr0", "hr1", "dr1", "hr2", "dr2", "limit"],
 )
 def _build_urma_descriptors_kernel(
     source_ptr,
@@ -549,18 +568,77 @@ def _build_urma_descriptors_kernel(
     LANES: tl.constexpr,
     BINS: tl.constexpr,
     B: tl.constexpr,
+    request_ids_ptr,
+    valid_rows_ptr,
+    original_ptr,
+    residual_ptr,
+    limit,
+    owner_ptr,
+    trace_ptr,
+    PLAN_WIDTH: tl.constexpr,
 ):
     pid = tl.program_id(0)
     row = pid // LANES
     lane = pid % LANES
+    count = tl.minimum(tl.maximum(tl.load(counts_ptr + row), 0), TOPK)
+    if LANES > 1 and (request_ids_ptr is not None or owner_ptr is not None):
+        # Lane zero also owns the plan for queries with duplicate reads only.
+        if (lane != 0) & (lane * BLOCK >= count):
+            return
     # No global prefix workspace or cross-program barrier. Each program owns disjoint tuples.
     ids = tl.arange(0, R)
-    raw = tl.load(counts_ptr + ids, mask=ids < ROWS, other=0)
+    if request_ids_ptr is not None:
+        valid_rows = tl.minimum(ROWS, tl.maximum(tl.load(valid_rows_ptr), 0))
+        count = tl.where(row < valid_rows, count, 0)
+    else:
+        valid_rows = ROWS
+    raw = tl.load(counts_ptr + ids, mask=ids < valid_rows, other=0)
     clamped = tl.minimum(tl.maximum(raw, 0), TOPK)
     start = tl.sum(tl.where(ids < row, clamped, 0), axis=0)
-    count = tl.minimum(tl.maximum(tl.load(counts_ptr + row), 0), TOPK)
-    if pid == 0:
-        total = tl.sum(clamped, axis=0)
+    publish = pid == 0
+    if request_ids_ptr is not None:
+        # Both overlap resolvers fill each request densely. Only a full row
+        # that still fits can have more misses in a later query of this request.
+        total = start + count
+        if (count == TOPK) & (total <= limit) & (limit < ROWS * TOPK):
+            req = tl.load(request_ids_ptr + row)
+            reqs = tl.load(request_ids_ptr + ids, mask=ids < valid_rows, other=-1)
+            total = tl.sum(tl.where((ids < row) | (reqs == req), clamped, 0), axis=0)
+        use_c8 = (row < valid_rows) & (total > limit)
+        count = tl.where(use_c8, 0, count)
+        # Publish once, from the last fitting row if all fit (row 0 if
+        # empty), or the first query of the first over-budget request.
+        publish = (lane == 0) & (row == tl.maximum(valid_rows - 1, 0)) & (total <= limit)
+        if lane == 0:
+            if use_c8 & (start <= limit):
+                prev = tl.load(request_ids_ptr + tl.maximum(row - 1, 0))
+                publish = (row == 0) | (prev != tl.load(request_ids_ptr + row))
+                total = start
+            _write_follower_plan(original_ptr, residual_ptr, row, use_c8, TOPK, PLAN_WIDTH)
+    elif owner_ptr is not None:
+        # Exact-row control. Invalidate the suffix without loading Host IDs.
+        take = tl.minimum(count, tl.maximum(0, limit - start))
+        for base in range(take + lane * BLOCK, count, LANES * BLOCK):
+            col = base + tl.arange(0, BLOCK)
+            d = tl.load(destination_ptr + row * TOPK + col, mask=col < count, other=-1)
+            tl.store(owner_ptr + d, -1, mask=(d >= 0) & (d < dr0))
+        count = take
+    if publish:
+        if request_ids_ptr is None:
+            total = tl.sum(clamped, axis=0)
+            if owner_ptr is not None:
+                total = tl.minimum(total, limit)
+        if trace_ptr is not None:
+            # One program per group invocation. Replays are serialized on
+            # the group's producer stream; there is no cross-program read.
+            seen = tl.load(trace_ptr)
+            # Skip the four-word header of the 1024-sample diagnostic ring.
+            sample = trace_ptr + (1 + seen % 1024) * 4
+            tl.store(sample, tl.sum(clamped, axis=0))
+            tl.store(sample + 1, total)
+            tl.store(sample + 2, valid_rows)
+            tl.store(sample + 3, ROWS)
+            tl.store(trace_ptr, seen + 1)
         b = tl.arange(0, B)
         used = tl.minimum(tl.maximum(total - b * MAX_BATCH_SIZE, 0), MAX_BATCH_SIZE)
         for layer in tl.static_range(3):
@@ -571,6 +649,9 @@ def _build_urma_descriptors_kernel(
         idx = row * TOPK + col
         s = tl.load(source_ptr + idx, mask=mask, other=-1)
         d = tl.load(destination_ptr + idx, mask=mask, other=-1)
+        if owner_ptr is not None:
+            tag = tl.where((s >= 0) & (s < hr0), s, -1)
+            tl.store(owner_ptr + d, tag, mask=(d >= 0) & (d < dr0))
         pos = start + col
         # Give all three inlined calls the same scalar operands where bounds match F1.
         # Width, page size and stride remain independent for each follower.
@@ -630,13 +711,54 @@ def _build_urma_descriptors_kernel(
         )
 
 
-def build_urma_descriptors(source, destination, counts, bank, bindings, layouts, *, block=128, lanes=None):
+def _check_urma_output(output, *inputs):
+    """Caller-owned contiguous buffers must have disjoint byte ranges."""
+    start = output.data_ptr()
+    end = start + output.nbytes
+    if any(t.data_ptr() < end and start < t.data_ptr() + t.nbytes for t in inputs):
+        raise ValueError("Overlapping HiSparse URMA buffers")
+
+
+def _check_urma_c8_plan(rows, topk, original, residual, device, *inputs):
+    from vllm_ascend.hisparse.fast_residency import HOST_PLAN_BITMAP_WORDS
+
+    if (
+        not 0 < rows <= _URMA_MAX_ROWS
+        or topk != _URMA_C8_TOPK
+        or original.shape != (rows, topk + HOST_PLAN_BITMAP_WORDS)
+        or residual.shape != original.shape
+        or any(
+            t.dtype != torch.int32 or t.device != device or not t.is_contiguous() for t in (original, residual, *inputs)
+        )
+    ):
+        raise ValueError("Invalid URMA C8 plan")
+    _check_urma_output(residual, original, *inputs)
+
+
+def build_urma_descriptors(
+    source,
+    destination,
+    counts,
+    bank,
+    bindings,
+    layouts,
+    *,
+    block=128,
+    lanes=None,
+    request_split=None,
+    row_split=None,
+    request_trace=None,
+):
     """Write three URMA descriptor packets into the preallocated bank on the current stream.
 
-    The caller validates contiguous int32 plans, placement, registration and stream ordering.
+    The caller owns memory registration, stream ordering and the lifetime of the buffers.
 
     Layout order matches _cache_layout caller: (host_rows, hot_rows, width, page, stride_bytes).
     Bank is the profiled uint8 storage. Column offsets use actual shape, never max capacity.
+    request_split requires dense per-request counts, contiguous runs of request IDs,
+    valid length, the leader plan, a separate all-hit initialized follower plan
+    and the per-follower budget. row_split supplies an owner table and budget.
+    Optional request_trace is a dedicated, initially zeroed diagnostic ring.
     """
     from vllm_ascend.hisparse.urma.layout import (
         COUNT_ITEMSIZE,
@@ -649,11 +771,23 @@ def build_urma_descriptors(source, destination, counts, bank, bindings, layouts,
 
     rows, topk = source.shape
     slots = rows * topk
-    if not (0 < rows <= 1024 and topk > 0 and slots < 2**31 and len(bindings) == len(layouts) == NUM_FOLLOWERS):
+    if (
+        not 0 < rows <= _URMA_MAX_ROWS
+        or not 0 < slots < 2**31
+        or len(bindings) != NUM_FOLLOWERS
+        or len(layouts) != NUM_FOLLOWERS
+        or destination.shape != source.shape
+        or counts.shape != (rows,)
+        or any(
+            t.dtype != torch.int32 or t.device != source.device or not t.is_contiguous()
+            for t in (source, destination, counts)
+        )
+    ):
         raise ValueError("Invalid URMA plan")
     packet = urma_packet_layout(slots)
     if (
-        bank.dtype != torch.uint8
+        bank.device != source.device
+        or bank.dtype != torch.uint8
         or bank.ndim != 2
         or bank.shape[0] != NUM_FOLLOWERS
         or not bank.is_contiguous()
@@ -661,6 +795,7 @@ def build_urma_descriptors(source, destination, counts, bank, bindings, layouts,
         or bank.shape[1] < packet.used_bytes
     ):
         raise ValueError("Invalid URMA descriptor bank")
+    _check_urma_output(bank, source, destination, counts)
     if any(min(layout) <= 0 for layout in layouts):
         raise ValueError("Invalid URMA layout")
     # Spread small batches across roughly half the device vector cores without empty tiles.
@@ -675,6 +810,41 @@ def build_urma_descriptors(source, destination, counts, bank, bindings, layouts,
     share_f2 = layouts[1][:2] == layouts[0][:2]
     share_f3 = layouts[2][:2] == layouts[0][:2]
     geometry = tuple(n for item in layouts for n in item)
+    request_ids = valid_rows = original = residual = owner = None
+    limit = 0
+    if request_split is not None:
+        request_ids, valid_rows, original, residual, limit = request_split
+        if row_split is not None or request_ids.shape != (rows,) or valid_rows.numel() != 1:
+            raise ValueError("Invalid URMA request split")
+        _check_urma_c8_plan(rows, topk, original, residual, source.device, request_ids, valid_rows)
+        _check_urma_output(bank, original, request_ids, valid_rows)
+        _check_urma_output(residual, source, destination, counts, bank)
+    elif row_split is not None:
+        owner, limit = row_split
+        if (
+            topk != _URMA_C8_TOPK
+            or owner.ndim != 1
+            or owner.numel() < layouts[0][1]
+            or owner.dtype != torch.int32
+            or owner.device != source.device
+            or not owner.is_contiguous()
+        ):
+            raise ValueError("Invalid URMA owner table")
+        _check_urma_output(owner, source, destination, counts, bank)
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 0 <= limit < 2**31:
+        raise ValueError("Invalid URMA split budget")
+    if request_trace is not None:
+        if (
+            request_split is None
+            or request_trace.shape != _URMA_TRACE_SHAPE
+            or request_trace.dtype != torch.int32
+            or request_trace.device != source.device
+            or not request_trace.is_contiguous()
+        ):
+            raise ValueError("Invalid URMA request trace")
+        _check_urma_output(
+            request_trace, source, destination, counts, bank, request_ids, valid_rows, original, residual
+        )
     # These are views only. No tensor allocation, CPU prefix scan or item() during replay.
     _build_urma_descriptors_kernel[(rows * lanes,)](
         source,
@@ -700,7 +870,76 @@ def build_urma_descriptors(source, destination, counts, bank, bindings, layouts,
         lanes,
         packet.bins,
         max(8, triton.next_power_of_2(packet.bins)),
+        request_ids,
+        valid_rows,
+        original,
+        residual,
+        limit,
+        owner,
+        request_trace,
+        residual.shape[1] if residual is not None else 0,
     )
+
+
+@triton.jit(do_not_specialize=["hot_rows"], do_not_specialize_on_alignment=["hot_rows"])
+def _build_urma_c8_residual_kernel(
+    original_ptr,
+    mapped_ptr,
+    owner_ptr,
+    residual_ptr,
+    hot_rows,
+    STRIDE: tl.constexpr,
+    PAGE: tl.constexpr,
+    TOPK: tl.constexpr,
+    PLAN_WIDTH: tl.constexpr,
+):
+    # Each program owns one INT32 bitmap word and the corresponding references.
+    WORD_BITS: tl.constexpr = 32
+    GROUP_SIZE: tl.constexpr = 32
+    TILE: tl.constexpr = WORD_BITS * GROUP_SIZE
+    WORDS: tl.constexpr = TOPK // TILE
+    pid = tl.program_id(0)
+    row = pid // WORDS
+    word = pid % WORDS
+    col = word * TILE + tl.arange(0, TILE)
+    base = row * PLAN_WIDTH
+    ref = tl.load(original_ptr + base + col)
+    key = tl.load(mapped_ptr + row * TOPK + col)
+    positive = tl.maximum(0, key)
+    offset = positive % STRIDE
+    raw = (positive // STRIDE) * PAGE + offset
+    miss = (ref != -1) & (key >= 0)
+    valid = miss & (offset < PAGE) & (raw < hot_rows)
+    tag = tl.load(owner_ptr + tl.where(valid, raw, 0), mask=valid, other=-1)
+    host = tl.where(ref >= 0, ref, -2 - ref)
+    # The writer and all duplicate readers of a prefetched row switch to Hot together.
+    tail = tl.where(miss & ((tag != host) | (tag < 0)), ref, -1)
+    tl.store(residual_ptr + base + col, tail)
+    flags = tl.reshape((tail != -1).to(tl.int32), (WORD_BITS, GROUP_SIZE))
+    groups = tl.max(flags, axis=1)
+    bits = tl.sum(groups.to(tl.uint32) << tl.arange(0, WORD_BITS).to(tl.uint32), axis=0)
+    tl.store(residual_ptr + base + TOPK + word, bits.to(tl.int32))
+    if word == 0:
+        extra = tl.arange(0, PLAN_WIDTH - TOPK)
+        tl.store(residual_ptr + base + TOPK + extra, 0, mask=extra >= WORDS)
+
+
+def build_urma_c8_residual(original, mapped, owner, residual, hot_rows, stride, page):
+    """Write the exact-row C8 plan after build_urma_descriptors on the same stream.
+
+    Stride and page are in rows. Only the leading mapped.shape[0] plan rows
+    are written. The leader plan and the current owner table are read-only.
+    """
+    rows, topk = mapped.shape
+    if owner.ndim != 1 or not 0 < hot_rows <= owner.numel() or not 0 < page <= stride:
+        raise ValueError("Invalid URMA C8 owner table or page layout")
+    output = residual[:rows]
+    _check_urma_c8_plan(rows, topk, original, output, mapped.device, mapped, owner)
+    # One program per active bitmap word in the fixed 2048-entry C8 format.
+    _build_urma_c8_residual_kernel[(rows * 2,)](
+        original, mapped, owner, output, hot_rows, stride, page, topk, original.shape[1]
+    )
+    return output
 
 
 @triton.jit(

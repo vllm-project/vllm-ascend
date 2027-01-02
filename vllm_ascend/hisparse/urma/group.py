@@ -40,8 +40,12 @@ def prepare_urma_descriptor_banks(leaders, vllm_config, manager) -> None:
     if not is_urma_prefetch_enabled(vllm_config):
         return
 
+    from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
+
     from .prefetch import profile_descriptor_bank
 
+    # The private C8 split experiments are scoped to disaggregated Decode.
+    pd_decode = uses_memfabric_pd(vllm_config.kv_transfer_config)
     eligible = 0
     ready = 0
     for leader in leaders:
@@ -58,7 +62,9 @@ def prepare_urma_descriptor_banks(leaders, vllm_config, manager) -> None:
         ):
             continue
         eligible += 1
-        profile_descriptor_bank(group, manager)
+        # A gather plan has a wider tail and no C8 ticket consumer.
+        split_eligible = pd_decode and not getattr(group, "_ascend_gather_plan", False)
+        profile_descriptor_bank(group, manager, split_eligible=split_eligible, group_index=eligible)
         if group._ascend_urma_bank is not None:
             ready += 1
 
@@ -147,10 +153,11 @@ class _GroupCapture:
     followers: tuple
     ticket: Any = None
     next_follower: int = 0
+    c8_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
 
 def resolve_direct(cache, resolver, *args, **kwargs):
-    return resolver(*args, **kwargs)
+    return resolver(*args, **kwargs), None
 
 
 def select_batch_resolver(cache, metadata):
@@ -198,14 +205,13 @@ class UrmaGroup:
         )
 
     def resolve_and_wait(self, cache, resolver, *args, **kwargs):
-        """Stage all followers on the leader. Join each copy only at its consumer."""
+        """Return the resolver output and any C8 plan ticket needed by this follower."""
         from .sync import wait_for_follower
 
         runtime = cache.runtime
         if not runtime.is_group_leader:
             physical = resolver(*args, **kwargs)
-            wait_for_follower(runtime.cache_ops)
-            return physical
+            return physical, wait_for_follower(runtime.cache_ops)
 
         followers = tuple(runtime.index_group.followers)
         capture = _GroupCapture(runtime, followers)
@@ -218,7 +224,13 @@ class UrmaGroup:
             raise RuntimeError(
                 f"HiSparse URMA expected {len(followers)} follower gathers in order, got {capture.next_follower}"
             )
-        return physical
+        return physical, None
+
+    def stage_c8_plan(self, plan, physical, request_ids, num_valid_rows) -> None:
+        """Only the active leader capture can opt into the C8 split."""
+        capture = self._capture.get()
+        if capture is not None and capture.leader.cache_ops.urma_prefetch_workspace.split is not None:
+            capture.c8_inputs = plan, physical, request_ids, num_valid_rows
 
     def gather_follower(self, ops, source, destination, counts) -> bool:
         from .prefetch import prefetch_followers
@@ -240,6 +252,7 @@ class UrmaGroup:
                 destination,
                 counts,
                 capture.leader.index_group.copy_stream,
+                c8_inputs=capture.c8_inputs,
             )
         defer_follower_wait(ops, capture.ticket, capture.next_follower)
         capture.next_follower += 1

@@ -133,6 +133,7 @@ class AscendHiSparseCacheHandle:
             hot_block_table = hot_block_table[first_request:]
             request_state_indices = request_state_indices[first_request:]
             host_block_table = host_block_table[first_request:]
+        request_ids = request_ids.contiguous()
         ops.hisparse_resolve_residency(
             runtime.host_cache,
             runtime.hot.cache,
@@ -147,7 +148,7 @@ class AscendHiSparseCacheHandle:
             group.swap_stats,
             physical,
             runtime.hot.attention_block_stride,
-            request_ids.contiguous(),
+            request_ids,
             host_block_table,
             block_size,
             None,
@@ -160,6 +161,8 @@ class AscendHiSparseCacheHandle:
             overlap_plan=plan,
         )
         if prefetch_followers:
+            if getattr(ops, "urma_group", None) is not None:
+                ops.urma_group.stage_c8_plan(plan, physical, request_ids, num_valid_rows)
             self._stage_followers(shared_rows)
         return physical, plan, host
 

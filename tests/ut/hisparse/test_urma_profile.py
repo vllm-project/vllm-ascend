@@ -18,6 +18,7 @@ from vllm_ascend.hisparse import backend, host_pool
 from vllm_ascend.hisparse.config import validate_urma_prefetch_config
 from vllm_ascend.hisparse.urma import group as urma_group
 from vllm_ascend.hisparse.urma import prefetch as urma_prefetch
+from vllm_ascend.hisparse.urma import sync as urma_sync
 from vllm_ascend.hisparse.utils import is_urma_prefetch_enabled
 
 
@@ -186,6 +187,104 @@ class TestUrmaProfile(TestCase):
     def _assert_invalid(self, message):
         with self.assertRaisesRegex(ValueError, message):
             validate_urma_prefetch_config(self.config)
+
+    def test_split_requires_pd_decode_opt_in_and_standard_c8_plan(self):
+        leader = _leader(rows=4)
+        group = leader.runtime.index_group
+        group.shared_topk.swap_host_physical_rows = torch.empty((4, 2048), dtype=torch.int32)
+        with patch.object(urma_prefetch, "_C8_SPLIT_LIMIT", 3072):
+            self.profile(leader)
+            self.assertIsNone(group._ascend_urma_bank.split)
+            self._pd(enabled=False)
+            self.profile(leader)
+            self.assertIsNone(group._ascend_urma_bank)
+            self._pd()
+            group._ascend_gather_plan = True
+            self.profile(leader)
+            self.assertIsNone(group._ascend_urma_bank.split)
+            group._ascend_gather_plan = False
+            with patch.object(urma_prefetch, "_C8_SPLIT_BY_REQUEST", False):
+                self.profile(leader)
+                self.assertIsNotNone(group._ascend_urma_bank.split.owner)
+            with patch.object(urma_prefetch, "_C8_SPLIT_BY_REQUEST", True):
+                self.profile(leader)
+                self.assertIsNone(group._ascend_urma_bank.split.owner)
+
+    def test_request_split_uses_profiled_plan_only_for_matching_layouts(self):
+        self._pd()
+        leader = _leader(rows=4)
+        runtime = leader.runtime
+        group = runtime.index_group
+        group.shared_topk.swap_host_physical_rows = torch.empty((4, 2048), dtype=torch.int32)
+        with (
+            patch.object(urma_prefetch, "_C8_SPLIT_LIMIT", 3072),
+            patch.object(urma_prefetch, "_C8_SPLIT_BY_REQUEST", True),
+        ):
+            self.profile(leader)
+        bank = group._ascend_urma_bank
+        self.assertIsNone(bank.split.owner)
+        self.assertEqual(bank.split.residual.shape, (4, 2056))
+        self.assertTrue(torch.all(bank.split.residual[:, :2048] == -1))
+        self.assertTrue(torch.all(bank.split.residual[:, 2048:] == 0))
+
+        pool = NS(device=bank.tensor.device, arena=object(), zero_address=1)
+        registration = NS(_urma_pool=pool, address_of=lambda host: host.data_ptr())
+        for layer in (runtime, *group.followers):
+            layer.registered_host_pool = NS(_hisparse_registration=registration)
+            layer.host_cache = torch.empty((8, 656), dtype=torch.uint8)
+            layer.hot = NS(cache=torch.empty((1, 8, 656), dtype=torch.uint8))
+            layer.cache_ops = NS(overlap_host_cache=layer.host_cache)
+        runtime.cache_ops.urma_prefetch_workspace = NS(pool=pool, topk=2048, capacity=bank.capacity, split=bank.split)
+        producer = NS(device=pool.device, stream_id=11)
+        src = group.shared_topk.swap_host_physical_rows[:2]
+        dst = torch.empty_like(src)
+        counts = torch.tensor([2, 1], dtype=torch.int32)
+        plan = torch.empty((2, 2056), dtype=torch.int32)
+        ids = torch.tensor([0, 0], dtype=torch.int32)
+        valid = torch.tensor([2], dtype=torch.int32)
+
+        def capture(ws, rows, topk, bindings, stream, build, *, limit):
+            self.assertEqual(limit, 3072 if stride == 8 else None)
+            build(bank.tensor, rows * topk)
+            return NS(c8_plan=None, payload_events=[[i] for i in range(3)])
+
+        def build(source, destination, selected, *args, request_split=None, row_split=None, request_trace=None):
+            self.assertIsNone(row_split)
+            self.assertIsNone(request_trace)
+            self.assertIs(selected, counts)
+            if request_split is not None:
+                requests, rows, original, residual, limit = request_split
+                self.assertIs(requests, ids)
+                self.assertIs(rows, valid)
+                self.assertIs(original, plan)
+                self.assertEqual(limit, 3072)
+                residual.fill_(17)
+
+        for stride in (8, 9):
+            runtime.cache_ops.attention_block_stride = stride
+            bank.split.residual.zero_()
+            builder = Mock(side_effect=build)
+            with (
+                self.subTest(stride=stride),
+                patch.object(torch, "npu", NS(current_stream=lambda: producer), create=True),
+                patch("vllm_ascend.hisparse.cache_ops._check_packed_cache"),
+                patch.object(urma_prefetch, "capture_device", capture),
+                patch("vllm_ascend.ops.triton.hisparse.build_urma_descriptors", builder),
+                urma_sync.capture_scope(NS()),
+            ):
+                ticket = urma_prefetch.prefetch_followers(
+                    runtime, group.followers, src, dst, counts, producer, c8_inputs=(plan, src, ids, valid)
+                )
+                self.assertEqual(ticket.payload_events, [[0], [1], [2]])
+                builder.assert_called_once()
+                if stride == 8:
+                    self.assertEqual(ticket.c8_plan.shape, plan.shape)
+                    self.assertEqual(ticket.c8_plan.data_ptr(), bank.split.residual.data_ptr())
+                    self.assertTrue(torch.all(ticket.c8_plan == 17))
+                    self.assertTrue(torch.all(bank.split.residual[2:] == 0))
+                else:
+                    self.assertIsNone(ticket.c8_plan)
+                    self.assertTrue(torch.all(bank.split.residual == 0))
 
     def test_pd_opt_in_and_reprofile(self):
         leader = _leader()

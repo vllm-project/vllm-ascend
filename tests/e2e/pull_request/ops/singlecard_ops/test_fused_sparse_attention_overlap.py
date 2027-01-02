@@ -400,6 +400,88 @@ def test_a5_packed_c8_host_write_duplicate_read_and_padding(
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend 950 packed C8.")
 @torch.inference_mode()
+def test_a5_packed_c8_request_split_matches_full_refill() -> None:
+    """Consume a real builder plan in C8, emulating only the URMA payload copy."""
+    from vllm_ascend.hisparse.urma.prefetch import UrmaDescriptorFrame, allocate_descriptor_bank
+    from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
+
+    bootstrap_custom_op_env()
+    import_module("vllm_ascend.vllm_ascend_C")
+    dtype = torch.float8_e4m3fn
+    topk, rows, width = 2048, 4, 656
+    hot_rows = 2 * topk
+    # Both requests have a writer and a duplicate reader. With K=2, the
+    # second request's two misses must both stay in the C8 plan.
+    source = torch.full((rows, topk), -1, dtype=torch.int32)
+    destination = torch.full_like(source, -1)
+    source[0, 0], destination[0, 0] = 0, 0
+    source[2, :2] = torch.tensor([1, 2])
+    destination[2, :2] = torch.tensor([topk + 35, hot_rows - 1])
+    indices = torch.arange(hot_rows, dtype=torch.int32).view(2, 1, topk).repeat_interleave(2, dim=0).npu()
+    plan = torch.full((rows, topk + 8), -1, dtype=torch.int32)
+    plan[:, topk:] = 0
+    hits = plan.npu()
+    plan[0, 0], plan[1, 0] = 0, -2
+    plan[:2, topk] = 1
+    plan[2, 35], plan[2, topk - 1] = 1, 2
+    plan[3, 35], plan[3, topk - 1] = -3, -4
+    plan[2:, topk], plan[2:, topk + 1] = 1 << 1, -(1 << 31)
+    residual = hits.clone()
+    valid = torch.tensor([rows], dtype=torch.int32, device="npu")
+    ids = torch.tensor([0, 0, 1, 1], dtype=torch.int32, device="npu")
+    counts = torch.tensor([1, 0, 2, 0], dtype=torch.int32, device="npu")
+    bank = allocate_descriptor_bank("npu", source.numel())
+    bindings = [(None, (i + 1) << 36, (i + 4) << 36, 7 << 36) for i in range(3)]
+    build_urma_descriptors(
+        source.npu(),
+        destination.npu(),
+        counts,
+        bank,
+        bindings,
+        [(3, hot_rows, width, 128, 128 * width)] * 3,
+        request_split=(ids, valid, plan.npu(), residual, 2),
+    )
+    # Verify the sole F1 descriptor before emulating it. Never dereference the synthetic addresses.
+    frame = UrmaDescriptorFrame(bank[0].cpu(), source.numel())
+    src, dst, sizes, used = frame.columns(frame.npu)
+    assert used.tolist() == [1]
+    assert (int(src[0]), int(dst[0]), int(sizes[0])) == (bindings[0][1], bindings[0][2], width)
+    initial = torch.zeros((hot_rows, 1, width), dtype=torch.uint8)
+    initial[..., -16:] = torch.ones(hot_rows, 1, 4, dtype=torch.float32).view(torch.uint8)
+    replacement = initial[:3].clone()
+    replacement[..., :KV_HEAD_DIM] = torch.tensor([64.0, 96.0, 128.0]).to(dtype).view(torch.uint8)[:, None, None]
+    full = initial.clone()
+    full[[0, topk + 35, hot_rows - 1]] = replacement
+    initial[0] = replacement[0]
+    hot = initial.npu()
+    query = torch.zeros((rows, 8, KV_HEAD_DIM + ROPE_HEAD_DIM), dtype=torch.bfloat16, device="npu")
+    kv_end = torch.tensor([hot_rows], dtype=torch.int32, device="npu")
+    host = allocate_mapped_host(tuple(replacement.shape), dtype)
+    registration = host._hisparse_registration
+    try:
+        host.view(torch.uint8).copy_(replacement)
+        mapped = torch.ops._C_ascend.hisparse_mapped_host_view(host, registration.address_of(host))
+
+        def attend(cache, refs):
+            return torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8(
+                query, cache.view(dtype), indices, mapped, refs.unsqueeze(1), valid, kv_end, 0.125
+            )[0].cpu()
+
+        expected = attend(full.npu(), hits)
+        uniform = torch.tensor([64, 64, 224, 224], dtype=torch.bfloat16) / topk
+        torch.testing.assert_close(expected, uniform[:, None, None].expand_as(expected), rtol=0, atol=0.001)
+        torch.testing.assert_close(attend(hot, residual), expected, rtol=0, atol=0.001)
+        torch.testing.assert_close(hot.cpu(), full, rtol=0, atol=0)
+        host.view(torch.uint8).zero_()
+        torch.testing.assert_close(attend(hot, hits), expected, rtol=0, atol=0.001)
+    finally:
+        torch.npu.synchronize()
+        mapped = None
+        registration.close()
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend 950 packed C8.")
+@torch.inference_mode()
 def test_a5_packed_c8_row_zero_write_and_full_hit_replay() -> None:
     cache_dtype = torch.int8
     bootstrap_custom_op_env()

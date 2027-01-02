@@ -1,0 +1,10 @@
+pr: 29112
+entries:
+  - category: config
+    text: >-
+      With `enable_hisparse_urma_prefetch=true` on eligible Ascend 950 MemFabric
+      Decode workers, HiSparse previously prefetched all missing KV rows and now
+      prefetches up to 2,048 per follower, leaving the rest to fused C8 attention.
+      Existing opt-in deployments use the split automatically and need an extra
+      16 MiB per shared descriptor bank plus 8,224 bytes per profiled query row.
+      URMA remains disabled by default.

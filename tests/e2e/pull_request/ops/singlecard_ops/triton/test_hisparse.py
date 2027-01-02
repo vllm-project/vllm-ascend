@@ -12,20 +12,100 @@ import torch_npu  # noqa: F401
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse import recycled_invalidate as recycled
 from vllm_ascend.hisparse.cache_ops import (
+    HOST_PLAN_BITMAP_WORDS,
     HiSparseNPUOps,
     gather_resident_rows,
     pack_attention_rows,
     scatter_packed_kv,
 )
 from vllm_ascend.hisparse.host_pool import allocate_mapped_host
+from vllm_ascend.hisparse.urma.layout import MAX_BATCH
+from vllm_ascend.hisparse.urma.prefetch import UrmaDescriptorFrame, allocate_descriptor_bank
 from vllm_ascend.ops.triton.hisparse import (
     _sync_cached_tokens_kernel,
+    build_urma_c8_residual,
     build_urma_descriptors,
     sync_cached_tokens,
 )
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 requires_950 = pytest.mark.skipif(not is_950(), reason="requires Ascend 950 (A5)")
+
+
+def _set_host_bitmap(plan):
+    rows, width = plan.shape
+    topk = width - HOST_PLAN_BITMAP_WORDS
+    plan[:, topk:] = 0
+    for word in range(2):
+        block = plan[:, 1024 * word : 1024 * (word + 1)].reshape(rows, 32, 32)
+        bits = (block != -1).any(dim=2).long() << torch.arange(32)
+        plan[:, topk + word] = bits.sum(dim=1).int()
+
+
+@requires_950
+@pytest.mark.parametrize("limit", [0, 1, 2, 3, 3072])
+def test_urma_c8_split_replay(limit):
+    """Exercise two queries, a duplicate and a second request with the same Host ID."""
+    rows, topk, page, stride, width = 4, 2048, 128, 544, 656
+    bindings = _synthetic_urma_bindings()
+    layouts = [(32, 256, width, page, stride * width)] * 3
+    bank = allocate_descriptor_bank("npu", rows * topk)
+    src = torch.full((rows, topk), -1, dtype=torch.int32)
+    dst = torch.full_like(src, -1)
+    mapped = torch.full_like(src, -1)
+    plan = torch.full((rows, topk + HOST_PLAN_BITMAP_WORDS), -1, dtype=torch.int32)
+    plan[:, topk:] = 0
+    src[0, 0], src[0, 1], src[2, 0] = 7, 3, 7
+    dst[0, 0], dst[0, 1], dst[2, 0] = 129, 130, 131
+    # Reverse the first request's order to exercise a change of owner on replay.
+    source, dest = src.npu(), dst.npu()
+    refs, indices = plan.npu(), mapped.npu()
+    # Untouched destinations must retain the sentinel or their previous replay's owner.
+    expected_owner = torch.full((256,), -2, dtype=torch.int32)
+    owner = expected_owner.npu()
+    counts = torch.zeros(rows, device="npu", dtype=torch.int32)
+    residual = torch.empty_like(refs)
+
+    def forward():
+        build_urma_descriptors(source, dest, counts, bank, bindings, layouts, row_split=(owner, limit))
+        build_urma_c8_residual(refs, indices, owner, residual, owner.numel(), stride, page)
+
+    forward()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        forward()
+    for n in (3, 1, 0, 2, 3):
+        order = [(7, 129), (3, 130)] if n == 3 else [(3, 130), (7, 129)]
+        for col, (h, d) in enumerate(order):
+            src[0, col], dst[0, col] = h, d
+        source.copy_(src)
+        dest.copy_(dst)
+        taken = min(limit, n)
+        counts.copy_(torch.tensor([min(n, 2), 0, max(n - 2, 0), 0], dtype=torch.int32))
+        plan[:, :topk] = -1
+        mapped.fill_(-1)
+        expected = plan.clone()
+        # Layout includes page gaps. The duplicate can be in a different bitmap word.
+        compact = order + [(7, 131)]
+        for pos, (host, d) in enumerate(compact[:n]):
+            expected_owner[d] = host if pos < taken else -1
+            row, col = [(0, 31), (0, 32), (2, 0)][pos]
+            for q, j, ref in ((row, col, host), (row + 1, 2047 - col, -2 - host)):
+                mapped[q, j] = stride + d % page
+                plan[q, j] = ref
+                if pos >= taken:
+                    expected[q, j] = ref
+        _set_host_bitmap(plan)
+        _set_host_bitmap(expected)
+        refs.copy_(plan)
+        indices.copy_(mapped)
+        graph.replay()
+        hosts, targets = torch.tensor(compact, dtype=torch.int64)[:taken].T
+        _assert_urma_packets(bank, bindings, layouts, src.numel(), hosts, targets)
+        assert torch.equal(owner.cpu(), expected_owner)
+        assert torch.equal(refs.cpu(), plan)
+        assert torch.equal(residual.cpu(), expected)
 
 
 @pytest.mark.parametrize("capture", [False, True])
@@ -356,17 +436,19 @@ def test_recycled_groups(monkeypatch, hot, blocks, page_rows):
     torch.testing.assert_close(torch.stack([t.cpu() for t in tables]), expected, rtol=0, atol=0)
 
 
+def _synthetic_urma_bindings():
+    # The kernel only forms addresses. Never submit these synthetic packets for transfer.
+    zero = 7 << 36
+    return [(None, (i + 1) << 36, (i + 4) << 36, zero) for i in range(3)]
+
+
 @pytest.mark.parametrize("topk", [257, 2048])
 @pytest.mark.parametrize("case", ["shared", "different_host", "different_hot", "different_stride", "mixed"])
 @requires_950
 def test_urma_descriptors_match_compact_plan(topk, case):
     """Compare active fields against a CPU reference, including a partial last tile."""
-    from vllm_ascend.hisparse.urma.prefetch import UrmaDescriptorFrame, allocate_descriptor_bank
-
     width, page = 656, 128
-    # The kernel only forms addresses. Never submit these synthetic packets for transfer.
-    zero = 7 << 36
-    bindings = [(None, (i + 1) << 36, (i + 4) << 36, zero) for i in range(3)]
+    bindings = _synthetic_urma_bindings()
     layouts = [
         (
             8 + (i if case in ("different_host", "mixed") else 0),
@@ -387,18 +469,111 @@ def test_urma_descriptors_match_compact_plan(topk, case):
     # Only the first row and seven entries of the last row survive count clamping.
     s = torch.cat((src[0], src[-1, :7])).long()
     d = torch.cat((dst[0], dst[-1, :7])).long()
+    _assert_urma_packets(bank, bindings, layouts, src.numel(), s, d)
+
+
+def _assert_urma_packets(bank, bindings, layouts, slots, s, d):
     used = s.numel()
-    for packet, (_, host, hot, _), layout in zip(bank.cpu(), bindings, layouts, strict=True):
-        host_rows, hot_rows, _, _, stride = layout
-        frame = UrmaDescriptorFrame(packet, src.numel())
+    expected_batches = [s[i : i + MAX_BATCH].numel() for i in range(0, slots, MAX_BATCH)]
+    for packet, (_, host, hot, zero), layout in zip(bank.cpu(), bindings, layouts, strict=True):
+        host_rows, hot_rows, width, page, stride = layout
+        frame = UrmaDescriptorFrame(packet, slots)
         sources, targets, lengths, batches = frame.columns(frame.npu)
         valid = (s >= 0) & (d >= 0) & (d < hot_rows)
         expected_src = torch.where(s < host_rows, host + s * width, zero)
         expected_dst = hot + (d // page) * stride + (d % page) * width
-        assert batches.tolist() == [used]
+        assert batches.tolist() == expected_batches
         assert torch.equal(lengths[:used], valid.int() * width)
         assert torch.equal(sources[:used][valid], expected_src[valid])
         assert torch.equal(targets[:used][valid], expected_dst[valid])
+
+
+@pytest.mark.parametrize("prefix_rows,diagnostic", [(0, False), (MAX_BATCH // 2048, False), (0, True)])
+@requires_950
+def test_urma_request_split_replay(prefix_rows, diagnostic):
+    """Replay changing request boundaries with and without a full first descriptor batch."""
+    rows, topk, width, page = prefix_rows + 5, 2048, 656, 128
+    slots = rows * topk
+    limit = prefix_rows * topk + 3072
+    bindings = _synthetic_urma_bindings()
+    layouts = [(slots, slots + page, width, page, 544 * width)] * 3
+    bank = allocate_descriptor_bank("npu", slots)
+    src = torch.arange(slots, dtype=torch.int32).reshape(rows, topk)
+    dst = src + page
+    source, destination = src.npu(), dst.npu()
+    counts = torch.zeros(rows, dtype=torch.int32, device="npu")
+    request_ids = torch.zeros_like(counts)
+    num_valid = torch.zeros(1, dtype=torch.int32, device="npu")
+    plan = torch.full((rows, topk + HOST_PLAN_BITMAP_WORDS), -1, dtype=torch.int32)
+    plan[:, topk:] = 0
+    original = plan.npu()
+    residual = original.clone()
+    trace = torch.zeros((1025, 4), dtype=torch.int32, device="npu") if diagnostic else None
+
+    def forward():
+        build_urma_descriptors(
+            source,
+            destination,
+            counts,
+            bank,
+            bindings,
+            layouts,
+            request_split=(request_ids, num_valid, original, residual, limit),
+            request_trace=trace,
+        )
+
+    with _invalidation_graph(forward) as (graph, stream):
+        with torch.npu.graph(graph, stream=stream):
+            forward()
+        if diagnostic:
+            trace.zero_()
+            trace[0, 0] = 1023
+            seen = 1023
+        # Request IDs, compact counts, and the first query retained for C8.
+        for ids, sizes, cutoff in (
+            ([0, 1, 2, 2, 3], [1000, 1200, 1500, 0, 800], 2),  # Do not backfill with request 3.
+            ([0, 0, 1, 1], [2048, 1024, 1, 0], 2),  # A complete request fits exactly.
+            ([0, 0, 0, 1], [2048, 1025, 0, 1], 0),  # One request crosses K between queries.
+            ([0, 1, 1, 2], [2048, 1025, 0, 1], 1),  # Change only the request IDs.
+            # At exact K, clear the preceding duplicate whose sole bit was bit 31 of the second word.
+            ([0, 0, 0], [2048, 1024, 0], 3),
+            ([0, 0], [500, 0], 2),
+            ([], [], 0),
+        ):
+            valid = prefix_rows + len(ids)
+            end = prefix_rows + cutoff
+            requests = torch.arange(rows, dtype=torch.int32)
+            requests[prefix_rows:valid] = prefix_rows + torch.tensor(ids, dtype=torch.int32)
+            requests[valid:] = int(requests[valid - 1]) if valid else 0
+            # Leave stale counts and Host refs in padding to check the device-side valid length.
+            lengths = torch.full((rows,), topk, dtype=torch.int32)
+            lengths[prefix_rows:valid] = torch.tensor(sizes, dtype=torch.int32)
+            mask = torch.arange(topk) < lengths[:, None]
+            plan[:, :topk] = torch.where(mask, src, -1)
+            for row, size in enumerate(sizes, start=prefix_rows):
+                if size == 0:
+                    # The reader has no compact writes, but needs the preceding query's Host row.
+                    plan[row, topk - 1] = -2 - src[row - 1, 0]
+            _set_host_bitmap(plan)
+            request_ids.copy_(requests)
+            counts.copy_(lengths)
+            num_valid.fill_(valid)
+            original.copy_(plan)
+            graph.replay()
+            torch.npu.synchronize()
+
+            expected = torch.full_like(plan, -1)
+            expected[:, topk:] = 0
+            expected[end:valid] = plan[end:valid]
+            assert torch.equal(original.cpu(), plan)
+            assert torch.equal(residual.cpu(), expected)
+            s, d = src[:end][mask[:end]].long(), dst[:end][mask[:end]].long()
+            _assert_urma_packets(bank, bindings, layouts, slots, s, d)
+            if diagnostic:
+                samples = trace.cpu()
+                assert int(samples[0, 0]) == seen + 1
+                assert samples[1 + seen % 1024].tolist() == [int(lengths[:valid].sum()), s.numel(), valid, rows]
+                seen += 1
 
 
 def _sync_cached_tokens_reference(

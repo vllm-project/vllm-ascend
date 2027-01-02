@@ -2482,6 +2482,64 @@ def test_hisparse_resolve_residency_a5_unified_cached_tokens(block, topk, hot_si
 
 
 @_a5_only
+@pytest.mark.parametrize("by_request,limit", [(True, 3072), (False, 3072), (False, 2048)])
+def test_hisparse_a5_unified_urma_c8_split(by_request, limit):
+    """Consume native MTP3 swap outputs and distinguish exact and request-aligned budgets."""
+    from vllm_ascend.hisparse.urma.prefetch import UrmaDescriptorFrame, allocate_descriptor_bank
+    from vllm_ascend.ops.triton.hisparse import build_urma_c8_residual, build_urma_descriptors
+
+    topk, width = 2048, 656
+    # B64 / DP8 with MTP3. All four queries of each request share the same tokens.
+    requests, queries = 8, 4
+    logical = torch.arange(topk, dtype=torch.int32).repeat(requests * queries, 1)
+    s = _make_unified_state(requests, queries, topk, 8192, 128, attn_stride=144, overlap=True, logical_cpu=logical)
+    bindings = [(None, (i + 1) << 36, (i + 4) << 36, 7 << 36) for i in range(3)]
+    layouts = [(s.host_rows, s.hot_rows, width, s.block, s.attn_stride * width)] * 3
+    bank = allocate_descriptor_bank("npu", s.sh.numel())
+    residual = torch.full_like(s.resolved, -1)
+    residual[:, topk:] = 0
+    owner = torch.empty(s.hot_rows, device="npu", dtype=torch.int32)
+    for cold in (True, False):
+        _call_unified(s)
+        assert not s.errors.cpu().any()
+        counts = s.sc.cpu()
+        assert counts.view(requests, queries).sum(dim=1).tolist() == [topk if cold else 0] * requests
+        original = s.resolved.cpu()
+        if by_request:
+            build_urma_descriptors(
+                s.sh,
+                s.sd,
+                s.sc,
+                bank,
+                bindings,
+                layouts,
+                request_split=(s.requests, s.starts[-1:], s.resolved, residual, limit),
+            )
+        else:
+            build_urma_descriptors(s.sh, s.sd, s.sc, bank, bindings, layouts, row_split=(owner, limit))
+            build_urma_c8_residual(s.resolved, s.attention, owner, residual, s.hot_rows, s.attn_stride, s.block)
+
+        used = (topk if by_request else limit) if cold else 0
+        for packet in bank.cpu():
+            frame = UrmaDescriptorFrame(packet, s.sh.numel())
+            assert frame.columns(frame.npu)[3].tolist() == [used]
+        # Derive the reference from dense destination IDs, independently of
+        # query order, physical slot allocation and the attention page gaps.
+        keep = torch.arange(topk) < counts[:, None]
+        prefetched = torch.zeros(s.hot_rows, dtype=torch.bool)
+        prefetched[s.sd.cpu()[keep][:used].long()] = True
+        expected = original[:, :topk].masked_fill(prefetched[s.physical.cpu().long()], -1)
+        actual = residual.cpu()
+        assert torch.equal(actual[:, :topk], expected)
+        assert int((expected >= 0).sum()) == int(counts.sum()) - used
+        assert int((expected < -1).sum()) == (queries - 1) * (int(counts.sum()) - used)
+        bits = (expected != -1).reshape(s.rows, 2, 32, 32).any(dim=-1).long() << torch.arange(32)
+        assert torch.equal(actual[:, topk : topk + 2], bits.sum(dim=-1).int())
+        assert not actual[:, topk + 2 :].any()
+        assert torch.equal(s.resolved.cpu(), original)
+
+
+@_a5_only
 def test_hisparse_resolve_residency_a5_unified_32k_missing_page_fails_closed():
     """Verify real 32K (32768) workspace init and hot-page checks covering slot 32767."""
     bs, rows_per_req, topk, hot_size, block = 2, 4, 2048, 32768, 128
