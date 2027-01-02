@@ -88,4 +88,50 @@ namespace vllm_ascend {
         uint32_t slice_offset,
         uint32_t output_full_dim);
 
+    extern void w4a8_small_m_gmm1_swiglu_impl(
+        void *stream,
+        uint32_t block_dim,
+        void *x_bf16,
+        void *w13_nz,
+        void *w13_scale_i64,
+        void *topk_ids,
+        void *out_f32,
+        uint32_t T,
+        uint32_t top_k,
+        uint32_t K,
+        uint32_t N_half,
+        uint32_t num_experts);
+
+    extern void w4a8_small_m_gmm2_unpermute_f32_impl(
+        void *stream,
+        uint32_t block_dim,
+        void *act_f32,
+        void *w2_nz,
+        void *w2_scale_i64,
+        void *topk_ids,
+        void *probs,
+        void *out_bf16,
+        uint32_t T,
+        uint32_t top_k,
+        uint32_t K,
+        uint32_t N,
+        uint32_t num_experts);
+
+    extern void w4a8_small_m_gmm2_unpermute_impl(
+        void *stream,
+        uint32_t block_dim,
+        void *x,
+        void *x_scale,
+        void *w2_nz,
+        void *w2_scale_i64,
+        void *topk_ids,
+        void *expanded_row_idx,
+        void *probs,
+        void *out,
+        uint32_t T,
+        uint32_t top_k,
+        uint32_t K,
+        uint32_t N,
+        uint32_t num_experts);
+
 }

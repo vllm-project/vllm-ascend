@@ -1,0 +1,8 @@
+pr: 27899
+entries:
+  - category: performance
+    text: >-
+      On Atlas A2, supported W4A8 MoE models such as Qwen4-35B-A3B skip
+      expert token reordering to reduce decode latency for batches of one
+      to four tokens on the AllGather path without expert parallelism.
+    hardware: [A2]
