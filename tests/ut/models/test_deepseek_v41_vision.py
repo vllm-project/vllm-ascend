@@ -183,6 +183,31 @@ def test_v41_span_has_three_delimiters_and_no_image_pad_parameter():
     assert "image_pad" not in dict(wrapper.named_parameters())
 
 
+@pytest.mark.parametrize(
+    "grids, expected_sizes",
+    [
+        ([[1, 2]], [5]),
+        ([[1, 2], [2, 3]], [5, 10]),
+    ],
+)
+def test_v41_precomputed_image_embeds(grids, expected_sizes):
+    wrapper = object.__new__(AscendDeepseekV41ForCausalLM)
+    nn.Module.__init__(wrapper)
+    wrapper.vision = None
+
+    hidden_size = 16
+    wrapper.config = SimpleNamespace(hidden_size=hidden_size)
+    llm_grid = torch.tensor(grids, dtype=torch.long)
+    image_embeds = torch.arange(sum(expected_sizes) * hidden_size, dtype=torch.float32).reshape(-1, hidden_size)
+
+    outputs = wrapper.embed_multimodal(image_embeds=image_embeds, llm_grid=llm_grid)
+
+    assert len(outputs) == len(expected_sizes)
+    for output, size in zip(outputs, expected_sizes, strict=True):
+        assert output.shape == (size, hidden_size)
+    torch.testing.assert_close(torch.cat(outputs, dim=0), image_embeds, rtol=0, atol=0)
+
+
 def test_v41_alignment_pad_uses_plain_image_token_embedding():
     class LanguageModel(nn.Module):
         def embed_input_ids(self, input_ids):
