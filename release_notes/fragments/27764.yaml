@@ -1,0 +1,4 @@
+pr: 27764
+entries:
+  - category: bugfix
+    text: Fixed a shutdown error in `vllm bench startup` when a shared HCCL process group had already been destroyed.
