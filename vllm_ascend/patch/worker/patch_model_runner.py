@@ -3,6 +3,7 @@
 
 from contextlib import AbstractContextManager
 
+import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
@@ -34,6 +35,76 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
             get_ascend_config().enable_shared_expert_dp,
         )
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
+
+
+def _connector_compatible_kv_caches(
+    kv_caches_dict: dict[str, object],
+    kv_cache_config: KVCacheConfig,
+) -> dict[str, object]:
+    """Adapt Ascend per-layer tuple views for vLLM v0.36 KV connectors.
+
+    Ascend attention and Mamba caches expose each layer as a tuple of component
+    views, while vLLM v0.36 connectors expect one tensor (or a list of tensors)
+    per layer and inspect ``.device`` and ``.untyped_storage()``. When the
+    components share one backing allocation, expose one page-strided byte view
+    per layer over its descriptor placement. Keep the runner-facing tuple
+    views untouched; newer vLLM releases accept the tuple containers directly.
+    """
+    if not vllm_version_is("0.36.0") or not kv_cache_config.kv_cache_tensors:
+        return kv_caches_dict
+
+    placements = {
+        layer_name: (tensor, layer_index)
+        for tensor in kv_cache_config.kv_cache_tensors
+        for layer_index, layer_name in enumerate(tensor.layers)
+    }
+    adapted: dict[str, object] = {}
+    adapted_by_cache_id: dict[int, object] = {}
+    for layer_name, cache in kv_caches_dict.items():
+        if not isinstance(cache, tuple):
+            adapted[layer_name] = cache
+            continue
+        if id(cache) in adapted_by_cache_id:
+            adapted[layer_name] = adapted_by_cache_id[id(cache)]
+            continue
+
+        views = [view for view in cache if isinstance(view, torch.Tensor)]
+        if not views or len(views) != sum(view is not None for view in cache):
+            adapted[layer_name] = cache
+            continue
+
+        adapted_cache = None
+        placement = placements.get(layer_name)
+        first_storage = views[0].untyped_storage()
+        shared_storage = all(
+            view.untyped_storage().data_ptr() == first_storage.data_ptr()
+            and view.untyped_storage().nbytes() == first_storage.nbytes()
+            for view in views[1:]
+        )
+        if placement is not None and shared_storage:
+            tensor, layer_index = placement
+            num_blocks = kv_cache_config.num_blocks
+            block_bytes = tensor.block_stride
+            start = tensor.offset + layer_index * tensor.layer_stride
+            layer_outermost = tensor.layer_stride >= num_blocks * block_bytes or tensor.layer_stride == 0
+            raw = torch.empty(0, dtype=torch.int8, device=views[0].device).set_(first_storage)
+            if (
+                num_blocks > 0
+                and block_bytes > 0
+                and layer_outermost
+                and start >= 0
+                and start + num_blocks * block_bytes <= raw.numel()
+            ):
+                adapted_cache = torch.as_strided(raw, (num_blocks, block_bytes), (block_bytes, 1), start)
+
+        if adapted_cache is None:
+            if shared_storage or len(views) == 1:
+                adapted_cache = views[0]
+            else:
+                adapted_cache = list(views)
+        adapted[layer_name] = adapted_cache
+        adapted_by_cache_id[id(cache)] = adapted_cache
+    return adapted
 
 
 # Adapted from vLLM ced6857afa GPUModelRunner.initialize_kv_cache.
@@ -255,7 +326,10 @@ def initialize_kv_cache(
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:
         self.kv_connector = upstream.get_kv_connector(
-            self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
+            self.vllm_config,
+            self.kv_cache_config,
+            _connector_compatible_kv_caches(kv_caches_dict, self.kv_cache_config),
+            self.output_copy_stream,
         )
         # v0.36.0 hands the routed-experts AuxOutput connector back to the
         # caller, which the V2 NPUModelRunner then initializes itself. Main

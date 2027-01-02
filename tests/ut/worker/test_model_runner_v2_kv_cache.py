@@ -369,6 +369,67 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         assert caches["other"] is other
 
 
+def test_v036_connector_cache_views_follow_layer_placement():
+    num_blocks = 2
+    page_bytes = 8
+    storage = torch.arange(4 * page_bytes, dtype=torch.int8)
+    descriptor = SimpleNamespace(
+        layers=["layer0", "layer1"],
+        offset=0,
+        layer_stride=num_blocks * page_bytes,
+        block_stride=page_bytes,
+    )
+    config = SimpleNamespace(num_blocks=num_blocks, kv_cache_tensors=[descriptor])
+    shared_cache = (storage[:page_bytes], None, storage[page_bytes : 2 * page_bytes])
+    split_cache = (
+        torch.zeros(page_bytes, dtype=torch.int8),
+        torch.zeros(page_bytes, dtype=torch.int8),
+    )
+    caches = {
+        "layer0": shared_cache,
+        "alias0": shared_cache,
+        "layer1": (storage[2 * page_bytes : 3 * page_bytes],),
+        "split": split_cache,
+    }
+
+    with patch.object(patch_model_runner, "vllm_version_is", return_value=True):
+        adapted = patch_model_runner._connector_compatible_kv_caches(caches, config)
+
+    layer0 = adapted["layer0"]
+    assert adapted["alias0"] is layer0
+    assert isinstance(layer0, torch.Tensor)
+    assert layer0.shape == (num_blocks, page_bytes)
+    assert layer0.dtype == torch.int8
+    assert layer0.untyped_storage().data_ptr() == storage.untyped_storage().data_ptr()
+    assert torch.equal(layer0, storage[: 2 * page_bytes].view(num_blocks, page_bytes))
+
+    layer1 = adapted["layer1"]
+    assert isinstance(layer1, torch.Tensor)
+    assert torch.equal(layer1, storage[2 * page_bytes : 4 * page_bytes].view(num_blocks, page_bytes))
+    split = adapted["split"]
+    assert isinstance(split, list)
+    assert split[0] is split_cache[0]
+    assert split[1] is split_cache[1]
+
+
+def test_connector_cache_views_unchanged_on_newer_vllm():
+    caches = {"layer": (torch.empty(2, 4), torch.empty(2, 4))}
+    config = SimpleNamespace(
+        num_blocks=2,
+        kv_cache_tensors=[
+            SimpleNamespace(
+                layers=["layer"],
+                offset=0,
+                layer_stride=8,
+                block_stride=4,
+            )
+        ],
+    )
+
+    with patch.object(patch_model_runner, "vllm_version_is", return_value=False):
+        assert patch_model_runner._connector_compatible_kv_caches(caches, config) is caches
+
+
 def test_initialize_builds_aux_output_connector_when_enabled():
     """The vendored initializer keeps upstream's AuxOutput connector wiring."""
     caches = {"attention": torch.empty(3, 4)}
