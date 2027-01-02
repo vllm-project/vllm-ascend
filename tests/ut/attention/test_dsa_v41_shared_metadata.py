@@ -462,3 +462,159 @@ class TestSharedPCPMetadata:
         for scenario in ("prefill", "decode", "dummy", "empty"):
             _build_planes(owners, _batch(2, 0, scenario))
         forbidden.assert_not_called()
+
+
+class TestNonA5PackedCacheSlotMapping:
+    @staticmethod
+    def _make_builder(uses_a5: bool = False, device_backend=None):
+        builder = object.__new__(dsa_v41.AscendDSAV41MetadataBuilder)
+        builder._uses_a5_packed_cache = uses_a5
+        builder._device_backend = device_backend
+        builder._slot_mapping_2d = torch.full((8, 2), -99, dtype=torch.int32)
+        builder._flat_slot_mapping = torch.full((8,), -99, dtype=torch.int64)
+        builder._packed_slot_replay_views = dsa_v41.DecodeReplayPrefixViews()
+        builder.common_v41_metadata = {}
+        return builder
+
+    @staticmethod
+    def _fake_npu_slots(values: torch.Tensor):
+        class _FakeNpuTensor:
+            device = SimpleNamespace(type="npu")
+            shape = values.shape
+
+            def __getitem__(self, item):
+                return self
+
+        return _FakeNpuTensor()
+
+    @pytest.mark.parametrize(("cache_kind", "ratio"), [("swa", 1), ("long_kv", 2)])
+    def test_non_a5_npu_dispatches_single_launch_without_batching(self, monkeypatch, cache_kind, ratio):
+        calls = []
+
+        def fake_launch(*args, coordinates_output, flat_output):
+            calls.append(args)
+            coordinates_output.fill_(7)
+            flat_output.fill_(11)
+            return coordinates_output, flat_output
+
+        monkeypatch.setattr(dsa_v41, "build_packed_cache_slot_mapping", fake_launch)
+        builder = self._make_builder(uses_a5=False, device_backend=None)
+        slots = self._fake_npu_slots(torch.arange(8, dtype=torch.int64))
+        common = SimpleNamespace(slot_mapping=slots, query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32))
+        req = SimpleNamespace(
+            cache_kind=cache_kind,
+            is_compressor_state=False,
+            num_input_tokens=8,
+            num_actual_reqs=1,
+            num_actual_tokens=4,
+            storage_block_size=128,
+            compress_ratio=ratio,
+            positions=torch.arange(8, dtype=torch.int64),
+            causal=True,
+            num_prefills=0,
+            slot_mapping=None,
+            flat_slot_mapping=None,
+        )
+        queued: list[Any] = []
+        builder._build_cache_slots(common, req, packed_slot_groups=queued)
+        assert len(calls) == 1
+        assert calls[0][-1] == ratio
+        assert not queued
+        assert torch.all(req.slot_mapping == 7)
+        assert torch.all(req.flat_slot_mapping == 11)
+
+    def test_non_a5_respects_custom_device_backend(self, monkeypatch):
+        default_called = False
+
+        def unexpected_default(*args, **kwargs):
+            nonlocal default_called
+            default_called = True
+            return kwargs["coordinates_output"], kwargs["flat_output"]
+
+        custom_calls = []
+
+        def custom_launch(*args, coordinates_output, flat_output):
+            custom_calls.append(args)
+            coordinates_output.fill_(3)
+            flat_output.fill_(5)
+            return coordinates_output, flat_output
+
+        monkeypatch.setattr(dsa_v41, "build_packed_cache_slot_mapping", unexpected_default)
+        builder = self._make_builder(
+            uses_a5=False,
+            device_backend=SimpleNamespace(build_packed_cache_slot_mapping=custom_launch),
+        )
+        slots = self._fake_npu_slots(torch.arange(8, dtype=torch.int64))
+        common = SimpleNamespace(slot_mapping=slots, query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32))
+        req = SimpleNamespace(
+            cache_kind="swa",
+            is_compressor_state=False,
+            num_input_tokens=8,
+            num_actual_reqs=1,
+            num_actual_tokens=4,
+            storage_block_size=128,
+            compress_ratio=1,
+            positions=torch.arange(8, dtype=torch.int64),
+            causal=True,
+            num_prefills=0,
+            slot_mapping=None,
+            flat_slot_mapping=None,
+        )
+        builder._build_cache_slots(common, req)
+        assert not default_called
+        assert len(custom_calls) == 1
+        assert torch.all(req.slot_mapping == 3)
+        assert torch.all(req.flat_slot_mapping == 5)
+
+    @pytest.mark.parametrize("reason", ["positions_none", "ratio_4", "short_qsl", "cpu_device"])
+    def test_invalid_guards_fall_back_to_eager(self, monkeypatch, reason):
+        class _EnteredEagerPath(Exception):
+            pass
+
+        class _GuardProbeNpuTensor:
+            device = SimpleNamespace(type="npu")
+            shape = (8,)
+
+            def __getitem__(self, item):
+                return self
+
+            def __ge__(self, other):
+                raise _EnteredEagerPath()
+
+        triton_called = Mock(side_effect=AssertionError("Triton kernel should not be invoked"))
+        monkeypatch.setattr(dsa_v41, "build_packed_cache_slot_mapping", triton_called)
+        builder = self._make_builder(uses_a5=False, device_backend=None)
+        raw_slots: Any = (
+            torch.tensor([0, 1, 2, 3, 4, 5, 6, -1], dtype=torch.int64)
+            if reason == "cpu_device"
+            else _GuardProbeNpuTensor()
+        )
+        if reason == "ratio_4":
+            monkeypatch.setattr(dsa_v41, "compressed_slot_mapping", Mock(side_effect=_EnteredEagerPath()))
+        positions = None if reason == "positions_none" else torch.arange(8, dtype=torch.int64)
+        qsl = torch.tensor([0], dtype=torch.int32) if reason == "short_qsl" else torch.tensor([0, 8], dtype=torch.int32)
+        ratio = 4 if reason == "ratio_4" else 1
+        cache_kind = "long_kv" if reason == "ratio_4" else "swa"
+        common = SimpleNamespace(slot_mapping=raw_slots, query_start_loc=qsl)
+        req = SimpleNamespace(
+            cache_kind=cache_kind,
+            is_compressor_state=False,
+            num_input_tokens=8,
+            num_actual_reqs=1,
+            num_actual_tokens=8,
+            storage_block_size=128,
+            compress_ratio=ratio,
+            positions=positions,
+            causal=True,
+            num_prefills=0,
+            slot_mapping=None,
+            flat_slot_mapping=None,
+        )
+        if reason == "cpu_device":
+            builder._build_cache_slots(common, req)
+            assert req.slot_mapping.shape == (8, 2)
+            assert req.flat_slot_mapping.shape == (8,)
+        else:
+            with pytest.raises(_EnteredEagerPath):
+                builder._build_cache_slots(common, req)
+        triton_called.assert_not_called()

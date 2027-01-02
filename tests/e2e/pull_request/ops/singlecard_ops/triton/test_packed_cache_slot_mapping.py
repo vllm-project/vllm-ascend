@@ -13,7 +13,10 @@ from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
 )
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
+pytestmark = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 
 
 def _strided(values: torch.Tensor) -> torch.Tensor:
@@ -271,3 +274,181 @@ def test_packed_cache_slots_respect_replaced_device_backend():
     assert not queued
     assert torch.all(request.slot_mapping.cpu() == 11)
     assert torch.all(request.flat_slot_mapping.cpu() == 14)
+
+
+def test_non_a5_build_cache_slots_matches_eager_randomized(monkeypatch):
+    from vllm_ascend.attention import dsa_v41
+    from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder, DecodeReplayPrefixViews
+
+    launches: list[str] = []
+    kernel = dsa_v41.build_packed_cache_slot_mapping
+
+    def _recording_launch(*args, **kwargs):
+        launches.append(args[0].device.type)
+        return kernel(*args, **kwargs)
+
+    monkeypatch.setattr(dsa_v41, "build_packed_cache_slot_mapping", _recording_launch)
+
+    def _run_builder(
+        device: str,
+        slots: torch.Tensor,
+        positions: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        cache_kind: str,
+        compress_ratio: int,
+        storage_block_size: int,
+        num_actual_reqs: int,
+        num_input_tokens: int,
+        num_actual_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        buf_len = num_input_tokens + 5
+        builder = object.__new__(AscendDSAV41MetadataBuilder)
+        builder._uses_a5_packed_cache = False
+        builder._device_backend = None
+        builder._slot_mapping_2d = torch.full((buf_len, 2), -77, dtype=torch.int32, device=device)
+        builder._flat_slot_mapping = torch.full((buf_len,), -77, dtype=torch.int64, device=device)
+        builder._packed_slot_replay_views = DecodeReplayPrefixViews()
+        builder.common_v41_metadata = {}
+
+        req = SimpleNamespace(
+            cache_kind=cache_kind,
+            causal=True,
+            num_prefills=0,
+            num_actual_reqs=num_actual_reqs,
+            num_input_tokens=num_input_tokens,
+            num_actual_tokens=num_actual_tokens,
+            is_compressor_state=False,
+            compress_ratio=compress_ratio,
+            storage_block_size=storage_block_size,
+            positions=positions.to(device),
+            slot_mapping=None,
+            flat_slot_mapping=None,
+        )
+        common = SimpleNamespace(
+            slot_mapping=slots.to(device),
+            query_start_loc=query_start_loc.to(device),
+        )
+        builder._build_cache_slots(common, req)
+        return (
+            req.slot_mapping.cpu(),
+            req.flat_slot_mapping.cpu(),
+            builder._slot_mapping_2d[num_input_tokens:].cpu(),
+            builder._flat_slot_mapping[num_input_tokens:].cpu(),
+        )
+
+    gen = torch.Generator().manual_seed(2026)
+    configs = [
+        ("swa", 1, 128),
+        ("long_kv", 1, 128),
+        ("long_kv", 2, 64),
+        ("index_k", 2, 64),
+        ("index_k", 2, 128),
+    ]
+
+    for trial in range(64):
+        cache_kind, compress_ratio, storage_block_size = configs[trial % len(configs)]
+        slot_dtype = torch.int32 if trial % 2 == 0 else torch.int64
+
+        num_reqs = int(torch.randint(1, 9, (1,), generator=gen).item())
+        req_lens = torch.randint(1, 40, (num_reqs,), generator=gen, dtype=torch.int32)
+        query_start_loc = torch.zeros(num_reqs + 1, dtype=torch.int32)
+        query_start_loc[1:] = torch.cumsum(req_lens, dim=0)
+        total_req_tokens = int(query_start_loc[-1].item())
+
+        tail_pad = int(torch.randint(0, 65, (1,), generator=gen).item())
+        num_input_tokens = total_req_tokens + tail_pad
+        num_actual_reqs = int(torch.randint(0, num_reqs + 1, (1,), generator=gen).item())
+        query_end = int(query_start_loc[num_actual_reqs].item())
+
+        # Exercise all three orderings between num_actual_tokens and query_start_loc[num_actual_reqs].
+        mode = trial % 3
+        if mode == 0:
+            num_actual_tokens = query_end
+        elif mode == 1:
+            num_actual_tokens = int(torch.randint(0, query_end + 1, (1,), generator=gen).item())
+        else:
+            num_actual_tokens = int(torch.randint(query_end, num_input_tokens + 1, (1,), generator=gen).item())
+        valid_end = min(query_end, num_actual_tokens)
+
+        positions = torch.randint(0, 100_000, (num_input_tokens,), generator=gen, dtype=torch.int64)
+        # Include random negative PAD slots inside the active prefix as well as
+        # standard -1 padding in the tail.
+        slots = torch.randint(0, 200_000, (num_input_tokens,), generator=gen, dtype=slot_dtype)
+        pad_mask = torch.rand((num_input_tokens,), generator=gen) < 0.15
+        slots[pad_mask] = -1
+        clean_slots = slots.clone()
+        clean_slots[valid_end:] = -1
+
+        npu_coords, npu_flat, npu_tail_c, npu_tail_f = _run_builder(
+            "npu",
+            clean_slots,
+            positions,
+            query_start_loc,
+            cache_kind,
+            compress_ratio,
+            storage_block_size,
+            num_actual_reqs,
+            num_input_tokens,
+            num_actual_tokens,
+        )
+        cpu_coords, cpu_flat, _, _ = _run_builder(
+            "cpu",
+            clean_slots,
+            positions,
+            query_start_loc,
+            cache_kind,
+            compress_ratio,
+            storage_block_size,
+            num_actual_reqs,
+            num_input_tokens,
+            num_actual_tokens,
+        )
+        assert torch.equal(npu_coords, cpu_coords)
+        assert torch.equal(npu_flat, cpu_flat)
+        assert torch.all(npu_tail_c == -77)
+        assert torch.all(npu_tail_f == -77)
+
+        # Also test non-negative stale slots in the tail [valid_end:].
+        # For ratio=2, both paths mask tail tokens >= valid_end to -1;
+        # for ratio=1, the Triton kernel intentionally masks [valid_end:] to -1
+        # for graph safety while matching eager bit-for-bit on [:valid_end].
+        dirty_slots = slots.clone()
+        if valid_end < num_input_tokens:
+            dirty_slots[valid_end:] = torch.randint(
+                0, 200_000, (num_input_tokens - valid_end,), generator=gen, dtype=slot_dtype
+            )
+        npu_dirty_c, npu_dirty_f, _, _ = _run_builder(
+            "npu",
+            dirty_slots,
+            positions,
+            query_start_loc,
+            cache_kind,
+            compress_ratio,
+            storage_block_size,
+            num_actual_reqs,
+            num_input_tokens,
+            num_actual_tokens,
+        )
+        cpu_dirty_c, cpu_dirty_f, _, _ = _run_builder(
+            "cpu",
+            dirty_slots,
+            positions,
+            query_start_loc,
+            cache_kind,
+            compress_ratio,
+            storage_block_size,
+            num_actual_reqs,
+            num_input_tokens,
+            num_actual_tokens,
+        )
+        if compress_ratio == 2:
+            assert torch.equal(npu_dirty_c, cpu_dirty_c)
+            assert torch.equal(npu_dirty_f, cpu_dirty_f)
+        else:
+            assert torch.equal(npu_dirty_c[:valid_end], cpu_dirty_c[:valid_end])
+            assert torch.equal(npu_dirty_f[:valid_end], cpu_dirty_f[:valid_end])
+            assert torch.all(npu_dirty_c[valid_end:] == -1)
+            assert torch.all(npu_dirty_f[valid_end:] == -1)
+
+    # Every NPU build must dispatch through the Triton kernel, and no CPU build may.
+    assert launches == ["npu"] * (64 * 2)

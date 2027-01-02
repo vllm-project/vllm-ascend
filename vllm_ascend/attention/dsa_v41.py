@@ -67,6 +67,10 @@ from vllm_ascend.ops.rope_dsv4 import (
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
+    PackedCacheSlotMapping,
+    build_packed_cache_slot_mapping,
+)
 from vllm_ascend.utils import (
     get_config_value,
     get_potential_max_tokens,
@@ -1482,10 +1486,23 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 prepared_slots, prepared_flat_slots = self._packed_slot_replay_views.get(
                     (self._slot_mapping_2d, self._flat_slot_mapping), req.num_input_tokens
                 )
-                if self._uses_a5_packed_cache and active_slots.device.type == "npu":
-                    assert self._device_backend is not None
+                device_backend = getattr(self, "_device_backend", None)
+                effective_ratio = req.compress_ratio if compressed else 1
+                # Enable single-launch packed slot mapping on all NPU devices when
+                # positions, query_start_loc bounds, and supported ratio (1 or 2) are valid.
+                if (
+                    active_slots.device.type == "npu"
+                    and req.positions is not None
+                    and common.query_start_loc is not None
+                    and 0 <= req.num_actual_reqs < common.query_start_loc.shape[0]
+                    and effective_ratio in (1, 2)
+                ):
                     packed_slot_groups = kwargs.get("packed_slot_groups")
-                    launch = self._device_backend.build_packed_cache_slot_mapping
+                    launch = (
+                        device_backend.build_packed_cache_slot_mapping
+                        if device_backend is not None
+                        else build_packed_cache_slot_mapping
+                    )
                     args = (
                         active_slots,
                         req.positions,
@@ -1494,14 +1511,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         req.num_actual_reqs,
                         req.num_actual_tokens,
                         req.storage_block_size,
-                        req.compress_ratio if compressed else 1,
+                        effective_ratio,
                     )
-                    if packed_slot_groups is not None and req.causal and req.num_prefills == 0:
-                        from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
-                            PackedCacheSlotMapping,
-                            build_packed_cache_slot_mapping,
-                        )
-
+                    if (
+                        self._uses_a5_packed_cache
+                        and packed_slot_groups is not None
+                        and req.causal
+                        and req.num_prefills == 0
+                    ):
                         if launch is build_packed_cache_slot_mapping:
                             packed_slot_groups.append(
                                 (
