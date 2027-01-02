@@ -157,6 +157,8 @@ class GlobalTE:
             return regions
 
     def register_buffer(self, ptrs: list[int], sizes: list[int]):
+        if len(ptrs) != len(sizes):
+            raise ValueError(f"Mismatched buffer ptrs ({len(ptrs)}) and sizes ({len(sizes)}) lengths.")
         with self.register_buffer_lock:
             assert self.transfer_engine is not None, "Transfer engine must be initialized"
             # Register once per process. Once recorded, buffers dropped by
@@ -164,11 +166,29 @@ class GlobalTE:
             # stray call here cannot register a still-registered buffer twice.
             if self.registered_buffers:
                 return
-            for ptr, size in zip(ptrs, sizes):
-                ret_value = self.transfer_engine.register_memory(ptr, size)
-                if ret_value != 0:
-                    raise RuntimeError("Mooncake memory registration failed.")
-            self.registered_buffers = list(zip(ptrs, sizes))
+            registered: list[tuple[int, int]] = []
+            try:
+                for ptr, size in zip(ptrs, sizes):
+                    ret_value = self.transfer_engine.register_memory(ptr, size)
+                    if ret_value != 0:
+                        raise RuntimeError(
+                            f"Mooncake memory registration failed for ptr={ptr:#x}, ret_value={ret_value}."
+                        )
+                    registered.append((ptr, size))
+            except Exception:
+                for ptr, _ in reversed(registered):
+                    try:
+                        ret_unreg = self.transfer_engine.unregister_memory(ptr)
+                        if ret_unreg != 0:
+                            logger.warning(
+                                "Mooncake rollback unregister_memory failed for ptr=%#x, ret_value=%s",
+                                ptr,
+                                ret_unreg,
+                            )
+                    except Exception:
+                        logger.exception("Mooncake rollback unregister_memory raised for ptr=%#x", ptr)
+                raise
+            self.registered_buffers = registered
 
     def unregister_buffer(self):
         with self.register_buffer_lock:
