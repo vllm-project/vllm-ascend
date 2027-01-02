@@ -34,7 +34,10 @@ def _min_p_kernel(
     num_tokens,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    # Widen to int64 so `token_idx * logits_stride` (= vocab_size) does not
+    # overflow int32 when a prefill batch holds more than ~2**31 / vocab_size
+    # tokens (e.g. ~14k tokens at vocab=151936). Matches gumbel.py / categorical.
+    pid = tl.program_id(0).to(tl.int64)
     core_num = tl.num_programs(0)
 
     tokens_per_block = (num_tokens + core_num - 1) // core_num

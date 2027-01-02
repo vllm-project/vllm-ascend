@@ -27,7 +27,10 @@ def _pack_sampling_mask_kernel_ascend(
     ROWS_PER_REQUEST: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    output_row = tl.program_id(0)
+    # Widen to int64 so `source_row * logits_row_stride` (= vocab_size) does
+    # not overflow int32 for large prefill batches; matches gumbel.py /
+    # categorical_sample.py.
+    output_row = tl.program_id(0).to(tl.int64)
     req_idx = output_row // ROWS_PER_REQUEST
     slot_idx = output_row % ROWS_PER_REQUEST
     is_active = slot_idx < tl.load(num_sampled_tokens_ptr + req_idx)
