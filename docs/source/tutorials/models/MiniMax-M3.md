@@ -734,7 +734,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
         --kv-transfer-config \
         '{
-            "kv_connector":"MooncakeConnectorV1",
+            "kv_connector":"MooncakeConnectorV2",
             "kv_role":"kv_producer",
             "kv_port":"36000",
             "kv_connector_extra_config":{
@@ -814,7 +814,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
         --kv-transfer-config \
         '{
-            "kv_connector":"MooncakeConnectorV1",
+            "kv_connector":"MooncakeConnectorV2",
             "kv_buffer_device":"npu",
             "kv_role":"kv_consumer",
             "kv_port":"36100",
@@ -1005,7 +1005,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_qknorm_rope":true,"fuse_norm_quant":true},"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true,"enable_flashcomm1":true}' \
         --kv-transfer-config \
         '{
-            "kv_connector":"MooncakeConnectorV1",
+            "kv_connector":"MooncakeConnectorV2",
             "kv_role":"kv_producer",
             "kv_port":"30000",
             "kv_connector_extra_config":{
@@ -1088,7 +1088,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true,"enable_flashcomm1":true}' \
         --kv-transfer-config \
         '{
-            "kv_connector":"MooncakeConnectorV1",
+            "kv_connector":"MooncakeConnectorV2",
             "kv_role":"kv_consumer",
             "kv_port":"26900",
             "kv_connector_extra_config":{
@@ -1267,14 +1267,14 @@ Key Parameter Descriptions:
 
 - `--language-model-only` (optional): For text-only tests, add this flag as needed based on the available KV cache capacity to avoid reserving memory for multimodal processing.
 - `"max_cudagraph_capture_size"` (optional, omitted by default): Limits the maximum decode batch size covered by ACL graph capture and the graph memory reserved for it; the program default is `512`. With DSpark speculative decoding, each request is expanded to `1 + num_speculative_tokens` tokens in one target verification step (`8` tokens when `num_speculative_tokens=7`). Size graph capture for the actual requests on each DP rank: for example, 128 concurrent requests evenly distributed across `DP2` give 64 requests per rank, producing `8 × 64 = 512` tokens per step. At 129 concurrent requests, one rank can receive 65 requests, giving `8 × 65 = 520 > 512`; batches above the capture limit fall back to eager execution. Set `"max_cudagraph_capture_size":1024` in `--compilation-config` when the per-rank verification batch requires it (for example, `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}'`). A larger capture size reserves additional NPU memory, so tune it for the workload. This limit describes the target verification graph; the draft remains eager with `"enforce_eager":true`.
-- `--max-num-seqs 256`: Decode concurrency used by the verified 950DT products 1P1D launch. A3 uses `128`.
+- `--max-num-seqs 256`: Decode concurrency in the 950DT 1P1D example. A3 uses `128`.
 
 **Mooncake KV transfer configuration (`--kv-transfer-config`):**
 
 - Both Prefill and Decode use `--disable-hybrid-kv-cache-manager` for non-hybrid KV cache allocation with Mooncake. This applies to direct PD and pooled PD on A3 and 950DT (Sections 5.3.1 and 5.3.2) and to A3 1M PD (Section 5.4.2).
-- `"kv_connector": "MooncakeConnectorV1"`: Uses Mooncake as the KV cache transfer connector between prefill and decode nodes.
+- Set `"kv_connector": "MooncakeConnectorV2"` on both Prefill and Decode. These examples use the default pull mode, where Decode reads the KV cache from Prefill.
 - `"kv_role": "kv_producer"` / `"kv_consumer"`: `kv_producer` on prefill nodes, `kv_consumer` on decode nodes.
-- `"kv_port"`: Port for Mooncake KV transfer. Use different ports for prefill and decode. The verified values are A3 `36000`/`36100` and 950DT products `30000`/`26900`.
+- `"kv_port"`: Port for Mooncake KV transfer. Use different ports for prefill and decode. The examples use `36000`/`36100` on A3 and `30000`/`26900` on 950DT.
 - `"use_ascend_direct": true`: Enables Ascend direct transfer for KV cache.
 - `"ascend_local_comm_res_path": "/etc/hixlep"` (950DT products only): Used for RoCE-attached 950DT with `/etc/hixlep/` mounted. On SuperPod UB fabric, omit this option and export `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` instead, as in the Section 5.3.1 templates. The Section 5.3.2 950DT KV-pool templates retain the static-path setup; adapt the Mooncake connector inside the `MultiConnector` the same way when using UB fabric.
 - `"prefill"` / `"decode"` sections: `dp_size`, `tp_size`, and `pp_size` must match the actual global layout on every node. A3 uses `prefill: dp1 tp4 pp4` on one node and `decode: dp8 tp4 pp1` across two nodes (four local DP ranks per Decode node). 950DT products uses `prefill: dp2 tp4 pp1` and `decode: dp2 tp4 pp1` for two nodes, or `decode: dp4 tp4 pp1` for three nodes.
@@ -1291,7 +1291,7 @@ Please refer to [envs.py](https://github.com/vllm-project/vllm-ascend/blob/main/
 
 This section builds on [Section 5.3.1](#531-prefill-decode-disaggregation). The A3 example uses the same three-node 1P1D topology, `launch_online_dp.py`, proxy mapping, and MiniMax `vllm serve` settings as Section 5.3.1 (one P plus two D nodes). The 950DT pool example retains its two-node 1P1D topology. Prefill and Decode switch to `MultiConnector` so live P→D KV transfer and Mooncake KV Cache Pool work together:
 
-- `MooncakeConnectorV1` transfers KV from Prefill to Decode in real time (same role as Section 5.3.1).
+- `MooncakeConnectorV2` lets Decode pull KV directly from Prefill, as in Section 5.3.1.
 - `AscendStoreConnector` stores KV in the Mooncake KV Cache Pool so later Prefills with the same prefix can hit the pool instead of recomputing.
 - By default the Prefill node performs pool lookup, load, and write.
 
@@ -1303,7 +1303,7 @@ For backend selection, `mooncake.json`, Mooncake Master, eviction, tenant option
 
 | Item | Normal PD (5.3.1) | Pooled PD (this section) |
 | ---- | --------------- | ------------------------ |
-| Connector | Single `MooncakeConnectorV1` | `MultiConnector` wrapping `MooncakeConnectorV1` + `AscendStoreConnector` |
+| Connector | Single `MooncakeConnectorV2` | `MultiConnector` wrapping `MooncakeConnectorV2` + `AscendStoreConnector` |
 | Mooncake Master | Not required | Start `mooncake_master --enable_offload=true` before Decode / Prefill |
 | `mooncake.json` | Not required | Required on every rank; A3 P and both D nodes use `15GB`; 950DT P and D use `64GB`; enable SSD offload on all nodes |
 | `lookup_rpc_port` | Not used | **Must be unique per DP rank** (`37000/37100 + DP_RANK`) to avoid IPC endpoint collisions |
@@ -1541,7 +1541,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
             "kv_connector_extra_config":{
                 "connectors":[
                     {
-                        "kv_connector":"MooncakeConnectorV1",
+                        "kv_connector":"MooncakeConnectorV2",
                         "kv_buffer_device":"npu",
                         "kv_role":"kv_producer",
                         "kv_port":"36000",
@@ -1648,7 +1648,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
             "kv_connector_extra_config":{
                 "connectors":[
                     {
-                        "kv_connector":"MooncakeConnectorV1",
+                        "kv_connector":"MooncakeConnectorV2",
                         "kv_buffer_device":"npu",
                         "kv_role":"kv_consumer",
                         "kv_port":"36100",
@@ -1762,7 +1762,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
           "kv_connector_extra_config":{
               "connectors":[
                   {
-                      "kv_connector":"MooncakeConnectorV1",
+                      "kv_connector":"MooncakeConnectorV2",
                       "kv_buffer_device":"npu",
                       "kv_role":"kv_producer",
                       "kv_port":"30000",
@@ -1870,7 +1870,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
             "kv_connector_extra_config":{
                 "connectors":[
                     {
-                        "kv_connector":"MooncakeConnectorV1",
+                        "kv_connector":"MooncakeConnectorV2",
                         "kv_buffer_device":"npu",
                         "kv_role":"kv_consumer",
                         "kv_port":"26900",
@@ -2216,7 +2216,7 @@ Wait for `Application startup complete` in the log file at the end of the select
 
 #### 5.4.2 Prefill-Decode Disaggregation
 
-This example uses three Atlas 800I A3 nodes (16 × 64GB NPUs per node) with W8A8 weights: one Prefill service and one Decode service distributed across two nodes. It uses `MooncakeConnectorV1` for direct P→D KV transfer. The 1M-context PD configuration below is provided for A3.
+This example uses three Atlas 800I A3 nodes (16 × 64GB NPUs per node) with W8A8 weights: one Prefill service and one Decode service distributed across two nodes. It uses `MooncakeConnectorV2` for direct P→D KV transfer. The 1M-context PD configuration below is provided for A3.
 
 | Role | Global DP / TP / PP | Local DP ranks | API ports | `max-num-batched-tokens` | `long-prefill-token-threshold` |
 | --- | --- | --- | --- | --- | --- |
@@ -2310,7 +2310,7 @@ The four Decode engines share one global DP group. Each process serves one DP ra
         --reasoning-parser minimax_m3 \
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_static_kernel":false,"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"weight_nz_mode":2,"enable_shared_expert_dp":false,"enable_flashcomm1":true}' \
         --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV1",
+        "kv_connector": "MooncakeConnectorV2",
         "kv_buffer_device": "npu",
         "kv_role": "kv_producer",
         "kv_port": "36000",
@@ -2411,7 +2411,7 @@ The four Decode engines share one global DP group. Each process serves one DP ra
         --reasoning-parser minimax_m3 \
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_static_kernel":false,"fuse_norm_quant":false},"multistream_overlap_shared_expert":false,"weight_nz_mode":2,"enable_shared_expert_dp":false,"enable_flashcomm1":true}' \
         --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV1",
+        "kv_connector": "MooncakeConnectorV2",
         "kv_buffer_device": "npu",
         "kv_role": "kv_consumer",
         "kv_port": "36100",
