@@ -1,0 +1,7 @@
+pr: 29596
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect generated tokens when requests change order during
+      asynchronous decoding alongside chunked prefill on 310P Model Runner V2.
+    hardware: [310P]

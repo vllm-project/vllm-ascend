@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from itertools import cycle
+
 import numpy as np
 import numpy.typing as npt
 import torch
@@ -32,6 +34,7 @@ class Ascend310PBlockTables(BlockTables):
         cp_interleave: int = 1,
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
+        staging_depth: int = 2,
     ) -> None:
         if kernel_block_sizes is None:
             kernel_block_sizes = block_sizes
@@ -73,24 +76,28 @@ class Ascend310PBlockTables(BlockTables):
         self._block_tables_cpu_tensors = [
             torch.zeros(shape, dtype=torch.int32, device="cpu", pin_memory=pin_memory) for shape in table_shapes
         ]
-        self._input_block_tables_cpu_tensors = [
-            torch.zeros(shape, dtype=torch.int32, device="cpu", pin_memory=pin_memory) for shape in table_shapes
-        ]
         self.block_tables_cpu = [tensor.numpy() for tensor in self._block_tables_cpu_tensors]
-        self.input_block_tables_cpu = [tensor.numpy() for tensor in self._input_block_tables_cpu_tensors]
+        # Only rotate on a cache miss. A hit still refers to the previous host layout.
+        tables = [
+            torch.zeros((staging_depth, *shape), dtype=torch.int32, device="cpu", pin_memory=pin_memory)
+            for shape in table_shapes
+        ]
+        table_slots = [[table[i] for table in tables] for i in range(staging_depth)]
+        self._table_pool = cycle([(rows, [row.numpy() for row in rows]) for rows in table_slots])
+        self.input_block_tables_cpu = [table[0].numpy() for table in tables]
         self.input_block_tables = [torch.zeros(shape, dtype=torch.int32, device=device) for shape in table_shapes]
         self.num_blocks_np: npt.NDArray[np.int32] = np.zeros((self.num_kv_cache_groups, max_num_reqs), dtype=np.int32)
-        self._slot_mappings_cpu_tensor = torch.full(
-            (self.num_kv_cache_groups, max_num_batched_tokens),
+        slots = torch.full(
+            (staging_depth, self.num_kv_cache_groups, max_num_batched_tokens),
             PAD_SLOT_ID,
             dtype=torch.int32,
             device="cpu",
             pin_memory=pin_memory,
         )
-        self.slot_mappings_cpu = self._slot_mappings_cpu_tensor.numpy()
+        self._slot_pool = cycle([(row, row.numpy()) for row in slots])
         # Persistent device buffers are reused by eager execution and ACLGraph.
         self.slot_mappings = torch.full(
-            self.slot_mappings_cpu.shape,
+            slots.shape[1:],
             PAD_SLOT_ID,
             dtype=torch.int32,
             device=device,
@@ -155,11 +162,12 @@ class Ascend310PBlockTables(BlockTables):
             assert self._gather_cache_result is not None
             return self._gather_cache_result
 
+        host_tables, self.input_block_tables_cpu = next(self._table_pool)
         for group_id, (source, host_output, host_tensor, device_output) in enumerate(
             zip(
                 self.block_tables_cpu,
                 self.input_block_tables_cpu,
-                self._input_block_tables_cpu_tensors,
+                host_tables,
                 self.input_block_tables,
             )
         ):
@@ -194,6 +202,7 @@ class Ascend310PBlockTables(BlockTables):
                 f"({self.max_num_batched_tokens})."
             )
         num_reqs = idx_mapping_np.shape[0]
+        host_slots, slots_np = next(self._slot_pool)
         # Token -> request ownership for the token-aligned positions. One vectorized
         # scatter keeps the per-step host cost flat as the batch grows.
         token_start = int(query_start_loc_np[0])
@@ -206,7 +215,7 @@ class Ascend310PBlockTables(BlockTables):
         # Rows that own no blocks keep PAD; only clear when such rows exist or
         # this batch does not cover every padded token column.
         if not all_active or token_start > 0 or token_end < num_tokens_padded or not all(self._slot_mapping_enabled):
-            self.slot_mappings_cpu[:, :num_tokens_padded].fill(PAD_SLOT_ID)
+            slots_np[:, :num_tokens_padded].fill(PAD_SLOT_ID)
         if num_positions:
             token_positions = positions_np[token_start:token_end]
             if not all_active:
@@ -216,7 +225,7 @@ class Ascend310PBlockTables(BlockTables):
                     continue
                 block_numbers = block_table[rows, token_positions // block_size]
                 slots = block_numbers * block_size + token_positions % block_size
-                column = self.slot_mappings_cpu[group_id]
+                column = slots_np[group_id]
                 if all_active:
                     column[token_start:token_end] = slots
                 else:
@@ -225,7 +234,7 @@ class Ascend310PBlockTables(BlockTables):
         device_slots = self.slot_mappings if out is None else out
         for group_id in range(self.num_kv_cache_groups):
             device_slots[group_id, :num_tokens_padded].copy_(
-                self._slot_mappings_cpu_tensor[group_id, :num_tokens_padded],
+                host_slots[group_id, :num_tokens_padded],
                 non_blocking=True,
             )
         return device_slots[:, :num_tokens_padded]

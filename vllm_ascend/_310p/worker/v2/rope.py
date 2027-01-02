@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+from itertools import cycle
 from typing import cast
 
 import numpy as np
@@ -24,6 +25,7 @@ class Ascend310PRopeState:
         max_num_tokens: int,
         max_model_len: int,
         device: torch.device,
+        staging_depth: int = 2,
     ) -> None:
         self.num_dims = num_dims
         self.max_model_len = max_model_len
@@ -37,13 +39,13 @@ class Ascend310PRopeState:
         self.prefill_delta = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
         # Persistent pinned host storage makes the
         # H2D copy genuinely asynchronous instead of pageable-memory staging.
-        self.positions_cpu = torch.zeros(
-            (num_dims, max_num_tokens + 1),
+        positions = torch.zeros(
+            (staging_depth, num_dims, max_num_tokens + 1),
             dtype=torch.int64,
             device="cpu",
             pin_memory=is_pin_memory_available(),
         )
-        self.positions_np = self.positions_cpu.numpy()
+        self._position_pool = cycle([(row, row.numpy()) for row in positions])
         self.positions = torch.zeros((num_dims, max_num_tokens + 1), dtype=torch.int64, device=device)
 
     def init_prefill_positions(
@@ -85,6 +87,7 @@ class Ascend310PRopeState:
         num_computed_tokens_np: np.ndarray,
         num_tokens_after_padding: int,
     ) -> None:
+        self.positions_cpu, self.positions_np = next(self._position_pool)
         self.positions_cpu[:, :num_tokens_after_padding].zero_()
         for batch_idx, req_idx in enumerate(idx_mapping_np):
             query_start = int(query_start_loc_np[batch_idx])
@@ -127,9 +130,10 @@ def get_310p_rope_state(
     max_num_tokens: int,
     max_model_len: int,
     device: torch.device,
+    staging_depth: int = 2,
 ) -> Ascend310PRopeState | None:
     if model_config.uses_mrope:
         assert isinstance(model, SupportsMRoPE)
         num_dims = model_config.mrope_num_dims
-        return Ascend310PRopeState(num_dims, max_num_reqs, max_num_tokens, max_model_len, device)
+        return Ascend310PRopeState(num_dims, max_num_reqs, max_num_tokens, max_model_len, device, staging_depth)
     return None

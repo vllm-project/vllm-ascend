@@ -30,6 +30,13 @@ def test_block_tables_use_cpu_metadata_for_gather_and_slot_mapping(_pin_memory) 
     torch.testing.assert_close(gathered[0][1, :2], torch.tensor([10, 11], dtype=torch.int32))
     torch.testing.assert_close(gathered[0][2], torch.zeros_like(gathered[0][2]))
 
+    pending = block_tables.input_block_tables_cpu[0]
+    assert block_tables.gather_block_tables(np.array([1, 0], dtype=np.int32), 3) is gathered
+    reordered = block_tables.gather_block_tables(np.array([0, 1], dtype=np.int32), 3)
+    assert reordered[0].data_ptr() == gathered[0].data_ptr()
+    assert pending[:, 0].tolist() == [20, 10, 0]
+    assert block_tables.input_block_tables_cpu[0][:, 0].tolist() == [10, 20, 0]
+
     slots = block_tables.compute_slot_mappings(
         np.array([1, 0], dtype=np.int32),
         np.array([0, 2, 4], dtype=np.int32),

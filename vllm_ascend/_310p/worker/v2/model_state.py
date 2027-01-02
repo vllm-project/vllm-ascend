@@ -4,6 +4,7 @@
 
 """MRV2 model state for Ascend 310P (dense/VL + hybrid/GDN)."""
 
+from itertools import cycle
 from typing import Any
 
 import numpy as np
@@ -42,6 +43,7 @@ class _Ascend310PModelStateMixin:
     here so mypy can type-check the mixin in isolation.
     """
 
+    vllm_config: VllmConfig
     model_config: Any
     model: nn.Module
     max_num_reqs: int
@@ -61,6 +63,7 @@ class _Ascend310PModelStateMixin:
             self.max_num_tokens,
             self.max_model_len,
             self.device,
+            staging_depth=max(2, self.vllm_config.max_concurrent_batches or 2),
         )
         # Clear any parent-created EVS pruner: 310P has no EVS path, and
         # Ascend310PRopeState lacks the read/update_prefill_positions EVS needs.
@@ -288,13 +291,13 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
         # Pinned staging for the per-step accepted-token upload. A freshly
         # allocated NumPy array is pageable, so ``.to(device, non_blocking=True)``
         # degrades into a stream-wide synchronous H2D on the decode critical path.
-        self._accepted_tokens_staging = torch.empty(
-            self.max_num_reqs,
+        staging = torch.empty(
+            (max(2, vllm_config.max_concurrent_batches or 2), self.max_num_reqs),
             dtype=torch.int32,
             device="cpu",
             pin_memory=is_pin_memory_available(),
         )
-        self._accepted_tokens_staging_np = self._accepted_tokens_staging.numpy()
+        self._accepted_tokens_pool = cycle([(row, row.numpy()) for row in staging])
         self._mamba_copy_funcs_by_group = None
         if self.mamba_prefix_caching:
             self._mamba_state_idx_cpu = np.zeros(self.max_num_reqs, dtype=np.int32)
@@ -341,10 +344,11 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
         if not for_capture and self.vllm_config.num_speculative_tokens > 0:
-            accepted_np = self._accepted_tokens_staging_np[:num_reqs]
+            accepted, accepted_np = next(self._accepted_tokens_pool)
+            accepted_np = accepted_np[:num_reqs]
             accepted_np.fill(1)
             accepted_np[:num_actual_reqs] = self._num_accepted_tokens_cpu[input_batch.idx_mapping_np]
-            num_accepted_tokens = self._accepted_tokens_staging[:num_reqs].to(
+            num_accepted_tokens = accepted[:num_reqs].to(
                 device=self.device,
                 non_blocking=True,
             )

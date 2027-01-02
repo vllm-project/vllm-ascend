@@ -42,7 +42,7 @@ def test_310p_hybrid_model_state_initializes_full_upstream_contract() -> None:
     state._align_mode = False
     state.prefix_caching = False
     recover_state = object()
-    config = object()
+    config = SimpleNamespace(max_concurrent_batches=2)
     model = object()
     encoder_cache = object()
     device = torch.device("cpu")

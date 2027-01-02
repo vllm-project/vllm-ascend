@@ -27,6 +27,7 @@ pytestmark = pytest.mark.usefixtures("sampling_kernel_overrides", "cpu_top_k_top
 
 def _make_vllm_config(**overrides):
     config = SimpleNamespace(
+        max_concurrent_batches=2,
         model_config=SimpleNamespace(
             is_multimodal_model=False,
             is_hybrid=False,
@@ -331,7 +332,8 @@ def test_main_mamba_descriptor_allocates_private_per_layer_pages() -> None:
     assert second_states[0].untyped_storage().nbytes() == 160
 
 
-def test_runner_installs_310p_request_state() -> None:
+@pytest.mark.parametrize("depth", [2, 3])
+def test_runner_installs_310p_request_state(depth) -> None:
     request_state = object()
 
     def init_common_runner(runner, vllm_config, device) -> None:
@@ -358,7 +360,18 @@ def test_runner_installs_310p_request_state() -> None:
         ) as request_state_cls,
         patch.object(model_runner_module, "is_pin_memory_available", return_value=False),
     ):
-        runner = NPUModelRunner310V2(_make_vllm_config(), torch.device("cpu"))
+        runner = NPUModelRunner310V2(_make_vllm_config(max_concurrent_batches=depth), torch.device("cpu"))
+
+    pending = []
+    for step in range(depth * 3):
+        runner._rotate_inputs()
+        runner._inputs.idx_mapping.np[0] = step
+        runner.input_buffers.seq_lens_np[0] = step
+        pending.append(runner._inputs)
+        for i in range(max(0, step - depth + 1), step + 1):
+            assert pending[i].idx_mapping.np[0] == pending[i].seq_lens[0] == i
+        if step >= depth:
+            assert pending[step] is pending[step - depth]
 
     assert runner.req_states is request_state
     request_state_cls.assert_called_once_with(
@@ -469,6 +482,18 @@ def test_post_update_cpu_matches_upstream_bookkeeping() -> None:
     )
 
 
+def test_mixed_update_preserves_unfinished_prefill_after_reorder() -> None:
+    runner = object.__new__(NPUModelRunner310V2)
+    last = torch.tensor([[7], [8], [9], [10]])
+    runner.req_states = SimpleNamespace(last_sampled_tokens=last)
+    runner._update_last_sampled(
+        torch.tensor([2, 1, 3], dtype=torch.int32),
+        torch.tensor([[1061], [314], [42]], dtype=torch.int32),
+        torch.tensor([1, 1, 0], dtype=torch.int32),
+    )
+    assert last[:, 0].tolist() == [7, 314, 1061, 10]
+
+
 def test_postprocess_sampled_keeps_last_token_on_device() -> None:
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
@@ -485,12 +510,6 @@ def test_postprocess_sampled_keeps_last_token_on_device() -> None:
     # Must allow attribute assignment for host-mirror publish in postprocess_sampled.
     runner.speculator = SimpleNamespace()
     runner.rejection_sampler = MagicMock()
-    runner._decode_req_indices = model_runner_module.CpuGpuBuffer(
-        2, dtype=torch.int64, device=runner.device, pin_memory=False
-    )
-    runner._decode_input_indices = model_runner_module.CpuGpuBuffer(
-        2, dtype=torch.int64, device=runner.device, pin_memory=False
-    )
     idx_mapping = torch.tensor([1, 0], dtype=torch.int32)
     sampled_tokens = torch.tensor([[10, 11], [20, -1]], dtype=torch.int32)
     num_sampled = torch.tensor([2, 1], dtype=torch.int32)
@@ -499,7 +518,6 @@ def test_postprocess_sampled_keeps_last_token_on_device() -> None:
     runner._sampled_tokens_cpu = sampled_tokens
     runner._num_sampled_cpu = num_sampled
     runner._num_rejected_cpu = num_rejected
-    runner._last_tokens_staging = torch.empty(2, dtype=torch.int64)
 
     with patch.object(model_runner_module, "_post_update_cpu", return_value=num_sampled.cpu()) as post_update:
         runner.postprocess_sampled(
@@ -536,12 +554,9 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
     runner.sampler.needs_cpu_token_history.return_value = needs_cpu_history
     runner._postprocess_idx_mapping_np = np.array([1, 0], dtype=np.int32)
     runner._postprocess_query_start_loc_np = np.array([0, 2, 4], dtype=np.int32)
-    runner._last_tokens_staging = torch.empty(2, dtype=torch.int64)
     for name, dtype in (
         ("_num_sampled_staging", torch.int32),
         ("_num_rejected_staging", torch.int32),
-        ("_decode_req_indices", torch.int64),
-        ("_decode_input_indices", torch.int64),
     ):
         buffer = model_runner_module.CpuGpuBuffer(2, dtype=dtype, device=runner.device, pin_memory=False)
         buffer.cpu.zero_()
