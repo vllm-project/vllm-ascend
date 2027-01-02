@@ -837,7 +837,7 @@ def test_categorical_sample_use_fp64_is_not_supported():
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
     reason="Requires Ascend A2/A3",
 )
-@pytest.mark.parametrize("vocab_size", [8192, 8305, 16384, 16385, 32768, VOCAB_SIZE])
+@pytest.mark.parametrize("vocab_size", [1025, 8191, 8192, 8305, 16384, 16385, 32768, VOCAB_SIZE])
 def test_categorical_sample_fused_matches_two_kernel_path(monkeypatch, vocab_size):
     """Fused and two-kernel paths must replay token-for-token under one seed.
 
@@ -888,6 +888,69 @@ def test_categorical_sample_fused_matches_two_kernel_path(monkeypatch, vocab_siz
     torch.npu.synchronize()
 
     torch.testing.assert_close(sampled_fused, sampled_two_kernel, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Requires Ascend A2/A3",
+)
+@pytest.mark.parametrize(
+    "vocab_size,case",
+    [
+        (8305, "uniform"),
+        (8305, "single_support"),
+        (1025, "nocache"),
+        (8191, "nocache"),
+        (8305, "nocache"),
+        (16385, "nocache"),
+    ],
+)
+def test_categorical_sample_small_vocab_draft(monkeypatch, vocab_size, case):
+    """Replay #29615 with cached logits and with a per-token step but no cache."""
+    num_tokens = 32
+    mapping = torch.arange(num_tokens, dtype=torch.int32, device=DEVICE)
+    temperature = torch.full((num_tokens,), 0.8, dtype=torch.float32, device=DEVICE)
+    seed, pos = _seed_and_pos(num_tokens, num_tokens)
+    if case == "nocache":
+        # Reproduce the cache-free draft specialization with fixed CPU inputs.
+        logits = torch.randn(num_tokens, vocab_size, generator=torch.Generator().manual_seed(42), dtype=torch.float32)
+        logits = logits.to(DEVICE)
+        step = (torch.arange(num_tokens, dtype=torch.int32) % 2).to(DEVICE)
+    else:
+        logits = torch.zeros(num_tokens, vocab_size, dtype=torch.float32, device=DEVICE)
+        step = torch.tensor(1, dtype=torch.int32, device=DEVICE)
+    if case == "single_support":
+        # Alternate which coarse block is entirely masked, including the partial tail.
+        support = torch.tensor([0, 8192, 1024, vocab_size - 1] * 8, dtype=torch.int64, device=DEVICE)
+        logits.fill_(float("-inf"))
+        logits[torch.arange(num_tokens, device=DEVICE), support] = 1.0
+
+    def sample():
+        cache = None
+        if case != "nocache":
+            cache = torch.full((num_tokens, 2, vocab_size), -12345.0, dtype=torch.float32, device=DEVICE)
+        sampled = _sample(
+            logits,
+            mapping,
+            temperature,
+            seed,
+            pos,
+            apply_temperature=True,
+            is_drafting=True,
+            logits_cache=cache,
+            logits_cache_col=step,
+        )
+        if cache is not None:
+            torch.testing.assert_close(cache[:, 1], logits, rtol=0, atol=0)
+            assert torch.all(cache[:, 0] == -12345.0).item()
+        return sampled
+
+    fused = sample()
+    monkeypatch.setattr(categorical_sample_module, "_FUSED_MAX_NUM_BLOCKS", 0)
+    reference = sample()
+    torch.testing.assert_close(fused, reference, rtol=0, atol=0)
+    if case == "single_support":
+        torch.testing.assert_close(fused, support, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
@@ -997,16 +1060,20 @@ def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch
     reason="Requires Ascend A2/A3",
 )
 @pytest.mark.parametrize(
-    "vocab_size,num_tokens,capability_enabled,expect_fused",
+    "vocab_size,num_tokens,capability_enabled,expected_slots",
     [
-        (8305, 32, True, True),  # Small vocabularies must still use the fused path.
-        (458752, 1, True, True),  # 56 coarse blocks -> padded 64 == bound -> fused
-        (524289, 1, True, False),  # 65 coarse blocks -> padded 128 > bound -> two-kernel
-        (151936, 64, True, True),  # Batch size does not restrict fused dispatch.
-        (151936, 1, False, False),  # Unsupported hardware always uses two kernels.
+        (1025, 1, True, 1),
+        (8191, 1, True, 1),
+        (8192, 1, True, 1),
+        (8305, 32, True, 8),  # Two coarse blocks need padding.
+        (16385, 1, True, 8),  # Three blocks would normally round up to four.
+        (458752, 1, True, 64),  # 56 coarse blocks round up to the fused bound.
+        (524289, 1, True, None),  # 65 blocks exceed the fused bound.
+        (151936, 64, True, 32),  # Batch size does not restrict fused dispatch.
+        (151936, 1, False, None),  # Unsupported hardware always uses two kernels.
     ],
 )
-def test_categorical_sample_fused_dispatch(monkeypatch, vocab_size, num_tokens, capability_enabled, expect_fused):
+def test_categorical_sample_fused_dispatch(monkeypatch, vocab_size, num_tokens, capability_enabled, expected_slots):
     """Launch counting pins the hardware and vocabulary dispatch conditions.
 
     Vocabularies within the padded-block bound compile the fused kernel with
@@ -1014,9 +1081,7 @@ def test_categorical_sample_fused_dispatch(monkeypatch, vocab_size, num_tokens, 
     or a disabled hardware capability must fall back to the two-kernel path.
     Every case must agree with the exact argmax.
     """
-    num_blocks = (vocab_size + 8191) // 8192
-    padded_num_blocks = 1 << (num_blocks - 1).bit_length()
-    assert expect_fused == (capability_enabled and padded_num_blocks <= 64)
+    expect_fused = expected_slots is not None
 
     logits = torch.zeros(
         num_tokens,
@@ -1049,6 +1114,7 @@ def test_categorical_sample_fused_dispatch(monkeypatch, vocab_size, num_tokens, 
     # Four vector cores leave the 64-token case above the old batch threshold.
     monkeypatch.setattr(categorical_sample_module, "_get_vectorcore_num", lambda: 4)
 
+    fused_kernel = categorical_sample_module._fused_sample_kernel
     fused_launches = [0]
     pair_launches = [0]
 
@@ -1058,6 +1124,8 @@ def test_categorical_sample_fused_dispatch(monkeypatch, vocab_size, num_tokens, 
                 runner = kernel[grid]
 
                 def launch(*args, **kwargs):
+                    if kernel is fused_kernel:
+                        assert kwargs["NUM_BLOCKS"] == expected_slots
                     counter[0] += 1
                     return runner(*args, **kwargs)
 
@@ -1068,7 +1136,7 @@ def test_categorical_sample_fused_dispatch(monkeypatch, vocab_size, num_tokens, 
     monkeypatch.setattr(
         categorical_sample_module,
         "_fused_sample_kernel",
-        _spy(categorical_sample_module._fused_sample_kernel, fused_launches),
+        _spy(fused_kernel, fused_launches),
     )
     monkeypatch.setattr(
         categorical_sample_module,

@@ -674,7 +674,7 @@ def _categorical_sample(
             # fine_mass_v with two or four coarse slots. Remove the metadata
             # padding once those shapes match the two-kernel path on both devices.
             # The scan and valid_block_mask still use num_blocks_f.
-            NUM_BLOCKS=max(8, padded_f),
+            NUM_BLOCKS=8 if padded_f in (2, 4) else padded_f,
             APPLY_TEMPERATURE=apply_temperature,
             IS_DRAFTING=is_drafting,
             PER_TOKEN_COL=draft_step is not None and draft_step.dim() > 0,
