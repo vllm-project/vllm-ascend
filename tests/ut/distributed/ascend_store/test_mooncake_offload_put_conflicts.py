@@ -104,3 +104,56 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
     assert block_key_offload._load_entries(worker, request, 0, [b"a"], None) == [("61", 0)]
     request.load_spec.layerwise_previous_step = False
     assert block_key_offload._load_entries(worker, request, 0, [b"a"], None) == [("61", 0)]
+
+
+def test_required_snapshot_probe_failure_aborts_before_publishing_snapshots(put_worker):
+    worker = put_worker
+    worker._filter_pool_existing_keys = Mock(side_effect=RuntimeError("probe timeout"))
+    vars(worker).update(
+        _layer_load_aborted=threading.Event(),
+        _data_plane=NS(finish_sessions=Mock()),
+        _block_key_snapshots={},
+        _reused_layers_by_group={0: [0]},
+        _is_layerwise_save_owner=lambda group: True,
+        _layerwise_save_mask=lambda *_: None,
+        _make_layerwise_full_key=lambda group, key: key,
+        _compute_reachable_load_masks=lambda request, aligned: None,
+        _open_layerwise_get_sessions=Mock(),
+        _check_hybrid_load_errors=Mock(),
+        cacheable_group_ids=[0],
+        cache_transfer_granularity=128,
+        grouped_block_size=[128],
+        hash_block_size=128,
+        group_uses_align_state=[True],
+        group_block_len=[[128]],
+        group_num_layers={0: 1},
+        vllm_config=NS(speculative_config=None),
+    )
+    request = NS(
+        req_id="r-snap",
+        layerwise_request_id="inc",
+        is_last_chunk=False,
+        load_spec=None,
+        target_token_len=128,
+        num_prompt_tokens=256,
+        can_save=True,
+        save_start_token=0,
+        block_hashes=[b"a"],
+        block_ids_by_group=[[1]],
+        transfer=NS(store_masks=None),
+    )
+    with pytest.raises(RuntimeError, match="probe timeout"):
+        block_key_offload.prepare_offload_sessions(worker, [request], "batch")
+
+    worker._filter_pool_existing_keys.assert_called_once_with(["offload_v1:batch:0:128:0"], raise_on_error=True)
+    worker.m_store.batch_put_start.assert_not_called()
+    assert worker._layer_load_aborted.is_set()
+    worker._data_plane.finish_sessions.assert_called_once_with()
+    assert worker._block_key_snapshots == {}
+
+    worker._layer_load_aborted.clear()
+    worker._data_plane.finish_sessions.reset_mock()
+    worker._filter_pool_existing_keys = Mock(return_value=[])
+    block_key_offload.prepare_offload_sessions(worker, [request], "batch")
+    assert "r-snap" in worker._block_key_snapshots
+    assert worker._block_key_snapshots["r-snap"][0][0].key == "offload_v1:batch:0:128:0"
