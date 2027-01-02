@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import math
 import threading
+import zlib
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -347,6 +348,15 @@ class SharedPoolTransfer:
         extra = worker.vllm_config.kv_transfer_config.kv_connector_extra_config
         self.layerwise = shared_pool_uses_layerwise(worker.vllm_config)
         self.io = MemcacheStoreLayoutIO(worker.m_store, int(extra.get("store_lease_ttl_ms", 600000)))
+        balance = extra.get("balance_replica_writes", False)
+        if not isinstance(balance, bool):
+            raise ValueError("balance_replica_writes must be a boolean")
+        self.balance_replica_writes = (
+            balance
+            and self.layerwise
+            and worker.vllm_config.kv_transfer_config.kv_role == "kv_producer"
+            and worker.tp_size > 1
+        )
         self._coalesce_prefix_reads = (
             extra.get("coalesce_prefix_reads", False)
             and self.layerwise
@@ -574,12 +584,19 @@ class SharedPoolTransfer:
             ),
         }
 
+    def owns_mla_digest(self, layout, digest: str) -> bool:
+        # MLA has one logical shard replicated across TP. Hash its wire key so
+        # prefix, compact tail and handoff pinning agree on one physical writer.
+        writer = zlib.crc32(layout.key(0, digest).encode("utf-8")) % self.worker.tp_size
+        return layout.writer_rank == writer
+
     def _chunks(self, request, *, writing):
         load = request.load_spec
         # Ordinary loads (including preemption recovery) must read the same
         # keys lookup() checked. PD restores use PoolPDWorker._plans directly.
         for gid, layout, draft in self.prefix_layouts(request.store_tp if writing else None):
-            if writing and layout.replicated and layout.writer_rank != 0:
+            balance = writing and self.balance_replica_writes and layout.mla
+            if writing and layout.replicated and layout.writer_rank != 0 and not balance:
                 continue
             length = request.save_end_token if writing else load.kvpool_cached_tokens
             start = request.save_start_token if writing else load.vllm_cached_tokens
@@ -636,6 +653,8 @@ class SharedPoolTransfer:
                         raise ValueError("Shared MTP prefix is missing its prefill lookahead")
                 else:
                     digest = block_hash_to_str(request.block_hashes[hash_index])
+                if balance and not self.owns_mla_digest(layout, digest):
+                    continue
                 yield layout, index * layout.chunk_size, block, digest
 
     def _plans(self, request, *, writing):
