@@ -5,6 +5,7 @@ import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -166,6 +167,49 @@ def test_layer_state_builds_routing_table_and_preserves_captured_tensor(
     assert captured_routing_table is old_routing_table
     assert layer_state.expert_replica_routing_table is captured_routing_table
     torch.testing.assert_close(captured_routing_table, new_routing_table)
+
+
+def test_layer_state_refresh_dispatches_triton_in_place_on_npu(monkeypatch):
+    from vllm_ascend.ops.triton import eplb as triton_eplb
+
+    calls: list[tuple[tuple[int, ...], int, object]] = []
+
+    def _fake_refresh(routing_table, l2p, counts, ep_rank=0, changed_experts=None):
+        calls.append((tuple(routing_table.shape), ep_rank, changed_experts))
+
+    fake_npu_dev = SimpleNamespace(type="npu")
+    fake_l2p: Any = SimpleNamespace(shape=(3, 2), device=fake_npu_dev)
+    fake_counts: Any = SimpleNamespace(shape=(3,), device=fake_npu_dev)
+    allocated: list[object] = []
+
+    def _fake_empty(shape, *, dtype=None, device=None):
+        buf = SimpleNamespace(shape=shape, dtype=dtype, device=device)
+        allocated.append(buf)
+        return buf
+
+    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: SimpleNamespace(rank_in_group=2, world_size=4))
+    monkeypatch.setattr(
+        eplb_state, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    monkeypatch.setattr(triton_eplb, "refresh_replica_routing_table_triton", _fake_refresh)
+    monkeypatch.setattr(torch, "empty", _fake_empty)
+
+    layer_state = AscendEplbLayerState()
+    layer_state.logical_to_physical_map = fake_l2p
+    layer_state.logical_replica_count = fake_counts
+
+    # First refresh allocates the static buffer once and refreshes all columns.
+    layer_state.refresh_expert_replica_routing_table()
+    assert len(allocated) == 1
+    assert layer_state.expert_replica_routing_table is allocated[0]
+    assert calls == [((1024, 3), 2, None)]
+
+    # Subsequent refresh mutates the existing buffer in place with zero reallocation.
+    changed = torch.tensor([1], dtype=torch.int32)
+    layer_state.refresh_expert_replica_routing_table(changed_experts=changed)
+    assert len(allocated) == 1
+    assert layer_state.expert_replica_routing_table is allocated[0]
+    assert calls[-1] == ((1024, 3), 2, changed)
 
 
 def test_a5_common_table_refreshes_in_place_and_invalidates_only_changed_layout(monkeypatch):

@@ -1,6 +1,7 @@
 # SPDX-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import pytest
 import torch
 
 from vllm_ascend.distributed.eplb.tensor_ops import (
@@ -12,6 +13,7 @@ from vllm_ascend.ops.fused_moe.eplb import (
     map_to_physical_for_ascend,
     record_expert_tokens,
 )
+from vllm_ascend.ops.triton.eplb import refresh_replica_routing_table_triton
 
 
 def _eplb_inputs():
@@ -95,3 +97,42 @@ def test_map_and_record_operator_counts():
     torch.testing.assert_close(expert_load, counts * 2)
     record_expert_tokens(counts, expert_load, torch.tensor(False), 1, 0)
     torch.testing.assert_close(expert_load, counts * 2)
+
+
+def test_refresh_replica_routing_table_triton_full_and_incremental():
+    logical_map, replica_count = _eplb_inputs()
+    expected = build_expert_replica_routing_table(logical_map, replica_count, ep_rank=1)
+    table = torch.full_like(expected, -1)
+
+    refresh_replica_routing_table_triton(table, logical_map, replica_count, ep_rank=1)
+    torch.testing.assert_close(table, expected)
+
+    # Mutate logical expert 1 and refresh only column 1; other columns remain untouched.
+    updated_map = logical_map.clone()
+    updated_map[1, 0] = 6
+    updated_map[1, 1] = 7
+    sentinel_col0 = table[:, 0].clone()
+    refresh_replica_routing_table_triton(
+        table,
+        updated_map,
+        replica_count,
+        ep_rank=1,
+        changed_experts=torch.tensor([1], dtype=torch.int32),
+    )
+    expected_updated = build_expert_replica_routing_table(updated_map, replica_count, ep_rank=1)
+    torch.testing.assert_close(table[:, 1], expected_updated[:, 1])
+    torch.testing.assert_close(table[:, 0], sentinel_col0)
+
+    # Empty changed_experts is a no-op; invalid ranks raise ValueError.
+    before = table.clone()
+    refresh_replica_routing_table_triton(
+        table,
+        updated_map,
+        replica_count,
+        ep_rank=1,
+        changed_experts=torch.empty((0,), dtype=torch.int32),
+    )
+    torch.testing.assert_close(table, before)
+
+    with pytest.raises(ValueError, match="invalid rank"):
+        refresh_replica_routing_table_triton(table[0], updated_map, replica_count)

@@ -42,6 +42,7 @@ from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
 from vllm_ascend.distributed.eplb.tensor_ops import (
+    EXPERT_REPLICA_ROUTING_TABLE_NUM_ROWS,
     build_expert_replica_routing_table,
     count_allgather_tokens,
     make_allgather_mask,
@@ -205,16 +206,76 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
             self.local_expert_start,
         )
 
-    def refresh_expert_replica_routing_table(self) -> None:
+    def refresh_expert_replica_routing_table(
+        self,
+        changed_experts: torch.Tensor | None = None,
+    ) -> None:
         logical_to_physical_map = self.logical_to_physical_map
         logical_replica_count = self.logical_replica_count
         if logical_to_physical_map is None or logical_replica_count is None:
             raise RuntimeError("Cannot build the replica routing table before EPLB layer state is initialized.")
 
+        ep_rank = get_ep_group().rank_in_group
+        expected_shape = (EXPERT_REPLICA_ROUTING_TABLE_NUM_ROWS, logical_to_physical_map.shape[0])
+        use_npu_triton = logical_to_physical_map.device.type == "npu"
+        if use_npu_triton:
+            from vllm_ascend.ops.triton.eplb import refresh_replica_routing_table_triton
+
+            if (
+                self.expert_replica_routing_table is None
+                or self.expert_replica_routing_table.shape != expected_shape
+                or self.expert_replica_routing_table.device != logical_to_physical_map.device
+            ):
+                self.expert_replica_routing_table = torch.empty(
+                    expected_shape,
+                    dtype=torch.int32,
+                    device=logical_to_physical_map.device,
+                )
+                refresh_replica_routing_table_triton(
+                    self.expert_replica_routing_table,
+                    logical_to_physical_map,
+                    logical_replica_count,
+                    ep_rank=ep_rank,
+                )
+            else:
+                refresh_replica_routing_table_triton(
+                    self.expert_replica_routing_table,
+                    logical_to_physical_map,
+                    logical_replica_count,
+                    ep_rank=ep_rank,
+                    changed_experts=changed_experts,
+                )
+            if get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE:
+                if (
+                    self.allgather_expert_replica_routing_table is None
+                    or self.allgather_expert_replica_routing_table.shape != expected_shape
+                    or self.allgather_expert_replica_routing_table.device != logical_to_physical_map.device
+                ):
+                    self.allgather_expert_replica_routing_table = torch.empty(
+                        expected_shape,
+                        dtype=torch.int32,
+                        device=logical_to_physical_map.device,
+                    )
+                    refresh_replica_routing_table_triton(
+                        self.allgather_expert_replica_routing_table,
+                        logical_to_physical_map,
+                        logical_replica_count,
+                        ep_rank=0,
+                    )
+                else:
+                    refresh_replica_routing_table_triton(
+                        self.allgather_expert_replica_routing_table,
+                        logical_to_physical_map,
+                        logical_replica_count,
+                        ep_rank=0,
+                        changed_experts=changed_experts,
+                    )
+            return
+
         new_routing_table = build_expert_replica_routing_table(
             logical_to_physical_map,
             logical_replica_count,
-            get_ep_group().rank_in_group,
+            ep_rank,
         )
         if (
             self.expert_replica_routing_table is not None
