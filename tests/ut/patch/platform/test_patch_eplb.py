@@ -1261,3 +1261,33 @@ def test_static_weight_loading_patches_filter_mapping_and_loader():
         loader_utils.initialize_model = saved_utils_init
         base_loader.initialize_model = saved_base_init
         ACTIVE_STATIC_CONTROLLER.reset(ctrl_token)
+
+
+@pytest.mark.parametrize("bad_field", ["physical", "logical", "replica"])
+def test_commit_ascend_maps_for_layer_validates_all_shapes_before_mutating(bad_field):
+    phys_before = torch.tensor([[0, 1, 2, 0]], dtype=torch.int64)
+    log_before = torch.tensor([[[0, 3], [1, -1], [2, -1]]], dtype=torch.int64)
+    rep_before = torch.tensor([[2, 1, 1]], dtype=torch.int64)
+    model_state = SimpleNamespace(
+        physical_to_logical_map=phys_before.clone(),
+        logical_to_physical_map=log_before.clone(),
+        logical_replica_count=rep_before.clone(),
+    )
+
+    new_phys = torch.tensor([2, 1, 0, 1], dtype=torch.int64)
+    new_log = torch.tensor([[2, -1], [1, 3], [0, -1]], dtype=torch.int64)
+    new_rep = torch.tensor([1, 2, 1], dtype=torch.int64)
+    if bad_field == "physical":
+        new_phys = new_phys[:3]
+    elif bad_field == "logical":
+        new_log = new_log[:, :1]
+    else:
+        new_rep = new_rep[:2]
+
+    with pytest.raises(ValueError):
+        patch_eplb._commit_ascend_maps_for_layer(model_state, new_phys, new_log, new_rep, layer_idx=0)
+
+    # None of the live graph-stable destinations may be partially mutated on validation error.
+    torch.testing.assert_close(model_state.physical_to_logical_map, phys_before)
+    torch.testing.assert_close(model_state.logical_to_physical_map, log_before)
+    torch.testing.assert_close(model_state.logical_replica_count, rep_before)
