@@ -416,11 +416,16 @@ class BatchJobAwareRequestQueue(RequestQueue):
         self._num_requests: int = 0
         self._peeked: Request | None = None
 
+    def clear_peeked(self) -> None:
+        """Clear any cached peeked request so the next peek recomputes priority."""
+        self._peeked = None
+
     def add_request(self, request: Request) -> None:
         """Add a request to the queue."""
         if request is None:
             return
 
+        self._peeked = None
         job_name = self._get_job_name(request)
         bucket = self._get_or_create_job_bucket(job_name)
         bucket.put(request)
@@ -653,6 +658,7 @@ class BatchJobAwareScheduler(Scheduler):
         redundant full scans.
         """
         self._block_reserver.invalidate_cache()
+        self.waiting.clear_peeked()
         return super().schedule(*args, **kwargs)
 
     def _free_request(self, request: Request, delay_free_blocks: bool = False) -> dict[str, Any] | None:
