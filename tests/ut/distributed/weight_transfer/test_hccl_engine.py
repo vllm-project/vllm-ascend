@@ -108,8 +108,9 @@ def test_reinit_closes_previous_session_before_creating_next(_mock_device):
 def test_inherits_upstream_orchestration():
     assert issubclass(HCCLWeightTransferEngine, NCCLWeightTransferEngine)
     assert issubclass(HCCLTrainerWeightTransferEngine, NCCLTrainerWeightTransferEngine)
+    # 0.34-only: wrap the model so layerwise reload skips host-offloaded Engram tables.
     for name in ("start_weight_update", "finish_weight_update"):
-        assert getattr(HCCLWeightTransferEngine, name) is getattr(NCCLWeightTransferEngine, name)
+        assert getattr(HCCLWeightTransferEngine, name) is not getattr(NCCLWeightTransferEngine, name)
     assert HCCLTrainerWeightTransferEngine._checked_iter is NCCLTrainerWeightTransferEngine._checked_iter
 
 

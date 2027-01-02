@@ -89,6 +89,20 @@ def checkpoint_loader_views(model: torch.nn.Module) -> Iterator[None]:
         yield
 
 
+def _reject_engram_parameters(model: torch.nn.Module) -> None:
+    """Sparse HCCL cannot carry an Engram table update.
+
+    Sparse patches apply in place with NaN masks, which cannot express an Engram row
+    update and would leave the table on the checkpoint's values while every dense
+    weight came from the trainer.
+    """
+    for parameter in model.parameters():
+        if getattr(parameter, "engram_vocab_start", None) is not None:
+            raise NotImplementedError(
+                "Sparse HCCL does not support Engram weight updates; use the dense HCCL or NPU IPC backend"
+            )
+
+
 @dataclass
 class SparseHCCLTrainerInitInfo(SparseNCCLTrainerInitInfo):
     backend: ClassVar[str] = "sparse_hccl"
@@ -113,6 +127,7 @@ class SparseHCCLWeightTransferEngine(SparseNCCLWeightTransferEngine):
             raise NotImplementedError("Sparse HCCL requires unquantized floating-point weights")
         for layer in _checkpoint_loader_layers(self.model):
             _validate_checkpoint_weight_loader_view(layer)
+        _reject_engram_parameters(self.model)
         for parameter in self.model.parameters():
             if parameter.device.type == "npu":
                 import torch_npu
