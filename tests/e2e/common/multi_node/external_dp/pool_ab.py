@@ -15,7 +15,7 @@ import sys
 import tarfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -43,6 +43,7 @@ from tests.e2e.common.multi_node.external_dp.runtime import (
     wait_ranks_ready,
 )
 from tests.e2e.common.multi_node.external_dp.utils import read_log_tail, start_logged_process
+from tests.e2e.common.multi_node.utils import ProxyServer
 from tests.e2e.pull_request.kv_pool_watch import (
     AB_THROUGHPUT_LIMIT,
     DELAYED_BLOCKS_METRIC,
@@ -461,8 +462,8 @@ class _PDWatchClient:
     proxy_host: str
     proxy_port: int
     served_model_name: str
-    metrics_prefill: list[RankInfo]
-    reset_ranks: list[RankInfo]
+    metrics_prefill: Sequence[RankInfo | ProxyServer]
+    reset_ranks: Sequence[RankInfo | ProxyServer]
     # Set for a pool leg whose mooncake pool has the SSD offload tier.
     storage_tier: MooncakeStorageTierProbe | None = None
 
