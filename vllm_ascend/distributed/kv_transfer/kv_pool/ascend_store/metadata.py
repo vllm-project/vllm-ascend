@@ -206,6 +206,7 @@ class ReqMeta:
     is_last_chunk: bool | None = None
 
     current_event: torch.npu.Event | None = None
+    load_zeroing_event: torch.npu.Event | None = None
     kv_cache_group_ids: list[int] | None = None
     num_prompt_tokens: int | None = None
 
@@ -259,6 +260,7 @@ class ReqMeta:
         published_prompt_end: int = 0,
         store_tp: int | None = None,
         shared_pool_prefix_end: int = 0,
+        load_zeroing_event: torch.npu.Event | None = None,
         **transfer_fields: Any,
     ) -> None:
         if transfer is not None and transfer_fields:
@@ -286,6 +288,7 @@ class ReqMeta:
         self.load_spec = load_spec
         self.is_last_chunk = is_last_chunk
         self.current_event = current_event
+        self.load_zeroing_event = load_zeroing_event
         self.kv_cache_group_ids = kv_cache_group_ids
         self.num_prompt_tokens = num_prompt_tokens
         self.token_ids = token_ids
