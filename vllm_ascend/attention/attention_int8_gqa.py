@@ -274,12 +274,27 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         no dependence on which path ran first.
         """
         cache = self._step_cache(attn_metadata)
-        slot_index = cache.get("slot_index")
-        if slot_index is None:
+        block_size = int(block_size)
+        # A shared AscendMetadata step cache may serve different block sizes
+        # or slot_mapping views, so key by source view identity and block size.
+        cache_key = (
+            "slot_index",
+            slot_mapping.data_ptr(),
+            slot_mapping.shape,
+            slot_mapping.stride(),
+            slot_mapping.dtype,
+            slot_mapping.device,
+            block_size,
+        )
+        cached = cache.get(cache_key)
+        if cached is None:
             safe = slot_mapping.to(torch.long).clamp(min=0)
             slot_index = (safe // block_size, safe % block_size)
-            cache["slot_index"] = slot_index
-        return slot_index
+            # Retain slot_mapping for the step so its storage cannot be freed
+            # and reassigned to a different tensor at the same data_ptr().
+            cache[cache_key] = (slot_mapping, slot_index)
+            return slot_index
+        return cached[1]
 
     # ------------------------------------------------------------------
     # write path

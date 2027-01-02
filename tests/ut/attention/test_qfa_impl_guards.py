@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Tests for QFA INT8 startup guards and batch metadata."""
 
+import gc
+import weakref
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -231,3 +233,64 @@ def test_v_cache_scale_keeps_fp32_calibration_bits():
     layer.v_cache_scale.weight_loader(layer.v_cache_scale, calibrated)
     assert layer.v_cache_scale.dtype == torch.float32
     assert torch.equal(layer.v_cache_scale.data, calibrated)
+
+
+def test_step_slot_index_isolates_block_size_and_slot_views():
+    impl = _impl_with(_config())
+    metadata = SimpleNamespace(qfa_int8_step_cache={})
+    slots = torch.tensor([0, 65, -1, 130], dtype=torch.int32)
+
+    pages, pos = impl._step_slot_index(metadata, slots, 64)
+    assert pages.tolist() == [0, 1, 0, 2]
+    assert pos.tolist() == [0, 1, 0, 2]
+
+    # Same slot_mapping view, different block_size.
+    pages_128, pos_128 = impl._step_slot_index(metadata, slots, 128)
+    assert pages_128.tolist() == [0, 0, 0, 1]
+    assert pos_128.tolist() == [0, 65, 0, 2]
+
+    # Same data_ptr(), different shape.
+    pages_prefix, pos_prefix = impl._step_slot_index(metadata, slots[:2], 64)
+    assert pages_prefix.tolist() == [0, 1]
+    assert pos_prefix.tolist() == [0, 1]
+
+    # Same data_ptr() and shape=(2,) as slots[:2], different stride().
+    pages_strided, pos_strided = impl._step_slot_index(metadata, slots[::2], 64)
+    assert pages_strided.tolist() == [0, 0]
+    assert pos_strided.tolist() == [0, 0]
+
+    # Different backing tensor (different data_ptr()).
+    other_slots = torch.tensor([129, 64], dtype=torch.int32)
+    pages_other, pos_other = impl._step_slot_index(metadata, other_slots, 64)
+    assert pages_other.tolist() == [2, 1]
+    assert pos_other.tolist() == [1, 0]
+
+    # Empty tensor returns empty torch.long index tensors.
+    empty_pages, empty_pos = impl._step_slot_index(metadata, torch.empty(0, dtype=torch.int32), 64)
+    assert empty_pages.numel() == 0
+    assert empty_pos.numel() == 0
+    assert empty_pages.dtype == torch.long
+    assert empty_pos.dtype == torch.long
+
+
+def test_step_slot_index_reuses_same_geometry_and_pins_source_tensor():
+    impl = _impl_with(_config())
+    metadata = SimpleNamespace(qfa_int8_step_cache={})
+    backing = torch.tensor([3, 70, 128, 255], dtype=torch.int32)
+
+    first = impl._step_slot_index(metadata, backing[:3], 64)
+    second = impl._step_slot_index(metadata, backing[:3], 64)
+    assert first is second
+    assert first[0].dtype == torch.long
+    assert first[1].dtype == torch.long
+
+    temp = torch.tensor([10, 74], dtype=torch.int32)
+    ref = weakref.ref(temp)
+    impl._step_slot_index(metadata, temp, 64)
+    del temp
+    gc.collect()
+    assert ref() is not None
+
+    metadata.qfa_int8_step_cache.clear()
+    gc.collect()
+    assert ref() is None
