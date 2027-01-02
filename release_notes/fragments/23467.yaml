@@ -1,0 +1,12 @@
+pr: 23467
+entries:
+  - category: feature
+    text: >-
+      Added the `hccl_m2n` sharding-aware weight-transfer backend for
+      disaggregated RL training and rollout on Ascend NPUs using
+      `HcclBatchSendRecv`. Enable it with
+      `--weight-transfer-config '{"backend": "hccl_m2n"}'` on the rollout
+      server and `HCCLM2NTrainerInitInfo` on the trainer; supports direct and
+      staged reload targets with automatic module-level fallback to
+      `load_weights` for non-ND or `precast_fp32_weight` modules, as well as
+      PP, EPLB, and layerwise reload.

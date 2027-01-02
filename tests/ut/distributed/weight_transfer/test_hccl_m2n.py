@@ -2,23 +2,42 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from datetime import timedelta
+from functools import cached_property
 from queue import Queue
+from threading import Condition
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
-from vllm.distributed.weight_transfer.m2n_common import M2NLayout, M2NMesh
+from vllm.distributed.utils import StatelessProcessGroup
+from vllm.distributed.weight_transfer import m2n_common
+from vllm.distributed.weight_transfer.base import ParamMeta, Shard, WeightSource
+from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory, WeightTransferTrainerFactory
+from vllm.distributed.weight_transfer.m2n_common import M2NAgreementRejected, M2NLayout, M2NMesh, M2NParamMeta
+from vllm.distributed.weight_transfer.m2n_layout import M2NDestination
 
 from vllm_ascend.distributed.device_communicators.pyhccl import HcclSendRecvType, PyHcclCommunicator
 from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import HCCLLibrary, hcclDataTypeEnum
+from vllm_ascend.distributed.weight_transfer import hccl_m2n_engine, register_engine
+from vllm_ascend.distributed.weight_transfer.hccl_m2n_engine import (
+    HCCLM2NTrainerInitInfo,
+    HCCLM2NTrainerWeightTransferEngine,
+    HCCLM2NWeightTransferEngine,
+    M2NWeightTransferUpdateInfo,
+    _TransferSession,
+    _validate_hccl_transfer_plan,
+)
 from vllm_ascend.distributed.weight_transfer.hccl_m2n_transport import (
     TransferPiece,
     plan_rank_transfers,
     transfer_parameter,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 class _MemoryP2P:
@@ -86,6 +105,31 @@ def _patch_fake_npu(monkeypatch):
         ),
         raising=False,
     )
+    monkeypatch.setattr(hccl_m2n_engine, "_require_nd", Mock())
+
+
+class _MemoryStore:
+    """Small thread-safe store for the upstream metadata protocol."""
+
+    def __init__(self):
+        self.timeout = timedelta(seconds=5)
+        self.condition = Condition()
+        self.data = {}
+
+    def set(self, key, value):
+        with self.condition:
+            self.data[key] = value
+            self.condition.notify_all()
+
+    def check(self, keys):
+        with self.condition:
+            return all(key in self.data for key in keys)
+
+    def get(self, key):
+        with self.condition:
+            if not self.condition.wait_for(lambda: key in self.data, timeout=5):
+                raise TimeoutError(key)
+            return self.data[key]
 
 
 @pytest.mark.parametrize(
@@ -345,3 +389,473 @@ def test_transfer_parameter_keepalive_and_sync_on_error(monkeypatch):
     assert torch.equal(dst, torch.zeros((4, 4), dtype=torch.float32))
     assert len(recv_keepalive) == 2 and recv_keepalive[0] is dst and recv_keepalive[1] is staged_bufs[0]
     assert recv_stream.synced == 1
+
+
+def _make_worker_engine(
+    model=None,
+    *,
+    metas=None,
+    dst_mesh=None,
+    metadata_group=None,
+    session=None,
+    destinations=None,
+    allow_direct=True,
+):
+    worker = HCCLM2NWeightTransferEngine(
+        Mock(allow_partial_updates=False),
+        SimpleNamespace(parallel_config=Mock(), model_config=Mock()),
+        torch.device("cpu"),
+        model if model is not None else Mock(),
+    )
+    if metas is not None:
+        worker._metas = metas
+        worker._index = {meta.name: idx for idx, meta in enumerate(metas)}
+    worker._dst_mesh = dst_mesh
+    worker._source_digest = "digest"
+    worker._allow_direct = allow_direct
+    worker._metadata_group = metadata_group
+    worker._handle = session
+    if destinations is not None:
+        worker._parameter_destinations = destinations
+    return worker
+
+
+def _run_concurrent(*callables):
+    with ThreadPoolExecutor(max_workers=len(callables)) as pool:
+        futures = [pool.submit(fn) for fn in callables]
+        return [future.result(timeout=10) for future in futures]
+
+
+def test_mixed_peer_strategies_rejected_before_transfer():
+    store = _MemoryStore()
+    groups = [StatelessProcessGroup(rank=r, world_size=2, store=store) for r in range(2)]
+    mesh = M2NMesh((1, 1), 1)
+    group = Mock()
+    session = _TransferSession(group, [], plan_agreed=False)
+
+    def check(rank):
+        with pytest.raises(M2NAgreementRejected, match="digest disagrees"):
+            if rank == 0:
+                session.finalize_plan(groups[rank], [], "source", mesh, [])
+            else:
+                m2n_common.check_complete_plan_agreement(groups[rank], "source", mesh, [])
+
+    _run_concurrent(lambda: check(0), lambda: check(1))
+    assert not session.plan_agreed
+    group.batch_send_recv.assert_not_called()
+
+
+def test_session_rejects_runtime_error_before_hccl(monkeypatch):
+    group = StatelessProcessGroup(rank=0, world_size=1, store=_MemoryStore())
+    native_group = Mock()
+    monkeypatch.setattr(hccl_m2n_engine, "PyHcclCommunicator", native_group)
+    with pytest.raises(RuntimeError, match="assigned NPU device"):
+        hccl_m2n_engine._open_session(group, torch.device("cpu"))
+    native_group.assert_not_called()
+
+
+def test_communicator_failure_rejected_on_all_ranks(monkeypatch):
+    store = _MemoryStore()
+    comm = Mock(available=True, disabled=False)
+    fault = RuntimeError("warmup fault")
+
+    def create(group, device):
+        if group.rank == 1:
+            raise fault
+        return comm
+
+    def attempt(rank):
+        group = StatelessProcessGroup(rank=rank, world_size=2, store=store)
+        with pytest.raises(RuntimeError, match="communicator_init.*rank 1.*warmup fault") as error:
+            hccl_m2n_engine._open_session(group, torch.device("cpu"))
+        if rank == 1:
+            assert error.value.__cause__ is fault
+
+    monkeypatch.setattr(hccl_m2n_engine, "_check_hccl_runtime", Mock())
+    monkeypatch.setattr(hccl_m2n_engine, "_create_hccl_communicator", create)
+    _run_concurrent(lambda: attempt(0), lambda: attempt(1))
+    comm.close.assert_called_once()
+
+
+class _LocalSource(WeightSource):
+    def __init__(self, shard):
+        self.shard = shard
+
+    @cached_property
+    def metadata(self):
+        return [ParamMeta("weight", torch.float32, (4, 4), owners=(0, 1), mesh_shape=(2,), placements=(Shard(0),))]
+
+    def iter_local(self):
+        yield "weight", self.shard
+
+    def iter_full(self):
+        raise AssertionError("HCCL M2N must send local shards")
+
+
+@pytest.mark.parametrize("failures", [0, 1, 2])
+def test_two_update_rounds_reconstruct_latest_weight(monkeypatch, failures):
+    from vllm.model_executor.model_loader import reload
+
+    _patch_fake_npu(monkeypatch)
+    monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+    start = Mock()
+    finish = Mock(side_effect=[RuntimeError("reload fault")] * failures + [None, None])
+    monkeypatch.setattr(reload, "start_reload", start)
+    monkeypatch.setattr(reload, "finish_reload", finish)
+    monkeypatch.setattr(hccl_m2n_engine, "HCCLLibrary", Mock())
+    monkeypatch.setattr(hccl_m2n_engine, "direct_reload_active", lambda m: False)
+
+    source_layout = M2NLayout(M2NMesh((2, 1), 0), (0, -1))
+    dst_mesh = M2NMesh((1, 1), 2)
+    meta = M2NParamMeta("weight", torch.float32, (4, 4), source_layout)
+    queues: dict[tuple[int, int], Queue[torch.Tensor]] = {(src, 2): Queue() for src in range(2)}
+    store = _MemoryStore()
+    metadata = [StatelessProcessGroup(rank=rank, world_size=3, store=store) for rank in range(3)]
+    monkeypatch.setattr(hccl_m2n_engine, "PyHcclCommunicator", lambda group, device: _MemoryP2P(group.rank, queues))
+    device = SimpleNamespace(type="npu", index=0)
+    sessions = _run_concurrent(*[lambda g=group: hccl_m2n_engine._open_session(g, device) for group in metadata])
+
+    worker = _make_worker_engine(metas=[meta], dst_mesh=dst_mesh, metadata_group=metadata[2], session=sessions[2])
+    client = SimpleNamespace(
+        is_paused=Mock(return_value=False),
+        pause_generation=Mock(),
+        resume_generation=Mock(),
+        start_weight_update=worker.start_weight_update,
+        update_weights=worker.update_weights,
+        finish_weight_update=worker.finish_weight_update,
+    )
+    tensor = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    trainers = []
+    for rank, shard in enumerate(tensor.chunk(2)):
+        trainer = HCCLM2NTrainerWeightTransferEngine(
+            client=client, source=_LocalSource(shard), is_sender=rank == 0, rank=rank
+        )
+        trainer._prepare_source_plan(trainer.source, 2)
+        trainer._routes = hccl_m2n_engine._hccl_routes(trainer._wire_params, dst_mesh, 3)
+        trainer._num_trainer_ranks = 2
+        trainer._dst_mesh = dst_mesh
+        trainer._source_digest = "digest"
+        trainer._metadata_group = metadata[rank]
+        trainer.group = sessions[rank].group
+        trainer._handle = sessions[rank]
+        trainers.append(trainer)
+
+    loaded: dict[str, torch.Tensor] = {}
+    worker.model.load_weights.side_effect = lambda weights: loaded.update(weights)
+    if failures == 2:
+        with pytest.raises(RuntimeError, match="reload fault"):
+            _run_concurrent(*[trainer.send_weights for trainer in trainers])
+        assert start.call_count == finish.call_count == 2
+        assert all(trainer._failed for trainer in trainers)
+        return
+    for _ in range(2):
+        _run_concurrent(*[trainer.send_weights for trainer in trainers])
+        torch.testing.assert_close(loaded["weight"], tensor)
+        tensor.add_(100)
+    assert start.call_args_list == [call(worker.model)] * (2 + failures)
+    kwargs = {} if vllm_version_is("0.36.0") else {"allow_partial": False}
+    assert finish.call_args_list == [call(worker.model, worker.model_config, worker.device, **kwargs)] * (2 + failures)
+
+
+def test_failed_trainer_session_cannot_send_again():
+    client = Mock()
+    client.start_weight_update.side_effect = RuntimeError("update failed")
+    trainer = HCCLM2NTrainerWeightTransferEngine(client=client, source=Mock(), is_sender=True)
+    trainer._handle = _TransferSession(Mock(), [])
+    trainer.group = trainer._handle.group
+    trainer._routes = hccl_m2n_engine._hccl_routes([], M2NMesh((1, 1), 1), 2)
+    with pytest.raises(RuntimeError, match="update failed"):
+        trainer.send_weights()
+    with pytest.raises(RuntimeError, match="session is not ready"):
+        trainer.send_weights()
+    client.start_weight_update.assert_called_once()
+
+
+def test_registered_worker_and_trainer_dispatch(monkeypatch):
+    monkeypatch.setattr(WeightTransferEngineFactory, "_registry", {})
+    monkeypatch.setattr(WeightTransferTrainerFactory, "_registry", {})
+    register_engine()
+    assert WeightTransferEngineFactory._registry["hccl_m2n"]() is HCCLM2NWeightTransferEngine
+    assert (
+        WeightTransferTrainerFactory._registry[HCCLM2NTrainerInitInfo.backend]() is HCCLM2NTrainerWeightTransferEngine
+    )
+
+
+def test_validate_hccl_transfer_plan_allows_more_than_16_source_shards():
+    src_layout = M2NLayout(M2NMesh((1, 32), 0), (-1, 0))
+    dst_mesh = M2NMesh((1, 1), 32)
+    meta = M2NParamMeta("weight", torch.bfloat16, (64, 4), src_layout)
+    _validate_hccl_transfer_plan([meta], dst_mesh, [None])
+
+
+def test_shutdown_resets_failed_state_for_reinit():
+    group = Mock()
+    trainer = HCCLM2NTrainerWeightTransferEngine(client=Mock(), source=Mock(), is_sender=True)
+    trainer._handle = _TransferSession(group, [])
+    trainer.group = group
+    trainer._failed = True
+    trainer.shutdown()
+    assert trainer._failed is False
+    assert trainer._handle is None
+    group.close.assert_called_once()
+
+    worker_group = Mock()
+    worker = _make_worker_engine(session=_TransferSession(worker_group, []))
+    worker._failed = True
+    worker._next_parameter_index = 1
+    worker.shutdown()
+    assert worker._failed is False
+    assert worker._next_parameter_index == 0
+    assert worker._handle is None
+    assert worker._index == {}
+    worker_group.close.assert_called_once()
+
+
+def test_receive_weights_supports_chunked_subset_updates(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    src = M2NLayout(M2NMesh((1, 1), 0), None)
+    dst = M2NLayout(M2NMesh((1, 1), 1), None)
+    w1 = torch.arange(4, 8, dtype=torch.float32).reshape(2, 2)
+    metas = [
+        M2NParamMeta("w0", torch.float32, (2, 2), src),
+        M2NParamMeta("w1", torch.float32, (2, 2), src),
+    ]
+    queues: dict[tuple[int, int], Queue[torch.Tensor]] = {(0, 1): Queue()}
+    sender, receiver = _MemoryP2P(0, queues), _MemoryP2P(1, queues)
+    send_pieces = [plan_rank_transfers((2, 2), src, dst, 0, param_index=i) for i in range(2)]
+    recv_pieces = [plan_rank_transfers((2, 2), src, dst, 1, param_index=i) for i in range(2)]
+
+    w0 = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    transfer_parameter(cast(Any, sender), cast(Any, _FakeStream()), w0, send_pieces[0], send=True, keepalive=[])
+    transfer_parameter(cast(Any, sender), cast(Any, _FakeStream()), w1, send_pieces[1], send=True, keepalive=[])
+
+    worker = _make_worker_engine(
+        metas=metas,
+        session=_TransferSession(cast(Any, receiver), recv_pieces),
+        destinations=[M2NDestination("fallback", None, shape=(2, 2)) for _ in metas],
+    )
+    loaded: dict[str, torch.Tensor] = {}
+    worker.model.load_weights.side_effect = lambda weights: loaded.update(weights)
+
+    with pytest.raises(ValueError, match="contiguous manifest order"):
+        worker.receive_weights(M2NWeightTransferUpdateInfo(names=["w1", "w0"]))
+    assert worker._next_parameter_index == 0
+    worker.receive_weights(M2NWeightTransferUpdateInfo(names=["w0"]))
+    worker.receive_weights(M2NWeightTransferUpdateInfo(names=["w1"]))
+    torch.testing.assert_close(loaded["w1"], w1)
+    torch.testing.assert_close(loaded["w0"], w0)
+    assert worker._next_parameter_index == 2
+
+
+def test_shared_load_plan_direct_staged_fallback_and_mark_loaded(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.direct_mod = torch.nn.Linear(4, 2, bias=False)
+            self.fused_mod = torch.nn.Linear(4, 4, bias=False)
+            self.bad_nd = torch.nn.Linear(4, 2, bias=False)
+            self.bad_precast = torch.nn.Linear(4, 2, bias=False)
+            self.bad_precast.precast_fp32_weight = True
+            self.loaded_fallback: dict[str, torch.Tensor] = {}
+
+        def load_weights(self, weights):
+            self.loaded_fallback.update(weights)
+
+    model = _Model()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.zero_()
+
+    src_layout = M2NLayout(M2NMesh((1, 1), 0), None)
+    dst_mesh = M2NMesh((1, 1), 1)
+    metas = [
+        M2NParamMeta("direct_mod.weight", torch.float32, (2, 4), src_layout),
+        M2NParamMeta("fused_mod.part", torch.float32, (2, 4), src_layout),
+        M2NParamMeta("bad_nd.weight", torch.float32, (2, 4), src_layout),
+        M2NParamMeta("bad_precast.weight", torch.float32, (2, 4), src_layout),
+    ]
+    staged_slice = model.fused_mod.weight[::2, :]
+    box = (((0, 2), (0, 4)),)
+    fake_entries = {
+        m.name: SimpleNamespace(boxes=box, writes=(SimpleNamespace(module=m.name.split(".")[0], tensor="weight"),))
+        for m in metas
+    }
+    fake_dests = {
+        "direct_mod.weight": [(box[0], model.direct_mod.weight)],
+        "fused_mod.part": [(box[0], staged_slice)],
+        "bad_nd.weight": [(box[0], model.bad_nd.weight)],
+        "bad_precast.weight": [(box[0], model.bad_precast.weight)],
+    }
+    fake_plan = SimpleNamespace(
+        entries=fake_entries,
+        get_boxes=lambda name: fake_entries[name].boxes,
+        get_dest=lambda name: fake_dests[name],
+    )
+
+    marked: list[str] = []
+    monkeypatch.setattr(hccl_m2n_engine, "plan_loads", lambda m, ms: fake_plan)
+    monkeypatch.setattr(hccl_m2n_engine, "direct_reload_active", lambda m: True)
+    monkeypatch.setattr(hccl_m2n_engine, "mark_loaded", lambda m, name: marked.append(name))
+    monkeypatch.setattr(hccl_m2n_engine, "_is_nd", lambda tensor: tensor.data_ptr() != model.bad_nd.weight.data_ptr())
+
+    store = _MemoryStore()
+    groups = [StatelessProcessGroup(rank=r, world_size=2, store=store) for r in range(2)]
+    queues: dict[tuple[int, int], Queue[torch.Tensor]] = {(0, 1): Queue()}
+    src_tensors = {
+        m.name: torch.arange(8, dtype=torch.float32).reshape(2, 4) + offset
+        for m, offset in zip(metas, (1.0, 10.0, 20.0, 30.0))
+    }
+
+    class _MultiSource(WeightSource):
+        @cached_property
+        def metadata(self):
+            return []
+
+        def iter_local(self):
+            for meta in metas:
+                yield meta.name, src_tensors[meta.name]
+
+    trainer = HCCLM2NTrainerWeightTransferEngine(client=Mock(), source=_MultiSource(), is_sender=True, rank=0)
+    trainer._metas, trainer._dst_mesh, trainer._source_digest = metas, dst_mesh, "digest"
+    trainer._metadata_group = groups[0]
+    trainer._handle = _TransferSession(cast(Any, _MemoryP2P(0, queues)), [], plan_agreed=False)
+    trainer.group = trainer._handle.group
+
+    worker = _make_worker_engine(
+        model,
+        metas=metas,
+        dst_mesh=dst_mesh,
+        metadata_group=groups[1],
+        session=_TransferSession(cast(Any, _MemoryP2P(1, queues)), [], plan_agreed=False),
+    )
+
+    _run_concurrent(
+        trainer._send,
+        lambda: worker.receive_weights(M2NWeightTransferUpdateInfo(names=[m.name for m in metas])),
+    )
+
+    assert [d.kind for d in worker._parameter_destinations] == ["direct", "staged", "fallback", "fallback"]
+    torch.testing.assert_close(model.direct_mod.weight, src_tensors["direct_mod.weight"])
+    torch.testing.assert_close(model.fused_mod.weight[::2, :], src_tensors["fused_mod.part"])
+    torch.testing.assert_close(model.loaded_fallback["bad_nd.weight"], src_tensors["bad_nd.weight"])
+    torch.testing.assert_close(model.loaded_fallback["bad_precast.weight"], src_tensors["bad_precast.weight"])
+    assert marked == ["direct_mod.weight", "fused_mod.weight"]
+    assert worker._metadata_group is None
+
+
+def test_shared_load_plan_layerwise_falls_back_to_loader(monkeypatch):
+    plan_loads_mock = Mock()
+    monkeypatch.setattr(hccl_m2n_engine, "plan_loads", plan_loads_mock)
+    monkeypatch.setattr(hccl_m2n_engine, "direct_reload_active", lambda m: False)
+
+    src_layout = M2NLayout(M2NMesh((1, 1), 0), None)
+    dst_mesh = M2NMesh((1, 1), 1)
+    metas = [M2NParamMeta("weight", torch.float32, (2, 4), src_layout)]
+    store = _MemoryStore()
+    groups = [StatelessProcessGroup(rank=r, world_size=2, store=store) for r in range(2)]
+    queues: dict[tuple[int, int], Queue[torch.Tensor]] = {(0, 1): Queue()}
+
+    trainer = HCCLM2NTrainerWeightTransferEngine(client=Mock(), source=Mock(), is_sender=True, rank=0)
+    trainer._metas, trainer._dst_mesh, trainer._source_digest = metas, dst_mesh, "digest"
+    trainer._metadata_group = groups[0]
+    t_session = _TransferSession(cast(Any, _MemoryP2P(0, queues)), [], plan_agreed=False)
+
+    worker = _make_worker_engine(metas=metas, dst_mesh=dst_mesh, metadata_group=groups[1])
+    w_session = _TransferSession(cast(Any, _MemoryP2P(1, queues)), [], plan_agreed=False)
+
+    _run_concurrent(
+        lambda: trainer._agree_hccl_destination_plan(t_session),
+        lambda: worker._agree_hccl_destination_plan(w_session),
+    )
+
+    plan_loads_mock.assert_not_called()
+    assert [d.kind for d in worker._parameter_destinations] == ["fallback"]
+    assert t_session.plan_agreed is True
+    assert w_session.plan_agreed is True
+
+
+def test_finish_drain_failure_blocks_replay(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    worker = _make_worker_engine(metas=[], session=_TransferSession(Mock(), []))
+    monkeypatch.setattr("vllm.model_executor.model_loader.reload.finish_reload", Mock(side_effect=ValueError("reload")))
+    torch.npu.synchronize.side_effect = RuntimeError("sync failed")
+    with pytest.raises(RuntimeError, match="sync failed"):
+        worker.finish_weight_update()
+    with pytest.raises(RuntimeError, match="session is not ready"):
+        worker.start_weight_update()
+
+
+def test_last_fallback_must_be_consumed(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    meta = M2NParamMeta("weight", torch.float32, (2, 2), M2NLayout(M2NMesh((1, 1), 0), None))
+    session = _TransferSession(Mock(), [])
+    monkeypatch.setattr(session, "transfer", Mock(return_value=(torch.ones(2, 2) for _ in range(1))))
+    worker = _make_worker_engine(
+        metas=[meta], session=session, destinations=[M2NDestination("fallback", None, shape=(2, 2))]
+    )
+    worker.model.load_weights.side_effect = next
+    with pytest.raises(RuntimeError, match="did not consume"):
+        worker.receive_weights(M2NWeightTransferUpdateInfo(names=["weight"]))
+    assert worker._next_parameter_index == 0
+
+
+def test_finish_rejects_incomplete_update(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    meta = M2NParamMeta("weight", torch.float32, (2, 2), M2NLayout(M2NMesh((1, 1), 0), None))
+    worker = _make_worker_engine(metas=[meta], session=_TransferSession(Mock(), []))
+    with pytest.raises(RuntimeError, match="did not load the complete"):
+        worker.finish_weight_update()
+    assert worker._failed
+    assert worker._next_parameter_index == 0
+
+
+def test_agreement_rejected_shuts_down_cleanly_for_reinit(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    group = Mock()
+    meta = M2NParamMeta("weight", torch.float32, (2, 2), M2NLayout(M2NMesh((1, 1), 0), None))
+    worker = _make_worker_engine(
+        metas=[meta],
+        dst_mesh=M2NMesh((1, 1), 1),
+        metadata_group=Mock(rank=1),
+        session=_TransferSession(group, [], plan_agreed=False),
+    )
+    monkeypatch.setattr(worker, "_agree_hccl_destination_plan", Mock(side_effect=M2NAgreementRejected("mismatch")))
+    with pytest.raises(M2NAgreementRejected, match="mismatch"):
+        worker.update_weights({"names": ["weight"]})
+    group.close.assert_called_once()
+    assert worker._handle is None and worker._failed is False
+
+
+def test_transfer_session_drains_keepalive_before_empty_sync_and_on_error(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    p0 = plan_rank_transfers((2, 2), M2NLayout(M2NMesh((1, 1), 0), None), M2NLayout(M2NMesh((1, 1), 1), None), rank=1)
+    queues: dict[tuple[int, int], Queue[torch.Tensor]] = {(0, 1): Queue()}
+    queues[0, 1].put(torch.ones((2, 2)))
+
+    stream = _FakeStream()
+    out = list(
+        _TransferSession(cast(Any, _MemoryP2P(1, queues)), [p0, ()]).transfer(
+            cast(Any, stream),
+            iter([torch.zeros((2, 2)), torch.zeros((2, 2))]),
+            send=False,
+            needs_host_sync=[False, True],
+        )
+    )
+    assert len(out) == 2 and stream.synced == 1
+
+    queues[0, 1].put(torch.ones((2, 2)))
+    failing = _FakeStream()
+    monkeypatch.setattr(failing, "synchronize", Mock(side_effect=RuntimeError("sync failed")))
+    before = len(_TransferSession._unsynchronized_tensors)
+    try:
+        with pytest.raises(RuntimeError, match="sync failed"):
+            list(
+                _TransferSession(cast(Any, _MemoryP2P(1, queues)), [p0]).transfer(
+                    cast(Any, failing), iter([torch.zeros((2, 2)).T]), send=False, needs_host_sync=[True]
+                )
+            )
+        assert len(_TransferSession._unsynchronized_tensors) == before + 2
+    finally:
+        del _TransferSession._unsynchronized_tensors[before:]
