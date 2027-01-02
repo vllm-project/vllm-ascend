@@ -42,6 +42,7 @@ from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -216,6 +217,29 @@ def initialize_kernel_block_table_buffers(
         expanded = table.new_zeros((table.shape[0], rows, columns))
         expanded[:, : table.shape[1], : table.shape[2]].copy_(table)
         group.kernel_block_table = expanded
+
+
+def _ple_replay_metadata(
+    common: AscendCommonAttentionMetadata,
+    num_actual_reqs: int,
+    num_decode_draft_tokens_cpu: torch.Tensor | None,
+) -> AscendCommonAttentionMetadata:
+    # TODO(vllm-project/vllm-ascend#29366): Remove once FIA no longer adds
+    # nonempty padding spans to the shared query boundaries. At shorter K,
+    # PLE classifies these rows as non-spec and skips its captured buffers.
+    if num_decode_draft_tokens_cpu is None:
+        return common
+    drafts = num_decode_draft_tokens_cpu.numpy()
+    # Only pure speculative batches consume the live device prefix. Mixed
+    # batches use both sets of boundaries to permute all tokens.
+    if (drafts[:num_actual_reqs] < 0).any() or (drafts[num_actual_reqs:] >= 0).any():
+        return common
+    offsets = common.query_start_loc_cpu.numpy()
+    if offsets[-1] == offsets[num_actual_reqs]:
+        return common
+    offsets = offsets.copy()
+    offsets[num_actual_reqs + 1 :] = offsets[num_actual_reqs]
+    return common.replace(query_start_loc_cpu=torch.from_numpy(offsets))
 
 
 def build_attn_metadata(
@@ -521,6 +545,17 @@ def build_attn_metadata(
                 else:
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
+                    elif (
+                        full_graph_mode
+                        and 0 < num_actual_reqs < num_reqs
+                        and not variant_common.pcp_partitioned
+                        and isinstance(attn_metadata_builder, PleShortConvAttentionMetadataBuilder)
+                    ):
+                        variant_common = _ple_replay_metadata(
+                            variant_common,
+                            num_actual_reqs,
+                            attn_metadata_extra_kwargs.get("num_decode_draft_tokens_cpu"),
+                        )
                     metadata = attn_group.build_metadata(
                         common_prefix_len=0,
                         common_attn_metadata=variant_common,
