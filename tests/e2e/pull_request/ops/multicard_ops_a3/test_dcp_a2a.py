@@ -199,8 +199,8 @@ def _check_glm_pcp_agmm(rank, world_size, rendezvous):
 @pytest.mark.parametrize("world_size", [2, 4, 8])
 def test_glm_pcp_agmm(world_size, tmp_path):
     """Check GLM PCP AGMM with distinct inputs and weights on each rank."""
-    if get_ascend_device_type() != AscendDeviceType.A3:
-        pytest.skip("PCP AGMM requires A3")
+    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        pytest.skip("PCP AGMM requires Ascend A2 or A3")
     if torch.npu.device_count() < world_size:
         pytest.skip(f"Requires {world_size} NPU devices")
     mp.spawn(_check_glm_pcp_agmm, args=(world_size, (tmp_path / "hccl").as_uri()), nprocs=world_size, join=True)
