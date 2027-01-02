@@ -263,6 +263,21 @@ def test_native_recurrent_2d_slots_with_short_last_query(states):
         torch.testing.assert_close(captured[:live], expected[0, :live], rtol=1e-2, atol=1e-3)
         torch.testing.assert_close(ssm, reference_state, rtol=1e-2, atol=1e-3)
 
+    # Carry checkpoints across replays. After reordering, the long query
+    # reads column four and the short query reads column one on the last step.
+    ssm.copy_(initial_state)
+    reference_state = initial_state.clone()
+    for lengths, accepted in (([4, 4, 0], [1, 1, 1]), ([1, 4, 0], [4, 4, 1]), ([4, 1, 0], [4, 1, 1])):
+        slots[:2].copy_(slots[:2].flip(0))
+        actual_lengths.copy_(torch.tensor([0, *lengths], dtype=torch.int32, device=device))
+        accepted_gpu.copy_(torch.tensor(accepted, dtype=torch.int32, device=device))
+        expected = _reference_gdn_recurrent(q, k, v, g, beta, reference_state, slots, lengths, accepted)
+        graph.replay()
+        torch.npu.synchronize()
+        live = sum(lengths)
+        torch.testing.assert_close(captured[:live], expected[0, :live], rtol=1e-2, atol=1e-3)
+        torch.testing.assert_close(ssm, reference_state, rtol=1e-2, atol=1e-3)
+
 
 @pytest.mark.parametrize(
     "states",
