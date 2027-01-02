@@ -1,0 +1,9 @@
+pr: 27291
+entries:
+  - category: performance
+    text: >-
+      Faster GDN prefill on Ascend 910B4: for GDN models with K=V=32 and H=128,
+      the chunk_o forward kernel now fills all AI cores across chunks, reducing
+      end-to-end time by about 16.3 ms at T=8192 in the production pipeline
+      (about 1.387x at the operator level). No configuration change is required;
+      shapes outside the gated conditions keep the previous kernel.
