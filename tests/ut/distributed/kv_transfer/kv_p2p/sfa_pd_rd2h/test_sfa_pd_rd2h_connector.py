@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.factory import (  # noqa: E402
     KVConnectorFactory,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole  # noqa: E402
+from vllm.v1.core.sched.output import SchedulerOutput  # noqa: E402
 
 from examples.disaggregated_prefill_v1 import (  # noqa: E402
     load_balance_proxy_layerwise_server_example as proxy_example,
@@ -847,9 +848,11 @@ def test_producer_scheduler_cleans_request_state_on_finish(all_groups):
     assert "req-0" not in scheduler._reqs_need_send_layerwise
 
 
-def test_producer_scheduler_resolves_batch_metadata_by_external_request_id():
+@pytest.mark.parametrize("legacy", [False, True])
+def test_producer_scheduler_resolves_batch_metadata_by_external_request_id(legacy):
     scheduler = SFAPDRD2HProducerScheduler.__new__(SFAPDRD2HProducerScheduler)
     scheduler._reqs_need_send_layerwise = {}
+    scheduler.block_size = [16]
     child_params = {
         "do_remote_decode": True,
         "remote_cached_tokens": 16,
@@ -858,8 +861,9 @@ def test_producer_scheduler_resolves_batch_metadata_by_external_request_id():
     }
     request = SimpleNamespace(
         request_id="cmpl-parent-1-12345678",
+        all_token_ids=list(range(32)),
         kv_transfer_params={
-            "do_remote_decode": True,
+            **({"do_remote_decode": True, "remote_host": "decode-0"} if legacy else {}),
             BATCH_KV_TRANSFER_PARAMS: {
                 "cmpl-parent-0": {
                     "do_remote_decode": True,
@@ -874,10 +878,12 @@ def test_producer_scheduler_resolves_batch_metadata_by_external_request_id():
 
     scheduler.update_state_after_alloc(request, blocks, num_external_tokens=0)
 
-    assert request.kv_transfer_params is child_params
-    send_req_info = scheduler._reqs_need_send_layerwise[request.request_id]
-    assert send_req_info.local_transferred_tokens == 16
-    assert send_req_info.local_block_ids == [[1, 2], [3]]
+    output = SchedulerOutput.make_empty()
+    output.scheduled_new_reqs.append(SimpleNamespace(req_id=request.request_id, num_computed_tokens=0))
+    output.num_scheduled_tokens[request.request_id] = 32
+    plan = scheduler.build_connector_meta(output).requests[request.request_id]
+    assert (plan.remote_host, plan.remote_port, plan.remote_cache_tokens) == ("decode-1", 1234, 16)
+    assert plan.local_block_ids == [[1, 2], [3]]
 
 
 def test_producer_scheduler_rejects_missing_batch_metadata():
@@ -1034,7 +1040,8 @@ def test_main_only_and_indexer_layers_share_their_physical_main_slot():
     assert len(slots[5]) == 2
 
 
-def test_consumer_scheduler_closes_remote_prefill_before_rendezvous():
+@pytest.fixture
+def consumer_scheduler():
     scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
     scheduler.main_group_idx = 0
     scheduler.indexer_group_idx = 1
@@ -1053,22 +1060,46 @@ def test_consumer_scheduler_closes_remote_prefill_before_rendezvous():
     scheduler._metaserver_lock = threading.Lock()
     scheduler._cancelled_metaserver_requests = set()
     scheduler._submit_metaserver_request = MagicMock()  # type: ignore[method-assign]
-    params = {
-        "do_remote_prefill": True,
-        "metaserver": "http://metaserver",
-    }
-    request = SimpleNamespace(
-        request_id="req-0",
-        kv_transfer_params=params,
-        num_computed_tokens=0,
-    )
-    blocks = MagicMock()
-    blocks.get_block_ids.return_value = ([1], [2])
+    scheduler.block_size = [128]
+    return scheduler
 
-    scheduler.update_state_after_alloc(request, blocks, num_external_tokens=0)
 
+def test_consumer_scheduler_closes_remote_prefill_before_rendezvous(consumer_scheduler):
+    params = {"do_remote_prefill": True, "metaserver": "http://metaserver"}
+    request = SimpleNamespace(request_id="req-0", kv_transfer_params=params, num_computed_tokens=0)
+    blocks = SimpleNamespace(get_block_ids=lambda: ([1], [2]))
+    consumer_scheduler.update_state_after_alloc(request, blocks, num_external_tokens=0)
     assert params["do_remote_prefill"] is False
-    scheduler._submit_metaserver_request.assert_called_once()
+    consumer_scheduler._submit_metaserver_request.assert_called_once()
+
+
+@pytest.mark.parametrize("suffix", ["-12345678", ""])
+def test_consumer_batch_registers_each_decoder(consumer_scheduler, monkeypatch, suffix):
+    connector = SfaRemoteD2HConnector.__new__(SfaRemoteD2HConnector)
+    connector.is_consumer = True
+    connector.connector_scheduler = consumer_scheduler
+    monkeypatch.setenv("VLLM_DISABLE_REQUEST_ID_RANDOMIZATION", "0" if suffix else "1")
+    children = {
+        f"cmpl-parent-{i}": dict(do_remote_prefill=True, metaserver=f"http://proxy-{i}", notify_local_prefill=True)
+        for i in range(2)
+    }
+    blocks = SimpleNamespace(get_block_ids=lambda: ([1], [2]))
+    for i, child_id in enumerate(children):
+        request = SimpleNamespace(
+            request_id=child_id + suffix,
+            kv_transfer_params={BATCH_KV_TRANSFER_PARAMS: children},
+            num_computed_tokens=0,
+            prompt_token_ids=list(range(128)),
+        )
+        connector.on_new_request(request)
+        assert connector.may_load_async(request)
+        assert connector.get_num_new_matched_tokens(request, 0) == (128, True)
+        connector.update_state_after_alloc(request, blocks, num_external_tokens=128)
+        assert not request.kv_transfer_params["do_remote_prefill"]
+        registration = consumer_scheduler._submit_metaserver_request.call_args.kwargs
+        assert (registration["url"], registration["message"]["request_id"]) == (f"http://proxy-{i}", child_id)
+        assert registration["message"]["notify_local_prefill"]
+    assert all(child["do_remote_prefill"] for child in children.values())
 
 
 def test_metaserver_treats_legacy_http_error_as_delivered():

@@ -27,12 +27,12 @@ from vllm.utils.network_utils import get_ip
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.core.kv_cache_compat import get_group_layout
+from vllm_ascend.distributed.kv_transfer.kv_p2p.layerwise_params import resolve_layerwise_params
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextDescriptor,
     resident_mla_context_group_ids,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import (
-    BATCH_KV_TRANSFER_PARAMS,
     SfaPDConsumerMetadata,
     SfaPDProducerMetadata,
     get_external_request_id,
@@ -117,19 +117,13 @@ class SFAPDRD2HProducerScheduler:
         blocks: KVCacheBlocks,
         num_external_tokens: int,
     ) -> None:
-        params = request.kv_transfer_params
+        try:
+            params = resolve_layerwise_params(request)
+        except ValueError as error:
+            # SFA producers report missing batch metadata as a runtime error.
+            raise RuntimeError(str(error)) from error
         if params is None or not params.get("do_remote_decode"):
             return
-
-        batch_params = params.get(BATCH_KV_TRANSFER_PARAMS)
-        if batch_params is not None:
-            external_request_id = get_external_request_id(request.request_id)
-            params = batch_params.get(external_request_id)
-            if params is None:
-                raise RuntimeError(f"SFA PD batch metadata does not contain request {external_request_id!r}")
-            # Each vLLM child request must retain only its own D-side endpoint
-            # and cache state after a batched OpenAI completion is expanded.
-            request.kv_transfer_params = params
 
         local_block_ids = self._normalize_block_ids(blocks.get_block_ids())
         remote_cache_tokens = params["remote_cached_tokens"]
@@ -453,6 +447,10 @@ class SFAPDRD2HScheduler:
             remote_dcp_size=self.vllm_config.parallel_config.decode_context_parallel_size,
             remote_cached_tokens=request.num_computed_tokens,
         )
+        # Let the proxy release our bounded registration threads while
+        # siblings in a larger batch are still waiting for a thread.
+        if params.get("notify_local_prefill"):
+            kv_transfer_params["notify_local_prefill"] = True
         if dspark_context_descriptor is not None:
             kv_transfer_params["dspark_context_generation"] = dspark_context_descriptor.generation
         # Allocation is complete once the rendezvous request is submitted.

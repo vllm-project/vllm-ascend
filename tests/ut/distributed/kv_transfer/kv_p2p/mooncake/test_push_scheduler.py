@@ -436,6 +436,46 @@ def allocate(scheduler, request, blocks=([1], [11])):
     scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: blocks), 0)
 
 
+@pytest.mark.parametrize("suffix", ["-12345678", ""])
+def test_push_batch_routes_each_prompt_to_its_decoder(scheduler, monkeypatch, suffix):
+    monkeypatch.setenv("VLLM_DISABLE_REQUEST_ID_RANDOMIZATION", "0" if suffix else "1")
+    scheduler.need_truncate = False
+    scheduler.metaserver_client = Mock()
+    children = {f"cmpl-parent-{i}": {"do_remote_prefill": True, "metaserver": f"http://proxy-{i}"} for i in range(3)}
+    destinations = {}
+    for i, child_id in enumerate(children):
+        request = SimpleNamespace(
+            request_id=child_id + suffix,
+            prompt_token_ids=list(range(16)),
+            kv_transfer_params={"batch_kv_transfer_params": children},
+        )
+        scheduler.on_new_request(request)
+        cached = 16 if i == 2 else 0
+        count, load = scheduler.get_num_new_matched_tokens(request, cached)
+        assert (count, load) == (16 - cached, i != 2)
+        scheduler.side_channel_port = 9000 + i
+        blocks = ([1 + i], [11 + i])
+        scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda blocks=blocks: blocks), count)
+        _, url, message = scheduler.metaserver_client.submit.call_args.args
+        assert (url, message["request_id"]) == (f"http://proxy-{i}", child_id)
+        destinations[child_id] = message
+    assert all(params["do_remote_prefill"] for params in children.values())
+
+    scheduler.kv_transfer_config.is_kv_producer = True
+    for i, child_id in enumerate(children):
+        request = prefill_request(child_id + ("-abcdef01" if suffix else ""))
+        request.kv_transfer_params = {"batch_kv_transfer_params": destinations}
+        scheduler.on_new_request(request)
+        allocate(scheduler, request)
+        sends = scheduler.build_connector_meta(step(request)).push_send_requests
+        if i == 2:
+            assert not sends
+        else:
+            plan = sends[request.request_id]
+            assert (plan.request_id, plan.remote_port) == (child_id + suffix, 9000 + i)
+            assert plan.remote_block_ids == ((1 + i,), (11 + i,))
+
+
 def test_producer_snapshots_new_and_cached_prefill_chunks(producer_scheduler):
     scheduler = producer_scheduler
     request = prefill_request()

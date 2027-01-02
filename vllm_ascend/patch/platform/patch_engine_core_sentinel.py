@@ -134,7 +134,7 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
                     sender.renewed_requests.clear()
                     while not sender.finished_requests.empty():
                         sender.finished_requests.get_nowait()
-            for name in ("_reqs_need_recv", "_reqs_need_send", "_reqs_in_batch", "_reqs_recv_info"):
+            for name in ("_reqs_need_recv", "_reqs_need_send", "_reqs_in_batch", "_reqs_recv_info", "_discarded_sends"):
                 pending = getattr(state, name, None)
                 if pending is not None:
                     pending.clear()

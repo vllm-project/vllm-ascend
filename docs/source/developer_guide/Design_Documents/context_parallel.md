@@ -56,9 +56,9 @@ TP groups follow the table's rows: `[0, 1]` and `[2, 3]`. PCP groups follow its 
 | --- | --- | --- |
 | DCP=1 | Single-rank groups | No sequence sharding |
 | DCP=PCP=2 | `[0, 2]`, `[1, 3]` | Same TP-local heads |
-| DCP=TP*PCP=4 | `[0, 2, 1, 3]` | Includes distinct TP head partitions |
+| DCP=TP*PCP=4 | `[0, 1, 2, 3]` | Includes distinct TP head partitions |
 
-The lists follow logical DCP rank order: the PCP coordinate varies first, then the TP coordinate.
+Each DCP group lists its members in ascending global rank order. In a full TP×PCP group, the TP coordinate varies first.
 
 MLA and SFA implement both stacked layouts. GQA/MQA supports PCP only and must use `DCP=1`. DSA and DSA V4.1 PCP use replicated caches, with DCP stacking outside their documented PCP configuration. With PCP=1, DCP groups lie within TP: MLA requires `TP % DCP == 0`, sparse SFA requires `DCP == TP` when DCP is enabled. Deployment constraints are listed in the [Context Parallel user guide](../../user_guide/feature_guide/context_parallel.md).
 

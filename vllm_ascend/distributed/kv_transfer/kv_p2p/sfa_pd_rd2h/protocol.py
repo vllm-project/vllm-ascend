@@ -11,11 +11,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
 
+from vllm_ascend.distributed.kv_transfer.kv_p2p.layerwise_params import (
+    BATCH_KV_TRANSFER_PARAMS as BATCH_KV_TRANSFER_PARAMS,
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.layerwise_params import (
+    get_external_request_id as get_external_request_id,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextDescriptor,
 )
 
-BATCH_KV_TRANSFER_PARAMS = "batch_kv_transfer_params"
 MF_META = b"mf_meta"
 READ_READY_BATCH = b"read_ready_batch"
 READ_DONE = b"read_done"
@@ -242,10 +247,3 @@ class SendTask:
     wait_event: Any | None = None
     layer_idx: int = 0
     layer_name: str = ""
-
-
-def get_external_request_id(request_id: str) -> str:
-    # vLLM appends a 9-character EngineCore suffix to request IDs.
-    # Guard short / malformed ids so we never return an empty or garbage id
-    # (which would corrupt the external_req_id -> internal_req_id map).
-    return request_id[:-9] if len(request_id) > 9 else request_id

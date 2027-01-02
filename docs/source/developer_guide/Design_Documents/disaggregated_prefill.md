@@ -18,7 +18,7 @@ This feature addresses the need to optimize the **Time Per Output Token (TPOT)**
 
 vLLM Ascend supports the following KV cache transfer modes:
 
-- **MooncakeConnector**: D nodes pull KV cache from P nodes.
+- **MooncakeConnectorV1** loads the Ascend `MooncakeConnector` class. D nodes pull KV cache from P nodes.
 - **MooncakeLayerwiseConnector**: P nodes push KV cache to D nodes in a layered manner.
 - **MooncakeD2RHConnectorV1**: D nodes pull KV cache into local host memory before loading it into device memory.
 
@@ -235,6 +235,54 @@ Taking MooncakeConnector as an example, the system is organized into three prima
 - **MooncakeConnectorScheduler**: Interface for scheduling the connectors within the engine core, responsible for managing KV cache transfer requirements and completion.
 - **MooncakeConnectorWorker**: Interface for managing KV cache registration and transfer in worker processes.
 
+#### V1 Mooncake internal layering
+
+The V1 Mooncake connectors keep their registration names and user-facing configuration, but their internals are split into a shared `mooncake_v1` package so that the wire protocol, transport helpers and pure-computation helpers no longer live inside the two engine-facing modules and can be unit-tested on their own.
+
+| Module | Responsibility |
+|---|---|
+| `kv_p2p/mooncake_v1/common/protocol.py` | Wire message constants (`GET_META_MSG`, `DONE_RECVING_MSG`, `DONE_SENDING_MSG`, `FAILED_SENDING_MSG`) and the shared metadata structures `PullAgentMetadata`, `LayerwiseAgentMetadata`, `LayerMetadata`, `RemotePortInfo`. Existing fields and defaults are preserved; layerwise metadata adds an optional physical block stride. |
+| `kv_p2p/mooncake_v1/common/tracker.py` | `KVCacheTaskTracker`: finished-request set consumed by the scheduler plus the delayed-free queue that bounds how long the prefill node keeps KV blocks alive after an aborted request. |
+| `kv_p2p/mooncake_v1/common/transport.py` | V1 socket lifetimes, DEALER support and polling. |
+| `kv_p2p/mooncake_v1/common/endpoints.py` | Handshake base/handshake port formulas for both connector families. The two historical pull and layerwise formula sets are kept independent; they are not merged. |
+| `kv_p2p/mooncake_v1/common/block_selection.py` | `GroupTransferInfo` and pure helpers for scheduler block selection/truncation and worker planning of the Mamba state-bearing block. |
+| `kv_p2p/mooncake_v1/pull/metadata.py` | Pull request metadata types `ReqMeta`, `GroupPull` and `MooncakeConnectorMetadata`. |
+| `kv_p2p/mooncake_v1/pull/transfer_plan.py` | Pure transfer-plan helpers of the pull family: KV-head grouping, CP parameter validation/group metadata, port mapping and HMA shared-port balancing, remote host/port resolution, CP block-size parameters, kernel block parameters and explicit Mamba state blocks. |
+| `kv_p2p/mooncake_v1/layerwise/metaserver.py` | `MetaserverClient`: the TLS/plain `httpx.Client` construction, retry loop and idempotent `close()` used by the layerwise scheduler. |
+| `kv_p2p/mooncake_v1/layerwise/step.py` | Per-forward transfer planning and layer/event progress. Producer callbacks reuse one controller per prepared forward; consumer and empty steps bypass send planning. |
+
+**Module boundary.** In `mooncake_v1`, `base/` contains the shared connector interface and worker lifecycle. Pull and Layerwise each own their scheduler, worker, transfer threads and request metadata. The original `kv_p2p/mooncake_connector.py` and `kv_p2p/mooncake_layerwise_connector.py` modules re-export the existing names for callers and `KVConnectorFactory`.
+
+**Dependency direction.** The shared V1 code never imports the registered entry modules. V1 Layerwise, V2 Push and SFA PD use `kv_p2p/layerwise_params.py` to resolve each proxy prompt's transfer flags and destination before using its KV state.
+
+**Transfer planning.** Workers select local and remote Mamba state blocks before enqueueing transfers. In layerwise align mode, the last committed token selects the state on each side, excluding speculative slots. Layerwise plans use request copies and leave scheduler metadata unchanged. Pull retains full block tables for reformatting and D2RH. The Pull planner counts reads for each prefill port across all decoder ranks after replica selection and Mamba routing. The [DCP support matrix](../../user_guide/feature_guide/context_parallel.md) still applies.
+
+Rejected Pull plans pass through the receive queue for completion and prefill cleanup. Rejected Layerwise plans keep their routing metadata so the sender can notify the decoder.
+
+**Receive results.** Layerwise waits for terminal notifications from all expected, distinct senders before reporting a receive as complete. For mixed Mamba and attention models, all Mamba writers report completion after draining their queues, including those with no blocks in the final attention layer. A failed sender marks the request failed while the remaining senders drain. Conflicting sender counts leave the receive pending.
+
+`get_transfer_results()` reports explicit peer failures through request IDs in both `failed_recving` and `finished_recving`. It keeps group-local block IDs out of `invalid_block_ids`. The default `kv_load_failure_policy` is `fail`. Supported non-hybrid deployments can opt into `recompute`. Ascend rejects that setting for hybrid models. The legacy `get_finished()` pair retains block-error reporting for single-group callers. Both polling APIs consume the same results once.
+
+**Request identity.** Upgraded D schedulers send the internal request ID as `remote_request_id`. When vLLM disables request ID randomization, D generates a fresh identifier for each receive. P echoes it in terminal notifications so a retry with the same external ID cannot complete a different receive. Early generation-bearing results are retained until worker registration, including when a poll occurs first. Pending unmatched results and recent completed IDs each have a bounded 65,536-entry budget; exceeding the unmatched budget raises instead of silently losing a completion. Legacy notifications without a generation retain their previous external-ID matching behavior.
+
+**Dispatch.** The layerwise example proxy registers a fresh request ID and a snapshot of the current prompt for each decoder retry or recomputation. Retries of the same registration share a single prefill dispatch. The proxy retries a prefill POST only when connection establishment or pool acquisition fails.
+
+**Metaserver errors.** A registration may publish D block addresses only after the scheduler executor accepts it. D retries connection and pool establishment failures up to three attempts. An undispatched request can finish as failed immediately. If dispatch is uncertain, D keeps the blocks until all expected senders finish. Their actual transfer results determine success or failure, even if P takes longer than the 30-second HTTP read timeout. Late HTTP errors cannot reopen a completed receive. The write timeout is 30 seconds and connect and pool timeouts are 5 seconds each.
+
+**Completion prompt lists.** The example proxy sends one transfer entry per prompt on both endpoints. Only uncached prompts go into the single prefill request. A local hit registers without publishing a destination. Each remaining prompt retains its own D block table and request IDs even when its index in the shorter P list changes. An all-local batch needs no prefill request. Use one sample per prompt and send each prompt embedding separately. The proxy rejects inputs that cannot be mapped to distinct KV destinations.
+
+**Prefix hits.** D records the aligned hit count during cache lookup, before allocation updates the request's computed token count. P skips the shared prefix in every chunk. When the two endpoints use different kernel block sizes, P computes the destination from D's page stride and the offset within that page. For hybrid models, P removes the final prompt token before its own cache lookup so a warm prefix still leaves a token to compute.
+
+**Source cache lifetime.** Layerwise sends overlap computation within a forward. The runner's final `wait_for_save()` drains its send queue before the next forward can overwrite source blocks, including after cancellation. This wait checks sender health and raises on fatal failure or shutdown. Full-queue publication also checks health while waiting. Cancelled producer requests are removed from scheduler bookkeeping even when their final prefill chunk was never scheduled.
+
+**Sleep and wake.** Pull and Layerwise unregister shared KV regions before the allocator releases device memory. Waking the KV cache restores each region once, including Layerwise staging buffers. Normal shutdown removes staging buffers from future restores and keeps their storage alive until the next safe unregister or engine release.
+
+**Lifecycle.** Both V1 connectors implement idempotent `shutdown()`. Workers reject new registrations once shutdown starts. Pull joins its transfer threads and drains the receive executor before closing sockets. Layerwise closes each outgoing handshake socket and its ZMQ context after the metadata exchange and waits for active handshakes before releasing cache storage. Its scheduler closes the HTTP client and cancels queued futures before joining the executor.
+
+If a thread or the receive executor times out, the worker retains resources in use and retries cleanup when the timed-out work exits. Calling `shutdown()` again also retries incomplete cleanup. Only a failed startup rolls back the worker's own native registrations. Later attempts retry only the regions that failed to unregister.
+
+A worker rejects a ready signal if the thread has exited or reported a fatal error. Fatal thread errors propagate during result polling and, for layerwise, at step entry and while draining saves. This prevents a receive from being reported complete while writes may still be in flight. Decode and protocol errors remain recoverable and are logged.
+
 ### 4. Specifications Design
 
 This feature is flexible and supports various configurations, including setups with MLA and GQA models. It is compatible with A2 and A3 hardware configurations and facilitates scenarios involving equal TP setups and certain unequal TP setups across multiple P and D nodes.
@@ -253,6 +301,36 @@ This feature is flexible and supports various configurations, including setups w
 - 🚧 WIP: Under active development, will be supported soon.
 - 🟡 Planned: Scheduled for future implementation (some may have open PRs/RFCs).
 - 🔴 NO plan/Deprecated: No plan or deprecated by vLLM.
+
+### 5. Compatibility, rollback and known limitations
+
+#### Compatibility
+
+- **Configuration**: `--kv-transfer-config` keeps the same fields, semantics and defaults. No new required configuration key or environment variable is introduced.
+- **Registration.** Set `kv_connector` to `MooncakeConnectorV1` for the Ascend pull connector, whose Python class is `MooncakeConnector`. The bare `MooncakeConnector` configuration name selects the upstream implementation. The plugin's `MooncakeLayerwiseConnector`, `MooncakeD2RHConnectorV1` and `MooncakeHybridConnector` registrations are unchanged.
+- **Imports**: the pre-refactor Python import paths keep working. The V1 entry modules re-export the symbols that moved to `mooncake_v1` (for example the wire message constants and the metadata types; the pull module additionally keeps `KVCacheTaskTracker` and `RemotePortInfo` importable), so downstream code that imports them from `mooncake_connector` / `mooncake_layerwise_connector` does not need to change.
+- **Test instrumentation**: patches that rebind internal module symbols must target their implementation module under `mooncake_v1/pull/` or `mooncake_v1/layerwise/`. Patching methods on re-exported classes still affects the same class object.
+- **Wire format**: message constants and existing metadata fields are preserved. `LayerMetadata.block_stride` adds each tensor's physical block spacing in bytes for attention and Mamba state. Missing strides default to the legacy contiguous layout; older decoders ignore the optional field. A producer receiving `remote_request_id` appends it as the fifth terminal-notification field; otherwise it sends the original four fields. Older receivers use the first four fields.
+- **D2RH compatibility.** Pull's `add_request` queues the dictionary that D2RH consumes in `_transfer_kv_cache_all_groups`. The keys, order and defaults are unchanged for successful plans. Only rejected plans include `planning_error`.
+- **Scope.** V2 Push and SFA PD share the example proxy's per-prompt routing. Their transfer implementations and the Hybrid connector are unchanged.
+
+#### Migration
+
+Connector names and startup options are unchanged. Upgrade both P and D for layerwise transfers with interleaved/non-contiguous KV blocks, including Mamba pages: an older producer cannot interpret a strided destination. Upgrade both endpoints for protection against stale completion notifications after request retries. Mixed-version peers retain legacy external-ID matching and cannot provide that protection. Contiguous caches retain legacy-peer compatibility.
+
+#### Rollback
+
+Drain active requests before rolling back the example proxy and both endpoints together. Revert the connector changes as a unit. No feature flag or configuration conversion is required.
+
+#### Known limitations
+
+1. **Layerwise startup wait.** The worker polls every 3 seconds and raises after 5 minutes. Native registration rollback waits for transfer work to stop. If a transfer never exits, its resources remain held until process exit.
+2. **Fatal thread recovery**: recorded fatal thread errors now raise at worker polling boundaries. Automatic recovery of individual requests after an unrecoverable thread failure is not implemented; the engine must restart. This avoids releasing buffers while remote writes remain unconfirmed.
+3. **D2RH cleanup is partial**: the D2RH connector inherits the shared idempotent `shutdown()` for the base threads, executor and socket pool, but its overridden `register_kv_caches` does not use the shared startup rollback yet, and its CPU-staging thread and staging resources are not stopped by the inherited shutdown.
+4. **Structural splits completed**: the reformat subsystem (`pull/reformat.py`), the transfer-plan pure helpers (`pull/transfer_plan.py`) and the layerwise step controller (`layerwise/step.py`) are extracted, and the entry modules carry no implementation. Request-level recovery after fatal thread errors (item 2) and D2RH cleanup (item 3) remain follow-ups.
+5. **Transport helpers.** V1 connectors use `mooncake/utils.py` for bounded metadata caches, block grouping, request hashing and ordinary ZMQ sends and receives. V1 owns its DEALER socket handling, polling receiver and socket pool. Importing the V1 transport module alone does not load V2.
+6. **Layerwise shutdown is terminal.** Shutdown prevents new remote sockets. Once the sender stops, it rejects new submissions, including producers waiting for queue space. It discards queued tasks with a warning, balances queue accounting and sends no completion for those tasks. `wait_for_save()` raises on shutdown. A missing sender, conflicting sender counts, or an ambiguous metaserver failure without a subsequent sender notification can leave a receive pending. Cancellation recovery for permanently lost senders is not implemented. Legacy peers cannot distinguish reused external request IDs.
+7. **V1 layerwise prompt lists.** For mixed prefix hits, upgrade the example proxy and both endpoints together. A batch can complete only when all its prompts register. Keep the batch size within the decoder’s `--max-num-inflight-kv-loads` limit. A missing registration or a rejection before P starts can leave D waiting for a sender notification.
 
 ---
 
