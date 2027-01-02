@@ -42,10 +42,14 @@ from vllm_ascend.attention.attention_v1 import (
 
 MASK_TYPE_NORM_COMPRESS_SELF_ATTENTION = 3
 MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION = 5
+_ATTENTION_BLOCK_SIZE_LIMIT = 128 * 128
 
 
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
 class AscendAttentionBackend310(AscendAttentionBackend):
+    # Select physical pages independently for each AttentionGroup.
+    selects_kernel_blocks_per_attention_group = True
+
     def __init__(self, *args, **kwargs):
         """
         Initializes the 310P backend and sets up the device-specific mask builder.
@@ -96,7 +100,14 @@ class AscendAttentionBackend310(AscendAttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
-        return [128, 64]
+        if kv_cache_spec is None:
+            return [128, 64]
+        head_size = getattr(kv_cache_spec, "head_size", None)
+        if head_size is None:
+            return [128, 64]
+        if head_size > 256:
+            raise ValueError(f"310P paged attention requires head_size <= 256, got {head_size}.")
+        return [size for size in (128, 64) if size * head_size <= _ATTENTION_BLOCK_SIZE_LIMIT]
 
     @classmethod
     def get_preferred_block_size(cls, default_block_size: int) -> int:

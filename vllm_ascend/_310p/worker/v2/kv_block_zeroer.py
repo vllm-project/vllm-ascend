@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 
 class AscendKVBlockZeroer310V2(AscendKVBlockZeroer310):
-    """Normalize the V2 flat block-size layout without changing V1."""
+    """Zero manager blocks using each V2 AttentionGroup's physical page size."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -23,6 +23,9 @@ class AscendKVBlockZeroer310V2(AscendKVBlockZeroer310):
         if not self.enabled:
             return
         super().zero_block_ids(block_ids)
+
+    def _get_kernel_block_size(self, group: "AttentionGroup", kernel_block_sizes: list[list[int]]) -> int | None:
+        return group.kernel_block_size or group.kv_cache_spec.block_size
 
     def init_meta(
         self,
