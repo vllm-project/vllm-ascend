@@ -37,6 +37,7 @@ from tools.profiling.capture import (
     ProfileSpec,
     ServeManifest,
     collect_raw_artifacts,
+    parse_bool,
     prepare_capture,
     profile_root,
 )
@@ -349,26 +350,26 @@ class AisbenchRunner:
         content = re.sub(r"max_out_len.*", f"max_out_len={self.max_out_len},", content)
         content = re.sub(r"batch_size.*", f"batch_size={self.batch_size},", content)
         content = re.sub(r"trust_remote_code=.*", f"trust_remote_code={self.trust_remote_code},", content)
-        if self.top_p:
+        if self.top_p is not None:
             content = re.sub(r"ignore_eos.*", f"ignore_eos=False,\n            top_p={self.top_p},", content)
-        if self.top_k:
+        if self.top_k is not None:
             content = re.sub(r"ignore_eos.*", f"ignore_eos=False,\n            top_k={self.top_k},", content)
-        if self.seed:
+        if self.seed is not None:
             content = re.sub(r"ignore_eos.*", f"ignore_eos=False,\n            seed={self.seed},", content)
-        if self.min_p:
+        if self.min_p is not None:
             content = re.sub(r"ignore_eos.*", f"ignore_eos=False,\n            min_p={self.min_p},", content)
-        if self.presence_penalty:
+        if self.presence_penalty is not None:
             content = re.sub(
                 r"ignore_eos.*", f"ignore_eos=False,\n            presence_penalty={self.presence_penalty},", content
             )
-        if self.repetition_penalty:
+        if self.repetition_penalty is not None:
             content = re.sub(
                 r"ignore_eos.*",
                 f"ignore_eos=False,\n            repetition_penalty={self.repetition_penalty},",
                 content,
             )
-        if self.thinking:
-            field_thinking = 'chat_template_kwargs={"thinking": True}'
+        if self.thinking is not None:
+            field_thinking = f'chat_template_kwargs={{"thinking": {parse_bool(self.thinking)}}}'
             content = re.sub(r"ignore_eos.*", f"ignore_eos=False,\n            {field_thinking},", content)
         if self.reasoning_effort is not None:
             content = re.sub(

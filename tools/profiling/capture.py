@@ -34,7 +34,7 @@ ProfileOutput = Literal["parsed", "raw"]
 DEFAULT_START_AFTER_SECONDS = 60
 
 
-def _parse_bool(value: bool | str) -> bool:
+def parse_bool(value: bool | str) -> bool:
     """Accept booleans or case-insensitive true/false strings, and nothing else."""
     if isinstance(value, bool):
         return value
@@ -96,13 +96,13 @@ class ProfileSpec:
             if name in options and (isinstance(options[name], bool) or not isinstance(options[name], (int, str))):
                 raise ValueError("Profile times and request counts must be integers")
         spec = cls(
-            enabled=_parse_bool(options.get("enabled", defaults.enabled)),
+            enabled=parse_bool(options.get("enabled", defaults.enabled)),
             start_after=None
             if "start_after_requests" in options
             else int(options.get("start_after", DEFAULT_START_AFTER_SECONDS)),
             start_after_requests=int(options["start_after_requests"]) if "start_after_requests" in options else None,
             duration=int(options.get("duration", defaults.duration)),
-            with_stack=_parse_bool(options.get("with_stack", defaults.with_stack)),
+            with_stack=parse_bool(options.get("with_stack", defaults.with_stack)),
             output=cast(ProfileOutput, output),
             benchmark_names=tuple(name.strip() for name in benchmark_names.split(",") if name.strip()),
         )
