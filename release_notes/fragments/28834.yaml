@@ -1,0 +1,7 @@
+pr: 28834
+entries:
+  - category: bugfix
+    text: >-
+      vllm-ascend now reads ASCEND_RT_VISIBLE_DEVICES at CPU-binding time instead
+      of plugin import time, so runtime device-id narrowing is respected, and
+      trailing commas or UUID entries no longer crash CPU binding initialization.
