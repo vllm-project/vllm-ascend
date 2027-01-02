@@ -18,6 +18,7 @@ from vllm.config import ParallelConfig
 
 from vllm_ascend.ascend_config import AscendConfig, EngramOffloadConfig, SparseKVOffloadConfig
 from vllm_ascend.models.deepseek_v41.engram.embedding import AscendParallelEngramEmbedding
+from vllm_ascend.models.deepseek_v41.engram.mooncake import MooncakeEngramPool
 from vllm_ascend.models.deepseek_v41.engram.offload import EngramOffloadPool, make_offload_tables
 
 
@@ -399,7 +400,7 @@ def test_memfabric_validates_sleep_and_checkpoint_loading_before_allocation(
     namespace = dict(
         vc=vc,
         engram_config=SimpleNamespace(cpu_offload=True),
-        offload_config=SimpleNamespace(world_size=2),
+        offload_config=SimpleNamespace(world_size=2, mooncake_group=None),
     )
     if sleep or (load_format != "dummy" and (load_format == "pt" or strategy == "eager")):
         with pytest.raises(ValueError, match="sleep mode" if sleep else "lazy safetensors"):
@@ -419,7 +420,7 @@ def test_memfabric_pool_counts_workers_once(offload_config_check, monkeypatch, b
         prefill_context_parallel_size=pcp_size,
         distributed_executor_backend=backend,
     )
-    pool = SimpleNamespace(world_size=8 * pcp_size)
+    pool = SimpleNamespace(world_size=8 * pcp_size, mooncake_group=None)
     namespace = dict(
         vc=SimpleNamespace(
             model_config=SimpleNamespace(enable_sleep_mode=False),
@@ -433,6 +434,142 @@ def test_memfabric_pool_counts_workers_once(offload_config_check, monkeypatch, b
     pool.world_size -= 1
     with pytest.raises(ValueError, match="engine worker count exceeds the pool world size"):
         exec(offload_config_check, namespace)
+
+
+def test_mooncake_config_accepts_readers():
+    options = dict(store_url="tcp://localhost:8570", world_size=2, contribute=False)
+    assert EngramOffloadConfig(**options).mooncake_group is None
+    assert EngramOffloadConfig(**options, mooncake_group="run").mooncake_group == "run"
+    for changes in ({"mooncake_group": " "}, {"mooncake_group": "run", "world_size": 65}):
+        with pytest.raises(ValueError):
+            EngramOffloadConfig(**(options | changes))
+
+
+@pytest.fixture
+def host_store(monkeypatch):
+    store = Mock()
+    store.local_row_range.return_value = (9, 17)
+    store.populate_and_sync.return_value = {}
+    factory = Mock(return_value=store)
+    monkeypatch.setitem(
+        sys.modules, "mooncake.engram", SimpleNamespace(EngramStore=factory, EngramStoreConfig=SimpleNamespace)
+    )
+    stream = SimpleNamespace(npu_stream=42, synchronize=Mock())
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: stream), raising=False)
+    return factory
+
+
+def host_pool(dtype, contribute=True):
+    cfg = EngramOffloadConfig(
+        world_size=3, mooncake_group="run", contribute=contribute, timeout_seconds=30, store_url="tcp://s:1"
+    )
+    return MooncakeEngramPool(cfg, [17], dtype, 256, "ckpt", "cpu")
+
+
+@pytest.mark.parametrize("dtype,width", [(torch.float8_e4m3fn, 264), (torch.int8, 288), (torch.bfloat16, 512)])
+def test_mooncake_row_packing(host_store, dtype, width):
+    pool = host_pool(dtype)
+    assert host_store.call_args.kwargs["config"].backend_options == {"store_url": "tcp://s:1", "contribute": True}
+    assert pool.owner_range(0) == (9, 17)
+    weight, scales = pool.weights(0)
+    weight.view(torch.uint8).fill_(42)
+    raw = pool.staging["slot0"]
+    assert raw.shape == (8, width)
+    assert torch.all(raw[:, :256] == 42)
+    if scales is not None:
+        scales.view(torch.uint8).fill_(127)
+        assert torch.all(raw[:, 256:] == 127)
+    with pytest.raises(RuntimeError, match="finish loading"):
+        pool.publish([])
+    with pytest.raises(RuntimeError, match="failed"):
+        pool.finish_load(0, "invalid checkpoint")
+
+
+def test_mooncake_tp_lookup_and_retry_close(host_store):
+    store = host_store.return_value
+    store.close.side_effect = [RuntimeError("timeout"), None]
+    store.local_row_range.return_value = (0, 0)
+
+    def lookup(names, ids, raw, *, stream):
+        assert names == ["slot0", "slot0"] and stream == 42
+        raw.view(torch.bfloat16)[ids != -1] = 3
+
+    store.lookup.side_effect = lookup
+    pool = host_pool(torch.bfloat16, contribute=False)
+    weights, _ = pool.weights(0)
+    assert weights.numel() == 0
+    table = SimpleNamespace(layer_hash_index=0, head_start=2, part_n_hash_cols=2, weight=weights, weight_scale_inv=None)
+    pool.finish_load(0, None)
+    pool.publish([table])
+    pool.publish([table])
+    store.populate_and_sync.assert_called_once_with({}, table_owners=None)
+    config = host_store.call_args.kwargs["config"]
+    assert config.backend == "memfabric_gva" and config.group_size == 3 and config.assignment == "auto"
+    assert config.backend_options == {"store_url": "tcp://s:1", "contribute": False}
+    out = torch.full((2, 2, 256), 99, dtype=torch.bfloat16)
+    pool.lookup(0, torch.tensor([[0, 2, 5, -1], [1, 3, 4, 16]]), out, 2, 2, 5, 17)
+    assert store.lookup.call_args.args[1].tolist() == [[5, -1], [-1, 16]]
+    assert out[:, :, 0].tolist() == [[3, 0], [0, 3]]
+    with pytest.raises(RuntimeError, match="timeout"):
+        pool.close()
+    assert not pool.closed
+    pool.close()
+    pool.close()
+    assert store.close.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "dtype,width,scale,value", [(torch.int8, 288, "F32", "I8"), (torch.float8_e4m3fn, 264, "F8_E8M0", "F8_E4M3")]
+)
+def test_mooncake_chunked_lookup(host_store, monkeypatch, dtype, width, scale, value):
+    from vllm_ascend.models.deepseek_v41.engram import mooncake
+
+    monkeypatch.setattr(mooncake, "_MAX_LOOKUP_ROWS", 4)
+    pool = host_pool(dtype)
+    weight, scales = pool.weights(0)
+    pool.finish_load(0, None)
+    pool.publish([SimpleNamespace(layer_hash_index=0, part_n_hash_cols=2, weight=weight, weight_scale_inv=scales)])
+    chunks = []
+
+    def decode(raw, target, count, row_bytes, scale_type, value_type):
+        assert (row_bytes, scale_type, value_type) == (width, scale, value)
+        assert raw.shape == (count // 2, 2, width)
+        chunks.append(count)
+        target.fill_(count)
+
+    monkeypatch.setattr(mooncake, "dequantize_packed_engram", decode)
+    out = torch.zeros((3, 3, 256), dtype=torch.bfloat16)
+    pool.lookup(0, torch.arange(6).reshape(3, 2), out, 0, 2, 0, 17)
+    assert chunks == [4, 2]
+    assert out[:, :, 0].tolist() == [[4, 4, 0], [4, 4, 0], [2, 2, 0]]
+
+
+def test_mooncake_mapped_lookup(host_store, monkeypatch):
+    from vllm_ascend.models.deepseek_v41.engram import mooncake
+
+    store = host_store.return_value
+    view = SimpleNamespace(bases=object(), row_bytes=288, rows_per_owner=9)
+    kernel = Mock()
+    monkeypatch.setattr(mooncake, "mapped_engram_gather_dequant", kernel)
+    pool = host_pool(torch.int8)
+    weight, scale = pool.weights(0)
+    published = []
+
+    def publish(tables, *, table_owners):
+        assert table_owners is None
+        published.extend(tables.items())
+        return {"slot0": view}
+
+    store.populate_and_sync.side_effect = publish
+    pool.finish_load(0, None)
+    pool.publish([SimpleNamespace(layer_hash_index=0, weight=weight, weight_scale_inv=scale)])
+    assert published[0][0] == "slot0" and published[0][1].shape == (8, 288)
+    assert not pool.staging
+    ids = torch.tensor([[1, 8, 9]])
+    out = torch.empty((1, 2, 256), dtype=torch.bfloat16)
+    pool.lookup(0, ids, out, 1, 2, 5, 17)
+    kernel.assert_called_once_with(view.bases, ids, out, 9, 288, 256, 1, 2, 5, 17, torch.int8)
+    store.lookup.assert_not_called()
 
 
 def test_loader_finalization_uses_ascend_storage_lifecycle_without_upstream_peers():
