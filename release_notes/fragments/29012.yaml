@@ -1,0 +1,4 @@
+pr: 29012
+entries:
+  - category: bugfix
+    text: Standalone draft-model speculative decoding (`method=draft_model`) now starts and runs on Ascend with Model Runner V2 instead of failing during engine initialization.
