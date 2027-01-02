@@ -293,6 +293,9 @@ msgid ""
 "specific SP handling needed. |"
 msgstr "| SP (MoE) | 支持 | 采样时的行已处于 all-gather 之后；无需 Guard 特定的 SP 处理。 |"
 
+msgid "| Batch-sharded sampling | Partial | With `--enable-batch-sharded-sampling`, `logits_finite` checks each TP rank's rows before masking and gathers one status per row to TP0, adding one small all-gather per step. `finite_kind` always reflects pre-mask logits. If a rank fails to scan, that step is skipped. Not yet exercised on hardware. |"
+msgstr "| 分片采样 | 部分支持 | 开启 `--enable-batch-sharded-sampling` 后，`logits_finite` 在掩码前检查各 TP rank 自己的行，并把每行一个状态值汇总到 TP0，每步增加一次小规模 all-gather。`finite_kind` 始终反映掩码前的 logits。任一 rank 扫描失败时跳过该步。尚未在硬件上验证。 |"
+
 msgid ""
 "| PCP | Partial | Detection must use the post-`restore_for_sampling` batch "
 "(see [#22026](https://github.com/vllm-project/vllm-ascend/issues/22026)). "

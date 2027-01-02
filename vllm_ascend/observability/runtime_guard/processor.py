@@ -584,6 +584,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         logits: Any,
         logits_indices: Any = None,
         input_batch: Any = None,
+        row_status: Any = None,
     ) -> None:
         """Pre-sample hook: ``logits_finite`` (and future pre-sample detectors)."""
         self._last_input_batch = input_batch
@@ -593,6 +594,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                 logits=logits,
                 logits_indices=logits_indices,
                 input_batch=input_batch,
+                row_status=row_status,
             ):
                 self._handle_alert(alert, detector=self.detectors.get(alert.incident_type))
 

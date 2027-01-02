@@ -36,7 +36,7 @@ idle decorator has no inference-mode wrapper — ``_dummy_run`` owns it.
 from __future__ import annotations
 
 import functools
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any
@@ -47,6 +47,7 @@ from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 
 from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.observability.runtime_guard.batch_sharded import gather_sharded_row_status
 from vllm_ascend.observability.runtime_guard.processor import SamplePhaseResult
 
 logger = init_logger_ascend(__name__)
@@ -208,7 +209,11 @@ def runtime_guard_sample_tokens(sample_tokens_fn):
 
         def sample_fn() -> SamplePhaseResult:
             logits_ctx = (
-                wrap_compute_logits_for_pre_sample(self, peeked_batch) if need_pre_sample_hook(guard) else nullcontext()
+                wrap_batch_sharded_pre_sample(self, peeked_batch)
+                if getattr(self, "batch_sharder", None) is not None
+                else wrap_compute_logits_for_pre_sample(self, peeked_batch)
+                if need_pre_sample_hook(guard)
+                else nullcontext()
             )
             with logits_ctx, wrap_postprocess_sampled(self):
                 output = sample_tokens_fn(self, grammar_output)
@@ -299,7 +304,9 @@ def _safe_check_after_sample(runner: Any, output: Any) -> None:
 
 
 @contextmanager
-def wrap_compute_logits_for_pre_sample(runner: Any, peeked_batch: Any) -> Iterator[None]:
+def wrap_compute_logits_for_pre_sample(
+    runner: Any, peeked_batch: Any, is_superseded: Callable[[], bool] | None = None
+) -> Iterator[None]:
     """Wrap ``model.compute_logits`` so ``check_before_sample`` runs once before grammar.
 
     Parent ``sample`` has no mid-hook between logits and grammar; wrapping the
@@ -322,7 +329,7 @@ def wrap_compute_logits_for_pre_sample(runner: Any, peeked_batch: Any) -> Iterat
     def wrapped(hidden_states, *args, **kwargs):
         nonlocal fired
         logits = orig(hidden_states, *args, **kwargs)
-        if not fired:
+        if not fired and not (is_superseded is not None and is_superseded()):
             batch = _resolve_sampling_input_batch(runner, peeked_batch)
             if batch is None:
                 # Leave fired unset so a later compute_logits in this context
@@ -337,6 +344,45 @@ def wrap_compute_logits_for_pre_sample(runner: Any, peeked_batch: Any) -> Iterat
         yield
     finally:
         _restore_bound_override(model, "compute_logits", orig, had_instance_attr=had_instance_attr)
+
+
+@contextmanager
+def wrap_batch_sharded_pre_sample(runner: Any, peeked_batch: Any) -> Iterator[None]:
+    """Pre-sample ``logits_finite`` check when sampling is batch-sharded.
+
+    Each TP rank holds logits only for the requests it owns, so every rank
+    joins one all-gather of per-row status and the leader checks the result.
+    The gate reads shared config only: a rank-local condition here would hang
+    the collective.
+    """
+    guard = runner.runtime_guard
+    if not bool(guard.runtime_config.detector_get("logits_finite", "enabled", False)):
+        yield
+        return
+    is_leader = need_pre_sample_hook(guard)
+    sharded = False
+
+    def on_sharded() -> None:
+        nonlocal sharded
+        sharded = True
+
+    def on_gathered(row_status: Any, batch: Any) -> None:
+        guard.check_before_sample(
+            logits=None,
+            logits_indices=batch.logits_indices,
+            input_batch=batch,
+            row_status=row_status,
+        )
+
+    # Runners that override ``sample`` without sharding (310P) still go through
+    # ``compute_logits``. Once sharding ran, later calls are prompt logprobs.
+    legacy_ctx = (
+        wrap_compute_logits_for_pre_sample(runner, peeked_batch, is_superseded=lambda: sharded)
+        if is_leader
+        else nullcontext()
+    )
+    with legacy_ctx, gather_sharded_row_status(runner, on_sharded, on_gathered if is_leader else None):
+        yield
 
 
 @contextmanager
