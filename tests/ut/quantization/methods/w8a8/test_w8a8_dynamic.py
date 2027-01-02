@@ -7,7 +7,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8Dynam
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import (
-    create_mock_ascend_config,
     create_mock_vllm_config,
     create_moe_layer,
 )
@@ -142,20 +141,34 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
     hidden_size = 128
     intermediate_size = 128
 
-    @patch("torch.distributed.get_rank")
-    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_mc2_group")
-    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_ascend_config")
-    def setUp(self, mock_ascend, mock_mc2, mock_rank):
+    def setUp(self):
         with patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_current_vllm_config") as mock_vllm:
             mock_vllm.return_value = create_mock_vllm_config()
-            mock_ascend.return_value = create_mock_ascend_config()
-            mock_mc2.return_value = MagicMock(
-                device_group=Mock(
-                    _get_backend=Mock(return_value=Mock(get_hccl_comm_name=Mock(return_value="test_comm")))
-                )
-            )
-            mock_rank.return_value = 0
             self.quant_method = AscendW8A8DynamicFusedMoEMethod()
+
+    def test_init_skips_hccl_communicator_lookup(self):
+        mock_backend = Mock()
+        mock_backend.get_hccl_comm_name.side_effect = RuntimeError("hcclGetRootInfo failed")
+        failing_mc2_group = Mock(device_group=Mock(_get_backend=Mock(return_value=mock_backend)))
+
+        for case_name, mc2_group in (("uninitialized_mc2", None), ("hccl_error_on_lookup", failing_mc2_group)):
+            with self.subTest(case=case_name):
+                mock_backend.get_hccl_comm_name.reset_mock()
+                with (
+                    patch(
+                        "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_current_vllm_config",
+                        return_value=create_mock_vllm_config(),
+                    ),
+                    patch("vllm_ascend.distributed.parallel_state._MC2", mc2_group),
+                    patch("torch.distributed.get_rank", return_value=0) as mock_get_rank,
+                ):
+                    method = AscendW8A8DynamicFusedMoEMethod()
+
+                self.assertEqual(method.in_dtype, torch.bfloat16)
+                self.assertFalse(method.use_expert_weight_list)
+                self.assertFalse(hasattr(method, "moe_all_to_all_group_name"))
+                mock_get_rank.assert_not_called()
+                mock_backend.get_hccl_comm_name.assert_not_called()
 
     def test_get_weight_various_expert_counts(self):
         expert_counts = [4, 8, 16, 32]

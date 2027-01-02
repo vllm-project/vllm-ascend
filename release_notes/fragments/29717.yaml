@@ -1,0 +1,7 @@
+pr: 29717
+entries:
+  - category: bugfix
+    text: >-
+      W8A8 dynamic MoE models (including W8A8 FP8 dynamic) no longer fail
+      during loading when HCCL cannot initialize an unused communicator, such
+      as on single-card or static vNPU deployments.
