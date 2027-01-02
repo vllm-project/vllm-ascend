@@ -268,6 +268,7 @@ def init_git_repos(tmp_path: Path):
         repo,
         {
             "AGENTS.md": "# Guidelines\n",
+            "src/AGENTS.md": "# Src Guidelines\n",
             ".github/vllm-main-verified.commit": upstream_sha + "\n",
             ".github/vllm-release-tag.commit": "v0.9.0\n",
             ".github/agent-review/domains.yaml": (
@@ -963,6 +964,9 @@ def test_collect_context_strategies_and_rule_diffs(tmp_path, monkeypatch, env_gh
     assert "src/extra.py" in ai.format_pr_stats_table(m1)
     assert any("L2-core#check" in r["rules"] for r in m1["knowledge_base"]["rule_index"])
     assert any("L2-core#lesson" in r["rules"] for r in m1["knowledge_base"]["rule_index"])
+    kb1 = Path(m1["knowledge_base"]["path"])
+    assert (kb1 / "context/AGENTS.md").read_text() == "# Guidelines\n"
+    assert (kb1 / "context/src/AGENTS.md").read_text() == "# Src Guidelines\n"
 
     # 2. Unchanged round (same head_tree)
     state_r1 = ai.empty_state() | {"round_total": 1, "last_review": {"snapshot": m1["snapshots"]["current"]}}
@@ -1016,11 +1020,17 @@ def test_collect_context_strategies_and_rule_diffs(tmp_path, monkeypatch, env_gh
     assert "src/app.py" in ai.format_pr_stats_table(m5)
     assert m5["context_gaps"]
 
-    # 6. Releases branch resolves non-SHA tag via GitHub API
+    # 6. Releases branch resolves non-SHA tag via GitHub API, and trusted AGENTS.md
+    # snapshots ignore untrusted PR-head edits to module AGENTS.md files.
+    git_run(repo, "checkout", "rebased")
+    head4 = write_and_commit(repo, {"src/AGENTS.md": "# Untrusted PR Guidelines\n"}, "pr agents edit")
+    git_run(repo, "push", "origin", "rebased")
+    git_run(repo, "checkout", "main")
     git_run(upstream, "tag", "v0.9.0")
     monkeypatch.setattr(ai, "gh", lambda ep, *a, **kw: {"sha": upstream_sha})
-    m6 = run_collect("release", new_base, head3, ai.empty_state(), ref="releases/v0.9")
+    m6 = run_collect("release", new_base, head4, ai.empty_state(), ref="releases/v0.9")
     assert m6["snapshots"]["current"]["upstream"] == upstream_sha
+    assert (Path(m6["knowledge_base"]["path"]) / "context/src/AGENTS.md").read_text() == "# Src Guidelines\n"
 
 
 def test_diff_artifacts_structural_and_symbols(tmp_path):

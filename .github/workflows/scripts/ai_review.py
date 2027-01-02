@@ -1069,7 +1069,11 @@ def collect_context(repo: Path, output: Path, sources: Path, pull: dict, state: 
 
     kb = data / "knowledge_base"
     shutil.copytree(repo / ".github/agent-review", kb)
-    (kb / "context/AGENTS.md").write_text(git(repo, "show", "HEAD:AGENTS.md"))
+    for rel in git(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines():
+        if rel == "AGENTS.md" or rel.endswith("/AGENTS.md"):
+            dest = kb / "context" / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(git(repo, "show", f"HEAD:{rel}"))
     registry = yaml.safe_load((kb / "domains.yaml").read_text())["domains"]
     pr = diff_artifacts(repo, data, "pr", pr_base, pr_head, registry, gaps)
     pr["stats"]["upstream_pin_changed"] = base_upstream_sha != upstream_sha

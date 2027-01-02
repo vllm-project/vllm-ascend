@@ -16,7 +16,7 @@ rules.
 │   └── lessons/*.md       # Optional experience cards (auto-indexed if entries have rule IDs)
 ├── context/
 │   └── architecture.md    # Repo module map and upstream inheritance surfaces
-│                          # (at runtime, repo-root AGENTS.md is copied to context/AGENTS.md)
+│                          # (at runtime, trusted AGENTS.md files from HEAD are copied under context/)
 ├── prompts/               # Shared instructions (common_rules.md) and four role contracts
 │                          # (preprocessor.md, lead.md, reviewer.md, reporter.md)
 └── badges/                # Severity badge SVGs shown in PR summaries and findings
