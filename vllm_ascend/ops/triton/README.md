@@ -52,7 +52,7 @@ examples and links together.
 | [spec_decode/suffix_observe.py](spec_decode/suffix_observe.py) | MRV2 Suffix launch interface | [suffix_observe.md](docs/suffix_observe.md) |
 | [spec_decode/suffix_finalize.py](spec_decode/suffix_finalize.py) | MRV2 Suffix launch interface | [suffix_finalize.md](docs/suffix_finalize.md) |
 | [spec_decode/xpress_latent_pass.py](spec_decode/xpress_latent_pass.py) | XPress draft head via `triton_kernel_overrides.py` | [xpress_latent_pass.md](docs/xpress_latent_pass.md) |
-| [spec_decode/fused_add_argmax_to_blk.py](spec_decode/fused_add_argmax_to_blk.py) | XPress draft head via `triton_kernel_overrides.py` | [fused_add_argmax_to_blk.md](docs/fused_add_argmax_to_blk.md) |
+| [spec_decode/fused_add_argmax_to_blk.py](spec_decode/fused_add_argmax_to_blk.py) | XPress draft head via `triton_kernel_overrides.py` and MiniMax DSpark greedy sampling | [fused_add_argmax_to_blk.md](docs/fused_add_argmax_to_blk.md) |
 | [mamba/gdn_prepare.py](mamba/gdn_prepare.py) | `attention/gdn_attn_builder.py` | [gdn_prepare.md](docs/gdn_prepare.md) |
 | [mamba/aligned_indices.py](mamba/aligned_indices.py) | `worker/v2/model_states/mamba_hybrid.py` | [aligned_indices.md](docs/aligned_indices.md) |
 | [mamba/cached_decode.py](mamba/cached_decode.py) | `attention/gdn_attn_builder.py` | [cached_decode.md](docs/cached_decode.md) |
@@ -205,6 +205,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [sparse_index_remap.py](sparse_index_remap.py) | Model/attention primitive or shared utility |
 | [spec_decode/dflash2_grouped_conv.py](spec_decode/dflash2_grouped_conv.py) | [Causal grouped convolution for Qwen DFlash2](docs/dflash2_grouped_conv.md) |
 | [spec_decode/dspark_swa_indices.py](spec_decode/dspark_swa_indices.py) | Model attention indices |
+| [spec_decode/minimax_dspark_qknorm_rope_cache.py](spec_decode/minimax_dspark_qknorm_rope_cache.py) | [MiniMax DSpark QK norm, RoPE and KV cache insertion](docs/minimax_dspark_qknorm_rope_cache.md) |
 | [step5/fused_add_rms_norm.py](step5/fused_add_rms_norm.py) | Fused optional FP32 residual add, RMSNorm, and BF16 output cast. [Operator documentation](docs/fused_add_rms_norm_cast.md) |
 | [step5/fused_qknorm_rope.py](step5/fused_qknorm_rope.py) | Step5 fused QK RMSNorm + NeoX RoPE with V passthrough. [Operator documentation](docs/step5_fused_qknorm_rope.md) |
 | [step5/gated_scale.py](step5/gated_scale.py) | Step5 head-wise attention gate: sigmoid + broadcast multiply fused on the caller's offset-0 gate base. [Operator documentation](docs/step5_gated_scale.md) |

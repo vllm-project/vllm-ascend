@@ -1,0 +1,10 @@
+pr: 29501
+entries:
+  - category: performance
+    text: >-
+      MiniMax M3.1 Flash now automatically fuses eligible DSpark draft KV
+      preparation and seven-step greedy sampling on A5 with TP1 and full
+      decode graphs. This reduces kernel launches and avoids materializing
+      the full sum of logits and Markov bias. Eager drafting is unchanged.
+    model: MiniMax-M3.1-Flash
+    hardware: [A5]

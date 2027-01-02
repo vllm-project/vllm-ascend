@@ -75,6 +75,12 @@ At 15 steps and concurrency 8, Triton throughput was 0.70% lower and TPOT was un
 
 With cold caches and decode graph sizes of 1, 2, 4, 8, 16 and 32 requests, the 7-step Triton service produced one scan and two merge variants. The 15-step service produced one scan and one merge variant. All argmax binaries were cached before the client warmup. No new argmax binaries appeared during the measured requests. All four servers logged ACL graph replay.
 
+## MiniMax M3.1 Flash DSpark
+
+The DSpark adapter shares the score addition, first-index tile reduction and group merge with XPress. It automatically selects this path on A5 with TP1 and full decode graphs for a seven-step greedy draft with a confidence head and an identity-mapped vocabulary.
+
+DSpark consumes one step at a time. Each of the 25 programs per row reduces one tile of up to 8192 BF16 logits and corrections from the 200064-token vocabulary. The merge writes both an int64 output column and contiguous int64 IDs for the next embedding. There is no anchor column in the draft output. Each model reuses its FP32 maxima and int32 index buffers across ordered steps. The XPress measurements above apply only to XPress.
+
 ## Test Cases
 
 From the repository root, run the wrapper tests and single-card NPU tests. The latter check BF16, FP16 and FP32 scores against CPU PyTorch, changed-input graph replay, direct and split writes, and a strided tail with one valid lane.
@@ -82,4 +88,5 @@ From the repository root, run the wrapper tests and single-card NPU tests. The l
 ```bash
 pytest -q tests/ut/ops/test_xpress_wrappers.py
 pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_fused_add_argmax_to_blk.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_dspark_fusions.py -k "greedy or chain"
 ```
