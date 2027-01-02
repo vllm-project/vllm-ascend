@@ -206,6 +206,21 @@ class SharedBlockData:
     block_keys: list[str] | None = None
     save_keys: list[str] = field(default_factory=list)
     load_keys: list[str] = field(default_factory=list)
+    _range_ids: tuple[np.ndarray, list[int]] | None = field(default=None, init=False, repr=False, compare=False)
+
+    def readonly_range_ids(self) -> list[int]:
+        """Materialize one ordered ID list per published block-key snapshot.
+
+        Key-major IDs are fixed once handed to RX/TX. The worker can replace
+        the array while preparing a selection. Never cache by group or length.
+        The mutable scratch arrays of the GVA path never enter this method.
+        """
+        ids = self.block_ids_arr
+        cached = self._range_ids
+        if cached is None or cached[0] is not ids:
+            cached = (ids, ids.tolist())
+            self._range_ids = cached
+        return cached[1]
 
 
 @dataclass

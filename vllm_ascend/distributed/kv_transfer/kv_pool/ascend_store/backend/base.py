@@ -73,6 +73,14 @@ def query_block_hits(backend: Backend, keys_by_block: list[list[str]], max_trans
     return block_hits
 
 
+def start_layerwise_session(backend, method: str, keys: list[str], *args: object) -> list[int]:
+    """Validate exactly once for backends that check every start result."""
+    results = getattr(backend, method)(keys, *args)
+    if getattr(type(backend), "validates_session_results", False) is True:
+        return results
+    return require_aligned_batch_results(method, keys, results)
+
+
 class BatchResultShapeError(RuntimeError):
     """Raised when a backend returns malformed per-key batch results."""
 

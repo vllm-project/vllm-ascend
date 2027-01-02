@@ -311,6 +311,9 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
 class MooncakeBackend(Backend):
     layerwise_data_plane: str | None = "block_key"
     LAYERWISE_SEND_FENCE_BACKLOG = 8
+    # Both start methods go through _call_layerwise_batch, which validates
+    # the raw response before it crosses the backend boundary.
+    validates_session_results = True
 
     @classmethod
     def bind_layerwise_keys(

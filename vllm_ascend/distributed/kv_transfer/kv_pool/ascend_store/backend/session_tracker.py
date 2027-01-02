@@ -96,6 +96,20 @@ class LayerwiseSessionTracker:
             else:
                 self._load_key_owners.pop(key, None)
 
+    def record_get_results(self, request_ids_by_key: Mapping[str, set[str]], results: list[int]) -> None:
+        """Register the owners for a completed GET batch under one lock."""
+        if len(request_ids_by_key) != len(results):
+            raise ValueError("GET result count does not match the number of keys")
+        with self._lock:
+            owners = self._load_key_owners
+            for (key, request_ids), result in zip(request_ids_by_key.items(), results, strict=True):
+                if result != 0:
+                    owners.pop(key, None)
+                elif key in owners:
+                    owners[key].update(request_ids)
+                else:
+                    owners[key] = request_ids.copy()
+
     def release_failed_get_attempts(
         self,
         request_ids_by_key: Mapping[str, Iterable[str]],
