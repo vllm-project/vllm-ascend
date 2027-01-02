@@ -58,15 +58,17 @@ public:
         this->isPerformance = tiling->is_performance;
         this->nullptrBeta = tiling->nullptr_beta;
         // get start index for current core, core parallel
-        x1Gm.SetGlobalBuffer((__gm__ T*)x1 + blockIdx_ * blockFactor * numCol, rowWork * numCol);
-        x2Gm.SetGlobalBuffer((__gm__ T*)x2 + blockIdx_ * blockFactor * numCol, rowWork * numCol);
+        uint64_t coreOffset = static_cast<uint64_t>(blockIdx_) * blockFactor * numCol;
+        uint64_t rstdOffset = static_cast<uint64_t>(blockIdx_) * blockFactor;
+        x1Gm.SetGlobalBuffer((__gm__ T*)x1 + coreOffset, static_cast<uint64_t>(rowWork) * numCol);
+        x2Gm.SetGlobalBuffer((__gm__ T*)x2 + coreOffset, static_cast<uint64_t>(rowWork) * numCol);
         gammaGm.SetGlobalBuffer((__gm__ T*)gamma, numCol);
         if (!this->nullptrBeta) {
             betaGm.SetGlobalBuffer((__gm__ T*)beta, numCol);
         }
-        yGm.SetGlobalBuffer((__gm__ T*)y + blockIdx_ * blockFactor * numCol, rowWork * numCol);
-        rstdGm.SetGlobalBuffer((__gm__ float*)rstd + blockIdx_ * blockFactor, blockFactor);
-        xGm.SetGlobalBuffer((__gm__ T*)x + blockIdx_ * blockFactor * numCol, rowWork * numCol);
+        yGm.SetGlobalBuffer((__gm__ T*)y + coreOffset, static_cast<uint64_t>(rowWork) * numCol);
+        rstdGm.SetGlobalBuffer((__gm__ float*)rstd + rstdOffset, blockFactor);
+        xGm.SetGlobalBuffer((__gm__ T*)x + coreOffset, static_cast<uint64_t>(rowWork) * numCol);
 
         // pipe alloc memory to queue, the unit is Bytes
         Ppipe->InitBuffer(inQueueX, DOUBLE_BUFFER_NUM, ubFactor * sizeof(T));
@@ -107,7 +109,7 @@ public:
 
     __aicore__ inline void MainCompute(uint32_t i_o, uint32_t calc_row_num, LocalTensor<T>& gammaLocal, LocalTensor<T>& betaLocal)
     {
-        uint32_t gm_bias = i_o * rowFactor * numCol;
+        uint64_t gm_bias = static_cast<uint64_t>(i_o) * rowFactor * numCol;
         uint32_t elementNum = calc_row_num * numColAlign;
         CopyInX(gm_bias, calc_row_num);
         LocalTensor<T> xLocal = ComputeX(elementNum);
@@ -126,7 +128,7 @@ public:
     }
 
 private:
-    __aicore__ inline void CopyInX(uint32_t gm_bias, uint32_t calc_row_num)
+    __aicore__ inline void CopyInX(uint64_t gm_bias, uint32_t calc_row_num)
     {
         LocalTensor<T> x1Local = inQueueX.AllocTensor<T>();
         if (isNumColAlign) {
@@ -168,7 +170,7 @@ private:
         return xLocal;
     }
 
-    __aicore__ inline void CopyOutX(uint32_t gm_bias, uint32_t calc_row_num)
+    __aicore__ inline void CopyOutX(uint64_t gm_bias, uint32_t calc_row_num)
     {
         // CopyOut x1 + x2
         auto xOut = outQueueY.DeQue<T>();
@@ -279,7 +281,7 @@ private:
         outQueueY.EnQue<T>(yLocal);
     }
 
-    __aicore__ inline void CopyOutY(uint32_t progress, uint32_t calc_row_num)
+    __aicore__ inline void CopyOutY(uint64_t progress, uint32_t calc_row_num)
     {
         LocalTensor<T> yLocal = outQueueY.DeQue<T>();
         if (isNumColAlign) {

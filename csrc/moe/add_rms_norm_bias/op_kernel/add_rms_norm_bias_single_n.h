@@ -42,15 +42,16 @@ public:
         this->rowWork = 1;
         blockIdx_ = GetBlockIdx();
         // get start index for current core, core parallel
-        x1Gm.SetGlobalBuffer((__gm__ T*)x1 + blockIdx_ * numCol, numCol);
-        x2Gm.SetGlobalBuffer((__gm__ T*)x2 + blockIdx_ * numCol, numCol);
+        uint64_t coreOffset = static_cast<uint64_t>(blockIdx_) * numCol;
+        x1Gm.SetGlobalBuffer((__gm__ T*)x1 + coreOffset, numCol);
+        x2Gm.SetGlobalBuffer((__gm__ T*)x2 + coreOffset, numCol);
         gammaGm.SetGlobalBuffer((__gm__ T*)gamma, numCol);
         if (!this->nullptrBeta) {
             betaGm.SetGlobalBuffer((__gm__ T*)beta, numCol);
         }
-        yGm.SetGlobalBuffer((__gm__ T*)y + blockIdx_ * numCol, numCol);
-        rstdGm.SetGlobalBuffer((__gm__ float*)rstd + blockIdx_, 1);
-        xGm.SetGlobalBuffer((__gm__ T*)x + blockIdx_ * numCol, numCol);
+        yGm.SetGlobalBuffer((__gm__ T*)y + coreOffset, numCol);
+        rstdGm.SetGlobalBuffer((__gm__ float*)rstd + static_cast<uint64_t>(blockIdx_), 1);
+        xGm.SetGlobalBuffer((__gm__ T*)x + coreOffset, numCol);
 
         Ppipe->InitBuffer(unitBuf, MAXBUFFER); // (192 - 1) * 1024 byte
     }
