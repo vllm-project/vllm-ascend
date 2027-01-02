@@ -98,6 +98,12 @@ _MHC_TAU = 0.05
 _MHC_POST_MULT_VALUE = 2.0
 _LOGIT_SCALE = 1.0
 
+# Fusion targets that only some layers build, so a checkpoint weight has to be
+# routed to the target the layer actually has: the MLA q/kv pack, and the gate
+# shards of a KDA layer, which a quantized q/k/v layer keeps in the
+# floating-point ``in_proj_bfg_a`` instead of the fused ``in_proj_qkvbfg_a`` pack.
+_LAYER_DEPENDENT_FUSION_TARGETS = (".fused_qkv_a_proj", ".in_proj_bfg_a", ".in_proj_qkvbfg_a")
+
 
 def _is_moe(config: Glm5NextTextConfig) -> bool:
     return config.n_routed_experts is not None
@@ -813,6 +819,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
     # Entries are (name, weight) or (name, weight, kwargs); the optional third
     # element carries per-weight loader arguments used by the fused FP8 paths.
     def load_weights(self, weights: Iterable[tuple[Any, ...]]) -> set[str]:
+        params_dict = dict(self.named_parameters())
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
             (".conv1d", ".q_conv1d", 0),
@@ -826,10 +833,21 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             # Indexer: fuse wk and weights_proj
             (".wk_weights_proj", ".wk", 0),
             (".wk_weights_proj", ".weights_proj", 1),
-            # KDA: merge q, k, v, b, f_a, g_a projections into one GEMM
+            # KDA: q, k, v always share one projection, quantized or not.
             (".in_proj_qkvbfg_a", ".q_proj", 0),
             (".in_proj_qkvbfg_a", ".k_proj", 1),
             (".in_proj_qkvbfg_a", ".v_proj", 2),
+        ]
+        # ModelSlim W8A8 checkpoints quantize only the q/k/v shards of the layers
+        # their ``linear_quant`` selection keeps, so those layers put the gates in
+        # a separate floating-point projection while the rest keep all six shards
+        # in one GEMM.  The quantization description is resolved per layer prefix,
+        # so one checkpoint can hold both layouts: list both gate targets and let
+        # every layer keep the one it was built with.
+        stacked_params_mapping += [
+            (".in_proj_bfg_a", ".b_proj", 0),
+            (".in_proj_bfg_a", ".f_a_proj", 1),
+            (".in_proj_bfg_a", ".g_a_proj", 2),
             (".in_proj_qkvbfg_a", ".b_proj", 3),
             (".in_proj_qkvbfg_a", ".f_a_proj", 4),
             (".in_proj_qkvbfg_a", ".g_a_proj", 5),
@@ -855,7 +873,6 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             )
         else:
             expert_params_mapping = []
-        params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 
         # Reordering loaders can split an FP8 indexer wk weight/scale pair
@@ -904,8 +921,9 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 if ("mlp.experts." in name) and name not in params_dict:
                     continue
                 name_mapped = name.replace(weight_name, param_name)
-                # QKV fusion: skip if fused module doesn't exist in model
-                if param_name == ".fused_qkv_a_proj" and name_mapped not in params_dict:
+                # A fusion target that this layer did not build: skip the mapping
+                # so the weight reaches the target the layer does have.
+                if param_name in _LAYER_DEPENDENT_FUSION_TARGETS and name_mapped not in params_dict:
                     continue
                 name = name_mapped
                 # Skip loading extra bias for GPTQ models.

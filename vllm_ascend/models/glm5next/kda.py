@@ -162,10 +162,41 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _uses_glm_mixed_kda_projection(quant_config, vllm_config: VllmConfig, prefix: str) -> bool:
+    """Whether the checkpoint quantizes only the KDA q/k/v half of the pack.
+
+    GLM fuses q, k, v, b, f_a and g_a into one ``in_proj_qkvbfg_a`` GEMM.
+    ModelSlim W8A8 checkpoints quantize q/k/v while keeping every gate in
+    floating point, which a single quantization method cannot represent, so the
+    layer must split that pack.  Checkpoints without that layout (BF16, or FP8
+    checkpoints that omit the KDA scales) keep the fused projection.
+    """
+    checker = getattr(quant_config, "uses_glm5_next_mixed_kda_projection", None)
+    if not callable(checker):
+        return False
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_config = getattr(model_config, "hf_config", None) or getattr(model_config, "hf_text_config", None)
+    model_type = getattr(hf_config, "model_type", "")
+    # Compare against True so a stub or mock quantization config cannot select the
+    # split path by accident.
+    return checker(f"{prefix}.in_proj_qkvbfg_a", model_type) is True
+
+
+def _layer_uses_mixed_kda_projection(layer) -> bool:
+    """Whether a KDA layer runs the split input projection.
+
+    The KDA dispatch tests build layers without ``__init__`` (``__new__``, or a
+    plain namespace standing in for the layer), so the flag is read defensively
+    instead of assuming construction ran.
+    """
+    return getattr(layer, "uses_mixed_projection", False) is True
+
+
 def _make_kda_input_projection(
     input_size: int,
     output_sizes: list[int],
     *,
+    replicated_shard_ids: tuple[int, ...] = (4, 5),
     use_pcp_head_sharding: bool,
     tp_group: GroupCoordinator | None = None,
     **kwargs,
@@ -177,7 +208,7 @@ def _make_kda_input_projection(
     return projection(
         input_size,
         output_sizes,
-        replicated_shard_ids=(4, 5),
+        replicated_shard_ids=replicated_shard_ids,
         tp_size=get_projection_parallel_size(tp_group),
         **kwargs,
     )
@@ -221,6 +252,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     num_heads: int
     conv_size: int
     _merged_conv_weight: torch.Tensor | None
+    # Floating-point b/f_a/g_a half of a split KDA input projection.
+    in_proj_bfg_a: "_Glm5NextMergedColumnParallelLinear | None"
 
     def get_state_dtype(
         self,
@@ -320,22 +353,65 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             iproj_group = get_qkv_iproj_tp_group()
             self.projection_tp = KDAInputProjectionTP(iproj_group, self.num_heads, self.head_dim)
 
-        self.in_proj_qkvbfg_a = _make_kda_input_projection(
-            self.hidden_size,
-            [
-                projection_size,  # q (shard 0)
-                projection_size,  # k (shard 1)
-                projection_size,  # v (shard 2)
-                self.num_heads,  # b (shard 3)
-                self.head_dim,  # f_a (shard 4, replicated)
-                self.head_dim,  # g_a (shard 5, replicated)
-            ],
-            use_pcp_head_sharding=self.use_pcp_head_sharding,
-            tp_group=iproj_group,
-            bias=False,
-            quant_config=self.quant_config,
-            prefix=f"{prefix}.in_proj_qkvbfg_a",
-        )
+        # ModelSlim W8A8 checkpoints quantize only q/k/v and keep b/f_a/g_a in
+        # floating point. One quantization method cannot represent that pack, so
+        # split it into a quantized q/k/v half and a float gate half.
+        self.uses_mixed_projection = _uses_glm_mixed_kda_projection(saved_quant_config, vllm_config, prefix)
+        # Floating-point gate half; only allocated on the mixed-projection path.
+        self.in_proj_bfg_a = None
+
+        if self.uses_mixed_projection:
+            # Quantized q/k/v half. The attribute keeps the fused name because
+            # the KDA input-projection TP layout and the weight loaders address
+            # ``in_proj_qkvbfg_a`` by attribute; only the quantization lookup
+            # prefix narrows to the q/k/v shard names.
+            self.in_proj_qkvbfg_a = _make_kda_input_projection(
+                self.hidden_size,
+                [projection_size] * 3,
+                replicated_shard_ids=(),
+                use_pcp_head_sharding=self.use_pcp_head_sharding,
+                tp_group=iproj_group,
+                bias=False,
+                quant_config=saved_quant_config,
+                prefix=f"{prefix}.in_proj_qkv",
+            )
+            # Floating-point gate half: b plus the replicated low-rank f_a/g_a.
+            # The checkpoint stores them unquantized, so they take no
+            # quant_config and stay in the activation dtype.
+            self.in_proj_bfg_a = _make_kda_input_projection(
+                self.hidden_size,
+                [
+                    self.num_heads,  # b (shard 0)
+                    self.head_dim,  # f_a (shard 1, replicated)
+                    self.head_dim,  # g_a (shard 2, replicated)
+                ],
+                replicated_shard_ids=(1, 2),
+                use_pcp_head_sharding=self.use_pcp_head_sharding,
+                tp_group=iproj_group,
+                bias=False,
+                quant_config=None,
+                prefix=f"{prefix}.in_proj_bfg_a",
+            )
+        else:
+            # Merge q, k, v, b, f_a, g_a projections into one GEMM (6→1 launches).
+            # Order matches checkpoint's fused_qkvbfg_a_proj convention.
+            # Shards 4 (f_a) and 5 (g_a) are replicated across head-sharding ranks.
+            self.in_proj_qkvbfg_a = _make_kda_input_projection(
+                self.hidden_size,
+                [
+                    projection_size,  # q (shard 0)
+                    projection_size,  # k (shard 1)
+                    projection_size,  # v (shard 2)
+                    self.num_heads,  # b (shard 3)
+                    self.head_dim,  # f_a (shard 4, replicated)
+                    self.head_dim,  # g_a (shard 5, replicated)
+                ],
+                use_pcp_head_sharding=self.use_pcp_head_sharding,
+                tp_group=iproj_group,
+                bias=False,
+                quant_config=self.quant_config,
+                prefix=f"{prefix}.in_proj_qkvbfg_a",
+            )
 
         self.f_b_proj = column_linear(
             self.head_dim,
@@ -494,13 +570,40 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     def _input_projection(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if _layer_uses_mixed_kda_projection(self):
+            return self._mixed_input_projection(hidden_states)
         # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
         projected = self.in_proj_qkvbfg_a(hidden_states)[0]
         return self._finish_input_projection(projected)
 
+    def _mixed_input_projection(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Two GEMMs instead of one: the quantized q/k/v half and the
+        # floating-point b/f_a/g_a gate half cannot share a pack.
+        assert self.in_proj_bfg_a is not None
+        qkv = self.in_proj_qkvbfg_a(hidden_states)[0]
+        beta_raw, f_a, g_a = self.in_proj_bfg_a(hidden_states)[0].split(
+            [
+                self.local_num_heads,
+                self.head_dim,
+                self.head_dim,
+            ],
+            dim=-1,
+        )
+        beta, g1, g2 = self._gate_projection(beta_raw, f_a, g_a)
+        return qkv, g1, beta, g2
+
     def _pcp_input_projection(
         self, hidden_states: torch.Tensor, restore_idx: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if _layer_uses_mixed_kda_projection(self):
+            # The split layout runs two GEMMs on the gathered activations, so the
+            # fused all-gather-matmul fast path cannot serve it.
+            gathered = self.pcp_group.all_gather(hidden_states, dim=0)[restore_idx]
+            result = self._mixed_input_projection(gathered)
+            del gathered
+            return result
         projection = self.in_proj_qkvbfg_a
         projected = None
         if get_current_hardware_profile().supports(HardwareCapability.KDA_PCP_AGMM):
@@ -529,7 +632,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             ],
             dim=-1,
         )
+        beta, g1, g2 = self._gate_projection(beta_raw, f_a, g_a)
+        return qkv, g1, beta, g2
 
+    def _gate_projection(
+        self, beta_raw: torch.Tensor, f_a: torch.Tensor, g_a: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Beta stays raw (bf16) here: the recurrent kernel sigmoids it in fp32
         # at load (SIGMOID_BETA), and the A5 chunk32 kernel applies the sigmoid
         # internally. The remaining chunked prefill paths need the pre-computed
@@ -544,7 +652,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
         g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
 
-        return qkv, g1, beta, g2
+        return beta, g1, g2
 
     # PCP and fine-grained TP also need live metadata for projections and token routing.
     @eager_break_during_capture
