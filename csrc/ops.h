@@ -88,4 +88,17 @@ namespace vllm_ascend {
         uint32_t slice_offset,
         uint32_t output_full_dim);
 
+    extern void qkv_rope_impl(
+        void* stream,
+        void* x,
+        void* weight,
+        void* cos,
+        void* sin,
+        void* q_out,
+        void* k_out,
+        void* v_out,
+        uint32_t hidden,
+        uint32_t q_heads,
+        uint32_t kv_heads);
+
 }

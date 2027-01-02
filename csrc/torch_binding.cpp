@@ -2902,6 +2902,59 @@ at::Tensor restore_tensor(uintptr_t ptr_val, const std::vector<int64_t>& shape,
   return torch::from_blob(reinterpret_cast<void*>(ptr_val), shape, options);
 }
 
+
+#if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS)
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_qkv_rope(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& cos,
+    const at::Tensor& sin,
+    int64_t num_q_heads,
+    int64_t num_kv_heads)
+{
+    constexpr int64_t kHeadDim = 128;
+    constexpr int64_t kMaxHidden = 4096;
+    TORCH_CHECK(x.dim() == 2 && x.size(0) == 1,
+                "npu_qkv_rope currently supports single-token decode (T=1) only");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16, "npu_qkv_rope requires bfloat16 activations");
+    TORCH_CHECK(weight.scalar_type() == at::kBFloat16, "npu_qkv_rope requires bfloat16 weights");
+    TORCH_CHECK(cos.scalar_type() == at::kBFloat16 && sin.scalar_type() == at::kBFloat16,
+                "npu_qkv_rope requires bfloat16 cos/sin");
+    TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() && cos.is_contiguous() && sin.is_contiguous(),
+                "npu_qkv_rope requires contiguous tensors");
+    TORCH_CHECK(num_q_heads > 0 && num_kv_heads > 0, "num_q_heads and num_kv_heads must be positive");
+    const int64_t hidden = x.size(1);
+    const int64_t total_out = (num_q_heads + 2 * num_kv_heads) * kHeadDim;
+    TORCH_CHECK(hidden > 0 && hidden <= kMaxHidden && hidden % 16 == 0,
+                "npu_qkv_rope requires hidden size a multiple of 16 and <= 4096");
+    TORCH_CHECK(weight.dim() == 2 && weight.size(0) == total_out && weight.size(1) == hidden,
+                "npu_qkv_rope expects weight shape [(num_q_heads + 2 * num_kv_heads) * 128, hidden]");
+    TORCH_CHECK(cos.numel() >= kHeadDim && sin.numel() >= kHeadDim,
+                "npu_qkv_rope expects cos/sin with at least 128 elements");
+    TORCH_CHECK(x.device().is_privateuseone() && weight.device() == x.device() &&
+                cos.device() == x.device() && sin.device() == x.device(),
+                "npu_qkv_rope requires all tensors to be on the same NPU device");
+
+    auto q = at::empty({1, num_q_heads * kHeadDim}, x.options());
+    auto k = at::empty({1, num_kv_heads * kHeadDim}, x.options());
+    auto v = at::empty({1, num_kv_heads * kHeadDim}, x.options());
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    qkv_rope_impl(
+        stream,
+        x.data_ptr(),
+        weight.data_ptr(),
+        cos.data_ptr(),
+        sin.data_ptr(),
+        q.data_ptr(),
+        k.data_ptr(),
+        v.data_ptr(),
+        static_cast<uint32_t>(hidden),
+        static_cast<uint32_t>(num_q_heads),
+        static_cast<uint32_t>(num_kv_heads));
+    return std::make_tuple(q, k, v);
+}
+#endif
+
 #endif
 
 } // namespace vllm_ascend
@@ -3137,6 +3190,10 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);
+    ops.def(
+        "npu_qkv_rope(Tensor x, Tensor weight, Tensor cos, Tensor sin, "
+        "int num_q_heads, int num_kv_heads) -> (Tensor, Tensor, Tensor)");
+    ops.impl("npu_qkv_rope", torch::kPrivateUse1, &vllm_ascend::npu_qkv_rope);
 #endif
 
     // swap_blocks_batch takes CPU tensors (int64 pointer/size arrays), not NPU
