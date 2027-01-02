@@ -59,6 +59,7 @@ from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_curr
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_hisparse_enabled
 from vllm_ascend.ops.keypool import KeyPoolOp, build_keypool_op, symmetric_int8
+from vllm_ascend.ops.triton.glm5_next_cann_keypool import try_build_dcp_pool_selection
 from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
 
 # Below this many query rows per rank, keep every rank scoring the whole
@@ -610,13 +611,27 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             selection.visible_lengths.zero_()
             selection.block_table.zero_()
             return selection
+        dcp_rank = get_dcp_group().rank_in_group
+        if try_build_dcp_pool_selection(
+            metadata.positions,
+            ends,
+            metadata.block_table,
+            selection.pool_lens,
+            selection.visible_lengths,
+            selection.block_table,
+            self.compress_ratio,
+            self.dcp_size,
+            dcp_rank,
+            self.dcp_pool_interleave,
+        ):
+            return selection
         # Each MTP row has its own causal bound. One-based row ends map to
         # the first request whose cumulative end is at least that large.
         request_ids = torch.searchsorted(ends, selection.query_ends)
         local_pools = get_dcp_local_seq_lens(
             (metadata.positions + 1) // self.compress_ratio,
             self.dcp_size,
-            dcp_rank=get_dcp_group().rank_in_group,
+            dcp_rank=dcp_rank,
             cp_kv_cache_interleave_size=self.dcp_pool_interleave,
         )
         local_pools.masked_fill_(request_ids == ends.numel(), 0)
