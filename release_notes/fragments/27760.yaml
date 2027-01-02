@@ -1,0 +1,8 @@
+pr: 27760
+entries:
+  - category: bugfix
+    text: >-
+      Fixed LoRA ops on Ascend so bf16/fp16 tensors and add_inputs=False
+      behave like vllm.lora.ops.torch_ops. Previously bf16/fp16 expand/shrink
+      calls could return garbage or NaN, and expand with add_inputs=False
+      added to a non-zero output instead of overwriting it.
