@@ -62,6 +62,7 @@ from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
+    COMPRESSED_TENSORS_METHOD,
     _should_trans_nz,
     empty_like_preserving_npu_format,
     maybe_trans_nz,
@@ -426,6 +427,22 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     This keeps Ascend quant-method selection with the expert weight owner,
     matching upstream vLLM's RoutedExperts responsibility split.
     """
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterable[str]:
+        """Match packed MXFP4 checkpoint keys to the parameters registered by each scheme."""
+        quant_type = getattr(getattr(self, "scheme", None), "quant_type", None)
+        if (
+            quant_type in (QuantType.W4A4MXFP, QuantType.W4A8MXFP, QuantType.W4A16MXFP)
+            and self.quant_config is not None
+            and self.quant_config.get_name() == COMPRESSED_TENSORS_METHOD
+        ):
+            packed = hasattr(self, "w13_weight_packed")
+            source, target = (".weight", ".weight_packed") if packed else (".weight_packed", ".weight")
+            weights = (
+                (name.removesuffix(source) + target if name.endswith(source) else name, value)
+                for name, value in weights
+            )
+        return super().load_weights(weights)
 
     def __init__(
         self,

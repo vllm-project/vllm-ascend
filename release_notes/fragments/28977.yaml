@@ -1,0 +1,7 @@
+pr: 28977
+entries:
+  - category: feature
+    text: >-
+      MoE layers using compressed-tensors quantization now load both `.weight`
+      and `.weight_packed` MXFP4 checkpoint suffixes automatically and recognize
+      `mxfp8` / token-dynamic FP8 activation checkpoints as `W8A8_MXFP8`.

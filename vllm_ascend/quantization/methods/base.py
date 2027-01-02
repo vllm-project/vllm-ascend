@@ -282,6 +282,8 @@ class AscendMoEScheme(ABC):
 
     # Default quant type - subclasses should override this
     quant_type: QuantType = QuantType.NONE
+    # True only for weight-only checkpoints with no explicit activation policy.
+    allow_native_activation: bool = False
     # Activation quant dtype used by the MLP gmm hooks. Subclasses override it.
     act_quant_type: torch.dtype | None = None
     # Activations that this method implements through a fused gmm1+act+quant
