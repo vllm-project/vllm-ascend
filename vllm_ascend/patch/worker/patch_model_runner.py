@@ -9,9 +9,15 @@ from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.mxfp_v_scale import mxfp_initial_binding
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+from vllm_ascend.worker.v2.attn_utils import (
+    _resolve_cache_attention_groups,
+    device_cache_tensors,
+    kv_cache_bind_attn_groups,
+    plan_extensible_segments,
+)
 
 
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
@@ -45,9 +51,6 @@ def initialize_kv_cache(
     extensible: bool = False,
 ) -> None:
     self.extensible_kv_cache = None
-    if extensible:
-        raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
-
     # GPUWorker finalizes the PD interleave before KV cache initialization.
     self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
     kv_cache_config = upstream.deepcopy(kv_cache_config)
@@ -212,21 +215,23 @@ def initialize_kv_cache(
                 draft_cudagraph_mode = CUDAGraphMode.NONE
             self.speculator.init_cudagraph_manager(draft_cudagraph_mode)
 
-    # Capture warmup providers that depend on allocated KV-cache strides.
-    # Ascend allocates the backend's kernel-block views directly.
-    # Keep native mapping for HiSparse tensor views. The Ascend HiSparse
-    # backend prepares Indexer tuples and handles their physical page stride.
-    attn_groups = (
-        (
-            group
-            for groups in self.attn_groups + getattr(self.speculator, "attn_groups", [])
-            for group in groups
-            if not isinstance(group.kv_cache_spec, AscendSFAIndexerCacheSpec)
+    if extensible:
+        from vllm.utils.extensible_tensor import granule_size
+
+        layout = self.cache_config.get_resolved_kv_cache_layout()
+        _, _, groups = _resolve_cache_attention_groups(self.vllm_config, kv_cache_config, self.kernel_block_sizes)
+        placement = plan_extensible_segments(
+            kv_cache_config, layout, groups, self.kernel_block_sizes, granule_size(self.device.index)
         )
-        if self.vllm_config.attention_config.hisparse_config is not None
-        else ()
-    )
-    with self.jit_warmup_registry.activate():
+        kv_cache_config.kv_cache_tensors = placement.kv_cache_tensors
+        self.extensible_kv_cache = upstream.ExtensibleKVCache(
+            placement,
+            self.device,
+            layout,
+        )
+
+    # Capture warmup providers that depend on allocated KV-cache strides.
+    with self.jit_warmup_registry.activate(), mxfp_initial_binding(self.extensible_kv_cache if extensible else None):
         kv_caches_dict = upstream.init_kv_cache(
             self.compilation_config.static_forward_context,
             self.kv_cache_config,
@@ -235,18 +240,13 @@ def initialize_kv_cache(
             self.vllm_config,
             kv_cache_allocation_context=kv_cache_allocation_context,
             block_tables=self.block_tables,
-            attn_groups=attn_groups,
-            allocate=None,
+            attn_groups=kv_cache_bind_attn_groups(self),
+            allocate=self.extensible_kv_cache.allocate if extensible else None,
         )
     register_sparse_kv_caches = getattr(self, "_register_sparse_kv_caches", None)
     if register_sparse_kv_caches is not None:
         register_sparse_kv_caches(kv_caches_dict)
-    self.kv_caches = [
-        tensor
-        for cache in kv_caches_dict.values()
-        for tensor in (cache if isinstance(cache, (tuple, list)) else (cache,))
-        if tensor is not None and tensor.device == self.device
-    ]
+    self.kv_caches = device_cache_tensors(kv_caches_dict, self.device)
     if not is_profiling:
         # Mirror upstream core: consumers (e.g. xlite) need layer names to filter caches by spec.
         self.kv_caches_by_layer = kv_caches_dict

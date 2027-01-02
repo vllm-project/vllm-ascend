@@ -2,14 +2,30 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
 from collections.abc import Iterable, Iterator
-from typing import Any
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any
 from weakref import proxy
 
 import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 
+if TYPE_CHECKING:
+    from vllm.v1.worker.extensible_kv_cache import ExtensibleKVCache
+
 _MAX_REFILL_GRID_PROGRAMS = 65535
+_initial_cache: ContextVar["ExtensibleKVCache | None"] = ContextVar("initial_mxfp_cache", default=None)
+
+
+@contextmanager
+def mxfp_initial_binding(cache: "ExtensibleKVCache | None") -> Iterator[None]:
+    """Limit initial scale writes to mapped pages while binding full-size capture views."""
+    token = _initial_cache.set(cache)
+    try:
+        yield
+    finally:
+        _initial_cache.reset(token)
 
 
 def _max_refill_programs() -> int:
@@ -112,8 +128,15 @@ class MXFPVScale:
         # Only the owner snapshots calibration and writes shared pages.
         if not getattr(layer, "kv_sharing_target_layer_name", None):
             state = cls(layer)
-            fill_mxfp_v_scale_cache(state.value_scale, state._pages(kv_cache))
-            state._capture_page_template(kv_cache)
+            pages = state._pages(kv_cache)
+            if (cache := _initial_cache.get()) is not None:
+                ratio, remainder = divmod(pages.shape[0], cache.capacity_blocks)
+                if not ratio or remainder:
+                    raise ValueError("MXFP scale pages must cover whole KV cache blocks.")
+                pages = pages[: cache.num_committed_blocks * ratio]
+            fill_mxfp_v_scale_cache(state.value_scale, pages)
+            if pages.shape[0]:
+                state._capture_page_template(kv_cache)
             layer.mxfp_v_scale = state
 
         layer.kv_cache = kv_cache
