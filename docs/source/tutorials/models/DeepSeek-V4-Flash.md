@@ -228,6 +228,8 @@ Single-node deployment completes both Prefill and Decode within the same node. T
     export TASK_QUEUE_ENABLE=1
     export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_IF_IP=127.0.0.1
+    # Keep BF16 tensor-parallel reductions deterministic for repeatable greedy output.
+    export HCCL_DETERMINISTIC=true
 
     # Model from Section 3.1; replace the path with the directory recorded
     # during download
@@ -255,6 +257,8 @@ Single-node deployment completes both Prefill and Decode within the same node. T
     ```
 
     `HCCL_IF_IP=127.0.0.1` keeps HCCL on the loopback interface for this single-node deployment. Without it, startup without a multi-node HCCL fabric can fail with `hcclGetRootInfo` error code 19.
+
+    `HCCL_DETERMINISTIC=true` fixes the reduction order used by BF16 tensor-parallel collectives. Keep it enabled when repeated greedy requests must return the same token IDs. It can add a small communication cost.
 
 Key Parameter Descriptions:
 
