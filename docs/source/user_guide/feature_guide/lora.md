@@ -60,6 +60,14 @@ Cross-DP expert LoRA with EP rejects quantized models and quantized experts in e
 
 For unquantized models, eager, `NONE` and `PIECEWISE` retain their existing AllToAllV behavior and upstream restrictions. The additional AllGather checks apply only to modes with full graph replay.
 
+### GLM-5.3-Flash
+
+Use `--enable-lora` for KDA, MLA and MLP text projections, including shared experts. KDA packs `q_proj`, `k_proj`, `v_proj`, `b_proj`, `f_a_proj` and `g_a_proj`. MLA packs `q_a_proj` and `kv_a_proj_with_mqa`. To include `lm_head`, explicitly select it in `--lora-target-modules` or use `--enable-lora-embedding-modules` with unrestricted targets.
+
+Exclude `embed_tokens`, KDA `conv1d`, absorbed `kv_b_proj` and the KPool indexer (`wq_b`, `wk`, `weights_proj`) from the adapter. Disable MoE sequence parallelism and the separate KDA input-projection TP group.
+
+Omit `--fully-sharded-loras` if the adapter targets any of the six KDA inputs packed into `in_proj_qkvbfg_a`. Other projections follow the existing vLLM and Ascend LoRA sharding rules.
+
 ## LoRA Parameters
 
 | Parameter | Type | Default | Description |

@@ -101,26 +101,45 @@ def prepare_model_for_lora(model: nn.Module) -> None:
     tag_dsa_lora_constraints(model)
 
 
+def _remove_excluded_lora_modules(model: nn.Module, manager: "LoRAModelManager") -> None:
+    """Reject adapters for projections that consume base weights outside the LoRA forward path."""
+    excluded = getattr(model, "excluded_lora_module_suffixes", ())
+    if not excluded:
+        return
+
+    # Each pipeline stage validates the full checkpoint, even for projections on other stages.
+    manager.supported_lora_modules = [suffix for suffix in manager.supported_lora_modules if suffix not in excluded]
+    # vLLM registers only the canonical path but replaces every alias of a shared projection.
+    for name, layer in model.named_modules(remove_duplicate=False):
+        if isinstance(layer, BaseLayerWithLoRA) and name.rsplit(".", 1)[-1] in excluded:
+            vllm.lora.utils.replace_submodule(model, name, layer.base_layer)
+            manager.modules.pop(name, None)
+
+
 def finalize_mla_lora(
     model: nn.Module,
     *,
     pp_group: "GroupCoordinator | None",
     lora_manager: Any = None,
 ) -> None:
-    """Bind MLA/DSA projections, record KV-B exclusions, and install LoRA load guards in one pass."""
+    """Bind MLA/DSA projections, record unsupported adapter paths, and install LoRA load guards in one pass."""
     from vllm_ascend.attention.projection_binding import rebind_mla_projections
     from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
 
     manager = cast("LoRAModelManager", getattr(lora_manager, "_adapter_manager", None) or model.lora_manager)
+    _remove_excluded_lora_modules(model, manager)
     wrapped_modules = getattr(manager, "modules", None) or {}
     lora_config = getattr(manager, "lora_config", None)
     # Adapter switches update the existing wrappers' weight slots in place.
     wrappers: dict[int, BaseLayerWithLoRA] = {
         id(layer.base_layer): layer for layer in wrapped_modules.values() if hasattr(layer, "base_layer")
     }
-    # Include absorbed KV-B layers excluded by the deployment target filter.
-    # Wrapped projections carry the marker on their original base layer.
-    absorbed_kv_b: set[str] = set()
+    excluded_packed_modules = (
+        getattr(model, "unsupported_fully_sharded_lora_modules", ())
+        if getattr(lora_config, "fully_sharded_loras", False)
+        else ()
+    )
+    unsupported_lora_module_names: set[str] = set()
     skipped_unsupported: dict[str, str] = {}
     logged_reasons: set[str] = set()
     for name, module in model.named_modules():
@@ -140,14 +159,23 @@ def finalize_mla_lora(
                     )
                 for candidate in _expand_skipped_module_names(model, manager, name):
                     skipped_unsupported.setdefault(candidate, reason)
-        if getattr(module, "_ascend_mla_absorbed_kv_b", False) is not True:
-            continue
-        canonical_name = name.removesuffix(".base_layer")
-        absorbed_kv_b.add(canonical_name)
-        # Match the pooling fallback in LoRAModelManager._get_lora_layer_weights.
+        # Wrapped KV-B projections carry the marker on their original base layer.
+        if getattr(module, "_ascend_mla_absorbed_kv_b", False) is True:
+            unsupported_lora_module_names.add(name.removesuffix(".base_layer"))
+        # Auto-discovery skips unsupported packed projections. Reject their checkpoint
+        # paths, not bare suffixes shared with other layers (e.g. MLA q_proj).
+        if excluded_packed_modules:
+            prefix, _, suffix = name.rpartition(".")
+            if suffix in excluded_packed_modules:
+                unsupported_lora_module_names.update(
+                    f"{prefix}.{child}" for child in manager.packed_modules_mapping[suffix]
+                )
+
+    # Match the fallback names in LoRAModelManager._get_lora_layer_weights.
+    for path in tuple(unsupported_lora_module_names):
         if manager.is_pooling_model:
-            absorbed_kv_b.add(canonical_name.removeprefix("model."))
-        absorbed_kv_b.update(manager._get_text_lora_names(canonical_name))
+            unsupported_lora_module_names.add(path.removeprefix("model."))
+        unsupported_lora_module_names.update(manager._get_text_lora_names(path))
 
     allowed_keys: set[str] | None = None
     if getattr(model, "_ascend_strict_lora_load_guard", False):
@@ -162,11 +190,11 @@ def finalize_mla_lora(
                 allowed_keys.update(_expand_skipped_module_names(model, manager, child_name))
 
     if pp_group is not None:
-        # Even stages without local KV-B layers must reject the same payload
+        # Even stages without local exclusions must reject the same payload
         # before any stage replaces an existing adapter in place.
         per_stage: list[set[str]] = [set() for _ in range(pp_group.world_size)]
-        torch.distributed.all_gather_object(per_stage, absorbed_kv_b, group=pp_group.cpu_group)
-        absorbed_kv_b.update(*per_stage)
+        torch.distributed.all_gather_object(per_stage, unsupported_lora_module_names, group=pp_group.cpu_group)
+        unsupported_lora_module_names.update(*per_stage)
         if allowed_keys is not None:
             per_stage_allowed: list[set[str]] = [set() for _ in range(pp_group.world_size)]
             torch.distributed.all_gather_object(per_stage_allowed, allowed_keys, group=pp_group.cpu_group)
@@ -180,7 +208,7 @@ def finalize_mla_lora(
                     manager.supported_lora_modules = merged_sup
                 else:
                     supported.update(merged_sup)
-    manager.unsupported_lora_modules.update(absorbed_kv_b)
+    manager.unsupported_lora_modules.update(unsupported_lora_module_names)
     if lora_manager is not None:
         orig_load = getattr(lora_manager, "_load_adapter", None)
         if callable(orig_load) and not isinstance(orig_load, _AscendLoRALoadGuard):

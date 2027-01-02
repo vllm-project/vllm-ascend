@@ -58,8 +58,10 @@ from vllm.model_executor.models.interfaces import (
     HasInnerState,
     IsHybrid,
     SupportsEagle3,
+    SupportsLoRA,
     SupportsPP,
 )
+from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
@@ -608,6 +610,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
         config = vllm_config.model_config.hf_text_config
         _validate_supported_config(config)
+        if (
+            getattr(vllm_config, "lora_config", None) is not None
+            and vllm_config.parallel_config.use_sequence_parallel_moe
+        ):
+            raise NotImplementedError("GLM-5.3 LoRA requires sequence parallelism disabled.")
         self.config = config
 
         self.vocab_size = config.vocab_size
@@ -960,7 +967,22 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         return loaded_params
 
 
-class Glm5NextForCausalLM(nn.Module, HasInnerState, SupportsPP, DeepseekV2MixtureOfExperts, IsHybrid, SupportsEagle3):
+class Glm5NextForCausalLM(
+    nn.Module, HasInnerState, SupportsPP, DeepseekV2MixtureOfExperts, IsHybrid, SupportsEagle3, SupportsLoRA
+):
+    packed_modules_mapping = {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+        "in_proj_qkvbfg_a": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"],
+        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
+    }
+    embedding_modules = {"lm_head": "output_embeddings"}
+    # HF nests the forget-gate projections, while KDA exposes them directly.
+    hf_to_vllm_mapper = WeightsMapper(orig_to_new_substr={".forget_gate.": "."})
+    # KDA reads prepacked convolution weights. KPool also bypasses the standard LoRA path.
+    excluded_lora_module_suffixes = frozenset({"conv1d", "wq_b", "wk_weights_proj"})
+    # TODO: Remove once vLLM supports fully sharded LoRA for variable-slice projections.
+    unsupported_fully_sharded_lora_modules = frozenset({"in_proj_qkvbfg_a"})
+
     supports_replayssm: ClassVar[Literal[True]] = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -1061,7 +1083,7 @@ class Glm5NextForCausalLM(nn.Module, HasInnerState, SupportsPP, DeepseekV2Mixtur
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights)
+        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -1070,6 +1092,17 @@ class Glm5NextForCausalLM(nn.Module, HasInnerState, SupportsPP, DeepseekV2Mixtur
     dummy_inputs=Glm4vDummyInputsBuilder,
 )
 class Glm5NextForConditionalGeneration(Glm4vForConditionalGeneration, HasInnerState, IsHybrid, SupportsEagle3):
+    packed_modules_mapping = Glm5NextForCausalLM.packed_modules_mapping
+    embedding_modules = Glm5NextForCausalLM.embedding_modules
+    excluded_lora_module_suffixes = Glm5NextForCausalLM.excluded_lora_module_suffixes
+    unsupported_fully_sharded_lora_modules = Glm5NextForCausalLM.unsupported_fully_sharded_lora_modules
+
+    def get_mm_mapping(self) -> MultiModelKeys:
+        # The CausalLM prefix includes both the decoder and its sibling LM head.
+        return MultiModelKeys.from_string_field(
+            language_model="language_model", connector="visual.merger.", tower_model="visual."
+        )
+
     supports_replayssm: ClassVar[Literal[True]] = True
     # The text model (KDA + dense-MLA + MoE) is a hybrid mamba model. The
     # multimodal wrapper must declare the same interfaces so vLLM treats it as
@@ -1078,16 +1111,13 @@ class Glm5NextForConditionalGeneration(Glm4vForConditionalGeneration, HasInnerSt
     has_inner_state: ClassVar[Literal[True]] = True
     is_hybrid: ClassVar[Literal[True]] = True
 
-    hf_to_vllm_mapper = WeightsMapper(
+    hf_to_vllm_mapper = Glm5NextForCausalLM.hf_to_vllm_mapper | WeightsMapper(
         orig_to_new_prefix={
             "lm_head.": "language_model.lm_head.",
             "model.language_model.": "language_model.model.",
             "model.visual.": "visual.",
         },
-        # ModelSlim W8A8 checkpoints group the KDA forget-gate tensors under
-        # ``forget_gate``; the runtime KDA module keeps those parameters flat.
         orig_to_new_substr={
-            ".forget_gate.": ".",
             ".attn_hc.fn": ".hc_attn_fn",
             ".attn_hc.base": ".hc_attn_base",
             ".attn_hc.scale": ".hc_attn_scale",
