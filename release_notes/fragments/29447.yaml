@@ -1,0 +1,24 @@
+pr: 29447
+entries:
+  - category: feature
+    text: >-
+      Users can now serve routed-expert LoRA on unquantized BF16 MoE models
+      with `--data-parallel-size > 1` and `--enable-expert-parallel` disabled
+      in `--enforce-eager`, `FULL_DECODE_ONLY`, and `PIECEWISE` modes, using
+      BF16 or `auto` LoRA weights, internal DP load balancing, and
+      `VLLM_ALLOW_RUNTIME_LORA_UPDATING=0`.
+  - category: performance
+    text: >-
+      Added per-forward global adapter slot caching for cross-DP non-EP MoE
+      LoRA (eager and `FULL_DECODE_ONLY`) and global base-only skipping in
+      eager mode. On Qwen3-30B-A3B BF16 (`DP2 TP1`, Ascend A3), `FULL_DECODE_ONLY`
+      TPOT decreases by 7.4%–11.3% across pure-base and mixed batches, and
+      eager pure-base TPOT decreases by 36.1%.
+  - category: breaking
+    text: >-
+      Ascend MoE LoRA now fails at startup when `--fully-sharded-loras` is
+      enabled with effective MoE tensor-parallel size greater than 1 (including
+      flattened TP across DP), or when cross-DP non-EP BF16 LoRA is combined
+      with non-BF16 `--lora-dtype` or `mix_placement`. Disable
+      `--fully-sharded-loras` and keep `--lora-dtype` set to `auto` or
+      `bfloat16`.
