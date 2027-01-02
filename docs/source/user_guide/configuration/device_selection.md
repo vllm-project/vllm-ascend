@@ -68,6 +68,10 @@ llm = LLM(model="Qwen/Qwen3-8B")
 
 ## Tensor parallelism
 
+For TP2, run `npu-smi info -t topo` on the host to find NPU pairs with
+different link types, such as `SIO` and `HCCS_SW` on A3. Run the same workload
+on each pair and compare latency and throughput after warm-up.
+
 Select two non-contiguous devices without a visibility override:
 
 ```bash
