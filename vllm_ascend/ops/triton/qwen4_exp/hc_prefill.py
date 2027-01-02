@@ -34,6 +34,7 @@ _INT32_MAX = torch.iinfo(torch.int32).max
 class _Tuning(NamedTuple):
     mix_min_rows: int
     recompute_norm: bool
+    grouped_mix_shape: tuple[int, int, int] | None = None
 
 
 def _tuning_for(device: AscendDeviceType) -> _Tuning | None:
@@ -41,7 +42,7 @@ def _tuning_for(device: AscendDeviceType) -> _Tuning | None:
     if device == AscendDeviceType.A3:
         return _Tuning(2816, recompute_norm=False)
     if device == AscendDeviceType.A5:
-        return _Tuning(3072, recompute_norm=True)
+        return _Tuning(3072, recompute_norm=True, grouped_mix_shape=(4, 2048, 256))
     return None
 
 
@@ -260,11 +261,31 @@ def supports_mix_columns(
     )
 
 
-def supports_mix_rows(rows: int, width: int, rank: int) -> bool:
-    """Check runtime row threshold and int32 pointer range including tile padding."""
-    if TUNING is None or rows < TUNING.mix_min_rows:
+def supports_mix_rows(residual: torch.Tensor, injection: torch.Tensor, down: torch.Tensor, up: torch.Tensor) -> bool:
+    """Reject short batches before layout checks and bound padded offsets."""
+    if TUNING is None:
         return False
-    block_m = PROJECTION_TILE[0]
+    rows, width = residual.shape
+    rank = up.shape[1]
+    block_m, block_n, _ = PROJECTION_TILE
+    if rows < TUNING.mix_min_rows:
+        # The two logical reads of BF16 Z reach the size of the two low-rank
+        # projections at M >= R. Cache reuse still depends on the workload.
+        if TUNING.grouped_mix_shape is None or rows < rank:
+            return False
+        streams, hidden, expected_rank = TUNING.grouped_mix_shape
+        if (
+            (width, rank) != (streams * hidden, expected_rank)
+            or injection.shape != (rows, streams)
+            or down.shape != (rank + _CUBE_ALIGN, width)
+        ):
+            return False
+        # Use the same per-device Cube cache as Decode. Never query at trace time.
+        from vllm_ascend.ops.triton.qwen4_exp.hc_decode import _cube_count
+
+        cubes = _cube_count(residual.device)
+        if cubes <= 0 or (rows // block_m) * (hidden // block_n) < cubes:
+            return False
     padded_rows = triton.cdiv(rows, block_m) * block_m
     # Both projections index activated[m, :] with stride rank, which can exceed width.
     return _fits_int32_rows(padded_rows, max(width, rank))
@@ -428,7 +449,7 @@ def _launch_mix(
     # In a graph, shorten the reuse distance for combined rows to one Down wave.
     # In eager execution the extra host launches cost more than the saved reads.
     chunk = rows
-    if recompute and (streams, hidden, rank) == (4, 2048, 256) and capturing:
+    if recompute and (streams, hidden, rank) == TUNING.grouped_mix_shape and capturing:
         # Load Ascend-specific Triton extensions only on the device path.
         from vllm_ascend.ops.triton.triton_utils import get_aicore_num, init_device_properties_triton
 

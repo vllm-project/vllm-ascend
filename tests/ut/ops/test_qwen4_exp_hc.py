@@ -10,7 +10,7 @@ import torch
 
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability
-from vllm_ascend.ops.triton.qwen4_exp import hc, hc_prefill
+from vllm_ascend.ops.triton.qwen4_exp import hc, hc_decode, hc_prefill
 
 
 class _KernelRecorder:
@@ -259,7 +259,7 @@ def prefill(monkeypatch):
     return launch
 
 
-def _mix_inputs(rows):
+def _mix_inputs(rows, *, hidden=2048, rank=256):
     # Metadata only, including the residual view on a nonzero SP rank.
     def tensor(*shape, dtype=torch.bfloat16):
         return SimpleNamespace(
@@ -272,13 +272,14 @@ def _mix_inputs(rows):
             storage_offset=lambda: 0,
         )
 
+    width = 4 * hidden
     return (
-        tensor(rows, 8192),
-        tensor(rows, 2048),
+        tensor(rows, width),
+        tensor(rows, hidden),
         tensor(rows, 4),
-        tensor(8192, dtype=torch.float32),
-        tensor(272, 8192),
-        tensor(8192, 256),
+        tensor(width, dtype=torch.float32),
+        tensor(rank + 16, width),
+        tensor(width, rank),
     )
 
 
@@ -289,10 +290,29 @@ def test_hc_prefill_supported(monkeypatch, prefill, device, minimum, recompute):
     tuning = hc_prefill._tuning_for(device)
     monkeypatch.setattr(hc_prefill, "TUNING", tuning)
     assert tuning is not None and tuning.recompute_norm is recompute
+    # Missing device information must not change the legacy large-batch route.
+    monkeypatch.setattr(hc_decode, "_cube_count", lambda _: 0)
     assert hc.try_hc_combine_mix(*_mix_inputs(minimum - 1)) is None
     assert hc.try_hc_combine_mix(*_mix_inputs(minimum)) is prefill.return_value
     # Padded activation offsets must fit even if the rank exceeds the input width.
-    assert not hc_prefill.supports_mix_rows((1 << 31) // 512 + 1, 256, 512)
+    assert hc.try_hc_combine_mix(*_mix_inputs((1 << 31) // 512 + 1, hidden=64, rank=512)) is None
+
+
+def test_hc_mid_prefill(monkeypatch, prefill):
+    monkeypatch.setattr(hc_decode, "_cube_count", lambda _: 28)
+    assert hc.try_hc_combine_mix(*_mix_inputs(512)) is None  # A3
+    monkeypatch.setattr(hc_prefill, "TUNING", hc_prefill._tuning_for(AscendDeviceType.A5))
+    assert hc.try_hc_combine_mix(*_mix_inputs(255)) is None
+    assert hc.try_hc_combine_mix(*_mix_inputs(256)) is prefill.return_value
+    inputs = _mix_inputs(257)
+    assert hc.try_hc_combine_mix(*inputs) is prefill.return_value
+    inputs[1].shape = (256, 2048)
+    assert hc.try_hc_combine_mix(*inputs) is None  # partial block
+    assert hc.try_hc_combine_mix(*_mix_inputs(512, hidden=1024)) is None
+    # With more Cubes than four complete M tiles can fill, wait for the fifth.
+    monkeypatch.setattr(hc_decode, "_cube_count", lambda _: 72)
+    assert hc.try_hc_combine_mix(*_mix_inputs(319)) is None
+    assert hc.try_hc_combine_mix(*_mix_inputs(320)) is prefill.return_value
 
 
 @pytest.mark.parametrize("device,invariant", [(AscendDeviceType.A2, False), (AscendDeviceType.A5, True)])
@@ -334,9 +354,17 @@ def test_hc_mix_trace(monkeypatch, prefill):
     monkeypatch.setattr(hc, "is_internal_npu_format", Mock(side_effect=AssertionError("physical query in trace")))
     monkeypatch.setattr(torch.ops.vllm, "qwen4_exp_ascend_hc_combine_mix", op, raising=False)
     assert hc.try_hc_combine_mix(*inputs) is op.return_value
+    wide = _mix_inputs(512, hidden=2560, rank=320)
+    monkeypatch.setattr(hc_decode, "_SINGLE_TILE_UP", False)
+    assert hc.try_hc_combine_mix(*wide) is op.return_value
+    monkeypatch.setattr(hc_decode, "_SINGLE_TILE_UP", True)
+    assert hc.try_hc_combine_mix(*wide) is None
     inputs[4].shape = (260, 8192)  # Unpadded gate rows.
+    assert hc.try_hc_combine_mix(*inputs) is op.return_value
+    inputs[4].shape = (257, 8192)  # Missing three live gate rows.
     assert hc.try_hc_combine_mix(*inputs) is None
-    op.assert_called_once()
+    assert hc.try_hc_combine_mix(*_mix_inputs(512, hidden=2049)) is None
+    assert op.call_count == 3
 
 
 def test_hc_combine_mix_dynamic_dispatch(monkeypatch, prefill):
@@ -456,3 +484,165 @@ def test_final_norm_validates_block_rows_before_launch(monkeypatch, wrapper, row
     combined, normalized = wrapper(residual, block, None, torch.ones(8), 1e-6, 4)
     assert combined.shape == normalized.shape == residual.shape
     assert len(kernel.launches) == int(rows > 0)
+
+
+@pytest.mark.parametrize(
+    "width, cols, cubes, expected",
+    [
+        (8192, 260, 0, 1),
+        (8192, 260, 9, 1),
+        (8192, 260, 10, 2),
+        (8192, 260, 32, 4),
+        (8192, 256, 32, 8),
+        (10240, 324, 24, 4),
+        (1536, 64, 32, 4),
+        (8191, 260, 32, 1),
+    ],
+)
+def test_decode_split_k(width, cols, cubes, expected):
+    splits = hc_decode._split_count(width, cols, cubes)
+    assert splits == expected
+    if splits > 1:
+        assert width % (splits * hc_decode._BLOCK_K) == 0
+
+
+def test_decode_layout_allows_whole_row_sp_offset(monkeypatch):
+    monkeypatch.setattr(hc_decode, "is_internal_npu_format", lambda _: False)
+    monkeypatch.setattr(hc, "is_internal_npu_format", lambda _: False)
+
+    def view(offset):
+        return SimpleNamespace(
+            device=SimpleNamespace(type="npu"),
+            shape=(16, 8192),
+            is_contiguous=lambda: True,
+            storage_offset=lambda: offset,
+        )
+
+    other = view(0)
+    assert hc_decode._dense_nd(view(8192), other, other, other)
+    assert not hc_decode._dense_nd(view(8193), other, other, other)
+    assert not hc_decode._dense_nd(view(0), view(8192), other, other)
+
+
+def test_compiled_decode_mix_dispatch(monkeypatch, prefill):
+    """Dynamic graphs for mix and combine_and_mix should cross prefill, CANN, and Split-K decode boundaries."""
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+    monkeypatch.setattr(hc_decode, "HAS_TRITON", True)
+    monkeypatch.setattr(hc_decode.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(hc_decode, "_dense_nd", lambda x, *others: hc._has_prefill_layout(x, *others))
+    monkeypatch.setattr(hc_decode, "_cube_count", lambda _: 32)
+    monkeypatch.setattr(hc_prefill, "TUNING", hc_prefill._tuning_for(AscendDeviceType.A5))
+    monkeypatch.setattr(hc_decode, "_warm", SimpleNamespace())
+    monkeypatch.setattr(hc, "_hc_combine_final", lambda x, *_: x + 1)
+    monkeypatch.setattr(hc, "_hc_combine_final_norm", lambda x, *_: (x + 2, x + 2))
+    capturing: bool | None = False
+    monkeypatch.setattr(hc_decode, "_capture_status", lambda: capturing)
+
+    def decode(x, gamma, down, up, streams, rank, eps, cols, splits, *, normalized=None):
+        bonus = 100 if normalized is not None else 0
+        return x[:, :2048].clone() + splits + bonus, x[:, : cols - rank].clone()
+
+    def cann(x, w_down, up, *, w_gate, **kwargs):
+        assert w_down.shape == (256, 8192)
+        if w_gate is not None:
+            assert w_gate.shape == (4, 8192)
+            return x[..., :2048].clone(), x[..., :4].clone()
+        return (x[..., :2048].clone(),)
+
+    def launch_prefill(x, block, injection, gamma, down, up, eps):
+        cols = 4 if down.shape[0] > 256 else 0
+        return x + 10, block + 20, injection[:, :cols].clone()
+
+    prefill.side_effect = launch_prefill
+    monkeypatch.setattr(hc_decode, "_run_decode", decode)
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "text_gated_residual", cann, raising=False)
+    mix_op = torch.library.custom_op("hc_decode_test::mix", hc_decode._decode_mix, mutates_args=(), device_types="cpu")
+    mix_op.register_fake(hc_decode._decode_mix_fake)
+    combine_op = torch.library.custom_op(
+        "hc_decode_test::combine_mix",
+        hc._hc_combine_mix,
+        mutates_args=(),
+        device_types="cpu",
+    )
+    combine_op.register_fake(hc._hc_combine_mix_fake)
+
+    graphs = []
+
+    def track_graph(graph, example_inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    @torch.compile(backend=track_graph, fullgraph=True, dynamic=True)
+    def run_mix(x, gamma, down, up, inject):
+        pair = mix_op(x, gamma, down, up, 4, 256, 1e-6, inject)
+        return pair, tuple(t.shape for t in pair)
+
+    @torch.compile(backend=track_graph, fullgraph=True, dynamic=True)
+    def run_combine(x, block, injection, gamma, down, up):
+        triple = combine_op(x, block, injection, gamma, down, up, 1e-6)
+        return triple, tuple(t.shape for t in triple)
+
+    gamma = torch.zeros(8192)
+    down = torch.empty(272, 8192, dtype=torch.bfloat16)
+    up = down.new_empty((8192, 256))
+    for inject in (True, False):
+        weight = down if inject else down[:256]
+        graphs.clear()
+        for rows, capturing, fast in (
+            (512, False, False),
+            (32, True, False),
+            (32, False, True),
+            (32, True, True),
+            (28, True, False),
+            (16, None, False),
+            (4, False, True),
+            (33, False, False),
+            (1, False, True),
+            (0, False, False),
+        ):
+            # Exercise a whole-row SP view offset on the 4-row decode bucket.
+            x = down.new_zeros((8, 8192))[4:] if rows == 4 else down.new_zeros((rows, 8192))
+            (mixed, gate), shapes = run_mix(x, gamma, weight, up, inject)
+            assert shapes == (mixed.shape, gate.shape) == ((rows, 2048), (rows, 4 if inject else 0))
+            expected = (4 if inject else 8) if fast else 0
+            assert torch.equal(mixed, torch.full_like(mixed, expected))
+            if rows == 32:
+                assert len(graphs) == 1
+
+        # Verify three-tier runtime routing inside qwen4_exp_ascend_hc_combine_mix.
+        assert hc_prefill.TUNING is not None
+        monkeypatch.setattr(hc_decode, "_warm", SimpleNamespace())
+        graphs.clear()
+        minimum = hc_prefill.TUNING.mix_min_rows
+        split_val = 4 if inject else 8
+        for rows, live, capturing, expected_mix in (
+            (minimum, minimum, False, 20),  # prefill Triton kernel
+            (512, 512, False, 20 if inject else 1),  # only intermediate mixers expand
+            (512, 509, False, 1),  # masked Combine then CANN
+            (128, 128, False, 1),
+            (32, 32, True, 1),  # cold capture -> _hc_combine_final (+1) -> CANN
+            (32, 32, False, 2 + 100 + split_val),  # warm fused _hc_combine_final_norm (+2) + decode (+100 + splits)
+            (32, 32, True, 2 + 100 + split_val),  # warm capture -> fused combine_norm + decode
+            (32, 28, False, 1 + split_val),  # partial block -> _hc_combine_final (+1) + standalone decode (+splits)
+        ):
+            x = down.new_zeros((rows, 8192))
+            block = down.new_zeros((live, 2048))
+            # Live block rows vary independently of padded residual rows.
+            torch._dynamo.mark_dynamic(block, 0)
+            inj = down.new_zeros((rows, 4))
+            (combined, mixed, gate), c_shapes = run_combine(x, block, inj, gamma, weight, up)
+            assert c_shapes == (combined.shape, mixed.shape, gate.shape)
+            assert c_shapes == ((rows, 8192), (rows, 2048), (rows, 4 if inject else 0))
+            assert torch.equal(mixed, torch.full_like(mixed, expected_mix))
+            if inject and rows == minimum:
+                # Decode accepts unpadded gates, but prefill needs an aligned gate tile.
+                prefill.reset_mock()
+                _, fallback_mix, _ = hc._hc_combine_mix(x, block, inj, gamma, down[:260], up, 1e-6)
+                prefill.assert_not_called()
+                assert torch.equal(fallback_mix, torch.ones_like(fallback_mix))
+        assert len(graphs) == 1
+
+    capturing = False
+    monkeypatch.setattr(hc_decode.envs, "VLLM_BATCH_INVARIANT", True)
+    x = down.new_zeros((32, 8192))
+    assert not run_mix(x, gamma, down, up, True)[0][0].any()

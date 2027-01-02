@@ -10,8 +10,10 @@ import torch_npu
 from torch import nn
 
 from tests.e2e.pull_request.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.qwen4_exp import hc_fused
 from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
+from vllm_ascend.ops.triton.qwen4_exp import hc_decode, hc_prefill
 from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
 
 pytest.importorskip("cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual")
@@ -22,32 +24,33 @@ def _assert_accuracy(actual, expected):
     assert_dcp_close(actual, expected)
 
 
-def make_hc(use_combine, hc_per_branch_norm=True):
+def make_hc(use_combine, hc_per_branch_norm=True, *, hidden=2560, rank=320):
     # Exercise the checkpoint-facing weight preparation without distributed
     # Linear initialization; the operator consumes these ordinary ND tensors.
     module = AscendTextGatedResidual.__new__(AscendTextGatedResidual)
     nn.Module.__init__(module)
-    module.config = SimpleNamespace(hc_lowrank=320, rms_norm_eps=1e-6, hc_per_branch_norm=hc_per_branch_norm)
+    module.config = SimpleNamespace(hc_lowrank=rank, rms_norm_eps=1e-6, hc_per_branch_norm=hc_per_branch_norm)
     module.hc_count = 4
-    module.hidden_size = 2560
+    module.hidden_size = hidden
+    width = module.hc_count * hidden
     module.use_combine = use_combine
     module._textgr_enabled = hc_per_branch_norm
     module._textgr_gamma = None
     module._textgr_nz_down = module._textgr_nz_up = None
-    module.hc_norm = nn.Linear(10240, 1, bias=False, dtype=torch.bfloat16, device="npu")
-    module.hc_norm.weight.data = torch.randn(10240, device="npu", dtype=torch.bfloat16) * 0.1
-    down = nn.Linear(10240, 336 if use_combine else 320, bias=False, dtype=torch.bfloat16, device="npu")
+    module.hc_norm = nn.Linear(width, 1, bias=False, dtype=torch.bfloat16, device="npu")
+    module.hc_norm.weight.data = torch.randn(width, device="npu", dtype=torch.bfloat16) * 0.1
+    down = nn.Linear(width, rank + 16 if use_combine else rank, bias=False, dtype=torch.bfloat16, device="npu")
     if use_combine:
         module.input_mix_weight_down_block_inject = down
     else:
         module.input_mix_weight_down = down
-    module.input_mix_weight_up = nn.Linear(320, 10240, bias=False, dtype=torch.bfloat16, device="npu")
+    module.input_mix_weight_up = nn.Linear(rank, width, bias=False, dtype=torch.bfloat16, device="npu")
     module.prepare_textgr_weights()
     return module
 
 
 def reference_mix(module, x):
-    groups = x.float().reshape(-1, 4, 2560)
+    groups = x.float().reshape(-1, 4, module.hidden_size)
     norm = groups * torch.rsqrt(groups.square().mean(-1, keepdim=True) + module.config.rms_norm_eps)
     norm = (norm.flatten(1) * (1 + module.hc_norm.weight.float())).to(x.dtype)
     down = module.input_mix_weight_down_block_inject if module.use_combine else module.input_mix_weight_down
@@ -55,7 +58,7 @@ def reference_mix(module, x):
     lowrank = F.linear(norm, w_down)
     lowrank = F.silu(lowrank.float() / 4).to(x.dtype)
     gates = F.linear(lowrank, module.input_mix_weight_up.weight)
-    mixed = (norm.float() * gates.float().sigmoid()).reshape(-1, 4, 2560).mean(1).to(x.dtype)
+    mixed = (norm.float() * gates.float().sigmoid()).reshape(-1, 4, module.hidden_size).mean(1).to(x.dtype)
     injection = None
     if module.use_combine:
         w_gate = down.weight[module.config.hc_lowrank : module.config.hc_lowrank + module.hc_count]
@@ -86,6 +89,80 @@ def test_mix_and_pending_combine(tokens, use_combine):
     actual_residual, actual_mixed, _ = module.combine_and_mix(x, block, final_injection)
     torch.testing.assert_close(actual_residual, combined, atol=0, rtol=0)
     _assert_accuracy(actual_mixed, reference_mix(module, combined)[0])
+
+
+@pytest.mark.parametrize(
+    "rows,hidden,rank,inject,with_combine",
+    [
+        (1, 2048, 256, True, False),
+        (28, 2048, 256, True, True),
+        (32, 2048, 256, False, True),
+        (32, 2048, 256, True, False),
+        (17, 2560, 320, True, True),
+        (32, 2560, 320, False, False),
+    ],
+)
+@torch.inference_mode()
+def test_compiled_nd_decode_replay(rows, hidden, rank, inject, with_combine):
+    """Trace the ND path at prefill size, warm a decode bucket, then capture and replay it."""
+    torch.manual_seed(21794)
+    module = make_hc(inject, hidden=hidden, rank=rank)
+    if inject:
+        module.input_mix_weight_down_block_inject.weight[rank + module.hc_count :].fill_(float("nan"))
+    width = module.hc_count * hidden
+    sample = torch.randn(512, width, device="npu", dtype=torch.bfloat16)
+    block_sample = torch.randn(512, hidden, device="npu", dtype=torch.bfloat16)
+    inj_sample = torch.rand(512, module.hc_count, device="npu", dtype=torch.bfloat16) * 2
+    # Use a nonzero row slice on the 28-row case to exercise HC SP shard offsets.
+    x = sample[rows : 2 * rows] if rows == 28 else sample[:rows].clone()
+    block = block_sample[:rows].clone()
+    prev_inj = inj_sample[:rows].clone()
+    fn = module.combine_and_mix if with_combine else module.mix
+    run = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
+
+    def call(res, blk=None, inj=None):
+        return run(res, blk, inj) if with_combine else run(res)
+
+    def expected_for(res, blk, inj):
+        if with_combine:
+            comb = (res.float().reshape(-1, 4, hidden) + blk.float()[:, None] * inj.float()[:, :, None]).flatten(1)
+            comb = comb.to(res.dtype)
+        else:
+            comb = res
+        exp_mix, exp_gate = reference_mix(module, comb)
+        return comb, exp_mix, exp_gate
+
+    with patch.object(hc_decode, "_run_decode", wraps=hc_decode._run_decode) as launch:
+        _, large, _ = call(sample, block_sample, inj_sample)
+        launch.assert_not_called()
+        _assert_accuracy(large, expected_for(sample, block_sample, inj_sample)[1])
+        expect_decode = not (is_950() and rank == 320)
+        call(x, block, prev_inj)
+        assert launch.call_count == int(expect_decode)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            combined_out, mixed, gate = call(x, block, prev_inj)
+        assert launch.call_count == 2 * int(expect_decode)
+        expect_fused_norm = with_combine and hc_prefill.TUNING is not None
+        for invocation in launch.call_args_list:
+            assert (invocation.kwargs.get("normalized") is not None) == expect_fused_norm
+
+    for start in (0, 512 - rows, 0):
+        x.copy_(sample[start : start + rows])
+        if with_combine:
+            block.copy_(block_sample[start : start + rows])
+            prev_inj.copy_(inj_sample[start : start + rows])
+        graph.replay()
+        torch.npu.synchronize()
+        exp_comb, expected, expected_gate = expected_for(x, block, prev_inj)
+        if with_combine:
+            torch.testing.assert_close(combined_out, exp_comb, atol=0, rtol=0)
+        _assert_accuracy(mixed, expected)
+        if inject:
+            _assert_accuracy(gate, expected_gate)
+        else:
+            assert gate is None
 
 
 @pytest.fixture
