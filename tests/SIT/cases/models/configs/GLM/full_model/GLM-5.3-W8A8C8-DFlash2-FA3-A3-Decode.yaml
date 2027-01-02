@@ -1,0 +1,82 @@
+# Reproduce the two-node decode startup path from #22159 for RFC #27825.
+test_name: GLM-5.3-W8A8C8-DFlash2-FA3-A3-Decode
+model: Eco-Tech/GLM-5.3-w8a8c8
+num_nodes: 2
+npu_per_node: 16
+dp_load_balancing: internal
+
+env_common: &env_common
+  SERVER_PORT: "7100"
+  VLLM_USE_MODELSCOPE: "true"
+  VLLM_USE_V2_MODEL_RUNNER: "1"
+  VLLM_KV_CACHE_LAYOUT: HND
+  PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+  OMP_NUM_THREADS: "1"
+  HCCL_BUFFSIZE: "1024"
+  HCCL_CONNECT_TIMEOUT: "1800"
+  HCCL_EXEC_TIMEOUT: "1800"
+  TORCH_EXTENSIONS_DIR: /tmp/torch_extensions/glm53
+
+deployment:
+  - envs: *env_common
+    server_cmd: >-
+      vllm serve Eco-Tech/GLM-5.3-w8a8c8 --served-model-name glm
+      --host 0.0.0.0 --port $SERVER_PORT --api-server-count 1
+      --data-parallel-address $MASTER_IP --data-parallel-rpc-port 12321
+      --data-parallel-size 16 --data-parallel-size-local 8 --data-parallel-backend mp
+      --tensor-parallel-size 2 --enable-expert-parallel
+      --trust-remote-code --quantization ascend --dtype bfloat16 --kv-cache-dtype auto
+      --max-model-len 4096 --max-num-batched-tokens 4096 --max-num-seqs 32
+      --gpu-memory-utilization 0.93 --no-enable-prefix-caching --block-size 128
+      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[7,14,28,56,112,224]}'
+      --speculative-config '{"method":"dflash","model":"/root/.cache/modelscope/hub/models/incoai/GLM-5___3-DFlash2","num_speculative_tokens":6,"draft_tensor_parallel_size":2,"enforce_eager":true,"kv_cache_dtype":"auto"}'
+      --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":29300,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":8},"decode":{"dp_size":16,"tp_size":2}}}'
+  - envs: *env_common
+    server_cmd: >-
+      vllm serve Eco-Tech/GLM-5.3-w8a8c8 --served-model-name glm
+      --headless --data-parallel-start-rank 8
+      --data-parallel-address $MASTER_IP --data-parallel-rpc-port 12321
+      --data-parallel-size 16 --data-parallel-size-local 8 --data-parallel-backend mp
+      --tensor-parallel-size 2 --enable-expert-parallel
+      --trust-remote-code --quantization ascend --dtype bfloat16 --kv-cache-dtype auto
+      --max-model-len 4096 --max-num-batched-tokens 4096 --max-num-seqs 32
+      --gpu-memory-utilization 0.93 --no-enable-prefix-caching --block-size 128
+      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[7,14,28,56,112,224]}'
+      --speculative-config '{"method":"dflash","model":"/root/.cache/modelscope/hub/models/incoai/GLM-5___3-DFlash2","num_speculative_tokens":6,"draft_tensor_parallel_size":2,"enforce_eager":true,"kv_cache_dtype":"auto"}'
+      --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":29300,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":8},"decode":{"dp_size":16,"tp_size":2}}}'
+
+benchmarks:
+  first_decode:
+    case_type: curl_cmd
+    cmds:
+      - |
+        python3 - <<'PY'
+        import os
+        from pathlib import Path
+
+        import regex as re
+        import requests
+
+        response = requests.post(
+            "http://127.0.0.1:$SERVER_PORT/v1/completions",
+            headers={"X-Data-Parallel-Rank": "8"},
+            json={"model": "glm", "prompt": "1, 2, 3, 4, 5,", "temperature": 0, "min_tokens": 8, "max_tokens": 8},
+            timeout=120,
+        )
+        response.raise_for_status()
+        result = response.json()
+        assert result["usage"]["completion_tokens"] == 8 and result["choices"][0]["text"].strip(), result
+        print(result)
+
+        # Only the DFlash2 draft selects FA3. With an eager draft, capture is target-only.
+        markers = ("Using Ascend FA3 attention backend", "Registered Mooncake KV caches", "Graph capturing finished")
+        for node in range(2):
+            log = Path(os.environ["LOG_PREFIX"]) / f"node_{node}_pytest.log"
+            text = log.read_text(errors="replace")
+            expected = {f"DP{dp}_TP{tp}" for dp in range(node * 8, node * 8 + 8) for tp in range(2)}
+            for marker in markers:
+                ranks = set(re.findall(r"(DP\d+_TP\d+).*" + marker, text))
+                missing = expected - ranks
+                assert not missing, (marker, sorted(missing))
+                print(f"Node {node}: {marker} on all 16 ranks")
+        PY
