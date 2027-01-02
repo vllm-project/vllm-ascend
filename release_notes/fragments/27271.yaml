@@ -1,0 +1,8 @@
+pr: 27271
+entries:
+  - category: bugfix
+    text: >-
+      Users who enable standard (non-block) Entropy Verify via
+      `additional_config.rejection_sampler_config.enable_entropy_verify=true`
+      no longer risk accepting draft tokens with zero target probability
+      when the entropy-adjusted threshold product underflows to zero in FP32.
