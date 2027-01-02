@@ -19,6 +19,11 @@ pytestmark = pytest.mark.skipif(
     reason="Mamba state index tests require an Ascend NPU",
 )
 
+# This file lives in ``two_card/ops`` because that directory is the operator
+# pool: the lane runs one pytest process per card, and every case here uses only
+# the current device of that process. The cases are therefore single-device and
+# do not need a second card.
+
 
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
