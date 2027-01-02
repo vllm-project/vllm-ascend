@@ -20,7 +20,8 @@ vllm serve Qwen/Qwen3-8B --additional-config '{
   "runtime_config": {
     "detector": {
       "token_repeat": { "enabled": true },
-      "logits_finite": { "enabled": true }
+      "logits_finite": { "enabled": true },
+      "draft_logits_finite": { "enabled": true }
     }
   }
 }'
@@ -98,6 +99,7 @@ Report JSON top-level includes `dump_attempted` (whether `dump_kv` was in `on_tr
 | `token_repeat` | after sample | Stutter / repetition |
 | `logits_finite` | before sample | NaN/Inf logits (`isfinite` + gate; default **async** `.item()` wait at after-sample — logits may be mutated by grammar before wait; set `item_sync: true` for sync pre-sample gate/kind). Hit resolves indices/kind then enqueues; after-sample drains. Unattributable rows: warning only (no guessed / null-req report). |
 | `spec_acceptance` | after spec | Spec-decode acceptance drift (via `run_sample_phase` → `check_after_spec`; v2 stashes accept stats in `postprocess_sampled`) |
+| `draft_logits_finite` | verify entry (spec decode) | Draft-row NaN/Inf (`isfinite` gate + hit-only resolve; default **off**). Two shapes: flat `[rows, vocab]` tensor (cu boundaries) and `DraftLogitsCache` (device `idx_mapping` / `cu_num_logits`; negative slots and steps beyond a request's draft count excluded; partial `-inf` vocab masks from DFlash2/DSpark pruning not flagged — a full `-inf` vocab row is). Launch is host-async (no H2D / stream sync); the after-sample drain waits one event. Batch-sharded caches skipped; missing metadata skipped (never guessed). |
 
 All detectors default to **disabled**. Enable individually under `detector.<name>.enabled`.
 
