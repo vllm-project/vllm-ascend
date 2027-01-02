@@ -123,7 +123,16 @@ __aicore__ inline void GMMA8W4PreProcess<CubeFormat::ND>::Process(WorkSpaceSplit
                                                                   int64_t workspaceSplitLoopIdx, TPipe* pipe)
 {
     if ASCEND_IS_AIV {
-        if (workspaceSplitLoopIdx >= workspaceSplitConfig.loopCount) {
+        if (workspaceSplitLoopIdx >= workspaceSplitConfig.loopCount || workspaceSplitLoopIdx < 0) {
+            return;
+        }
+        totalM = workspaceSplitLoopIdx < workspaceSplitConfig.loopCount - 1 ? workspaceSplitConfig.notLastTaskSize :
+                                                                              workspaceSplitConfig.lastLoopTaskSize;
+        if (totalM == 0) {
+            return;
+        }
+        CalculateTaskInfoEachCore(curCoreTaskNum, curCoreStartOffset);
+        if (curCoreTaskNum == 0) {
             return;
         }
         yGm = (workspaceSplitLoopIdx % 2 == 0 ? yGm1 : yGm2);
@@ -145,11 +154,8 @@ __aicore__ inline void GMMA8W4PreProcess<CubeFormat::ND>::Process(WorkSpaceSplit
         const half ONE_SIXTEENTH = static_cast<half>(0.0625f);
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        totalM = workspaceSplitLoopIdx < workspaceSplitConfig.loopCount - 1 ? workspaceSplitConfig.notLastTaskSize :
-                                                                              workspaceSplitConfig.lastLoopTaskSize;
         SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
-        CalculateTaskInfoEachCore(curCoreTaskNum, curCoreStartOffset);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
@@ -364,7 +370,7 @@ __aicore__ inline void GMMA8W4PreProcess<CubeFormat::NZ>::Process(WorkSpaceSplit
                                                                   int64_t workspaceSplitLoopIdx, TPipe* pipe)
 {
     if ASCEND_IS_AIV {
-        if (workspaceSplitLoopIdx >= workspaceSplitConfig.loopCount) {
+        if (workspaceSplitLoopIdx >= workspaceSplitConfig.loopCount || workspaceSplitLoopIdx < 0) {
             return;
         }
         uint32_t totalM = static_cast<uint32_t>(
@@ -372,6 +378,12 @@ __aicore__ inline void GMMA8W4PreProcess<CubeFormat::NZ>::Process(WorkSpaceSplit
                 ? workspaceSplitConfig.notLastTaskSize
                 : workspaceSplitConfig.lastLoopTaskSize);
         if (totalM == 0) {
+            return;
+        }
+        const uint32_t mDim = Ceil(totalM, PRE_NZ_BASE_M);
+        const uint32_t kDim = Ceil(vK, PRE_NZ_BASE_K);
+        const uint32_t totalTaskNum = mDim * kDim;
+        if (curCoreId >= totalTaskNum) {
             return;
         }
         yGm = (workspaceSplitLoopIdx % 2 == 0 ? yGm1 : yGm2);
@@ -390,9 +402,6 @@ __aicore__ inline void GMMA8W4PreProcess<CubeFormat::NZ>::Process(WorkSpaceSplit
         const uint64_t chunkStartRow =
             static_cast<uint64_t>(workspaceSplitLoopIdx) * static_cast<uint64_t>(workspaceSplitConfig.notLastTaskSize);
         const uint32_t mAlign8 = AlignUp<8>(totalM);
-        const uint32_t mDim = Ceil(totalM, PRE_NZ_BASE_M);
-        const uint32_t kDim = Ceil(vK, PRE_NZ_BASE_K);
-        const uint32_t totalTaskNum = mDim * kDim;
 
         for (uint32_t taskIdx = curCoreId; taskIdx < totalTaskNum; taskIdx += blockDim) {
             uint32_t mIdx = taskIdx / kDim;
