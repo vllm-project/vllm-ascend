@@ -1,0 +1,4 @@
+pr: 26308
+entries:
+  - category: bugfix
+    text: Fixed incorrect KV cache reads after waking from sleep when using AscendStore with MemCache device RDMA.
