@@ -46,11 +46,12 @@ domains:
       - ".agents/skills/*/SKILL.md"
       - "docs/source/developer_guide/contribution/editing_agent_instructions.md"
   - name: external-interface
-    description: user-facing configuration surface in ascend_config.py and envs.py
-      (new switches, documentation, validation)
+    description: user-facing configuration surface in ascend_config.py, envs.py
+      and the configuration docs (new switches, documentation, validation)
     paths:
       - "vllm_ascend/ascend_config.py"
       - "vllm_ascend/envs.py"
+      - "docs/source/user_guide/configuration/**"
   - name: ci
     description: CI workflows, bot jobs, runner images, test selection
     paths:

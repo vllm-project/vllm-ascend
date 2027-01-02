@@ -1,10 +1,11 @@
 # External Interface Domain Checklist
 
 Rules for PRs touching the external configuration surface:
-`vllm_ascend/ascend_config.py` and `vllm_ascend/envs.py`. These files define
-the user-facing switches of vLLM Ascend; changes here affect every deployment
-and are hard to remove after release. Owned by the owners of those files (see
-CODEOWNERS). Entries cite stable IDs (`L2-external-interface#slug`).
+`vllm_ascend/ascend_config.py`, `vllm_ascend/envs.py`, and the user-facing
+configuration docs. These files define the user-facing switches of vLLM
+Ascend; changes here affect every deployment and are hard to remove after
+release. Owned by the owners of those files (see CODEOWNERS). Entries cite
+stable IDs (`L2-external-interface#slug`).
 
 ## Adding or changing a switch
 
@@ -25,6 +26,18 @@ CODEOWNERS). Entries cite stable IDs (`L2-external-interface#slug`).
   `docs/source/user_guide/configuration/env_vars.md`. "It is simpler" and "the
   surrounding code already uses one" are not reasons.
 
+- `L2-external-interface#no-raw-dict-config` [Default: MUST-FIX]: New
+  configuration keys must be parsed into typed fields in `AscendConfig`
+  (`vllm_ascend/ascend_config.py`) following the existing sub-config pattern
+  (`EplbConfig`, `RlConfig`). New key names must generalize beyond the
+  motivating model or workload, and the key must use the typed configuration
+  structure rather than remaining outside `AscendConfig`. Applies to new
+  fields in `AscendConfig` and new `additional_config` keys. Flag a new key
+  that is not parsed into a typed field, an untyped field, or a name tied to
+  one model or workload. Direct raw dictionary reads in business code are
+  covered by `L1#no-raw-dict-config`; user documentation is covered by
+  `config-documentation`.
+
 - `L2-external-interface#config-derive-automatically` [Default: SHOULD-FIX]:
   Before adding a field to `AscendConfig` or a new `additional_config` key,
   check whether the value can be inferred from the model, hardware profile, or
@@ -37,12 +50,18 @@ CODEOWNERS). Entries cite stable IDs (`L2-external-interface#slug`).
   `docs/source/user_guide/configuration/additional_config.md` with its key,
   type, default, valid range, and when it takes effect, plus migration notes
   when behavior changes. Applies to new fields in `AscendConfig` and new
-  `additional_config` keys. Flag a missing or incomplete entry for such a key.
+  `additional_config` keys. Internal derived fields that are computed by
+  `AscendConfig` and cannot be configured by users (for example
+  `num_head_replica` and `enable_sparse_li_c4`; user-supplied values are
+  ignored or explicitly rejected) are not user-configurable and are exempt.
+  Flag a missing or incomplete entry for a user-configurable key.
 
 - `L2-external-interface#config-startup-validation` [Default: MUST-FIX]:
   External parameters must be validated for unsupported hardware or combinations
-  at startup: raise an error or explicitly reject in `platform.py`
-  (`check_and_update_config` / `_validate_model_config`) or in `AscendConfig`
-  validation, rather than failing at runtime. Applies to new fields in
+  at startup, before serving: raise an error or explicitly reject the
+  combination. Do not require a specific implementation location; check that
+  the final startup validation path covers the parameter, for example
+  `AscendConfig` validation, `models/config.py` `_validate_model_config`,
+  `feature_validation.py`, or `platform.py`. Applies to new fields in
   `AscendConfig` and new `additional_config` keys. Flag missing validation that
   allows an unsupported combination to fail later at runtime.
