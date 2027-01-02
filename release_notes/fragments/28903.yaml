@@ -1,0 +1,8 @@
+pr: 28903
+entries:
+  - category: performance
+    hardware: [A2, A3]
+    text: >-
+      Qwen3 DFlash can prefetch local MLP weights during the draft tensor-parallel
+      output projection. Set draft_tp_prefetch_bytes in additional_config to a positive
+      multiple of 512 to opt in. The default is zero (disabled).
