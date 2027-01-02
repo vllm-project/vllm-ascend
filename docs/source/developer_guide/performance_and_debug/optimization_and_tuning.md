@@ -132,6 +132,28 @@ Plus, there are more features for performance optimization in specific scenarios
 - `HCCL_RDMA_SL`: Use this var to configure service level of RDMA NIC. Find more [details](https://www.hiascend.com/document/detail/zh/Pytorch/600/ptmoddevg/trainingmigrguide/performance_tuning_0046.html).
 - `HCCL_BUFFSIZE`: Use this var to control the cache size for sharing data between two NPUs. Find more [details](https://www.hiascend.com/document/detail/zh/Pytorch/600/ptmoddevg/trainingmigrguide/performance_tuning_0047.html).
 
+#### 3.2. ATB Operator Kernel Cache
+
+The ATB ops-runner keeps a kernel cache so that a GEMM kernel compiled for a given `(M, N, K)` shape is reused on later launches. The cache is split into a local pool and a global pool, sized by two environment variables:
+
+- `ATB_OPSRUNNER_KERNEL_CACHE_LOCAL_COUNT`: number of local cache slots. Default is `1`.
+- `ATB_OPSRUNNER_KERNEL_CACHE_GLOBAL_COUNT`: number of global cache slots. Default is `5`. Some CANN and MindIE releases ship with the `B` and `A` of `GLOBAL` swapped in this variable name; set the name that your installed stack reads.
+
+Both accept values in the range `1` to `1024`.
+
+The global pool holds one entry per distinct `(M, N, K)`. When a workload touches more distinct shapes than there are slots, older entries are evicted and the next launch at an evicted shape pays the full first-launch cost again. This matters most for ViT-based multimodal models, where the `M` dimension is the number of image patches and therefore changes with every image resolution: with the default `5` slots, the first image at each new resolution can take tens of seconds of prefill, while the same shape a second time takes only a fraction of that. Raising `ATB_OPSRUNNER_KERNEL_CACHE_GLOBAL_COUNT` keeps the working set resident. As a reference measurement, 12 distinct GEMM shapes took about `72 s` in total at the default `5` and under `0.5 s` at `64`.
+
+```bash
+export ATB_OPSRUNNER_KERNEL_CACHE_LOCAL_COUNT=1
+export ATB_OPSRUNNER_KERNEL_CACHE_GLOBAL_COUNT=64
+```
+
+!!! note
+
+    - Increasing the number of slots improves the cache hit rate but reduces lookup efficiency, and decreasing the number of slots does the opposite. Tune this against your own workload instead of always maximizing it.
+    - The upstream CANN documentation advises using the default values where possible, notes that changing them affects both performance and accuracy, and warns that these variables may be removed in later releases. Treat them as an escape hatch for shape-diverse workloads such as multimodal serving rather than a general-purpose setting.
+    - The ATB ops-runner kernel cache is entirely in-memory and is not shared or reused across processes. A freshly started process always starts with an empty cache and must load or compile the kernels again, although the CANN on-disk compiler cache (when enabled) can reduce the first-launch compilation cost.
+
 ### 4. Kernel Optimization
 
 This section describes operating system-level optimizations applied on the host machine (bare metal or Kubernetes node) to improve performance stability, latency, and throughput for inference workloads.
