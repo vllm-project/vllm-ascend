@@ -1,0 +1,7 @@
+pr: 28270
+entries:
+  - category: bugfix
+    text: >-
+      Fixed peer trainers timing out when the sender's packed NPU IPC weight
+      update fails. All trainer ranks now stop before reusing the current
+      buffer or starting the next chunk.
