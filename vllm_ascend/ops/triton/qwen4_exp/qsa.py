@@ -56,9 +56,10 @@ def _pack_qsa_group_indices_kernel(
     BLOCK_TOPK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     OUTPUT_WIDTH: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
-    columns = tl.arange(0, OUTPUT_WIDTH)
+    columns = tl.arange(0, BLOCK_SIZE)
     query_position = tl.load(query_positions_ptr + row)
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
@@ -76,9 +77,8 @@ def _pack_qsa_group_indices_kernel(
     )
     complete_groups = tl.maximum(complete_groups, 0).to(tl.int32)
     is_group = columns < BLOCK_TOPK
-    safe_group_column = tl.minimum(columns, BLOCK_TOPK - 1)
     group = tl.load(
-        block_indices_ptr + row * stride_blocks_row + safe_group_column * stride_blocks_column,
+        block_indices_ptr + row * stride_blocks_row + columns * stride_blocks_column,
         mask=is_group & (columns < complete_groups),
         other=-1,
     )
@@ -528,7 +528,8 @@ def pack_qsa_group_indices_npu(
         BLOCK_TOPK=block_topk,
         COMPRESS_RATIO=compress_ratio,
         OUTPUT_WIDTH=output_width,
-        num_warps=1,
+        BLOCK_SIZE=triton.next_power_of_2(output_width),
+        num_warps=4,
     )
     return out
 
@@ -918,9 +919,8 @@ def _pack_qsa_group_indices_and_store_kv_kernel(
     )
     complete_groups = tl.maximum(complete_groups, 0).to(tl.int32)
     is_group = columns < BLOCK_TOPK
-    safe_group_column = tl.minimum(columns, BLOCK_TOPK - 1)
     group = tl.load(
-        block_indices_ptr + row * stride_blocks_row + safe_group_column * stride_blocks_column,
+        block_indices_ptr + row * stride_blocks_row + columns * stride_blocks_column,
         mask=selection_row & (columns < OUTPUT_WIDTH) & is_group & (columns < complete_groups),
         other=-1,
     )
