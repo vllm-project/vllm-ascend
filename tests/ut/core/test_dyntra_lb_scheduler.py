@@ -255,6 +255,10 @@ def test_dyntra_lb_invalid_async_load_scans_kv_holding_waiting(monkeypatch):
 
 
 def test_dyntra_lb_prepare_moves_prefetched_request_to_kv_holding_waiting():
+    from vllm.v1.core.sched.interface import PauseState
+
+    from vllm_ascend.utils import vllm_version_is
+
     vllm_config = make_dyntra_test_config()
     scheduler = create_dyntra_lb_scheduler(
         vllm_config,
@@ -267,6 +271,13 @@ def test_dyntra_lb_prepare_moves_prefetched_request_to_kv_holding_waiting():
     )
     scheduler.add_request(request)
     scheduler._lb_kv_prefetch_enabled = True
+
+    if not vllm_version_is("0.36.0"):
+        scheduler.set_pause_state(PauseState.PAUSED_ALL, drain_kv_loads=True)
+        scheduler.prepare_dyntra_lb_step()
+        assert request in scheduler.waiting
+        assert scheduler.get_num_unfinished_requests() == 0
+        scheduler.set_pause_state(PauseState.UNPAUSED)
 
     candidates = scheduler.prepare_dyntra_lb_step()
 

@@ -157,6 +157,11 @@ class DyntraLBPolicyMixin(_SchedulerBase):
     def _run_lb_kv_prefetch(self) -> set[str]:
         if self.connector is None or not self._lb_kv_prefetch_enabled:
             return set()
+        # During a cache-clearing pause, drain existing loads without starting more.
+        if (
+            not vllm_version_is("0.36.0") and self._pause_state == PauseState.PAUSED_ALL and self._drain_kv_loads  # type: ignore[attr-defined]
+        ):
+            return set()
 
         kv_prefetch_limit = 2 * self.max_num_running_reqs - len(self.running)
         kv_prefetch_count = 0
