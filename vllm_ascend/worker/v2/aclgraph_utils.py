@@ -29,7 +29,8 @@ from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 from vllm.v1.worker.gpu.input_batch import InputBuffers
@@ -42,11 +43,16 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
+from vllm_ascend.compilation.fia_graph_replay import CAPTURE_FIA_REPLAY
+from vllm_ascend.compilation.fia_graph_replay import available as fia_graph_replay_available
 from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, get_group_layout
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -175,7 +181,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     ),
                 ):
                     prepare_engram()
-            if self.graphs[desc].tasks:
+            graph = self.graphs[desc]
+            if graph.tasks or graph.fia_replay is not None:
                 result = self._updatable_graph_replay(desc, attn_metadata)
             else:
                 result = super().run_fullgraph(desc)
@@ -190,11 +197,44 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     def _updatable_graph_replay(self, desc, attn_metadata):
         graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
+        if graph.fia_replay is not None:
+            # NPUGraph.replay() uses the current NPU stream, which orders it after prepare().
+            graph.fia_replay.prepare(attn_metadata)
+            return super().run_fullgraph(desc)
         resolved_tasks = graph.resolve_tasks(ContextSource(attn_metadata))
         self.update_stream.wait_stream(torch.npu.current_stream())
         ret = super().run_fullgraph(desc)
         graph.update(self.update_stream, resolved_tasks)
         return ret
+
+    def _can_capture_fia_replay(self, attn_groups: list[list[AttentionGroup]], kv_cache_config: KVCacheConfig) -> bool:
+        # One attention group shares replay metadata across layers. Binding
+        # checks the captured FIA tasks and kernel argument layout.
+        if (
+            not fia_graph_replay_available()
+            or len(attn_groups) != 1
+            or len(attn_groups[0]) != 1
+            or len(kv_cache_config.kv_cache_groups) != 1
+        ):
+            return False
+
+        cache_group = kv_cache_config.kv_cache_groups[0]
+        config = self.vllm_config
+        return (
+            get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3)
+            and self.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and self.decode_query_len == 1
+            and not self.varlen_decode
+            and self.ubatch_runner is None
+            and config.parallel_config.world_size_across_dp == 1
+            and config.speculative_config is None
+            and config.lora_config is None
+            and config.model_config.dtype == torch.bfloat16
+            and config.model_config.quantization is None
+            # Full and sliding-window managers can both use a plain AttentionSpec.
+            and cache_group.manager_cls is FullAttentionManager
+            and type(get_group_layout(cache_group)) in (AttentionSpec, FullAttentionSpec)
+        )
 
     def _draft_prefill_reuses_pcp_inputs(self) -> bool:
         speculator = self.model_runner.speculator
@@ -226,26 +266,44 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {"pp_handler": pp_handler}
         try:
+            capture_fia_replay = self._can_capture_fia_replay(attn_groups, kv_cache_config)
             with communicator_switch():
-                super().capture(
-                    model,
-                    model_state,
-                    input_buffers,
-                    intermediate_tensors,
-                    block_tables,
-                    attn_groups,
-                    kv_cache_config,
-                    pcp_manager=pcp_manager,
-                    use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
-                    lora_capture_hook=lora_capture_hook,
-                    progress_bar_desc=progress_bar_desc,
-                    **capture_kwargs,
-                )
-                # Draft warmup can overwrite global and rank-local lengths still in use on the target stream.
-                # TODO(vLLM 0.37): Revisit this wait once target and draft use separate dummy buffers.
-                if pcp_manager is not None and self._draft_prefill_reuses_pcp_inputs():
-                    assert self.capture_stream is not None
-                    torch.npu.current_stream().wait_stream(self.capture_stream)
+                while True:
+                    token = CAPTURE_FIA_REPLAY.set(capture_fia_replay)
+                    try:
+                        super().capture(
+                            model,
+                            model_state,
+                            input_buffers,
+                            intermediate_tensors,
+                            block_tables,
+                            attn_groups,
+                            kv_cache_config,
+                            pcp_manager=pcp_manager,
+                            use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+                            lora_capture_hook=lora_capture_hook,
+                            progress_bar_desc=progress_bar_desc,
+                            **capture_kwargs,
+                        )
+                    finally:
+                        CAPTURE_FIA_REPLAY.reset(token)
+                    # Draft warmup can overwrite global and rank-local lengths still in use on the target stream.
+                    # TODO(vLLM 0.37): Revisit this wait once target and draft use separate dummy buffers.
+                    if pcp_manager is not None and self._draft_prefill_reuses_pcp_inputs():
+                        assert self.capture_stream is not None
+                        torch.npu.current_stream().wait_stream(self.capture_stream)
+                    if not capture_fia_replay:
+                        return
+                    torch.npu.synchronize()
+                    for desc in self.graphs:
+                        if not self.graphs[desc].bind_fia_replay():
+                            break
+                    else:
+                        return
+                    # Discard the whole capture, including any graphs already rebound.
+                    logger.warning("FIA graph binding declined. Recapturing with task updates.")
+                    self.release_graphs()
+                    capture_fia_replay = False
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:

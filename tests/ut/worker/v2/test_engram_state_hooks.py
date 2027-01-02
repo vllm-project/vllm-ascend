@@ -307,7 +307,7 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
         num_tokens=8,
         num_reqs=8,
     )
-    manager.graphs = {desc: SimpleNamespace(tasks=[object()] if updatable else [])}
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()] if updatable else [], fia_replay=None)}
     monkeypatch.setattr(graph_mod.ModelCudaGraphManager, "run_fullgraph", replay)
     if failure is None:
         manager.run_fullgraph(desc)

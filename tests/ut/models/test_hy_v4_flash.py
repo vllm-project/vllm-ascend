@@ -1344,7 +1344,7 @@ def test_flash_backend_uses_public_full_graph_replay():
     descriptor = MagicMock(num_tokens=2, cg_mode=CUDAGraphMode.FULL)
     # HY4 registers no host-side graph update tasks; replay must fall back to
     # the public full-graph replay path.
-    manager.graphs = {descriptor: SimpleNamespace(tasks=[])}
+    manager.graphs = {descriptor: SimpleNamespace(tasks=[], fia_replay=None)}
     output = torch.tensor([7.0])
     with (
         patch.object(aclgraph_utils, "set_current_vllm_config", side_effect=lambda _: nullcontext()),
