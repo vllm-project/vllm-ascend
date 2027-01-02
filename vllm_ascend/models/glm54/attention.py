@@ -32,9 +32,7 @@ from vllm_ascend.attention.sfa_v1 import (
     needs_pcp_kv_gather,
 )
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merge_prefill_chunks
-from vllm_ascend.device import hardware_profile
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import compact_c8_indices
 from vllm_ascend.models.glm54 import catlass
@@ -482,15 +480,12 @@ class Glm54HiSparseImpl(_Glm54SFAMixin, AscendHiSparseImpl):
             return
         if self.c8_cache_dtype != torch.float8_e4m3fn or self.num_heads not in (8, 64):
             return
-        if not hardware_profile.get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
-            return
-        self._qsfa_op = catlass.load_op("quant_sparse_flash_attention")
-        self._qsmla_csa_op = catlass.load_op("mixed_quant_sparse_flash_mla")
-        if self.index_group_index == 0 and self.ascend_hisparse_cache_handle is not None:
-            gather = catlass.load_op("mixed_qsfa_gather")
-            if gather is not None:
-                self.ascend_hisparse_cache_handle.enable_gather_plan()
-                self._qsfa_gather = catlass.QSFAGather(gather)
+        self._qsfa_op, self._qsmla_csa_op, gather = catlass.load_attention_ops(
+            enable_gather=self.index_group_index == 0 and self.ascend_hisparse_cache_handle is not None
+        )
+        if gather is not None and self.ascend_hisparse_cache_handle is not None:
+            self.ascend_hisparse_cache_handle.enable_gather_plan()
+            self._qsfa_gather = catlass.QSFAGather(gather)
 
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
         self._loop_decode_kv = None
