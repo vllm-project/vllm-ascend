@@ -50,6 +50,7 @@ Multi-node:
                     --tp-size=2 \
                     --node-size=2 \
                     --node-rank=1 \
+                    --proc-per-node=2 \
                     --enable-expert-parallel \
                     --master-addr=10.99.48.128 \
                     --master-port=13345
