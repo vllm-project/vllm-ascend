@@ -1291,6 +1291,21 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_init_ascend_config_disables_npugraph_ex_for_inductor_backend(self, mock_fix_incompatible_config):
+        with patch.dict(os.environ, {"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}):
+            test_vllm_config = VllmConfig()
+            test_vllm_config.compilation_config.backend = "inductor"
+            test_vllm_config.additional_config = {
+                "ascend_compilation_config": {"enable_npugraph_ex": True, "enable_static_kernel": True},
+                "refresh": True,
+            }
+            ascend_compilation_config = init_ascend_config(test_vllm_config).ascend_compilation_config
+            self.assertFalse(ascend_compilation_config.enable_npugraph_ex)
+            self.assertTrue(ascend_compilation_config.enable_static_kernel)
+            self.assertTrue(ascend_compilation_config.enable_super_kernel)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_super_kernel_explicit_disable(self, mock_fix_incompatible_config):
         test_vllm_config = VllmConfig()
         test_vllm_config.additional_config = {

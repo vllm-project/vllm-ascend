@@ -1,0 +1,9 @@
+pr: 29310
+entries:
+  - category: feature
+    text: >-
+      Users can now select upstream vLLM's TorchInductor compilation backend on
+      Ascend NPU via `compilation_config={"backend": "inductor"}` (or
+      `-cc.backend inductor`), defaulting to `torch_npu`'s `triton_experimental`
+      backend while keeping ACLGraph capture/replay and compile-only
+      `cudagraph_mode="NONE"` support.

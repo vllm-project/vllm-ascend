@@ -44,16 +44,20 @@ The default graph path on Ascend involves two stages: **compile-time optimizatio
 - **FULL_AND_PIECEWISE**: Default mode, same as the upstream vLLM strategy. The compile-time path follows PIECEWISE compilation, while the runtime may still use full-graph behavior for uniform decode batches.
 - **FULL / FULL_DECODE_ONLY**: Npugraph_ex optimizes the FX graph via npugraph_ex (`force_eager=True`, compile-time only, no capture). The optimized callable is then captured and replayed by ACLGraph at runtime.
 - **PIECEWISE**: Npugraph_ex compiles each piece (`force_eager=True`, compile-time only, no capture) and applies the FX fusion passes per piece. ACLGraph captures and replays each piece at runtime.
-- **NONE**: No compilation or graph capture. The model runs in eager mode.
+- **NONE**: No compilation or graph capture on the default Ascend backend (the model runs in eager mode). With `compilation_config={"backend": "inductor"}`, graph compilation stays enabled while graph capture is disabled.
 
 | `cudagraph_mode` | Compile-time | Runtime | Npugraph_ex |
 |---|---|---|---|
 | FULL_AND_PIECEWISE | Piecewise compilation path (per-piece Npugraph_ex) | Mixed: PIECEWISE for mixed batches, FULL-capable for uniform decode batches | Enabled |
 | FULL / FULL_DECODE_ONLY | Npugraph_ex FX optimization | ACLGraph capture/replay | Enabled |
 | PIECEWISE | Per-piece Npugraph_ex + fusion passes | ACLGraph capture/replay per piece | Enabled |
-| NONE | None | Eager execution | Disabled |
+| NONE | None (or TorchInductor when `backend="inductor"`) | Eager execution | Disabled |
 
 Ascend sets `use_inductor=False` and selects its own compilation backend. That backend applies npugraph_ex optimizations or FX fusion passes according to the configuration.
+
+To use upstream vLLM's TorchInductor compilation path on Ascend instead, pass `compilation_config={"backend": "inductor"}` (or `-cc.backend inductor`). This selects `torch_npu`'s `triton_experimental` Inductor backend by default (configurable via `TORCHINDUCTOR_NPU_BACKEND`) while keeping ACLGraph capture and replay; setting `cudagraph_mode="NONE"` disables graph capture while keeping graph compilation enabled.
+
+If your model enables Breakable ACLGraph by default, set `VLLM_USE_BREAKABLE_CUDAGRAPH=0` before starting vLLM to use Inductor.
 
 Additionally, **XliteGraph** is available as an optional alternative graph path for selected model families (see [Using XliteGraph](#using-xlitegraph)).
 
@@ -139,7 +143,7 @@ As introduced in the [Npugraph_ex RFC](https://github.com/vllm-project/vllm-asce
 
 ### Default behavior
 
-Npugraph_ex is **enabled by default** on supported hardware when model compilation is active. It optimizes the whole FX graph in `FULL` and `FULL_DECODE_ONLY` and compiles each piece with `force_eager=True` in `PIECEWISE` and `FULL_AND_PIECEWISE`. With `cudagraph_mode=NONE` or `VLLM_USE_BREAKABLE_CUDAGRAPH=1`, Ascend sets the effective `enable_npugraph_ex` value to `false`.
+Npugraph_ex is **enabled by default** on supported hardware when model compilation is active. It optimizes the whole FX graph in `FULL` and `FULL_DECODE_ONLY` and compiles each piece with `force_eager=True` in `PIECEWISE` and `FULL_AND_PIECEWISE`. With `cudagraph_mode=NONE`, `VLLM_USE_BREAKABLE_CUDAGRAPH=1`, or `compilation_config={"backend": "inductor"}`, Ascend sets the effective `enable_npugraph_ex` value to `false`.
 
 For example, with a full graph mode:
 
