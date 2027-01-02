@@ -38,6 +38,7 @@ from vllm_ascend import ascend_config
 from vllm_ascend.ascend_forward_context import current_loop_pass
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
+from vllm_ascend.distributed.eplb.hixl_migration import _commit_ascend_maps_for_layer, resolve_hixl_transfer_policy
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
@@ -357,6 +358,23 @@ class AscendEplbState(_eplb_state.EplbState):
             num_unpadded_tokens_tensors=unpadded,
         )
 
+    def create_model_communicator(self, model, expert_buffer, group_coordinator, *args, **kwargs):
+        eplb = self.parallel_config.eplb_config
+        if eplb.communicator != "hixl":
+            return super().create_model_communicator(model, expert_buffer, group_coordinator, *args, **kwargs)
+        config = ascend_config._ASCEND_CONFIG
+        policy = resolve_hixl_transfer_policy(
+            config.eplb_config if config is not None else ascend_config.EplbConfig(),
+            eplb.num_redundant_experts or 0,
+            group_coordinator.cpu_group,
+        )
+        return AscendHixlEplbCommunicator(
+            cpu_group=group_coordinator.cpu_group,
+            all_expert_weights=model.expert_weights,
+            expert_buffer=expert_buffer if policy.keep_buffer else (),
+            direct_slot_mode=policy.direct,
+        )
+
     def create_policy(self) -> AbstractEplbPolicy:
         if self._configured_policy is not None:
             return self._configured_policy
@@ -394,6 +412,16 @@ class AscendEplbState(_eplb_state.EplbState):
         # which already carries the new mapping by the time the tables refresh.
         key = hash_config_cached(model_config)
         model_state = self.model_states[key]
+        communicator = getattr(model_state, "communicator", None)
+        if (
+            isinstance(communicator, AscendHixlEplbCommunicator)
+            and getattr(communicator, "_direct_slot_mode", False)
+            and not getattr(communicator, "_expert_buffer", ())
+        ):
+            model_state.expert_buffer = []
+            if getattr(self, "device", None) is not None and self.device.type == "npu" and hasattr(torch, "npu"):
+                torch.npu.empty_cache()
+        model_state._zero_copy_drain_requested = False
         model_state._allgather_physical_map = model_state.physical_to_logical_map.clone()
         if self._tracks_load_sample_axis:
             self._initialize_load_stats_state(model_state)
@@ -933,27 +961,50 @@ class AscendEplbState(_eplb_state.EplbState):
             return
         deadline = time.monotonic() + _EPLB_CLOSE_TIMEOUT_SECONDS
         for model_state in self.model_states.values():
-            work = getattr(model_state, "_eplb_ready_work", None)
-            if work is not None:
-                work.wait(timeout=timedelta(seconds=_EPLB_CLOSE_TIMEOUT_SECONDS))
-                del model_state._eplb_ready_work
-                del model_state._eplb_ready_flag
-            while model_state.rebalanced:
-                _raise_if_async_worker_stopped(self)
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("EPLB migration could not be drained; worker must terminate")
-                result = model_state.pending_result
-                if result is not None:
-                    if getattr(
-                        result,
-                        "is_last_result",
-                        result.layer_idx == model_state.model.num_moe_layers - 1,
-                    ):
-                        model_state.rebalanced = False
-                    model_state.pending_result = None
-                    result.consumed_event.record()
-                else:
-                    time.sleep(0.001)
+            model_state._zero_copy_drain_requested = True
+            try:
+                work = getattr(model_state, "_eplb_ready_work", None)
+                if work is not None:
+                    work.wait(timeout=timedelta(seconds=_EPLB_CLOSE_TIMEOUT_SECONDS))
+                    del model_state._eplb_ready_work
+                    del model_state._eplb_ready_flag
+                while model_state.rebalanced:
+                    _raise_if_async_worker_stopped(self)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("EPLB migration could not be drained; worker must terminate")
+                    result = model_state.pending_result
+                    if result is not None:
+                        if (
+                            getattr(result, "is_zero_copy", False)
+                            and getattr(result, "is_wave_activate", False)
+                            and result.layer_idx is not None
+                            and result.new_physical_to_logical_map is not None
+                            and result.new_logical_to_physical_map is not None
+                            and result.new_logical_replica_count is not None
+                        ):
+                            _commit_ascend_maps_for_layer(
+                                model_state,
+                                result.new_physical_to_logical_map,
+                                result.new_logical_to_physical_map,
+                                result.new_logical_replica_count,
+                                result.layer_idx,
+                            )
+                            if result.layer_idx < len(getattr(model_state.model, "moe_layers", ())):
+                                refresh_model_routing_tables(model_state, result.layer_idx)
+                        elif getattr(result, "is_zero_copy", False):
+                            result.discarded_by_drain = True
+                        if getattr(
+                            result,
+                            "is_last_result",
+                            result.layer_idx == model_state.model.num_moe_layers - 1,
+                        ):
+                            model_state.rebalanced = False
+                        model_state.pending_result = None
+                        result.consumed_event.record()
+                    else:
+                        time.sleep(0.001)
+            finally:
+                model_state._zero_copy_drain_requested = False
 
     def _all_ranks_result_ready(self, model_state: Any) -> bool:
         """Pipeline readiness reduction behind one foreground iteration."""

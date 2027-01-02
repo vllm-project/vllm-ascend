@@ -392,6 +392,8 @@ for the advanced STAIR fields and their defaults.
 | `mode` | str | `"dynamic"` | Select `"dynamic"` or `"static"`. `"dynamic"` runs runtime load collection and asynchronous expert rearrangement; `"static"` loads expert weights directly according to a `version: 1` placement snapshot from `expert_placement_path` without expert rearrangement, skipping runtime load recording unless `log_balancedness=true` (requires `--enable-eplb` and `expert_placement_path`). |
 | `expert_placement_path` | str | `None` | JSON file path on global rank 0's host for expert placement snapshots. When `mode="dynamic"`, committed placements are atomically exported whenever a rearranged layout achieves a new lowest observed whole-model peak-to-mean rank-load ratio before the next rearrangement (requires one EP group per PP stage covering all worker ranks). When `mode="static"`, required input snapshot path. Requires `--enable-eplb` and elastic EP disabled. |
 | `stair_config` | dict | `{}` | Advanced STAIR policy tuning. See the [EPLB tuning suggestions table](../feature_guide/expert_parallelism_load_balancer.md#tuning-suggestions) for all fields, defaults, and ranges. |
+| `zero_copy` | bool | `false` | Enable zero-copy direct-to-slot HIXL migration with a three-phase read-only-until-detached wave protocol when `num_redundant_experts > 0`, reclaiming the intermediate `expert_buffer` and eliminating foreground `copy_rows` pauses. |
+| `zero_copy_fallback_buffer` | bool | `false` | Retain a registered staged receive buffer when `zero_copy=true` so cycles whose target layout is zero-copy infeasible can fall back to staged HIXL instead of skipping the cycle. |
 
 <span id="scheduler_config"></span>**scheduler_config**
 
