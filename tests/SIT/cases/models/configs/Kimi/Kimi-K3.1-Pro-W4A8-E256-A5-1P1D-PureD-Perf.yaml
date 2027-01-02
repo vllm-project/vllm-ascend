@@ -1,0 +1,381 @@
+test_name: Kimi-K3.1-Pro-W4A8-E256-A5-1P1D-PureD-Perf
+model: &model /root/.cache/modelscope/hub/models/g30086705/Kimi-K3.1-Pro-w4a8-mxfp-EP256
+num_nodes: 2
+npu_per_node: 8
+dp_load_balancing: external
+routing:
+  type: disaggregated_prefill
+  groups:
+    prefiller:
+    - 0
+    decoder:
+    - 1
+config:
+- node_index: 0
+  port_start: 18200
+  dp_rpc_port: 18321
+  dp_size: 1
+  dp_size_local: 1
+  dp_rank_start: 0
+  tp_size: 4
+  dp_address: ${NODE_0_IP}
+  cp_size: 2
+- node_index: 1
+  port_start: 18200
+  dp_rpc_port: 18322
+  dp_size: 1
+  dp_size_local: 1
+  dp_rank_start: 0
+  tp_size: 8
+  dp_address: ${NODE_1_IP}
+env_common: &env_common
+  SERVER_PORT: ${PORT}
+  ASCEND_RT_VISIBLE_DEVICES: ${VISIBLE_DEVICES}
+  VLLM_HOST_IP: ${LOCAL_IP}
+  HCCL_IF_IP: ${LOCAL_IP}
+  # External DP resolves HCCL, GLOO and TP interfaces from each node IP.
+  VLLM_USE_MODELSCOPE: 'true'
+  VLLM_USE_V2_MODEL_RUNNER: '1'
+  VLLM_RPC_TIMEOUT: '3600000'
+  VLLM_ENGINE_READY_TIMEOUT_S: '7200'
+  VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+  ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+  HCCL_OP_EXPANSION_MODE: CCU_SCHED
+  HCCL_EXEC_TIMEOUT: '2040'
+  HCCL_CONNECT_TIMEOUT: '1200'
+  HCCL_NPU_SOCKET_PORT_RANGE: auto
+  PYTORCH_NPU_ALLOC_CONF: expandable_segments:True,pinned_mem_register:True
+  LD_LIBRARY_PATH: /usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH
+  OMP_PROC_BIND: 'false'
+  OMP_NUM_THREADS: '1'
+  PYTHONHASHSEED: '0'
+  TASK_QUEUE_ENABLE: '1'
+  TORCH_EXTENSIONS_DIR: /tmp/kimi_k31_a5_2node_pd_perf/node-${NODE_INDEX}/dp-${DP_RANK}
+templates:
+- envs:
+    <<: *env_common
+    HCCL_BUFFSIZE: '2000'
+    HCCL_IF_BASE_PORT: '55000'
+    HCCL_HOST_SOCKET_PORT_RANGE: 55000-55063
+  server_cmd_template:
+  - --host
+  - 0.0.0.0
+  - --port
+  - ${PORT}
+  - --data-parallel-size
+  - ${DP_SIZE}
+  - --data-parallel-address
+  - ${DP_ADDRESS}
+  - --data-parallel-rpc-port
+  - ${DP_RPC_PORT}
+  - --tensor-parallel-size
+  - '4'
+  - --pipeline-parallel-size
+  - '1'
+  - --prefill-context-parallel-size
+  - '2'
+  - --decode-context-parallel-size
+  - '1'
+  - --distributed-executor-backend
+  - mp
+  - --enable-expert-parallel
+  - --trust-remote-code
+  - --quantization
+  - ascend
+  - --tokenizer-mode
+  - kimi_k3
+  - --reasoning-parser
+  - kimi_k3
+  - --tool-call-parser
+  - kimi_k3
+  - --enable-auto-tool-choice
+  - --dtype
+  - bfloat16
+  - --generation-config
+  - vllm
+  - --seed
+  - '42'
+  - --max-model-len
+  - '135168'
+  - --max-num-seqs
+  - '64'
+  - --max-num-batched-tokens
+  - '1024'
+  - --enable-chunked-prefill
+  - --gpu-memory-utilization
+  - '0.967'
+  - --kv-cache-dtype
+  - fp8
+  - --attention_config.indexer_kv_dtype
+  - fp8
+  - --block-size
+  - '1536'
+  - --cp-kv-cache-interleave-size
+  - '1536'
+  - --enable-prefix-caching
+  - --prefix-cache-retention-interval
+  - '0'
+  - --language-model-only
+  - --enforce-eager
+  - --additional-config
+  - '{"enable_mlapo": false, "enable_flashcomm1": true, "enable_shared_expert_dp": true, "multistream_overlap_shared_expert": true, "enable_fused_mc2":
+    0, "enable_force_eplb": false}'
+  - --speculative-config
+  - '{"method": "dspark", "model": "/root/.cache/modelscope/hub/models/g30086705/Kimi-K3.1-Pro-DSpark-preview-C8-KLatent", "num_speculative_tokens":
+    3, "draft_tensor_parallel_size": 4, "draft_sample_method": "greedy", "enforce_eager": false, "kv_cache_dtype": "bfloat16", "rejection_sample_method":
+    "standard", "quantization": "ascend"}'
+  - --kv-transfer-config
+  - '{"kv_connector": "MultiConnector", "kv_role": "kv_producer", "engine_id": "kimi-k31-a5-prefill-0", "kv_connector_extra_config": {"connectors": [{"kv_connector":
+    "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": 18500, "kv_connector_extra_config": {"prefill": {"dp_size": 1, "tp_size": 4, "pp_size":
+    1, "pcp_size": 2, "dcp_size": 1}, "decode": {"dp_size": 1, "tp_size": 8, "pp_size": 1, "pcp_size": 1, "dcp_size": 8}}}, {"kv_connector": "AscendStoreConnector",
+    "kv_role": "kv_producer", "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": false, "lookup_rpc_port": "0"}}]}}'
+- envs:
+    <<: *env_common
+    HCCL_BUFFSIZE: '800'
+    HCCL_IF_BASE_PORT: '56000'
+    HCCL_HOST_SOCKET_PORT_RANGE: 56000-56063
+  server_cmd_template:
+  - --host
+  - 0.0.0.0
+  - --port
+  - ${PORT}
+  - --data-parallel-size
+  - ${DP_SIZE}
+  - --data-parallel-address
+  - ${DP_ADDRESS}
+  - --data-parallel-rpc-port
+  - ${DP_RPC_PORT}
+  - --tensor-parallel-size
+  - '8'
+  - --pipeline-parallel-size
+  - '1'
+  - --prefill-context-parallel-size
+  - '1'
+  - --decode-context-parallel-size
+  - '8'
+  - --distributed-executor-backend
+  - mp
+  - --enable-expert-parallel
+  - --trust-remote-code
+  - --quantization
+  - ascend
+  - --tokenizer-mode
+  - kimi_k3
+  - --reasoning-parser
+  - kimi_k3
+  - --tool-call-parser
+  - kimi_k3
+  - --enable-auto-tool-choice
+  - --dtype
+  - bfloat16
+  - --generation-config
+  - vllm
+  - --seed
+  - '42'
+  - --max-model-len
+  - '135168'
+  - --max-num-seqs
+  - '64'
+  - --max-num-batched-tokens
+  - '768'
+  - --enable-chunked-prefill
+  - --gpu-memory-utilization
+  - '0.96'
+  - --kv-cache-dtype
+  - fp8
+  - --attention_config.indexer_kv_dtype
+  - fp8
+  - --block-size
+  - '1536'
+  - --cp-kv-cache-interleave-size
+  - '1536'
+  - --enable-prefix-caching
+  - --language-model-only
+  - --compilation-config
+  - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+  - --additional-config
+  - '{"enable_mlapo": true, "multistream_overlap_shared_expert": true, "scheduler_config": {"recompute_scheduler_enable": true}, "enable_shared_expert_dp":
+    true}'
+  - --speculative-config
+  - '{"method": "dspark", "model": "/root/.cache/modelscope/hub/models/g30086705/Kimi-K3.1-Pro-DSpark-preview-C8-KLatent", "num_speculative_tokens":
+    3, "draft_tensor_parallel_size": 8, "draft_sample_method": "greedy", "enforce_eager": false, "kv_cache_dtype": "bfloat16", "rejection_sample_method":
+    "standard", "quantization": "ascend"}'
+  - --kv-transfer-config
+  - '{"kv_connector": "MultiConnector", "kv_role": "kv_consumer", "engine_id": "kimi-k31-a5-decode-0", "kv_connector_extra_config": {"connectors": [{"kv_connector":
+    "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": 18600, "kv_connector_extra_config": {"prefill": {"dp_size": 1, "tp_size": 4, "pp_size":
+    1, "pcp_size": 2, "dcp_size": 1}, "decode": {"dp_size": 1, "tp_size": 8, "pp_size": 1, "pcp_size": 1, "dcp_size": 8}}}, {"kv_connector": "AscendStoreConnector",
+    "kv_role": "kv_consumer", "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": false, "lookup_rpc_port": "1"}}]}}'
+
+
+kv_pool:
+  type: memcache
+  meta_service_port: 29500
+  config_store_port: 29600
+  config:
+    meta:
+      ock.mmc.log_level: info
+    local:
+      ock.mmc.log_level: info
+      ock.mmc.local_service.world_size: 256
+      ock.mmc.local_service.protocol: device_urma
+      ock.mmc.local_service.dram.size: 1GB
+
+# One service for both lengths. The standalone 16K run uses 18432 / 3072 / 0.95 on P.
+# Each pair shares one salt and one exact token sequence. Text alone re-tokenizes shorter.
+benchmarks:
+  prepare_pured_a5:
+    case_type: curl_cmd
+    cmds:
+      - |
+        python3 - <<'PY'
+        import json
+        from pathlib import Path
+        from uuid import uuid4
+        from tools.aisbench import REQUEST_CONF_DIR
+
+        configs = Path(REQUEST_CONF_DIR)
+        base = (configs / "vllm_api_general_stream.py").read_text()
+        marker = "generation_kwargs=dict("
+        if base.count(marker) != 1:
+            raise ValueError("Unexpected AISBench completions template")
+        root = Path("/root/.cache/modelscope/hub/models/g30086705/kimi31-a5-pured-v1")
+        for size in (16384, 131072):
+            folder = root / str(size)
+            ids = json.loads((folder / "prompt_ids.json").read_text())
+            if ids != [91351, 276, 4111, 73820, 5264, 17500, 13, 220] * (size // 8):
+                raise ValueError(f"Invalid Kimi prompt IDs for {size}")
+            with (folder / "test.jsonl").open() as rows:
+                first = next(rows)
+                if not json.loads(first)["question"] or list(rows) != [first] * 99:
+                    raise ValueError(f"Expected 100 identical questions for {size}")
+            args = f"prompt={ids[:8]!r} * {size // 8}, add_special_tokens=False, cache_salt='{uuid4().hex}',"
+            (configs / f"vllm_api_k31_a5_{size}.py").write_text(base.replace(marker, marker + "\n            " + args))
+        runs = Path("outputs/aisbench_runs")
+        runs.mkdir(parents=True, exist_ok=True)
+        previous = [p.name for p in runs.glob("Kimi-K3.1-Pro-W4A8-E256-A5-1P1D-PureD-Perf__perf_pured_*")]
+        (runs / ".k31_a5_previous.json").write_text(json.dumps(previous))
+        PY
+
+      # Use the resolved A5 ranks, including local cluster_hosts overrides.
+      - |
+        mkdir -p outputs/kimi31-cache
+        cat > outputs/kimi31-cache/a5_window.py <<'PY'
+        import json
+        import sys
+        from tests.e2e.common.multi_node.external_dp.external_dp_config import ExternalDPConfigLoader, RankResolver
+        from tests.e2e.common.prefix_cache import validate_prefix_cache_options, validate_prefix_cache_window
+        from tools import kimi31_nightly_helper as helper
+
+        name, phase = sys.argv[1:]
+        config = ExternalDPConfigLoader.from_yaml()
+        case, = [c for c in config.benchmark_cases if c["benchmark_name"] == name]
+        options = case["prefix_cache_validation"]
+        path = validate_prefix_cache_options(case["case_type"], options)
+        state = path.with_suffix(".before.json")
+        helper.COUNTERS += ("spec_decode_num_drafts_total", "spec_decode_num_draft_tokens_total",
+                            "spec_decode_num_accepted_tokens_total")
+        ranks = RankResolver(config).resolve()
+        current = {}
+        for role, kind in (("P", "prefiller"), ("D", "decoder")):
+            rank, = [r for r in ranks if r.role == kind]
+            helper.SERVICE_PORT = rank.port
+            current[role] = helper.read_counters(rank.host)
+        if phase == "before":
+            path.unlink(missing_ok=True)
+            state.write_text(json.dumps(current))
+        elif phase == "after":
+            before = json.loads(state.read_text())
+            state.unlink()
+            report = {role: helper.cache_delta(before[role], current[role]) for role in ("P", "D")}
+            path.write_text(json.dumps(report, indent=2) + "\n")
+            print(name, report)
+            validate_prefix_cache_window(report, options)
+        else:
+            raise ValueError(phase)
+        PY
+
+  warmup_pured_16k: &pured_16k
+    case_type: performance
+    model_path: *model
+    dataset_path_local: /root/.cache/modelscope/hub/models/g30086705/kimi31-a5-pured-v1/16384
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    request_conf: vllm_api_k31_a5_16384
+    num_prompts: 100
+    max_out_len: 1024
+    batch_size: 15
+    request_rate: 0
+    temperature: 0
+    top_p: 1.0
+    seed: 42
+  cache_16k_before:
+    case_type: curl_cmd
+    cmds:
+      - python3 - perf_pured_16k_r1 before < outputs/kimi31-cache/a5_window.py
+  perf_pured_16k_r1:
+    <<: *pured_16k
+    # Local A5 aggregate output tokens/s, allowing a 5% regression.
+    baseline: 747.52188
+    threshold: 0.95
+    prefix_cache_validation:
+      report: kimi31-cache/a5_16k.json
+      min_cache_hit_ratio: 0.90
+      require_external_hits: true
+      check_spec_decode: true
+  cache_16k_after:
+    case_type: curl_cmd
+    cmds:
+      - python3 - perf_pured_16k_r1 after < outputs/kimi31-cache/a5_window.py
+
+  warmup_pured_128k: &pured_128k
+    <<: *pured_16k
+    dataset_path_local: /root/.cache/modelscope/hub/models/g30086705/kimi31-a5-pured-v1/131072
+    request_conf: vllm_api_k31_a5_131072
+    batch_size: 40
+  cache_128k_before:
+    case_type: curl_cmd
+    cmds:
+      - python3 - perf_pured_128k_r1 before < outputs/kimi31-cache/a5_window.py
+  perf_pured_128k_r1:
+    <<: *pured_128k
+    # Local A5 aggregate output tokens/s, allowing a 5% regression.
+    baseline: 666.37696
+    threshold: 0.95
+    prefix_cache_validation:
+      report: kimi31-cache/a5_128k.json
+      min_cache_hit_ratio: 0.95
+      require_external_hits: true
+      check_spec_decode: true
+  cache_128k_after:
+    case_type: curl_cmd
+    cmds:
+      - python3 - perf_pured_128k_r1 after < outputs/kimi31-cache/a5_window.py
+
+  check_pured_a5:
+    case_type: curl_cmd
+    cmds:
+      - |
+        python3 - <<'PY'
+        import csv, json, re
+        from pathlib import Path
+
+        runs = Path("outputs/aisbench_runs")
+        previous = json.loads((runs / ".k31_a5_previous.json").read_text())
+        failed = []
+        for size in ("16k", "128k"):
+            pattern = f"Kimi-K3.1-Pro-W4A8-E256-A5-1P1D-PureD-Perf__perf_pured_{size}_r1-*"
+            files = [f for p in runs.glob(pattern) if p.name not in previous for f in p.rglob("gsm8k.csv")]
+            if len(files) != 1:
+                raise ValueError(f"Expected one new formal result for {size}, got {files}")
+            with files[0].open(encoding="utf-8-sig") as stream:
+                rows = csv.reader(stream)
+                header = next(rows)
+                col, = [i for i, name in enumerate(header)
+                        if re.fullmatch(r"(p|percentile)?90([.]0)?%?(th)?(percentile)?", name.lower().replace(" ", ""))]
+                row, = [r for r in rows if r and r[0].strip() == "TPOT"]
+                ms = float(row[col].strip().removesuffix("ms"))
+                print(size, "TPOT P90 (ms)", ms)
+                if not 0 <= ms <= 30:
+                    failed.append(size)
+        if failed:
+            raise ValueError(f"TPOT P90 exceeds 30 ms or is invalid for {failed}")
+        PY
