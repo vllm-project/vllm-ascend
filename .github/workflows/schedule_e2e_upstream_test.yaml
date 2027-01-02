@@ -171,7 +171,9 @@ jobs:
                 echo "csrc cache miss: compile kernels on the NPU runner"
                 python3 -m pip install -e . --no-build-isolation --extra-index-url "${PYTORCH_INDEX_URL}"
               fi
-              uv pip install -r requirements-dev.txt
+              UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r requirements-dev.txt "numba>=0.68"
+              # Limit the upstream test extras to PyPI and CPU Torch wheels.
+              export UV_EXTRA_INDEX_URL="" UV_TORCH_BACKEND=cpu
               uv pip install tblib
               uv pip install cohere_melody peft "vllm[helion]"  "vllm[grpc]" "vllm[audio]"
               uv pip install pqdm timm imagehash num2words schemathesis==3.39.15
@@ -191,8 +193,8 @@ jobs:
           - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
               set -euo pipefail
-              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
-              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b4
+              UV_EXTRA_INDEX_URL="" uv pip install --index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
+              UV_EXTRA_INDEX_URL="" uv pip install --index-url https://repo.huaweicloud.com/ascend/repos/pypi --no-deps flashinfer-ascend-a2===0.1.0b4
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
@@ -298,15 +300,17 @@ jobs:
                 echo "csrc cache miss: compile kernels on the NPU runner"
                 python3 -m pip install -e . --no-build-isolation --extra-index-url "${PYTORCH_INDEX_URL}"
               fi
-              uv pip install -r requirements-dev.txt
+              UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r requirements-dev.txt "numba>=0.68"
+              # Limit the upstream test extras to PyPI and CPU Torch wheels.
+              export UV_EXTRA_INDEX_URL="" UV_TORCH_BACKEND=cpu
               uv pip install tblib
               uv pip install "mteb[bm25s]"
 
           - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
               set -euo pipefail
-              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
-              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b4
+              UV_EXTRA_INDEX_URL="" uv pip install --index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
+              UV_EXTRA_INDEX_URL="" uv pip install --index-url https://repo.huaweicloud.com/ascend/repos/pypi --no-deps flashinfer-ascend-a2===0.1.0b4
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
@@ -410,16 +414,18 @@ jobs:
                 echo "csrc cache miss: compile kernels on the NPU runner"
                 python3 -m pip install -e . --no-build-isolation --extra-index-url "${PYTORCH_INDEX_URL}"
               fi
-              uv pip install -r requirements-dev.txt
-              uv pip install tblib 
+              UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r requirements-dev.txt "numba>=0.68"
+              # Limit the upstream test extras to PyPI and CPU Torch wheels.
+              export UV_EXTRA_INDEX_URL="" UV_TORCH_BACKEND=cpu
+              uv pip install tblib
               uv pip install "runai-model-streamer[s3,gcs]"
               uv pip install timm "accelerate>=1.1.0" 
 
           - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
               set -euo pipefail
-              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
-              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b4
+              UV_EXTRA_INDEX_URL="" uv pip install --index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
+              UV_EXTRA_INDEX_URL="" uv pip install --index-url https://repo.huaweicloud.com/ascend/repos/pypi --no-deps flashinfer-ascend-a2===0.1.0b4
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test

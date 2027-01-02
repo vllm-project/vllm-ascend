@@ -340,20 +340,15 @@ jobs:
           CSRC_CACHE_HIT: ${{ steps.cache-csrc.outputs.cache-hit }}
         run: |
           export MAX_JOBS=$(( ${{ matrix.group.num_npus }} * 23 ))
-          # Same reason as the 310P vllm install above: the container-level
-          # UV_EXTRA_INDEX_URL carries the PyTorch index, and uv looks every package
-          # up there (226 lookups for requirements-dev.txt, 129 for the editable
-          # install below) even though almost none of them are on it. Pointing that
-          # index at the domestic mirror keeps the same wheels and the same resolved
-          # set, and takes the lookups off the cross-border path.
+          # Preserve the domestic CPU wheel mirror for 310P editable builds.
           if [ "${{ matrix.group.npu_type }}" = "310p" ]; then
-            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/"
+            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/"
           fi
           pip install uc-manager
-          uv pip install -r requirements-dev.txt
-          uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
+          UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r requirements-dev.txt "numba>=0.68"
+          UV_EXTRA_INDEX_URL="" uv pip install --index-url https://pypi.org/simple 'mooncake-transfer-engine-npu===0.3.14.post1'
           # Reinstall triton-ascend last so its files win over upstream triton in the shared triton/ dir.
-          uv pip install --force-reinstall --no-deps 'triton-ascend==3.6.0.post4'
+          UV_EXTRA_INDEX_URL="" uv pip install --index-url https://pypi.org/simple --force-reinstall --no-deps 'triton-ascend==3.6.0.post4'
           # Preserve CI availability during the transition by compiling on the
           # NPU only when the new CPU-produced cache is unavailable.
           if [ "$CSRC_CACHE_HIT" = "true" ]; then
@@ -370,14 +365,14 @@ jobs:
           NPU_TYPE: ${{ matrix.group.npu_type }}
         run: |
           set -euo pipefail
-          uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261210"
+          UV_EXTRA_INDEX_URL="" uv pip install --index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261210"
           python3 -c "import fla_npu.ops.ascendc"
 
       - name: Install FlashInfer Ascend for A2 and A3 selected tests
         if: ${{ matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3' }}
         env:
           NPU_TYPE: ${{ matrix.group.npu_type }}
-        run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0b4"
+        run: UV_EXTRA_INDEX_URL="" uv pip install --index-url https://repo.huaweicloud.com/ascend/repos/pypi --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0b4"
 
       - name: Install FlashAttention NPU for A2 and A3 Gemma 4 selected tests
         if: ${{ (matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3') && contains(matrix.group.tests, 'test_gemma4') }}
@@ -385,13 +380,13 @@ jobs:
           set -euo pipefail
           # Pin the exact +npu910 wheel so uv neither builds the PyPI source distribution
           # nor selects +npu950/+npuall by PEP 440 ordering.
-          uv pip install --no-deps --only-binary=flash-attn-npu \
+          UV_EXTRA_INDEX_URL="" uv pip install --index-url https://repo.huaweicloud.com/ascend/repos/pypi --no-deps --only-binary=flash-attn-npu \
             "flash-attn-npu===0.6.0.post2+npu910cann93torch213torchnpu2130post1apiallabitrue"
           python3 -c "import flash_attn_npu_3"
 
       - name: Install FlashInfer Ascend for A5 selected tests
         if: ${{ matrix.group.npu_type == 'a5' }}
-        run: uv pip install --no-deps flashinfer-ascend-a5==0.1.0.dev20261223
+        run: UV_EXTRA_INDEX_URL="" uv pip install --index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly --no-deps flashinfer-ascend-a5==0.1.0.dev20261223
 
       - name: Install A5 TileLang
         if: ${{ matrix.group.npu_type == 'a5' }}
@@ -494,8 +489,8 @@ jobs:
           COMPILE_CUSTOM_KERNELS: 0
         run: |
           set -euo pipefail
-          uv pip install -r requirements-dev.txt
-          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261210
+          UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r requirements-dev.txt "numba>=0.68"
+          UV_EXTRA_INDEX_URL="" uv pip install --index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261210
           uv pip install -e .
 
       - name: Uninstall Triton for 310P tests
