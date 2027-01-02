@@ -18,6 +18,8 @@
 #
 import os
 from collections.abc import Callable, Sequence
+from functools import cache
+from importlib import import_module
 from importlib.metadata import version
 from typing import cast
 
@@ -46,14 +48,49 @@ def check_triton_ascend_version_valid() -> bool:
     return True
 
 
+def _has_pinned_mem_register_enabled() -> bool:
+    alloc_conf = os.environ.get("PYTORCH_NPU_ALLOC_CONF", "")
+    for item in alloc_conf.split(","):
+        key, sep, value = item.partition(":")
+        if sep and key.strip() == "pinned_mem_register" and value.strip().lower() == "true":
+            return True
+    return False
+
+
+@cache
+def _probe_pinned_mem_register_supported() -> bool:
+    """Verify at runtime that torch_npu actually registered pinned host memory."""
+    try:
+        import_module("vllm_ascend.vllm_ascend_C")
+        probe = torch.empty(1, dtype=torch.int32, device="cpu", pin_memory=True)
+        view = torch.ops._C_ascend.get_npu_view_from_cpu_tensor(probe)
+    except Exception as exc:
+        logger.warning_once(
+            "Disabling NPU UVA because pinned host memory probing failed (%s); "
+            "falling back to explicit host-to-device copies.",
+            exc,
+        )
+        return False
+    if view is None:
+        logger.warning_once(
+            "PYTORCH_NPU_ALLOC_CONF enables pinned_mem_register, but the current "
+            "CANN/driver did not register pinned host memory for NPU UVA "
+            "(aclrtHostGetDevicePointer returned no mapping). Falling back to "
+            "explicit host-to-device copies."
+        )
+        return False
+    return True
+
+
 def is_uva_available() -> bool:
     """check if uva feature is supported in this environment"""
     # FIXME(chenboxun): Some triton-ascend versions reject pinned CPU tensors.
     # Thus UVA is disabled for affected versions.
     # (Related bug issue link: https://github.com/triton-lang/triton-ascend/issues/783)
     return (
-        "pinned_mem_register:True" in os.environ.get("PYTORCH_NPU_ALLOC_CONF", {})
+        _has_pinned_mem_register_enabled()
         and check_triton_ascend_version_valid()
+        and _probe_pinned_mem_register_supported()
     )
 
 
