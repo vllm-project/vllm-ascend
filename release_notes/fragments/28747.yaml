@@ -1,0 +1,10 @@
+pr: 28747
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup hang when serving Qwen4-35B-A3B with MemCache KV pooling
+      on Ascend A3 with HDK 26.0.0 or earlier.
+  - category: bugfix
+    text: >-
+      Decode KV pooling on non-A5 devices now accepts HDK versions newer than
+      26.0.0, including 26.0.1. Previously it required HDK 26.1.0 or later.
