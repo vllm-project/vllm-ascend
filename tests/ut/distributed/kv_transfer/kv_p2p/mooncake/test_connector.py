@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 from prometheus_client import Counter, Gauge, Histogram
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
@@ -21,7 +22,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import (
     MooncakePushConnector,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector import MooncakeSFACompatibleConnector
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.worker import MooncakeSFAConnectorWorker
 
 
 def make_facade() -> MooncakeBaseConnector:
@@ -315,3 +319,49 @@ def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch, layerwi
         )
     metrics.observe(payload)
     recorder.observe.assert_called_once_with(transfer_stats.to_dict(), 0)
+
+
+@pytest.mark.parametrize(
+    ("connector_cls", "worker_cls", "kv_role", "has_worker", "expect_sync"),
+    [
+        (MooncakePullConnector, MooncakePullConnectorWorker, "kv_producer", True, True),
+        (MooncakePullConnector, MooncakePullConnectorWorker, "kv_consumer", True, False),
+        (MooncakePullConnector, MooncakePullConnectorWorker, "kv_both", True, True),
+        (MooncakePullConnector, None, "kv_producer", False, False),
+        (MooncakeSFACompatibleConnector, MooncakeSFAConnectorWorker, "kv_producer", True, True),
+        (MooncakeSFACompatibleConnector, MooncakeSFAConnectorWorker, "kv_consumer", True, False),
+    ],
+)
+def test_pull_connector_wait_for_save_synchronizes_only_producer_workers(
+    connector_cls,
+    worker_cls,
+    kv_role: str,
+    has_worker: bool,
+    expect_sync: bool,
+) -> None:
+    transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=kv_role)
+    connector = object.__new__(connector_cls)
+    connector.kv_transfer_config = transfer_config
+    if has_worker:
+        worker = object.__new__(worker_cls)
+        worker.kv_transfer_config = transfer_config
+        connector.connector_worker = worker
+    else:
+        connector.connector_worker = None
+
+    stream = MagicMock()
+    with patch.object(torch.npu, "current_stream", return_value=stream):
+        connector.wait_for_save()
+
+    assert stream.synchronize.call_count == (1 if expect_sync else 0)
+
+
+def test_pull_connector_wait_for_save_duck_typed_worker() -> None:
+    connector = MooncakePullConnector.__new__(MooncakePullConnector)
+    mock_worker = MagicMock()
+    connector.connector_worker = mock_worker
+    connector.wait_for_save()
+    mock_worker.wait_for_save.assert_called_once_with()
+
+    connector.connector_worker = object()
+    connector.wait_for_save()

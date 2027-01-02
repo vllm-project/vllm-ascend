@@ -1,0 +1,8 @@
+pr: 29089
+entries:
+  - category: bugfix
+    text: >-
+      Fixed stale or corrupted KV cache blocks being read over RDMA in Mooncake
+      pull-based prefill-decode disaggregation, which could produce wrong
+      outputs or cross-request contamination when physical KV blocks were
+      reused. No configuration change is required.

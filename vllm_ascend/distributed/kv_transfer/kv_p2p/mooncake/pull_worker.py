@@ -1802,6 +1802,11 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
             for remote_engine_id, requests in request_groups.items():
                 self._recving_thread.add_requests(remote_engine_id, requests)
 
+    def wait_for_save(self) -> None:
+        """Ensure producer KV writes reach device memory before remote RDMA pull."""
+        if self.kv_transfer_config is not None and self.kv_transfer_config.is_kv_producer:
+            torch.npu.current_stream().synchronize()
+
     def get_transfer_results(self) -> KVConnectorTransferResults:
         """Return completed receives, including their failure status."""
         return (
