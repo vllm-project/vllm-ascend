@@ -1,0 +1,7 @@
+pr: 25111
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a potential out-of-bounds read of rotary position data during
+      fused QKV normalization and RoPE for small batches and batches with
+      a partially filled final block of tokens.
