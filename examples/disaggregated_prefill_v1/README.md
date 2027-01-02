@@ -82,3 +82,34 @@ Affinity does not move a conversation away from a busy prefill endpoint, so it
 can trade load balance for cache reuse. It does not reserve cache space or
 guarantee hits after eviction, service restart or prompt-prefix changes. Decode
 requests still use the existing KV-transfer flow and load-based scheduler.
+
+## Reserve decode blocks during prefill
+
+For one MooncakeConnectorV2 Pull pair on a trusted private network, the
+`timed_pull` example can reserve decode blocks before prefill completes.
+`prefill_start` starts allocation on the first scheduled prefill chunk.
+`just_in_time` uses recent chunk intervals and allocation latency to start
+closer to completion. It starts immediately on the first notice when history
+is missing. A missed notice can defer allocation until prefill completes.
+In that case the proxy returns HTTP 502 before decode if the lease is
+invalid or at least half its duration has elapsed. Without producer timing,
+the proxy counts the entire prefill round trip against the lease.
+
+Use matching engines, models and tokenizers. Set `pull_timing_endpoint` in
+`kv_connector_extra_config` on both engines to the same private proxy URL
+(e.g. `http://127.0.0.1:9000` on one host). Leave `use_layerwise` false.
+On decode, pass `--no-enable-prefix-caching` and set `kv_load_failure_policy`
+to `"fail"` in `--kv-transfer-config`. The regular proxies need no changes.
+Keep the callback endpoints private. They accept unauthenticated messages.
+
+Run from the repository root with a single proxy process.
+
+```bash
+python -m examples.disaggregated_prefill_v1.timed_pull \
+  --prefill http://127.0.0.1:8100 --decode http://127.0.0.1:8200 \
+  --decode-allocation-policy just_in_time --port 9000
+```
+
+Send one text prompt per non-streaming `/v1/completions` request. Do not
+request prompt scores. A failed handoff aborts the request. Retry the entire
+request so that a delayed reply cannot claim the new reservation.

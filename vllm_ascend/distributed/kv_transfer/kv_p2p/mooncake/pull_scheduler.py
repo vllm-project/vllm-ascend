@@ -37,6 +37,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.heartbeat import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_timing import PullTiming
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     ensure_zmq_recv,
     ensure_zmq_send,
@@ -396,6 +397,8 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
 class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Scheduler-side Mooncake pull connector implementation."""
 
+    _timing: PullTiming | None = None
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -427,6 +430,17 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         if type(self._kv_lease_duration) is not int or self._kv_lease_duration < 6:
             raise ValueError("Mooncake kv_lease_duration must be an integer of at least 6 seconds")
 
+        endpoint = self.kv_transfer_config.get_from_extra_config("pull_timing_endpoint", None)
+        if endpoint is not None:
+            if type(self) is not MooncakePullConnectorScheduler:
+                raise ValueError("Timed Pull requires the standard Mooncake Pull scheduler")
+            if self.kv_transfer_config.is_kv_consumer and (
+                vllm_config.cache_config.enable_prefix_caching
+                or self.kv_transfer_config.kv_load_failure_policy != "fail"
+            ):
+                raise ValueError("Timed Pull requires D prefix caching off and kv_load_failure_policy=fail")
+            self._timing = PullTiming(endpoint, consumer=self.kv_transfer_config.is_kv_consumer)
+
         logger.debug(
             "MooncakeHeartbeat event=config engine_id=%s kv_role=%s "
             "initial_lease_s=%d renewal_window_s=%d heartbeat_interval_s=%d",
@@ -448,6 +462,19 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
     def on_new_request(self, request: "Request") -> None:
         """Track remote KV leases from scheduler admission until receive completion."""
         super().on_new_request(request)
+        params = request.kv_transfer_params
+        if self._timing is not None and params and params.get("pull_attempt"):
+            if params.get("do_remote_decode"):
+                self._timing.producing[request.request_id] = (
+                    params["pull_attempt"],
+                    request.num_prompt_tokens,
+                    time.monotonic(),
+                )
+            elif self.kv_transfer_config.is_kv_consumer:
+                params["do_remote_prefill"] = True
+        self._track_remote_lease(request)
+
+    def _track_remote_lease(self, request: "Request") -> None:
         params = request.kv_transfer_params
         if (
             self._heartbeat_thread is not None
@@ -486,6 +513,8 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             )
 
     def shutdown(self) -> None:
+        if self._timing is not None:
+            self._timing.shutdown()
         if self._heartbeat_thread is not None:
             self._heartbeat_thread.shutdown()
         if self._sending_thread is not None:
@@ -548,6 +577,13 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         if params is None or not params.get("do_remote_prefill"):
             return
 
+        if self._timing is not None and params.get("pull_attempt") and not params.get("remote_block_ids"):
+            if num_external_tokens > 0:
+                self._timing.reserve(request, blocks, num_external_tokens)
+            else:
+                params["do_remote_prefill"] = False
+            return
+
         if params.get("remote_block_ids"):
             required_remote_fields = (
                 "remote_engine_id",
@@ -584,8 +620,62 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         # Only trigger one transfer for a request.
         params["do_remote_prefill"] = False
 
+    def _poll_reservations(self, meta: MooncakeConnectorMetadata) -> None:
+        timing = self._timing
+        assert timing is not None
+        meta.failed_pull_reservations, timing.cancelled = timing.cancelled, set()
+        while True:
+            try:
+                rid, done = timing.ready.get_nowait()
+            except queue.Empty:
+                return
+            pending = timing.reservations.get(rid)
+            if pending is None or pending.response is not done:
+                continue
+            del timing.reservations[rid]
+            req = pending.request
+            params = req.kv_transfer_params
+            assert params is not None
+            try:
+                reply = pending.response.result()
+                remote = reply["params"]
+                # Only network transit and queueing consume the lease. Exclude
+                # the producer's work and the callback's wait using durations.
+                transit = time.monotonic() - pending.started - reply["wait"]
+                age = reply["elapsed"] - remote.get("pull_prefill_seconds", 0.0) + max(0, transit)
+                if (
+                    reply["attempt"] != params["pull_attempt"]
+                    or not 0 <= age < self._kv_lease_duration / 2
+                    or not remote.get("do_remote_prefill")
+                    or remote.get("do_remote_decode")
+                    or remote.get("do_virtual")
+                    or not any(remote["remote_block_ids"])
+                    or remote["remote_num_prompt_tokens"] != self._state_prefill_token_count(req.num_prompt_tokens)
+                    or not all(
+                        remote.get(k) for k in ("remote_host", "remote_port", "remote_request_id", "remote_engine_id")
+                    )
+                ):
+                    raise ValueError("Invalid or expired producer handoff")
+                # A missing local count does not imply a cache miss. Only the uncached suffix was reserved.
+                prefix = remote["remote_num_prompt_tokens"] - pending.external_tokens
+                if prefix < 0:
+                    raise ValueError("Reserved more tokens than the producer provided")
+                req.kv_transfer_params = dict(remote, num_computed_tokens=params.get("num_computed_tokens", prefix))
+                self._track_remote_lease(req)
+            except Exception:
+                logger.exception("Failed to bind Mooncake Pull reservation %s", rid)
+                req.kv_transfer_params = params
+                meta.failed_pull_reservations.add(rid)
+                continue
+            self.update_state_after_alloc(req, pending.blocks, pending.external_tokens)
+
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
         meta = MooncakeConnectorMetadata()
+        if self._timing is not None:
+            if self.kv_transfer_config.is_kv_producer:
+                self._timing.progress(scheduler_output)
+            else:
+                self._poll_reservations(meta)
 
         for (
             req_id,
@@ -612,6 +702,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         block_ids: BlockIds,
     ) -> tuple[bool, dict[str, Any] | None]:
         """Release unstarted consumer transfers or expose completed producer blocks."""
+        duration = self._timing.finish(request.request_id) if self._timing is not None else 0
         params = request.kv_transfer_params
         if params is not None and params.get("do_virtual", False) and self.kv_transfer_config.is_kv_consumer:
             # Health probes never own remote KV blocks or a producer lease.
@@ -685,6 +776,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             "remote_port": self.side_channel_port,
             "remote_kv_lease_duration": self._kv_lease_duration,
             "last_token_id": request.output_token_ids[-1],
+            **({"pull_prefill_seconds": duration} if duration else {}),
         }
 
     def update_connector_output(

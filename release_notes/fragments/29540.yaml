@@ -1,0 +1,9 @@
+pr: 29540
+entries:
+  - category: feature
+    text: >-
+      A single MooncakeConnectorV2 Pull pair can reserve decode KV blocks while
+      prefill is running. Configure `pull_timing_endpoint` on both engines and use
+      the timed Pull example with `--decode-allocation-policy prefill_start` or
+      `--decode-allocation-policy just_in_time`. Existing proxies keep their
+      current allocation timing.
