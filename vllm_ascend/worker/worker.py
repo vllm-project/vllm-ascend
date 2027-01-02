@@ -394,8 +394,17 @@ class NPUWorker(GPUWorker):
             self._extra_cleanup_pending = True
             self.sleep_wakeup_manager.sleep()
 
+        self._clear_fa3_tiling_cache()
         super().sleep(level)
         self._kv_cache_suspended = True
+
+    @staticmethod
+    def _clear_fa3_tiling_cache() -> None:
+        import sys
+
+        fa3_mod = sys.modules.get("vllm_ascend.attention.flash_attention_v3")
+        if fa3_mod is not None:
+            fa3_mod.AscendFlashAttentionMetadataBuilder.clear_tiling_cache()
 
     def disconnect_kv_transfer_peers(self) -> None:
         self._drain_store_send_queues()
@@ -516,6 +525,7 @@ class NPUWorker(GPUWorker):
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
+        self._clear_fa3_tiling_cache()
         super().shutdown()
         # All runners must release their graphs before the static kernel barrier.
         if self._static_kernel_runtime_initialized:

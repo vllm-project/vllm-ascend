@@ -3,6 +3,7 @@
 
 """Dense Ascend attention using flash-attention-npu's device-side FA3 tiling."""
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import ClassVar
 
@@ -236,6 +237,20 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         # Retain these tensors across builds and copy new tiling into them to
         # preserve the device addresses recorded by graph capture.
         self.scheduler_buffers: dict[tuple, dict[_SchedulerSpec, torch.Tensor]] = {}
+        self._scheduler_stamps: dict[tuple, tuple] = {}
+
+    _tiling_cache: ClassVar[OrderedDict[tuple, torch.Tensor]] = OrderedDict()
+    _tiling_cache_max_size: ClassVar[int] = 64
+
+    @classmethod
+    def clear_tiling_cache(cls) -> None:
+        cls._tiling_cache.clear()
+
+    @staticmethod
+    def _tensor_content_key(tensor: torch.Tensor | None, length: int) -> tuple[torch.dtype, bytes] | None:
+        if tensor is None or tensor.device.type != "cpu" or tensor.shape[0] < length:
+            return None
+        return (tensor.dtype, tensor[:length].detach().contiguous().numpy().tobytes())
 
     @classmethod
     def get_cudagraph_support(cls, vllm_config: VllmConfig, kv_cache_spec: AttentionSpec) -> AttentionCGSupport:
@@ -291,16 +306,57 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             # to scheduler_metadata[spec] also updates scheduler_buffers[graph_key].
             scheduler_metadata = self.scheduler_buffers.setdefault(graph_key, {})
         else:
+            graph_key = None
             scheduler_metadata = {}
+        max_seqlen_k = block_tables.shape[1] * self.block_size
+        use_tiling_cache = not torch.npu.is_current_stream_capturing()
+        content_key: tuple | None = None
+        if use_tiling_cache:
+            qsl_key = self._tensor_content_key(common.query_start_loc_cpu, active_reqs + 1)
+            seq_lens_key = self._tensor_content_key(common.seq_lens_cpu, active_reqs)
+            if qsl_key is not None and seq_lens_key is not None:
+                content_key = (qsl_key, seq_lens_key)
         for spec in self.scheduler_specs:
-            tiling = self._get_scheduler_metadata(
-                spec=spec,
-                seq_lens=seq_lens,
-                query_start_loc=query_start_loc,
-                block_tables=block_tables,
-                max_query_len=max_query_len,
-                causal=common.causal,
-            )
+            num_heads, num_kv_heads, head_size, dtype, _scale, softcap, sliding_window = spec
+            cache_key = None
+            if content_key is not None:
+                cache_key = (
+                    self.device.index,
+                    num_heads,
+                    num_kv_heads,
+                    head_size,
+                    dtype,
+                    softcap != 0.0,
+                    sliding_window,
+                    common.causal,
+                    active_reqs,
+                    max_query_len,
+                    max_seqlen_k,
+                    self.block_size,
+                    content_key,
+                )
+                if is_graph_capture_size and spec in scheduler_metadata:
+                    if self._scheduler_stamps.get((graph_key, spec)) == cache_key:
+                        continue
+            tiling = None
+            if cache_key is not None:
+                tiling = self._tiling_cache.get(cache_key)
+                if tiling is not None:
+                    self._tiling_cache.move_to_end(cache_key)
+            if tiling is None:
+                tiling = self._get_scheduler_metadata(
+                    spec=spec,
+                    seq_lens=seq_lens,
+                    query_start_loc=query_start_loc,
+                    block_tables=block_tables,
+                    max_query_len=max_query_len,
+                    causal=common.causal,
+                )
+                if cache_key is not None:
+                    self._tiling_cache[cache_key] = tiling
+                    self._tiling_cache.move_to_end(cache_key)
+                    while len(self._tiling_cache) > self._tiling_cache_max_size:
+                        self._tiling_cache.popitem(last=False)
             if spec in scheduler_metadata:
                 buffer = scheduler_metadata[spec]
                 if tiling.numel() * tiling.element_size() > buffer.untyped_storage().nbytes():
@@ -314,6 +370,8 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 scheduler_metadata[spec] = self._store_scheduler_metadata(buffer[: tiling.numel()], tiling)
             else:
                 scheduler_metadata[spec] = tiling
+            if is_graph_capture_size and cache_key is not None:
+                self._scheduler_stamps[(graph_key, spec)] = cache_key
         pcp_partitioned = common.pcp_partitioned
         num_decode_tokens = 0
         if pcp_partitioned:
