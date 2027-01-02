@@ -15,6 +15,9 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import torch
 import torch.distributed as dist
 from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
@@ -25,6 +28,18 @@ from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
     QuantizedAllReduce,
 )
 from vllm_ascend.distributed.device_communicators.mxfp8_all_reduce import Mxfp8AllReduce
+from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
+
+_decode_capture = ContextVar("decode_capture", default=False)
+
+
+@contextmanager
+def decode_capture_scope():
+    token = _decode_capture.set(True)
+    try:
+        yield
+    finally:
+        _decode_capture.reset(token)
 
 
 class _NpuAll2AllManager:
@@ -151,6 +166,8 @@ class _NpuAll2AllManager:
 
 
 class NPUCommunicator(DeviceCommunicatorBase):
+    _stream_comm: PyHcclCommunicator | None = None
+
     def __init__(
         self,
         cpu_group: dist.ProcessGroup,
@@ -219,10 +236,42 @@ class NPUCommunicator(DeviceCommunicatorBase):
                 self.all2all_manager = None
         return super().retire_device_collectives()
 
-    def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+    def init_stream_all_reduce(self, hidden_size: int) -> None:
+        if self._stream_comm is not None or self.quantized_ar is not None or self.world_size == 1:
+            return
+        comm = PyHcclCommunicator(self.cpu_group, self.device, buffer_mib=8)
+        if comm.disabled:
+            raise RuntimeError("Stream all-reduce requires HCCL")
+        self._stream_hidden_size = hidden_size
+        self._stream_comm = comm
+
+    def destroy(self) -> None:
+        # Replayed graphs retain the handle until the TP group is torn down.
+        comm, self._stream_comm = self._stream_comm, None
+        if comm is not None:
+            try:
+                comm.close()
+            except Exception:
+                logger.exception("Failed to close the stream all-reduce communicator")
+        super().destroy()
+
+    def all_reduce(self, input_: torch.Tensor, *, inplace: bool = False) -> torch.Tensor:
         if self.world_size == 1:
             return input_
-        if self.quantized_ar is not None and self.world_size > 1:
-            return self.quantized_ar.all_reduce(input_)
-        # vLLM registers all_reduce as an out-of-place custom op.
-        return super().all_reduce(input_.clone())
+        if self.quantized_ar is not None:
+            output = self.quantized_ar.all_reduce(input_)
+            return input_.copy_(output) if inplace and output is not input_ else output
+        if (
+            self._stream_comm is not None
+            and _decode_capture.get()
+            and input_.dtype == torch.float16
+            and (input_.ndim == 2 or (input_.ndim == 3 and input_.shape[0] == 1))
+            and 0 < input_.shape[-2] <= 128
+            and input_.shape[-1] == self._stream_hidden_size
+            and input_.is_contiguous()
+            and torch.npu.is_current_stream_capturing()
+        ):
+            # The active ACL graph stream can differ from the warmup stream.
+            return self._stream_comm.all_reduce(input_, stream=torch.npu.current_stream(), inplace=inplace)
+        # Only the in-place MoE custom op may mutate its input.
+        return super().all_reduce(input_ if inplace else input_.clone())

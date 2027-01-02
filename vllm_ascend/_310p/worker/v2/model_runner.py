@@ -168,6 +168,23 @@ class NPUModelRunner310V2(NPUModelRunner):
         self._attn_kv_copy_params: list[tuple[torch.Tensor, torch.Tensor, int]] = []
         self._attn_kv_storage_ptrs: set[int] = set()
 
+        # Warm up the main TP domain before KV cache memory profiling.
+        pc = self.parallel_config
+        if (
+            self.ascend_config.enable_stream_all_reduce
+            and self.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and pc.tensor_parallel_size in (2, 4)
+            and pc.nnodes_within_dp == 1
+            and not pc.enable_dbo
+            and not self.ascend_config.multistream_overlap_shared_expert
+            and vllm_config.speculative_config is None
+        ):
+            from vllm.distributed import get_tp_group
+
+            comm = get_tp_group().device_communicator
+            if comm is not None:
+                comm.init_stream_all_reduce(self.model_config.get_hidden_size())
+
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         super().load_model(load_dummy_weights, *args, **kwargs)
         if self.ascend_config.multistream_overlap_shared_expert:

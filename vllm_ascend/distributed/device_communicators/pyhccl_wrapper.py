@@ -17,6 +17,7 @@
 
 import ctypes
 import platform
+import struct
 from dataclasses import dataclass
 from typing import Any
 
@@ -232,11 +233,24 @@ class HCCLLibrary:
         self.HCCL_CHECK(self._funcs["HcclGetRootInfo"](ctypes.byref(unique_id)))
         return unique_id
 
-    def hcclCommInitRank(self, world_size: int, unique_id: hcclUniqueId, rank: int) -> hcclComm_t:
+    def hcclCommInitRank(
+        self, world_size: int, unique_id: hcclUniqueId, rank: int, buffer_mib: int | None = None
+    ) -> hcclComm_t:
         comm = hcclComm_t()
-        self.HCCL_CHECK(
-            self._funcs["HcclCommInitRootInfo"](world_size, ctypes.byref(unique_id), rank, ctypes.byref(comm))
-        )
+        args = (world_size, ctypes.byref(unique_id), rank)
+        if buffer_mib is not None:
+            init = getattr(self.lib, "HcclCommInitRootInfoConfig", None)
+            capability = getattr(self.lib, "HcclGetCommConfigCapability", None)
+            if init is not None and capability is not None and capability() >= 5:
+                # Use the size-tagged HcclCommConfig v5 ABI, even on newer runtimes.
+                # Header, buffer, determinism, name, UDI, expansion, traffic class, service level.
+                layout = struct.Struct("@NIIQII128s128sIII")
+                unset = 0xFFFFFFFF
+                config = layout.pack(layout.size, 0xF0F0F0F0, 5, 0, buffer_mib, unset, b"", b"", 0, unset, unset)
+                self.HCCL_CHECK(init(*args, config, ctypes.byref(comm)))
+                return comm
+            logger.warning_once("HCCL per-communicator buffer configuration unavailable, using the default size.")
+        self.HCCL_CHECK(self._funcs["HcclCommInitRootInfo"](*args, ctypes.byref(comm)))
         return comm
 
     def hcclAllReduce(

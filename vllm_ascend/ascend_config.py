@@ -1003,6 +1003,7 @@ class AscendConfig:
     # numerical equivalence and performance are qualified on supported NPUs.
     gdn_internal_prefill_checkpoints: bool = False
     enable_shared_expert_dp: bool = False
+    enable_stream_all_reduce: bool = False
     # Kept for compatibility after vLLM removed the sequence-parallel compilation pass.
     enable_sp_by_pass: bool = False
     # TODO(27Q1): Remove enable_kv_nz compatibility field and key strip in 2027 Q1

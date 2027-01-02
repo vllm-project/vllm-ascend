@@ -18,10 +18,12 @@ do not insert a full ``synchronize()`` here (it regresses small-model MTP).
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import Any
 
 import torch
 import torch.nn as nn
+from vllm.config.compilation import CUDAGraphMode
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -69,8 +71,7 @@ class ModelAclGraphManager310(ModelAclGraphManager):
         pcp_manager: Any = None,
         pp_handler: PPHandler | None = None,
     ) -> None:
-        speculative = self.vllm_config.speculative_config is not None
-        if not speculative or not self.cudagraph_mode.has_full_cudagraphs():
+        with self._capture_context():
             return super().capture(
                 model,
                 model_state,
@@ -85,6 +86,22 @@ class ModelAclGraphManager310(ModelAclGraphManager):
                 pcp_manager=pcp_manager,
                 pp_handler=pp_handler,
             )
+
+    @contextmanager
+    def _capture_context(self):
+        if self.vllm_config.speculative_config is None:
+            # Encoder and inner graphs are captured separately by the runner.
+            if self.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
+                from vllm_ascend.distributed.device_communicators.npu_communicator import decode_capture_scope
+
+                with decode_capture_scope():
+                    yield
+            else:
+                yield
+            return
+        if not self.cudagraph_mode.has_full_cudagraphs():
+            yield
+            return
 
         # Lazy import: attention_v1 pulls DeviceOperator and circularizes at module load.
         from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -111,19 +128,6 @@ class ModelAclGraphManager310(ModelAclGraphManager):
 
         AscendInputBatch.make_dummy = make_dummy_mtp  # type: ignore[method-assign]
         try:
-            return super().capture(
-                model,
-                model_state,
-                input_buffers,
-                intermediate_tensors,
-                block_tables,
-                attn_groups,
-                kv_cache_config,
-                use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
-                lora_capture_hook=lora_capture_hook,
-                progress_bar_desc=progress_bar_desc,
-                pcp_manager=pcp_manager,
-                pp_handler=pp_handler,
-            )
+            yield
         finally:
             AscendInputBatch.make_dummy = orig_make_dummy  # type: ignore[method-assign]
