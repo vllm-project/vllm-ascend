@@ -858,7 +858,15 @@ class ECMemcacheConnector(ECConnectorBase):
                 t.data_ptr(),
                 t.nbytes,
             )
+            if res is None:
+                # put_from already logged the underlying failure; don't report a bogus code.
+                return
             if res != 0:
+                logger.error(
+                    "EC PUT backend returned error code %s for mm_hash=%s",
+                    res,
+                    mm_hash,
+                )
                 return
         except Exception:
             logger.exception("EC PUT failed: mm_hash=%s", mm_hash)
