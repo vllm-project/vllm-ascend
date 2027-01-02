@@ -11,7 +11,8 @@
     - `needs_copy = aligned_new_computed >= num_tokens_running_state`; `accept_token_bias = aligned_new_computed - num_tokens_running_state`; `dest_block_idx = aligned_new_computed // block_size - 1`
     - Conv state (`conv_width > 0`): copy `src_block[accept_token_bias :]` → `dest_block[: conv_width - accept_token_bias]` (element count `(conv_width - bias) * inner_size`; DS `dim-first` layout copies per-dim rows instead)
     - Temporal state (`conv_width == 0`): copy whole block `block_table[r, src_block_idx + accept_token_bias]` → `block_table[r, dest_block_idx]` (`inner_size` elements)
-    - When `needs_copy` and `src_block_idx == dest_block_idx`: write `num_accepted_tokens[r] = 1` (in place, or to the output buffer at slot `r` when provided) and skip the copy if `accept_token_bias == 0`
+    - Positional state (`conv_width < 0`): copy whole block `block_table[r, src_block_idx]` → `block_table[r, dest_block_idx]` (`inner_size` elements, ignoring `accept_token_bias`)
+    - When `needs_copy` and `src_block_idx == dest_block_idx`: write `num_accepted_tokens[r] = 1` (in place, or to the output buffer at slot `r` when provided) and skip the copy if `accept_token_bias == 0` or `conv_width < 0`
 - **Algorithm flow** (processed per `(request, state)` program, independently):
   1. Grid `(num_reqs, num_layers * num_state_types [, TEMPORAL_TILES])` — `program_id(1)` indexes pre-flattened per-layer/per-state-type metadata directly. Bounds-check batch row `b = program_id(0)` against `num_reqs`, then resolve slot `r` as above and skip negative mappings. A mapped slot can be greater than or equal to `num_reqs`.
   2. Load all decision scalars at slot `r`, recompute the copy decision, and early-return when no copy is needed.
@@ -37,7 +38,7 @@
 | `state_block_strides_ptr` | Input | Bytes per cache block for each state | int64 | ND, per-state |
 | `state_elem_sizes_ptr` | Input | Element size in bytes for each state | int32 | ND, per-state |
 | `state_inner_sizes_ptr` | Input | Number of elements in the inner dimensions for each state | int64 | ND, per-state |
-| `state_conv_widths_ptr` | Input | Conv width for conv states; `0` marks a temporal state | int32 | ND, per-state |
+| `state_conv_widths_ptr` | Input | Conv width for conv states; `0` marks a temporal state; `< 0` marks a positional state | int32 | ND, per-state |
 | `state_group_indices_ptr` | Input | Maps `state_idx` to its block-table group index | int32 | ND, per-state |
 | `state_dim_row_count_ptr` | Input | Per-block dim row count for DS conv states (`0` keeps the single-region path) | int32 | ND, per-state |
 | `state_dim_row_stride_ptr` | Input | Bytes between dim rows for DS conv states | int64 | ND, per-state |
@@ -60,7 +61,7 @@
 - For example, `num_reqs=3` and `idx_mapping=[7, -1, 2]` select decision entries, block-table rows, and accepted-token output entries at slots `7` and `2`; the middle batch row is skipped. These buffers must cover at least eight slots even though the launch has only three batch rows.
 - A separate accepted-token output buffer is not a packed batch result: only slots satisfying the accepted-count update condition are written, and all other entries retain their previous contents. Callers must initialize any other output entries they need. `PRECOMPUTED_NEW_COMPUTED` changes the meaning of the computed-token count, not the indexing contract.
 - The cached Mamba alignment context and captured graphs reference persistent buffer addresses. Keep that storage valid across invocations, update mappings and per-slot contents for each batch, and rebuild affected context metadata and recapture affected graphs if the referenced storage is replaced.
-- A state is a conv state iff `conv_width > 0`; `conv_width == 0` selects the temporal path. `CONV_STATE_DIM_FIRST` must match the conv state layout (`[block, state_len, inner]` vs DS `[block, dim, state_len]`).
+- A state is a conv state iff `conv_width > 0`; `conv_width == 0` selects the temporal path (`src_block_idx + accept_token_bias`); `conv_width < 0` selects the positional path (`src_block_idx`, ignoring `accept_token_bias`). `CONV_STATE_DIM_FIRST` must match the conv state layout (`[block, state_len, inner]` vs DS `[block, dim, state_len]`).
 - Temporal copy size uses the natural data size `inner_size * elem_size`, not `state_block_stride` (the page stride can exceed the data when the state tensor uses `as_strided` page padding).
 - `block_size`, `COPY_BLOCK_SIZE`, `CONV_STATE_DIM_FIRST`, `HAS_IDX_MAPPING`, `PRECOMPUTED_NEW_COMPUTED` (and `TEMPORAL_TILES`) are compile-time `constexpr`; `num_reqs` is a runtime parameter to avoid recompilation per batch.
 - Only for inference (speculative-decode decode step) on NPU.

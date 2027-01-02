@@ -159,3 +159,76 @@ def test_precopy_matches_reference(conv_dim_first, has_idx_mapping, request_slot
         # so writing another request's state cannot pass this check.
         torch.testing.assert_close(convs[layer].cpu(), conv_ref[layer], rtol=0, atol=0)
         torch.testing.assert_close(ssms[layer].cpu(), ssm_ref[layer], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("zero_temporal_bias", [False, True])
+@pytest.mark.parametrize("temporal_tiles", [1, 4])
+def test_precopy_positional_state_ignores_token_bias(zero_temporal_bias, temporal_tiles):
+    """Positional states (conv_width < 0) copy from src_col regardless of token_bias."""
+    device = torch.device("npu:0")
+    torch.manual_seed(7)
+    num_reqs = 4
+    num_blocks = num_reqs * MAX_COLS + 1
+    block_table = torch.arange(1, num_blocks, dtype=torch.int32, device=device).reshape(num_reqs, MAX_COLS)
+    src_col = torch.tensor([-1, 1, 1, 2], dtype=torch.int32, device=device)
+    dst_col = torch.tensor([0, 1, 0, 0], dtype=torch.int32, device=device)
+    bias = torch.tensor([0, 2, 2, 3], dtype=torch.int32, device=device)
+
+    pos_state = torch.randn((num_blocks, *SSM_SHAPE), dtype=torch.float32, device=device)
+    tmp_state = torch.randn((num_blocks, *SSM_SHAPE), dtype=torch.float32, device=device)
+    pos_ref = pos_state.cpu().clone()
+    tmp_ref = tmp_state.cpu().clone()
+    bt_cpu = block_table.cpu()
+    for req_idx in range(num_reqs):
+        sc, dc, tb = int(src_col[req_idx]), int(dst_col[req_idx]), int(bias[req_idx])
+        if sc < 0 or sc == dc:
+            continue
+        pos_ref[int(bt_cpu[req_idx, dc])] = pos_ref[int(bt_cpu[req_idx, sc])].clone()
+        tmp_src_col = sc if zero_temporal_bias else sc + tb
+        tmp_ref[int(bt_cpu[req_idx, dc])] = tmp_ref[int(bt_cpu[req_idx, tmp_src_col])].clone()
+
+    def _t(values, dtype):
+        return torch.tensor(values, dtype=dtype, device=device)
+
+    base = _t([pos_state.data_ptr(), tmp_state.data_ptr()], torch.int64)
+    block_stride = _t(
+        [pos_state.stride(0) * pos_state.element_size(), tmp_state.stride(0) * tmp_state.element_size()],
+        torch.int64,
+    )
+    elem_size = _t([pos_state.element_size(), tmp_state.element_size()], torch.int32)
+    inner_size = _t([pos_state[0].numel(), tmp_state[0].numel()], torch.int64)
+    conv_width = _t([-1, 0], torch.int32)
+    group = torch.zeros(2, dtype=torch.int32, device=device)
+    zeros_i32 = torch.zeros(2, dtype=torch.int32, device=device)
+    zeros_i64 = torch.zeros(2, dtype=torch.int64, device=device)
+    block_table_ptrs = _t([block_table.data_ptr()], torch.int64)
+
+    precopy_mamba_align_fused_kernel[(num_reqs, 2, temporal_tiles)](
+        dst_col,
+        src_col,
+        bias,
+        block_table_ptrs,
+        block_table.stride(0),
+        base,
+        block_stride,
+        elem_size,
+        inner_size,
+        conv_width,
+        group,
+        zeros_i32,
+        zeros_i64,
+        None,
+        num_reqs,
+        COPY_BLOCK_SIZE=128,
+        CONV_STATE_DIM_FIRST=False,
+        HAS_IDX_MAPPING=False,
+        ZERO_TEMPORAL_TOKEN_BIAS=zero_temporal_bias,
+        TEMPORAL_TILES=temporal_tiles,
+    )
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(pos_state.cpu(), pos_ref, rtol=0, atol=0)
+    torch.testing.assert_close(tmp_state.cpu(), tmp_ref, rtol=0, atol=0)

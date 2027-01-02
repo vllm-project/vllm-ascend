@@ -419,3 +419,73 @@ def test_kimi_k3_full_recurrent_layer_grid(tp):
     for data, (size, _, _, _), (source, guard) in zip(storage, state_specs_per_layer, expected):
         assert torch.equal(data[0, :size].cpu(), source)
         assert torch.equal(data[0, size:].cpu(), guard)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("skip_temporal", [False, True])
+@pytest.mark.parametrize("temporal_tiles", [1, 2])
+def test_postprocess_positional_state_ignores_accept_token_bias(skip_temporal, temporal_tiles):
+    """Positional states (conv_width < 0) copy from src_block_idx even when accept_token_bias > 0."""
+    torch.manual_seed(11)
+    state_bytes = 4096
+    guard_bytes = 64
+    num_blocks = 12
+    pos_state = torch.randint(0, 256, (num_blocks, state_bytes + guard_bytes), dtype=torch.uint8, device="npu")
+    tmp_state = torch.randint(0, 256, (num_blocks, state_bytes + guard_bytes), dtype=torch.uint8, device="npu")
+    pos_ref = pos_state.cpu().clone()
+    tmp_ref = tmp_state.cpu().clone()
+
+    # req 0: src=1 -> dst=0 with accept_token_bias=2 (running=126, new_computed=129, accepted=4)
+    # req 1: src=0 == dst=0 with accept_token_bias=2 (running=126, new_computed=129, accepted=4)
+    #        -> positional self-copy is a no-op, accepted_out normalized to 1.
+    block_table = torch.tensor(
+        [
+            [0, 1, 2, 3, 4, 5],
+            [6, 7, 8, 9, 10, 11],
+        ],
+        dtype=torch.int32,
+        device="npu",
+    )
+    pos_ref[0, :state_bytes] = pos_ref[1, :state_bytes].clone()
+    if not skip_temporal:
+        tmp_ref[0, :state_bytes] = tmp_ref[3, :state_bytes].clone()
+        tmp_ref[6, :state_bytes] = tmp_ref[8, :state_bytes].clone()
+
+    def _t(values, dtype=torch.int64):
+        return torch.tensor(values, dtype=dtype, device="npu")
+
+    accepted_out = _t([99, 99], torch.int32)
+    postprocess_mamba_fused_kernel[(2, 2, temporal_tiles)](
+        _t([4, 4], torch.int32),
+        _t([1, 0], torch.int32),
+        None,
+        _t([129, 129], torch.int32),
+        None,
+        _t([block_table.data_ptr()]),
+        block_table.stride(0),
+        _t([pos_state.data_ptr(), tmp_state.data_ptr()]),
+        _t([pos_state.stride(0), tmp_state.stride(0)]),
+        _t([4, 4], torch.int32),
+        _t([state_bytes // 4, state_bytes // 4]),
+        _t([-1, 0], torch.int32),
+        _t([0, 0], torch.int32),
+        _t([0, 0], torch.int32),
+        _t([0, 0]),
+        accepted_out,
+        None,
+        2,
+        block_size=128,
+        COPY_BLOCK_SIZE=1024,
+        CONV_STATE_DIM_FIRST=False,
+        HAS_IDX_MAPPING=False,
+        PRECOMPUTED_NEW_COMPUTED=True,
+        SKIP_TEMPORAL_STATE_COPY=skip_temporal,
+        TEMPORAL_TILES=temporal_tiles,
+    )
+    torch.npu.synchronize()
+    assert torch.equal(pos_state.cpu(), pos_ref)
+    assert torch.equal(tmp_state.cpu(), tmp_ref)
+    assert torch.equal(accepted_out.cpu(), torch.tensor([99, 1], dtype=torch.int32))
