@@ -350,6 +350,7 @@ def test_linear_batch_invariant_nd_precision(dtype, input_shape):
     ("alpha", "beta"),
     [
         pytest.param(0.5, 2.0, id="scaled-matmul-and-input"),
+        pytest.param(1.0, 2.0, id="fused-scaled-bias"),
         pytest.param(0.0, 1.0, id="input-only"),
         pytest.param(1.0, 0.0, id="matmul-only"),
     ],
@@ -370,9 +371,15 @@ def test_addmm_batch_invariant_alpha_beta_precision(dtype, alpha, beta):
         device=DEVICE,
     )
 
+    if beta == 0.0:
+        input_[0::3] = float("nan")
+        input_[1::3] = float("inf")
+        input_[2::3] = float("-inf")
+
     actual = addmm_batch_invariant(input_, mat1, mat2, alpha=alpha, beta=beta)
-    expected = alpha * (mat1.cpu().float() @ mat2.cpu().float())
-    expected = (expected + beta * input_.cpu().float()).to(dtype)
+    expected = torch.addmm(input_.cpu().float(), mat1.cpu().float(), mat2.cpu().float(), beta=beta, alpha=alpha).to(
+        dtype
+    )
 
     assert_kernel_close(actual, expected)
 
