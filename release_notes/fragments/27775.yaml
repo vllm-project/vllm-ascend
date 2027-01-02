@@ -1,0 +1,6 @@
+pr: 27775
+entries:
+  - category: performance
+    text: >-
+      Qwen3.5-VL multi-image requests with device normalization on Ascend
+      avoid an extra host-side copy when packing RGB images into a batch.
