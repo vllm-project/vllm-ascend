@@ -2,5 +2,7 @@ pr: 12316
 entries:
   - category: bugfix
     text: >-
-      Direct imports of the installed Ascend extension now find the wheel's
-      custom operators even when ASCEND_CUSTOM_OPP_PATH is unset.
+      Direct Python imports of the installed Ascend extension now register
+      the wheel's custom operators when ASCEND_CUSTOM_OPP_PATH is unset or
+      empty. Import before CANN caches the operator registry. Explicit
+      vendor paths are preserved.

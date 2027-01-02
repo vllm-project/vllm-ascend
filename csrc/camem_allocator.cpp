@@ -17,6 +17,9 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
+
+#include "aclnn_torch_adapter/op_api_paths.h"
 
 extern "C" {
 
@@ -348,6 +351,56 @@ static struct PyModuleDef camem_allocator_module = {
     PyModuleDef_HEAD_INIT, "camem_allocator",
     "CANN-mem-based allocator for NPUPluggableAllocator", -1, module_methods};
 
+// Direct extension imports skip bootstrap_custom_op_env(). Resolving the
+// op_api DSO is insufficient: CANN also needs the vendor's op_impl index
+// before it builds its kernel registry. Do not initialize a device here.
+static int register_packaged_vendor() try {
+  const char* key = "ASCEND_CUSTOM_OPP_PATH";
+  const char* configured = std::getenv(key);
+  if (configured && *configured) {
+    return 0;
+  }
+  const auto vendor = vllm_ascend::op_api::packaged_vendor_path();
+  if (vendor.empty() || vendor.find(':') != std::string::npos ||
+      access((vendor + "/op_api/lib/libcust_opapi.so").c_str(), R_OK) != 0 ||
+      access((vendor + "/op_impl/ai_core/tbe/kernel/config").c_str(), X_OK) != 0) {
+    return 0;
+  }
+
+  // CANN searches custom paths before config.ini. Keep installed vendors
+  // ahead of the wheel for both kernel registration and symbol lookup.
+  std::string paths;
+  for (const auto& path : vllm_ascend::op_api::default_vendor_paths()) {
+    if (path == vendor) {
+      return 0;  // Already registered, possibly through a symlink.
+    }
+    if (path.find(':') == std::string::npos) {
+      paths += path + ":";
+    }
+  }
+  paths += vendor;
+
+  // os.environ updates libc as well. setenv alone would leave Python and
+  // subprocesses launched with an explicit copy of os.environ out of sync.
+  PyObject* os = PyImport_ImportModule("os");
+  if (!os) {
+    return -1;
+  }
+  PyObject* env = PyObject_GetAttrString(os, "environ");
+  Py_DECREF(os);
+  if (!env) {
+    return -1;
+  }
+  PyObject* value = PyUnicode_DecodeFSDefault(paths.c_str());
+  int status = value ? PyMapping_SetItemString(env, key, value) : -1;
+  Py_XDECREF(value);
+  Py_DECREF(env);
+  return status;
+} catch (const std::exception& e) {
+  PyErr_SetString(PyExc_ImportError, e.what());
+  return -1;
+}
+
 PyMODINIT_FUNC PyInit_vllm_ascend_C(void) {
 #ifdef VLLM_ASCEND_GUARD_DIRECT_KERNEL_SOC
   if (direct_kernel_soc_query_failed()) {
@@ -359,8 +412,9 @@ PyMODINIT_FUNC PyInit_vllm_ascend_C(void) {
 #endif
   // Initialize the module
   PyObject* module = PyModule_Create(&camem_allocator_module);
-  if (!module) {
-    return NULL;
+  if (module && register_packaged_vendor() < 0) {
+    Py_DECREF(module);
+    return nullptr;
   }
   return module;
 }
