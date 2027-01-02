@@ -1,0 +1,8 @@
+pr: 24431
+entries:
+  - category: bugfix
+    text: >-
+      Fixed KDA prefill when --mamba-ssm-cache-dtype bfloat16 is enabled by
+      upcasting non-FP32 initial states to contiguous FP32 before invoking the
+      chunk KDA kernel while preserving zero-copy passthrough for FP32 caches.
+    model: kimi-k3
