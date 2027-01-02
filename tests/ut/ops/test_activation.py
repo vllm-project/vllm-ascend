@@ -70,6 +70,14 @@ def test_SiluAndMul_forward(
     assert torch.allclose(out, expected_out)
 
 
+def test_can_use_triton_swiglu_rejects_cpu_tensors():
+    from vllm_ascend.ops.activation import _can_use_triton_swiglu
+
+    with patch("vllm_ascend.ops.activation.swiglu_triton_op", object()):
+        cpu_tensor = torch.zeros(2, 8, dtype=torch.bfloat16)
+        assert not _can_use_triton_swiglu(cpu_tensor)
+
+
 @patch("torch_npu.npu_clipped_swiglu", side_effect=lambda x, **kwargs: x[..., : x.shape[-1] // 2] + 1)
 def test_SiluAndMulWithClamp_forward(
     mock_clipped_swiglu,

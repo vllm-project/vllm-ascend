@@ -24,8 +24,16 @@ from vllm.model_executor.layers.activation import (
     SwigluOAIAndMul,
     SwigluStepAndMul,
 )
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_op import DeviceOperator
+
+if HAS_TRITON:
+    from vllm_ascend.ops.triton.activation.swiglu import register_swiglu_warmup
+
+    swiglu_triton_op = torch.ops.vllm.swiglu_triton
+else:
+    swiglu_triton_op = None
 
 
 class AscendQuickGELU(QuickGELU):
@@ -34,10 +42,27 @@ class AscendQuickGELU(QuickGELU):
         return out
 
 
+def _can_use_triton_swiglu(x: torch.Tensor) -> bool:
+    return (
+        swiglu_triton_op is not None
+        and x.device.type == "npu"
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.ndim > 0
+        and x.shape[-1] % 2 == 0
+        and x.is_contiguous()
+    )
+
+
 class AscendSiluAndMul(SiluAndMul):
+    def __init__(self, *, compile_native: bool = True):
+        super().__init__(compile_native=compile_native)
+        if swiglu_triton_op is not None:
+            register_swiglu_warmup()
+
     def forward_oot(self, x: torch.Tensor) -> torch.Tensor:
-        out = torch_npu.npu_swiglu(x)
-        return out
+        if _can_use_triton_swiglu(x):
+            return swiglu_triton_op(x)
+        return torch_npu.npu_swiglu(x)
 
 
 class AscendSiluAndMulWithClamp(SiluAndMulWithClamp):
