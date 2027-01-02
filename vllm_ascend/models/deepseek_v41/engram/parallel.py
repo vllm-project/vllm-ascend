@@ -34,6 +34,7 @@ def engram_gathered_num_tokens() -> int:
     context = get_forward_context()
     if (
         not getattr(context, "in_profile_run", False)
+        and not (getattr(context, "additional_kwargs", None) or {}).get("in_profile_run", False)
         and not getattr(context, "engram_uniform_dp_warmup", False)
         and is_pd_decode_recompute_scheduler_enabled()
     ):

@@ -241,11 +241,9 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_moe_backends(cls) -> dict[str, type[Any]]:
-        from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DEEPGEMM_MEGA_MOE_OPT_BACKEND, DeepGemmExperts
+        from vllm_ascend.ops.fused_moe.mega_moe_backend import get_out_of_tree_mega_moe_backends
 
-        return {
-            DEEPGEMM_MEGA_MOE_OPT_BACKEND: DeepGemmExperts,
-        }
+        return get_out_of_tree_mega_moe_backends()
 
     @classmethod
     def get_accelerator_view_from_cpu_tensor(cls, cpu_tensor: torch.Tensor) -> torch.Tensor:

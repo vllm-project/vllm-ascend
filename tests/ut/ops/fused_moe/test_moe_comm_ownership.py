@@ -8,8 +8,9 @@ import pytest
 import torch
 
 from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.ops.fused_moe import deepgemm_mega_moe, mega_moe_backend
 from vllm_ascend.ops.fused_moe import moe_comm_method as comm
-from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
+from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts, DeepGemmPackedWeights
 
 
 @pytest.mark.parametrize(
@@ -20,7 +21,11 @@ def test_model_snapshots_and_layer_lookup_survive_draft_registration(
     monkeypatch, ep_size, requested, target_declares, draft_declares
 ):
     monkeypatch.setattr(comm, "_MoECommMethods", {})
-    monkeypatch.setattr(comm, "is_deepgemm_mega_moe_requested", lambda: requested)
+    monkeypatch.setattr(
+        mega_moe_backend,
+        "_get_requested_moe_backend",
+        lambda _cfg=None: "deep_gemm_mega_moe" if requested else "auto",
+    )
     for name in (
         "AllGatherCommImpl",
         "AlltoAllCommImpl",
@@ -29,8 +34,10 @@ def test_model_snapshots_and_layer_lookup_survive_draft_registration(
         "DeepGemmFusedMC2CommImpl",
     ):
         monkeypatch.setattr(comm, name, lambda config, name=name: SimpleNamespace(moe_config=config, backend=name))
-    monkeypatch.setattr(comm, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
-    monkeypatch.setattr(comm, "deepgemm_device_supported", lambda _: True)
+    monkeypatch.setattr(
+        deepgemm_mega_moe, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True)
+    )
+    monkeypatch.setattr(deepgemm_mega_moe, "deepgemm_device_supported", lambda _: True)
     target = SimpleNamespace(ep_group=object(), ep_size=ep_size, num_experts=384, num_local_experts=384 // ep_size)
     draft_experts = target.num_experts if requested and not draft_declares else 128
     draft = SimpleNamespace(
@@ -44,6 +51,8 @@ def test_model_snapshots_and_layer_lookup_survive_draft_registration(
     draft_snapshot = {kind: comm.get_moe_comm_method(kind) for kind in MoECommType}
     assert target.deepgemm_packed_weights is target_layout
     assert draft.deepgemm_packed_weights is draft_layout
+    assert target.mega_moe_backend_cls is (DeepGemmExperts if ep_size > 1 and requested and target_declares else None)
+    assert draft.mega_moe_backend_cls is (DeepGemmExperts if ep_size > 1 and requested and draft_declares else None)
     if ep_size > 1:
         assert target_snapshot[MoECommType.FUSED_MC2].backend == (
             "DeepGemmFusedMC2CommImpl" if requested and target_declares else "FusedMC2CommImpl"

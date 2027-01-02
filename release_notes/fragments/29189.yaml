@@ -1,0 +1,20 @@
+pr: 29189
+entries:
+  - category: feature
+    model: DeepSeek-V4.1-Flash
+    hardware: [A5]
+    text: >-
+      Added independent DeepEP MegaMoE backends (`deepep_mega_moe` and
+      `deepep_mega_moe_opt`) and configuration-driven FlashInfer-Ascend
+      MegaMHC routing for DeepSeek V4.1 on 28/32/36-core Ascend 950 devices
+      via `--kernel-config '{"moe_backend": "deepep_mega_moe" | "deepep_mega_moe_opt"}'`.
+      DeepEP and DeepGEMM MoE backend switches, comm-setup gates, and expert
+      implementations are cleanly decoupled so existing `deep_gemm_mega_moe*`
+      and W8A8MXFP deployments on Ascend 950 remain unchanged.
+  - category: bugfix
+    model: DeepSeek-V4.1-Flash
+    hardware: [A5]
+    text: >-
+      Fixed DeepSeek V4.1 Engram v2 entering the fixed-slot gather path during
+      ModelRunnerV2 profile runs under PD decode recompute scheduling, which
+      caused cross-DP token-count mismatches.

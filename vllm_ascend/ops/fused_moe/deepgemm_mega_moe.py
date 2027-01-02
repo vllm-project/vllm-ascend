@@ -8,7 +8,7 @@ fused dispatch/GEMM/SwiGLU/combine operation, including the shared FP8 experts.
 Each EP rank owns a contiguous range of physical expert slots.
 """
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 import torch_npu
@@ -17,8 +17,11 @@ from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config, is_optimized_deepgemm_mega_moe_requested
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
+from vllm_ascend.ops.fused_moe.mega_moe_backend import MegaMoEBackend
+from vllm_ascend.quantization.quant_type import QuantType
 
 DEEPGEMM_MEGA_MOE_OPT_BACKEND = "deep_gemm_mega_moe_opt"
 # Launch-grid compatibility groups: 28-core uses native 28-core kernels, while
@@ -110,8 +113,26 @@ class DeepGemmPackedWeights(NamedTuple):
     mma_type: str = "fp8xfp4"
 
 
-class DeepGemmExperts:
+class DeepGemmExperts(MegaMoEBackend):
     """One layer's weights over process-group-owned symmetric scratch."""
+
+    @classmethod
+    def is_supported(
+        cls,
+        moe_config: Any,
+        quant_type: QuantType,
+        packed_weights: Any,
+        *,
+        backend_name: str,
+    ) -> bool:
+        return bool(
+            moe_config.ep_size > 1
+            and quant_type in (QuantType.W4A8MXFP, QuantType.W8A8MXFP)
+            and packed_weights is not None
+            and not (backend_name == DEEPGEMM_MEGA_MOE_OPT_BACKEND and packed_weights.mma_type != "fp8xfp4")
+            and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
+            and deepgemm_device_supported(moe_config.ep_group)
+        )
 
     def __init__(self, layer):
         config = get_current_vllm_config()
