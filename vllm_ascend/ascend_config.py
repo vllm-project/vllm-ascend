@@ -398,7 +398,17 @@ def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.exp
 # Keys of additional_config.eplb_config (and of its stair_config) that the
 # Model Runner V2 EPLB supports. Any other key is warned about and left out of
 # the typed config.
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
+_V2_EPLB_CONFIG_FIELDS = frozenset(
+    {
+        "load_collection_phase",
+        "mode",
+        "expert_placement_path",
+        "stair_config",
+        "burst_layers",
+        "hixl_chunk_bytes_cap",
+        "hixl_max_transfers_per_wave",
+    }
+)
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 
@@ -412,6 +422,9 @@ class EplbConfig:
     mode: Literal["dynamic", "static"] = "dynamic"
     stair_config: StairConfig = dataclasses.field(default_factory=StairConfig)
     expert_placement_path: str | None = None
+    burst_layers: int | None = Field(default=None, strict=True, ge=1)
+    hixl_chunk_bytes_cap: int | None = Field(default=None, strict=True, ge=1)
+    hixl_max_transfers_per_wave: int | None = Field(default=None, strict=True, ge=1)
 
     @classmethod
     def from_additional_config(cls, eplb_config: Any) -> EplbConfig:

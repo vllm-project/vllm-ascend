@@ -29,10 +29,12 @@ from vllm.model_executor.model_loader import utils as _loader_utils
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
+from vllm_ascend import ascend_config
 from vllm_ascend.distributed.eplb.eplb_communicator import (
     AscendGlooEplbCommunicator,
     AscendHixlEplbCommunicator,
 )
+from vllm_ascend.distributed.eplb.hixl_throttling import FabricArbiterPolicy
 from vllm_ascend.distributed.eplb.eplb_state import (
     ASYNC_EPLB_CYCLE_COMMITTED_LOG,
     EXPERT_MAPPING_EP_SIZE,
@@ -348,10 +350,18 @@ def _wrap_communicator_factory(original_factory):
                 all_expert_weights=bound.arguments["expert_weights"],
             )
         if backend == "hixl":
+            cfg = ascend_config._ASCEND_CONFIG
+            eplb_cfg = cfg.eplb_config if cfg is not None else ascend_config.EplbConfig()
+            throttle_policy = FabricArbiterPolicy(
+                max_transfers_per_rank_per_wave=eplb_cfg.hixl_max_transfers_per_wave,
+                chunk_bytes_cap=eplb_cfg.hixl_chunk_bytes_cap,
+                burst_layers=eplb_cfg.burst_layers,
+            )
             return AscendHixlEplbCommunicator(
                 cpu_group=bound.arguments["group_coordinator"].cpu_group,
                 all_expert_weights=bound.arguments["expert_weights"],
                 expert_buffer=bound.arguments["expert_buffer"],
+                throttle_policy=throttle_policy,
             )
         return original_factory(*bound.args, **bound.kwargs)
 
@@ -632,6 +642,10 @@ def _wrap_async_worker(original_worker):
                 )
 
                 for index, layer_idx in enumerate(changed_layers):
+                    burst_layers = getattr(model_state.communicator, "burst_layers", None)
+                    if burst_layers and index and index % burst_layers == 0 and stream is not None:
+                        with gpu_sync_allowed():
+                            stream.record_event().synchronize()
                     flag = torch.tensor([int(model_state.rebalanced)], dtype=torch.int32, device="cpu")
                     torch.distributed.all_reduce(flag, group=eplb_cpu_group)
                     if int(flag.item()) != eplb_cpu_group.size():

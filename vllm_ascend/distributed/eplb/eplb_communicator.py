@@ -26,6 +26,7 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip, get_open_port, join_host_port
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.distributed.eplb.hixl_throttling import FabricArbiterPolicy, HixlTransferPacer
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
@@ -719,6 +720,7 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
         cpu_group: ProcessGroup,
         all_expert_weights: Sequence[Sequence[Any]],
         expert_buffer: Sequence[Any],
+        throttle_policy: FabricArbiterPolicy | None = None,
     ) -> None:
         self._cpu_group = cpu_group
         self._rank = cpu_group.rank()
@@ -727,6 +729,8 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
         # HIXL READs land in the buffer of every layout, so the session has to register all of them.
         group_buffers = self._init_receive_buffers(expert_buffer, all_expert_weights)
         self._expert_buffer = tuple(view for group in group_buffers for view in group)
+        self._pacer = HixlTransferPacer(throttle_policy)
+        self.burst_layers = self._pacer.policy.burst_layers
         self._stream: torch.Stream | None = None
         self._consumed_event: torch.Event | None = None
         self._session: _HixlSession | None = None
@@ -888,13 +892,24 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
                     # First layer and callers without a consumption event.
                     stream = self._stream if self._stream is not None else torch.accelerator.current_stream()
                     stream.record_event().synchronize()
-            session._start_transfers(self._pending_reads)
+            waves = self._pacer.iter_waves(self._pending_reads) if self._pacer.policy.enabled else []
+            if not waves:
+                session._start_transfers(self._pending_reads)
         except Exception as error:
             local_error = error
+            waves = []
         launch_finished_at = time.perf_counter()
-        request_count = len(session._requests)
+        request_count = 0
         try:
-            session._wait_for_transfers(session._requests)
+            if waves:
+                for wave_idx, wave_reads in enumerate(waves):
+                    session._start_transfers(wave_reads)
+                    request_count += len(session._requests)
+                    session._wait_for_transfers(session._requests)
+                    self._pacer.pace_after_wave(wave_idx, len(waves))
+            else:
+                request_count = len(session._requests)
+                session._wait_for_transfers(session._requests)
         except Exception as error:
             local_error = local_error or error
         transfer_finished_at = time.perf_counter()
