@@ -29,7 +29,7 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
 from vllm_ascend.compilation import acl_graph
-from vllm_ascend.utils import SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME
+from vllm_ascend.utils import SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME, vllm_version_is
 
 
 class SleepWakeupManager:
@@ -83,6 +83,11 @@ class AclGraphSleepWakeupManager:
 
     @staticmethod
     def reset_graph_manager(model_runner: Any) -> None:
+        if not vllm_version_is("0.36.0"):
+            # The runner releases its components and resets the global graph pool.
+            model_runner.release_graphs()
+            return
+
         if model_runner.cudagraph_manager is not None:
             model_runner.cudagraph_manager.release_graphs()
 

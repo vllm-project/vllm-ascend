@@ -973,6 +973,8 @@
 #       first-tensor wrapper in patch_attn_utils.py.
 #       Preserve #55688's ReplaySSM tracker collection for inherited scheduler
 #       block copies when the supported upstream exports that collector.
+#       On main, follow vLLM #76697 and release existing graph recordings
+#       before constructing the replacement manager.
 #    Related PR (if no, explain why):
 #       No upstream PR linked; this adapts Ascend multi-tensor allocations.
 #    Future Plan:
