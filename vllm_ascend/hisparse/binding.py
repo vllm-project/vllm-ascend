@@ -247,7 +247,17 @@ def hisparse_indexer_transfer_views(caches: Sequence[torch.Tensor], layer: Any) 
     if stride == 1:
         return tuple(caches)
     if len(caches) == 1:
-        return (caches[0][::stride],)
+        cache = caches[0]
+        manager_size = getattr(layer, "hisparse_manager_block_size", None)
+        if manager_size is None or manager_size == cache.shape[1]:
+            return (cache[::stride],)
+        return (
+            torch.as_strided(
+                cache,
+                ((cache.shape[0] - 1) // stride + 1, manager_size, *cache.shape[2:]),
+                (stride * cache.stride(0), *cache.stride()[1:]),
+            ),
+        )
     # Expanded C8 interleaves K and scale per kernel page. Expose the full
     # manager payload without including gaps occupied by neighboring layers.
     key = caches[0].view(torch.uint8)
@@ -270,8 +280,12 @@ def prepare_hisparse_zero_views(groups, layers):
         expanded = []
         for name in group.layer_names:
             layer = layers[name]
-            manager_size = getattr(layer, "hisparse_manager_block_size", None)
-            if manager_size is not None and manager_size > layer.kv_cache[0].shape[1]:
+            # HiSparse bindings expose kernel pages for strided slabs, while the
+            # legacy zeroer expects one manager-level row per logical block.
+            # TODO: Remove this conversion when upstream zeroing maps kernel views
+            # to manager blocks directly.
+            stride = getattr(layer, "hisparse_block_stride", 1)
+            if stride > 1:
                 expanded.append(name)
                 context[name] = SimpleNamespace(kv_cache=hisparse_indexer_transfer_views(layer.kv_cache, layer))
         if not expanded:
@@ -484,18 +498,29 @@ def _bind_indexer_views(
             stride = cache.stride(0) // kv_caches[name][0].stride(0)
             block_strides.append((forward_context[name], cache.shape[2], stride))
             continue
-        block_size = cache.shape[2]
+        # Non-C8 indexer slabs use manager pages, while the indexer kernel
+        # addresses 128-token pages. Split the manager page into kernel pages.
+        from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
+
+        manager_size = cache.shape[2]
+        (kernel_block_size,) = AscendHiSparseIndexerBackend.get_supported_kernel_block_sizes()
+        block_size = (
+            kernel_block_size
+            if manager_size >= kernel_block_size and manager_size % kernel_block_size == 0
+            else manager_size
+        )
+        pages_per_block = manager_size // block_size
         page_elements = block_size * spec.num_kv_heads * spec.head_size
         if cache.stride(0) % page_elements:
             raise ValueError("HiSparse indexer slab stride must be a whole number of indexer pages.")
         block_stride = cache.stride(0) // page_elements
-        physical_blocks = (cache.shape[0] - 1) * block_stride + 1
+        physical_blocks = (cache.shape[0] - 1) * block_stride + pages_per_block
         indexer_cache = torch.as_strided(
             cache,
             size=(physical_blocks, block_size, spec.num_kv_heads, spec.head_size),
             stride=(page_elements, spec.num_kv_heads * spec.head_size, spec.head_size, 1),
         )
-        block_strides.append((forward_context[name], None, block_stride))
+        block_strides.append((forward_context[name], manager_size if pages_per_block > 1 else None, block_stride))
         kv_caches[name] = (indexer_cache,)
     for layer, manager_size, block_stride in block_strides:
         if manager_size is not None:
