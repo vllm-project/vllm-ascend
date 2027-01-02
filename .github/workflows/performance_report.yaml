@@ -1,0 +1,77 @@
+# Copyright (c) 2026 vLLM Ascend contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Performance Report
+
+on:
+  schedule:
+    # GitHub cron uses UTC. Run after the usual nightly and weekly test windows.
+    - cron: '0 14,22 * * *'
+  workflow_dispatch:
+    inputs:
+      runs_per_workflow:
+        description: 'Number of recent completed runs to inspect per workflow'
+        required: false
+        default: '3'
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  report:
+    name: Build performance report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout performance collector
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools/performance_results.py
+          sparse-checkout-cone-mode: false
+
+      - name: Build performance report
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUNS_PER_WORKFLOW: ${{ inputs.runs_per_workflow || 3 }}
+        run: |
+          set -euo pipefail
+          python3 -m tools.performance_results \
+            --runs-per-workflow "${RUNS_PER_WORKFLOW}" \
+            --include-raw-aisbench \
+            --max-raw-artifact-mb 20 \
+            --output-dir perf-report
+
+      - name: Add report to job summary
+        if: ${{ always() }}
+        run: |
+          if [[ -f perf-report/latest.md ]]; then
+            cat perf-report/latest.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload performance report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: performance-report
+          path: perf-report/
+          if-no-files-found: warn
+          retention-days: 90

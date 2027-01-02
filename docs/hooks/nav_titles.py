@@ -79,6 +79,10 @@ TITLES = {
         "en": "Operator contribution quality bar",
         "zh": "算子贡献质量标准",
     },
+    "developer_guide/contribution/performance_results.md": {
+        "en": "Collect performance results",
+        "zh": "采集性能结果",
+    },
     "developer_guide/contribution/pull_requests.md": {"en": "Submit a pull request", "zh": "提交 Pull Request"},
     "developer_guide/contribution/setup.md": {"en": "Set up a development environment", "zh": "搭建开发环境"},
     "developer_guide/contribution/testing.md": {"en": "Write and run tests", "zh": "编写与运行测试"},
