@@ -31,9 +31,27 @@ from vllm_ascend.attention.gdn import (
     _PACKED_CONV_WEIGHT_NAME,
     _get_base_conv1d,
     _get_packed_conv_weights,
+    _refresh_recurrent_gate_bias,
     _split_head_first_conv_output,
     initialize_packed_conv_weight,
 )
+
+
+def test_meta_gate_bias_materializes_on_worker_npu_for_offloaded_weight(monkeypatch):
+    layer = nn.Module()
+    layer.dt_bias = nn.Parameter(torch.tensor([1.0, 2.0], dtype=torch.bfloat16))
+    layer.register_buffer("_recurrent_dt_bias_fp32", torch.empty(2, device="meta"), persistent=False)
+    empty_like = torch.empty_like
+
+    def allocate_on_cpu(value, *, dtype, device):
+        assert device == "npu:3"
+        return empty_like(value, dtype=dtype, device="cpu")
+
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 3), raising=False)
+    monkeypatch.setattr(torch, "empty_like", allocate_on_cpu)
+    _refresh_recurrent_gate_bias(layer)
+
+    torch.testing.assert_close(layer._recurrent_dt_bias_fp32, layer.dt_bias.float())
 
 
 class _RecordingQuantMethod(QuantizeMethodBase):

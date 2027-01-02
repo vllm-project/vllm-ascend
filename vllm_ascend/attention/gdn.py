@@ -250,9 +250,12 @@ def _refresh_recurrent_gate_bias(layer: nn.Module) -> None:
     bias = getattr(layer, "_recurrent_dt_bias_fp32", None)
     if bias is not None and not layer.dt_bias.is_meta:
         if bias.is_meta:
-            # Initial loading materializes meta weights; put the buffer on
-            # the loaded weight's device.
-            bias = torch.empty_like(layer.dt_bias, dtype=torch.float32)
+            # Offloaded weights reside on CPU, but the decode constant must
+            # remain on the worker's NPU.
+            device: torch.device | str = layer.dt_bias.device
+            if layer.dt_bias.device.type == "cpu":
+                device = f"npu:{torch.npu.current_device()}"
+            bias = torch.empty_like(layer.dt_bias, dtype=torch.float32, device=device)
             layer._recurrent_dt_bias_fp32 = bias
         elif bias.shape != layer.dt_bias.shape:
             # PCP sharding can replace the TP-local weight with a smaller shard.

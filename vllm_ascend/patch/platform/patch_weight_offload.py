@@ -18,14 +18,13 @@ def _supports_weight_uva_offload() -> bool:
 def _internal_npu_format(tensor: torch.Tensor) -> int | None:
     if not isinstance(tensor, torch.Tensor) or tensor.device.type != "npu":
         return None
-    try:
-        import torch_npu
-        from vllm_ascend.utils import is_internal_npu_format
+    import torch_npu
 
-        if is_internal_npu_format(tensor):
-            return int(torch_npu.get_npu_format(tensor))
-    except Exception:
-        pass
+    from vllm_ascend.utils import is_internal_npu_format
+
+    # A failed format query must not silently discard a required layout.
+    if is_internal_npu_format(tensor):
+        return int(torch_npu.get_npu_format(tensor))
     return None
 
 
@@ -33,7 +32,7 @@ def _stage_tensor_with_npu_format(module, name: str, value: torch.Tensor) -> tor
     """Restore the accelerator-internal layout lost during the CPU round trip."""
     try:
         parameter = module.get_parameter(name)
-    except Exception:
+    except AttributeError:
         return value
     fmt = getattr(parameter, _OFFLOAD_NPU_FORMAT_ATTR, None)
     if fmt is None:
@@ -56,9 +55,7 @@ def _patch_device_loading_context() -> None:
     def _device_loading_context(module, target_device):
         cpu_params: set[str] = set()
         if target_device is not None and target_device.type != "cpu":
-            cpu_params = {
-                name for name, parameter in module.named_parameters() if parameter.device.type == "cpu"
-            }
+            cpu_params = {name for name, parameter in module.named_parameters() if parameter.device.type == "cpu"}
         with original(module, target_device) as loaded_module:
             try:
                 yield loaded_module
@@ -68,7 +65,7 @@ def _patch_device_loading_context() -> None:
                 for name in cpu_params:
                     try:
                         parameter = loaded_module.get_parameter(name)
-                    except Exception:
+                    except AttributeError:
                         continue
                     fmt = _internal_npu_format(parameter.data)
                     if fmt is not None:
@@ -107,7 +104,7 @@ def _stage_parameter_restorations(module, parameters, target_device):
                 continue
             if restored is None:
                 restored = dict(parameters)
-            restored[name] = buffer.to(device=target_device, non_blocking=True)
+            restored[name] = buffer.to(device=target_device, non_blocking=buffer.is_pinned())
     return parameters if restored is None else restored
 
 

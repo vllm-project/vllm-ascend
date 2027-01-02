@@ -33,7 +33,8 @@ def test_npu_weight_offload_uses_pinned_cpu_copies(monkeypatch) -> None:
     assert not offloader.uva_offloading
 
 
-def test_offload_stages_non_persistent_cpu_buffers() -> None:
+@pytest.mark.parametrize("pinned", [False, True])
+def test_offload_stages_non_persistent_cpu_buffers(monkeypatch, pinned) -> None:
     class Module(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -41,10 +42,30 @@ def test_offload_stages_non_persistent_cpu_buffers() -> None:
             self.register_buffer("_derived_gamma", torch.zeros(2), persistent=False)
 
     module = Module()
+    tensor_to = torch.Tensor.to
+    transfers = []
+
+    def record_transfer(tensor, *args, **kwargs):
+        transfers.append(kwargs["non_blocking"])
+        return tensor_to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: pinned)
+    monkeypatch.setattr(torch.Tensor, "to", record_transfer)
     staged = patch_weight_offload._stage_parameter_restorations(module, {}, torch.device("cpu"))
 
     assert "_derived_gamma" in staged
     assert torch.equal(staged["_derived_gamma"], module._derived_gamma)
+    assert transfers == [pinned]
+
+
+def test_offload_format_query_failure_is_not_silenced(monkeypatch) -> None:
+    import vllm_ascend.utils as ascend_utils
+
+    tensor = Mock(spec=torch.Tensor)
+    tensor.device = Mock(type="npu")
+    monkeypatch.setattr(ascend_utils, "is_internal_npu_format", Mock(side_effect=RuntimeError("format query failed")))
+    with pytest.raises(RuntimeError, match="format query failed"):
+        patch_weight_offload._internal_npu_format(tensor)
 
 
 def test_offload_restores_recorded_npu_internal_format(monkeypatch) -> None:
