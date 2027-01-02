@@ -1672,6 +1672,11 @@ class NPUWorker(GPUWorker):
                 is_idle_dp=True,
                 num_active_loras=0,
                 allow_skip_drafts=True,
+                **(
+                    {"join_dp_sampling": True}
+                    if getattr(self.vllm_config.parallel_config, "lm_head_dp_size", 1) > 1
+                    else {}
+                ),
             )
 
     def probe_forward(self) -> str | None:
