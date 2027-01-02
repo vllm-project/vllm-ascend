@@ -1,0 +1,8 @@
+pr: 26348
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Runtime Guard KV dumps under dense data parallelism: every replica
+      wrote into the same `dp0_*` directory, so the shards of different
+      replicas ended up in one directory. Each replica now writes into its own
+      `dp<N>_*` directory.
