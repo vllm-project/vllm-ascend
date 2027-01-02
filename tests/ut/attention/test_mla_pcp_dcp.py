@@ -185,7 +185,7 @@ def test_chunk_reorg_maps_local_fragments_in_dcp_rank_order(interleave, local_hi
         global_lens=[4, 12],
         mapping=(1,) * len(local_histories),
     )
-    pad = meta.padded_chunk_seq_lens_npu[0].tolist()
+    pad = meta.chunk_seq_lens_npu[0].tolist()
     senders = []
     for rank in range(4):
         rows = []
@@ -221,10 +221,19 @@ def test_chunk_reorg_maps_local_fragments_in_dcp_rank_order(interleave, local_hi
 
 
 def _build_chunks(
-    histories, workspace, *, dcp_size=1, interleave=1, block_size=128, global_lens=None, mapping=None, **options
+    histories,
+    workspace,
+    *,
+    dcp_size=1,
+    interleave=1,
+    block_size=128,
+    global_lens=None,
+    mapping=None,
+    num_decodes=0,
+    **options,
 ):
     # The upstream builder constructor installs device-specific kernels. Start
-    # with the prefill rows it receives and exercise both real chunk planners.
+    # with the local rows it receives and exercise both real chunk planners.
     cls = AscendMlaDCPMetadataBuilder if dcp_size > 1 else AscendMLAMetadataBuilder
     builder = cls.__new__(cls)
     builder.use_dcp = dcp_size > 1
@@ -236,15 +245,15 @@ def _build_chunks(
     builder.cp_local_block_size = interleave
     builder.dcp_size = dcp_size
     builder.device = torch.device("cpu")
-    builder.num_decodes = 0
-    builder.num_prefills = len(histories)
+    builder.num_decodes = num_decodes
+    builder.num_prefills = len(histories) - num_decodes
     builder.query_lens = torch.ones(len(histories), dtype=torch.int32)
     builder.seq_lens = torch.tensor(histories, dtype=torch.int32) + builder.query_lens
     common = SimpleNamespace(num_reqs=len(histories), pcp_partitioned=global_lens is not None)
     if global_lens is not None:
         batch = SimpleNamespace(
             num_reqs=len(global_lens),
-            is_prefilling_np=np.ones(len(global_lens), dtype=bool),
+            is_prefilling_np=np.arange(len(global_lens)) >= num_decodes,
             seq_lens_np=np.array(global_lens, dtype=np.int32),
         )
         table = torch.arange(7, 7 + 2 * len(global_lens), dtype=torch.int32).view(-1, 2)
@@ -257,17 +266,7 @@ def _build_chunks(
             local_to_global_req_indices=mapping,
         )
 
-    cpu_zeros = torch.zeros
-
-    def zeros_without_pinning(*args, **kwargs):
-        kwargs.pop("pin_memory", None)
-        return cpu_zeros(*args, **kwargs)
-
-    with (
-        patch.object(torch.Tensor, "pin_memory", lambda x: x),
-        patch.object(torch.Tensor, "npu", lambda x: x, create=True),
-        patch("torch.zeros", zeros_without_pinning),
-    ):
+    with patch.object(torch.Tensor, "pin_memory", lambda x: x):
         return builder.build_chunked_metadata(0, common, **options)
 
 
@@ -325,6 +324,67 @@ def test_idle_prefill_rank_joins_cache_write_then_history_gathers(monkeypatch, d
 
 
 class TestMLAChunkLayout(TestCase):
+    def test_explicit_alignment_respects_dcp_interleave_cycle(self):
+        for alignment in (0, -8, 4):
+            with self.subTest(alignment=alignment), self.assertRaisesRegex(ValueError, "chunk_alignment"):
+                _build_chunks([9], 4, dcp_size=2, interleave=4, chunk_alignment=alignment)
+
+        # A larger valid alignment must still control where the next chunk starts.
+        meta = _build_chunks([25], 24, dcp_size=2, interleave=4, block_size=8, chunk_alignment=16)
+        self.assertEqual(meta.starts.tolist(), [[0], [8]])
+
+    def test_mixed_batch_loads_global_prefill_row_for_both_local_fragments(self):
+        # The decode row stays in the global table but contributes no prefill history.
+        meta = _build_chunks(
+            [31, 7, 10],
+            16,
+            num_decodes=1,
+            dcp_size=2,
+            interleave=4,
+            block_size=8,
+            global_lens=[32, 11],
+            mapping=(0, 1, 1),
+        )
+        self.assertEqual(meta.pcp_global_block_table.tolist(), [[7, 8], [9, 10]])
+        self.assertEqual(meta.starts.tolist(), [[0, 0], [0, 4]])
+        self.assertEqual(meta.chunk_seq_lens_npu.tolist(), [[0, 4], [0, 4]])
+        self.assertEqual(meta.chunk_seq_lens.tolist(), [[7, 8], [0, 2]])
+        self.assertEqual(meta.chunk_actual_seq_lengths_kv_list, [[7, 15], [0, 2]])
+
+    def test_plain_mla_rejects_invalid_chunk_request_indices(self):
+        # Reusing the only planned row would load 16 rows into an 8-row workspace.
+        for indices in ([0, 0], [0, -1], [0], [0, 1]):
+            with self.subTest(indices=indices), self.assertRaisesRegex(ValueError, "chunk_request_indices"):
+                _build_chunks(
+                    [8, 8], 8, block_size=4, chunk_plan_lens_cpu=torch.tensor([8]), chunk_request_indices=indices
+                )
+
+    def test_only_upload_consumed_chunk_load_tensors(self):
+        for histories, workspace, options, starts, load_lens, kv_ends in (
+            ([128, 256], 512, {}, [[0, 0]], [[128, 256]], [[128, 384]]),
+            ([128, 256], 512, {"dcp_size": 2, "interleave": 128}, [[0, 0]], [[128, 128]], [[128, 384]]),
+            (
+                [3, 11],
+                8,
+                {"block_size": 4, "chunk_plan_lens_cpu": torch.tensor([11, 3]), "chunk_request_indices": [1, 0]},
+                [[0, 0], [0, 8]],
+                [[0, 8], [3, 3]],
+                [[0, 8], [3, 6]],
+            ),
+        ):
+            with (
+                self.subTest(histories=histories, **options),
+                patch.object(mla_v1, "async_tensor_h2d", wraps=mla_v1.async_tensor_h2d) as upload,
+            ):
+                meta = _build_chunks(histories, workspace, **options)
+                upload.assert_called_once()
+                packed = upload.call_args.args[0]
+                self.assertEqual(packed.dtype, torch.int32)
+                self.assertEqual(packed.tolist(), [starts, load_lens])
+                self.assertEqual(meta.starts.tolist(), starts)
+                self.assertEqual(meta.chunk_seq_lens_npu.tolist(), load_lens)
+                self.assertEqual(meta.chunk_actual_seq_lengths_kv_list, kv_ends)
+
     def test_explicit_plan_and_workspace_override_default_budget(self):
         for pcp in (False, True):
             with self.subTest(pcp=pcp):
@@ -338,13 +398,17 @@ class TestMLAChunkLayout(TestCase):
                     chunk_plan_lens_cpu=torch.tensor([20] if pcp else [8, 12]),
                     chunk_workspace_size=48,
                 )
-                self.assertEqual(meta.padded_chunk_seq_lens_npu.tolist(), [[5]] if pcp else [[2, 3]])
+                self.assertEqual(meta.chunk_seq_lens_npu.tolist(), [[5]] if pcp else [[2, 3]])
                 self.assertEqual(meta.chunk_seq_lens.tolist(), [[3, 9]])
 
     def test_global_plan_maps_repeated_fragments_to_the_same_block_table(self):
-        meta = _build_chunks([3, 9, 20], 56, dcp_size=4, block_size=4, global_lens=[12, 24], mapping=(0, 0, 1))
+        with patch.object(mla_v1, "async_tensor_h2d", wraps=mla_v1.async_tensor_h2d) as upload:
+            meta = _build_chunks([3, 9, 20], 56, dcp_size=4, block_size=4, global_lens=[12, 24], mapping=(0, 0, 1))
+        upload.assert_called_once()
+        self.assertEqual(upload.call_args.args[0].shape, (2, 2, 2))
         self.assertEqual(meta.pcp_global_block_table.tolist(), [[7, 8], [9, 10]])
-        self.assertEqual(meta.padded_chunk_seq_lens_npu.tolist(), [[3, 4], [0, 2]])
+        self.assertEqual(meta.starts.tolist(), [[0, 0], [0, 4]])
+        self.assertEqual(meta.chunk_seq_lens_npu.tolist(), [[3, 4], [0, 2]])
         self.assertEqual(meta.chunk_actual_seq_lengths_kv_list, [[3, 12, 28], [0, 0, 4]])
         self.assertEqual(meta.chunk_seq_lens.tolist(), [[3, 9, 16], [0, 0, 4]])
         self.assertEqual(meta.seq_tot, [7, 2])
@@ -362,7 +426,9 @@ class TestMLAChunkLayout(TestCase):
                 self.assertEqual(meta.reorg_indices[-1].numel(), max(0, sum(histories) - 16))
 
     def test_empty_history_and_minimum_aligned_workspace(self):
-        self.assertIsNone(_build_chunks([0, 0], 128, dcp_size=2))
+        with patch.object(mla_v1, "async_tensor_h2d") as upload:
+            self.assertIsNone(_build_chunks([0, 0], 128, dcp_size=2))
+            upload.assert_not_called()
         with self.assertRaisesRegex(ValueError, "fit one aligned chunk"):
             _build_chunks([1], 127, dcp_size=2)
         self.assertEqual(_build_chunks([1], 128, dcp_size=2).chunk_seq_lens.tolist(), [[1]])
@@ -454,7 +520,7 @@ def test_packed_chunks_reorg_covers_each_history_once(dcp_size, interleave, use_
     impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
     impl.kv_lora_rank = impl.qk_rope_head_dim = 1
     seen: list[list[float]] = [[] for _ in histories]
-    for chunk, counts in enumerate(meta.padded_chunk_seq_lens_npu.tolist()):
+    for chunk, counts in enumerate(meta.chunk_seq_lens_npu.tolist()):
         senders = []
         for rank in range(dcp_size):
             rows = []
