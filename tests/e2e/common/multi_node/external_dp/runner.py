@@ -15,6 +15,7 @@ import httpx
 from tests.e2e.common.multi_node.external_dp.external_dp_config import (
     PROXY_BACKEND_MOTOR,
     TEST_CONTENT_CHAT_COMPLETION,
+    TEST_CONTENT_KV_POOL_HIT,
     TEST_CONTENT_MESSAGES,
     TEST_CONTENT_RESPONSES,
     TEST_CONTENT_SPEC_DECODE_ACCEPTANCE,
@@ -455,6 +456,11 @@ async def run_external_dp() -> None:
                 proxy_launcher.wait_ready()
                 target = f"http://{config.routing.proxy_host}:{config.routing.proxy_port}"
                 await _run_api_checks(config, target, log_root / f"node-{current_node_index}" / "api")
+
+                if TEST_CONTENT_KV_POOL_HIT in config.test_content:
+                    from tests.e2e.common.multi_node.external_dp.pool_watch import run_pool_hit_watch
+
+                    run_pool_hit_watch(config, ranks)
 
                 all_commands = build_all_server_commands(config, ranks)
                 first_server_cmd = _get_first_server_cmd(config, ranks, all_commands)

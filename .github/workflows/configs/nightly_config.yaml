@@ -264,6 +264,13 @@ a5:
         size: 2
         # /nightly DeepSeek-V4.1-Flash-A5-PD
         run-on-recipe: true
+      # N5: two-node 1P1D + mooncake pool. The YAML declares the 8+8 topology
+      # and `kv_pool_hit`, so the external-DP pytest entry runs the proxy-based
+      # R1-R4 pool watch before the DSV4.1 1M-token perf benchmark.
+      - name: a5-n5-dsv41-flash-1p1d-pool
+        config_file_path: DeepSeek-V4.1-Flash-A5-1P1D-Pool.yaml
+        config_base_path: tests/SIT/cases/models/configs/DeepSeek
+        size: 2
 #      - name: GLM-5.3-Flash-W8A8-MXFP8-A5-PD
 #        config_file_path: GLM-5.3-Flash-W8A8-MXFP8-A5-PD.yaml
 #        config_base_path: tests/SIT/cases/models/configs/GLM
