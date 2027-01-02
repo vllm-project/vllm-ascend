@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -27,6 +28,7 @@ from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, LegacyMLAAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import A5DeviceAdaptor
+from vllm_ascend.ops import quant_lightning_indexer as qli
 
 _KERNEL_BLOCK_SIZE = 128
 
@@ -108,6 +110,165 @@ def _make_common_metadata() -> AscendCommonAttentionMetadata:
         is_prefilling=torch.tensor([True, True]),
         block_table_tensor=torch.arange(6).view(3, 2),
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "soc"),
+    [
+        ("missing", "Ascend910C"),
+        ("unavailable", "Ascend910C"),
+        ("unexpected", "Ascend910C"),
+        ("ready", "Ascend910B"),
+        ("ready", "Ascend910C"),
+    ],
+)
+def test_load_glm_prefill_qli(monkeypatch, mode, soc):
+    op = Mock()
+    prepare = Mock(side_effect=RuntimeError("missing AOT kernel") if mode == "unavailable" else None)
+    package = None if mode == "missing" else SimpleNamespace(quant_lightning_indexer=op)
+    monkeypatch.setitem(sys.modules, "flashinfer", package)
+    hardware = SimpleNamespace(soc_model=soc)
+    monkeypatch.setitem(sys.modules, "flashinfer.runtime", SimpleNamespace(current_hardware=lambda: hardware))
+    monkeypatch.setitem(sys.modules, "flashinfer.runtime.runner", SimpleNamespace(selected_runner=prepare))
+
+    load = qli._load_glm_prefill_qli
+    load.cache_clear()
+    try:
+        if mode == "unexpected":
+            prepare.side_effect = AssertionError("unexpected failure")
+            with pytest.raises(AssertionError, match="unexpected failure"):
+                load()
+            return
+        kernel = load()
+        assert load() is kernel
+        if mode == "missing":
+            prepare.assert_not_called()
+            assert kernel is None
+            return
+        kernel_id = f"ascendc/attention/quant_lightning_indexer/native/{soc}"
+        prepare.assert_called_once_with(kernel_id, prepare=True)
+        if mode == "unavailable":
+            assert kernel is None
+        else:
+            assert kernel is not None
+            kernel()
+            op.assert_called_once_with(kernel_id=kernel_id)
+    finally:
+        load.cache_clear()
+
+
+@pytest.mark.parametrize("case", ["ready", "missing", "other_model", "dcp", "bf16", "fp8", "heads", "a5"])
+def test_flashinfer_qli_for_layer(monkeypatch, case):
+    layer = SimpleNamespace(
+        _parallel_config=SimpleNamespace(decode_context_parallel_size=2 if case == "dcp" else 1),
+        enable_sparse_li_c8=case != "bf16",
+        n_head=64 if case == "heads" else 32,
+        head_dim=128,
+        topk_tokens=2048,
+    )
+    if layer.enable_sparse_li_c8:
+        layer.c8_k_cache_dtype = torch.float8_e4m3fn if case == "fp8" else torch.int8
+    family = qli.DeviceAdaptorFamily.FP8_OPTIMIZED if case == "a5" else qli.DeviceAdaptorFamily.STANDARD
+    monkeypatch.setattr(qli, "get_current_hardware_profile", lambda: SimpleNamespace(device_adaptor_family=family))
+    load = Mock(return_value=None if case == "missing" else Mock())
+    monkeypatch.setattr(qli, "_load_glm_prefill_qli", load)
+    model = "kimi_k31" if case == "other_model" else "glm_moe_dsa"
+    dispatch = qli.QuantLightningIndexerPrefill.for_layer(layer, model)
+    if case == "ready":
+        assert dispatch is not None and dispatch.prefill is load.return_value
+    else:
+        assert dispatch is None
+    assert load.call_count == int(case in ("ready", "missing"))
+
+
+@pytest.mark.parametrize(
+    ("partitioned", "decode_tokens", "capturing", "page_size", "use_flashinfer"),
+    [
+        (True, 0, False, 128, True),
+        (False, 0, False, 128, False),
+        (True, 1, False, 128, False),
+        (True, 3, False, 128, False),
+        (True, 0, True, 128, False),
+        (True, 0, False, 64, False),
+    ],
+)
+def test_flashinfer_qli_pcp_dispatch(monkeypatch, partitioned, decode_tokens, capturing, page_size, use_flashinfer):
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: capturing)
+    indices = torch.empty(3, 1, 2048, dtype=torch.int32)
+    op = Mock(return_value=(indices, torch.empty(0)))
+    native = Mock()
+    dispatch = qli.QuantLightningIndexerPrefill(native, op)
+    metadata = SimpleNamespace(
+        pcp_partitioned=partitioned,
+        num_decode_tokens=decode_tokens,
+        num_actual_tokens=3,
+        query_start_loc=torch.tensor([0, 1, 3], dtype=torch.int32),
+        actual_seq_lengths_key=torch.tensor([128, 192], dtype=torch.int32),
+        block_table=torch.arange(8, dtype=torch.int32).view(2, 4)[:, :2],
+    )
+    # Aligned padding between pages is supported without copying the cache.
+    key = torch.empty(4, page_size + 16, 1, 128, dtype=torch.int8)[:, :page_size]
+    key_scale = torch.empty(4, page_size + 16, 1, 1, dtype=torch.float16)[:, :page_size]
+    query = torch.empty(128, 96, dtype=torch.int8).t()
+    weights = torch.randn(3, 64)[:, ::2]
+    scales = torch.arange(96, dtype=torch.float16).view(12, 8).t()
+    selected = dispatch.select(metadata, key, key_scale)
+    if not use_flashinfer:
+        assert selected is native
+        op.assert_not_called()
+        return
+
+    result = selected(
+        query,
+        scales,
+        (3, 32, 128),
+        weights,
+        (key, key_scale),
+        0,
+        1,
+        metadata,
+        metadata.query_start_loc[1:],
+        metadata.actual_seq_lengths_key,
+        True,
+        False,
+        True,
+        topk=2048,
+    )
+    assert result is indices
+    op.assert_called_once()
+    q, k, w, qs, ks, offsets, lengths, table = op.call_args.args
+    assert q.shape == (3, 32, 128) and qs.shape == (3, 32)
+    assert k is key and ks.data_ptr() == key_scale.data_ptr()
+    assert ks.shape == (4, 128, 1)
+    assert q.is_contiguous() and qs.is_contiguous()
+    torch.testing.assert_close(qs, scales.reshape(3, 32))
+    assert w.is_contiguous() and table.is_contiguous()
+    torch.testing.assert_close(w, weights.half())
+    torch.testing.assert_close(offsets, metadata.query_start_loc)
+    torch.testing.assert_close(lengths, metadata.actual_seq_lengths_key)
+    torch.testing.assert_close(table, metadata.block_table)
+    assert op.call_args.kwargs == {"topk": 2048, "mask_mode": 3}
+
+
+@pytest.mark.parametrize("layout", ["key_inner", "key_page", "scale_inner", "scale_page"])
+def test_flashinfer_qli_rejects_unsupported_cache_strides(layout):
+    op = Mock()
+    native = Mock()
+    dispatch = qli.QuantLightningIndexerPrefill(native, op)
+    metadata = SimpleNamespace(pcp_partitioned=True, num_decode_tokens=0, query_start_loc=torch.tensor([0, 1]))
+    key = torch.empty(2, 128, 1, 128, dtype=torch.int8)
+    scale = torch.empty(2, 128, 1, 1, dtype=torch.float16)
+    if layout == "key_inner":
+        key = key.transpose(1, 3)
+    elif layout == "key_page":
+        key = torch.empty_strided(key.shape, (16385, 128, 128, 1), dtype=key.dtype)
+    elif layout == "scale_inner":
+        scale = torch.empty(2, 256, 1, 1, dtype=scale.dtype)[:, ::2]
+    else:
+        scale = torch.empty(2, 129, 1, 1, dtype=scale.dtype)[:, :128]
+    with patch.object(torch.npu, "is_current_stream_capturing", return_value=False):
+        assert dispatch.select(metadata, key, scale) is native
+    op.assert_not_called()
 
 
 def test_sfa_indexer_backend_contract():
