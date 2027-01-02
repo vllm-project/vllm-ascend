@@ -3,12 +3,16 @@
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler, SpecDecodingStats
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.metrics.stats import RequestSpecDecodeMetrics
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 
 from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+from vllm_ascend.utils import vllm_version_is
 
 
 # TODO(vllm-project/vllm): [PATCH] Remove this override when Scheduler sizes tree budget and draft depth separately.
@@ -45,8 +49,27 @@ class TreeScheduler(Scheduler):
         # Only a single path can be accepted. Preserve accumulated metrics on streaming updates.
         is_new = request.request_id not in self.requests
         super().add_request(request)
-        if is_new and request.spec_decode_metrics is not None:
-            request.spec_decode_metrics = RequestSpecDecodeMetrics.new(self.draft_depth)
+        if vllm_version_is("0.36.0"):
+            if is_new and request.spec_decode_metrics is not None:  # type: ignore[attr-defined]
+                request.spec_decode_metrics = RequestSpecDecodeMetrics.new(  # type: ignore[attr-defined]
+                    self.draft_depth
+                )
+
+    def update_from_output(
+        self,
+        scheduler_output: SchedulerOutput,
+        model_runner_output: ModelRunnerOutput,
+    ) -> dict[int, EngineCoreOutputs]:
+        outputs = super().update_from_output(scheduler_output, model_runner_output)
+        if not vllm_version_is("0.36.0"):
+            # Per-request metrics size their histogram from the draft depth, not
+            # the tree-row budget stored in self.num_spec_tokens.
+            for client_outputs in outputs.values():
+                for output in client_outputs.outputs:
+                    stats = output.spec_decode_stats  # type: ignore[attr-defined]
+                    if stats is not None:
+                        stats.num_spec_tokens = self.draft_depth
+        return outputs
 
     # TODO(vllm-project/vllm): [PATCH] Delegate once vLLM separates tree totals from per-depth counters.
     def make_spec_decoding_stats(

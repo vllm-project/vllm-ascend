@@ -51,6 +51,7 @@ class TestRequest(SimpleNamespace):
     prefill_remaining_token_num: int | None = None
     prefill_progress_report_interval: int = 0
     has_failed_kv_load: bool = False
+    pending_spec_decode_steps: list[tuple[int, int, int]] | None = None
 
     def is_finished(self):
         return self.status.is_finished(self.status)
@@ -63,6 +64,9 @@ class TestRequest(SimpleNamespace):
         self.num_tokens += 1
 
     def take_prefill_stats(self):
+        return None
+
+    def take_spec_decode_stats(self, num_spec_tokens, detailed):
         return None
 
     def take_events(self):

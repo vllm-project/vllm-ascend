@@ -8,6 +8,22 @@ from math import lcm
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
 
+from vllm_ascend.utils import vllm_version_is
+
+
+def _add_deferred_device_blocks(coordinator, deferred_blocks):
+    # Deferred packed indexer pages pin device slabs without being blocks of
+    # the device pool. Include slabs only those pages still reference so the
+    # device pool can tell they are eligible for reset.
+    extra = []
+    for manager in coordinator.single_type_managers:
+        deferred_device_blocks = getattr(manager.block_pool, "deferred_device_blocks", None)
+        if deferred_device_blocks is not None:
+            extra.extend(deferred_device_blocks(deferred_blocks))
+    if extra:
+        deferred_blocks = [*deferred_blocks, *extra]
+    return deferred_blocks
+
 
 class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
     """Use native cache managers with Ascend's prefix lookup policy."""
@@ -24,6 +40,20 @@ class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
             ),
         )
         return lcm(super()._cache_hit_alignment_tokens, tail_alignment)
+
+    if not vllm_version_is("0.36.0"):
+
+        def reset_prefix_cache(self, deferred_blocks=()):
+            return super().reset_prefix_cache(_add_deferred_device_blocks(self, deferred_blocks))
+
+
+if not vllm_version_is("0.36.0"):
+    _native_no_prefix_reset = upstream.KVCacheCoordinatorNoPrefixCache.reset_prefix_cache
+
+    def _reset_no_prefix_cache(self, deferred_blocks=()):
+        return _native_no_prefix_reset(self, _add_deferred_device_blocks(self, deferred_blocks))
+
+    upstream.KVCacheCoordinatorNoPrefixCache.reset_prefix_cache = _reset_no_prefix_cache
 
 
 def get_kv_cache_coordinator(
