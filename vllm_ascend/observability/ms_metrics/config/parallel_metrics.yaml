@@ -1,5 +1,9 @@
 # MoE comm selection is exposed by the upstream platform hook, which runs once
 # per forward context; select_moe_comm_method is not mounted (no per-step V2 call).
+# EP dispatch/combine durations (parallel:ep_dispatch_duration_ms and
+# parallel:ep_combine_duration_ms) are recorded directly from MoECommMethod /
+# NPUModelRunner via pooled NPU events rather than a YAML symbol hook, because
+# fused_experts sits on the @support_torch_compile / ACLGraph capture path.
 
 - symbol: vllm_ascend.platform:NPUPlatform.set_additional_forward_context
   handler: vllm_ascend.observability.ms_metrics.handlers:moe_comm_selection_handler
