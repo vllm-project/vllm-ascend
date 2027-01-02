@@ -1,0 +1,7 @@
+pr: 29429
+entries:
+  - category: performance
+    text: >-
+      Asynchronous EPLB now batches writes of compatible expert weights and
+      quantization scales on Ascend, including packed MXFP4 weights on A5.
+      This reduces the number of copy operations during expert rebalancing.

@@ -1261,3 +1261,26 @@ def test_static_weight_loading_patches_filter_mapping_and_loader():
         loader_utils.initialize_model = saved_utils_init
         base_loader.initialize_model = saved_base_init
         ACTIVE_STATIC_CONTROLLER.reset(ctrl_token)
+
+
+def test_patch_copy_rows_rebinds_upstream_modules_and_routes_npu_views(monkeypatch):
+    def original(dst, dst_rows, src, src_rows):
+        dst[0][dst_rows] = src[0][src_rows]
+
+    npu_copy = MagicMock()
+    monkeypatch.setattr(patch_eplb._rebalance_execute, "copy_rows", original, raising=False)
+    monkeypatch.setattr(patch_eplb._eplb_state, "copy_rows", original, raising=False)
+    monkeypatch.setattr(patch_eplb, "npu_copy_rows", npu_copy)
+
+    patch_eplb._patch_copy_rows()
+    patched = patch_eplb._rebalance_execute.copy_rows
+    patch_eplb._patch_copy_rows()
+    assert patch_eplb._rebalance_execute.copy_rows is patch_eplb._eplb_state.copy_rows is patched
+
+    dst, src = torch.zeros(2, 8), torch.ones(2, 8)
+    args = ([dst], [0], [src], [1])
+    patched(*args)
+    assert torch.equal(dst[0], src[1])
+    monkeypatch.setattr(patch_eplb, "is_npu_view", lambda view: True)
+    patched(*args)
+    npu_copy.assert_called_once_with(*args, fallback=original)

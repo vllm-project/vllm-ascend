@@ -214,15 +214,19 @@ def _group_receive_buffers(
             f"{buffer_layout} vs {first_layout}"
         )
 
+    # Loading Triton operators while importing EPLB state creates a MoE import cycle.
+    from vllm_ascend.distributed.eplb.copy_rows import ExpertBufferLayout
+
     buffers_by_layer: list[Sequence[Any]] = []
     group_buffers: list[Sequence[Any]] = [expert_buffer]
-    layouts: dict[tuple[Any, ...], Sequence[Any]] = {first_layout: expert_buffer}
+    layouts = {first_layout: ExpertBufferLayout(expert_buffer)}
     for layer_views in all_expert_weights:
         layout = tuple(_view_layout(view) for view in layer_views)
         if layout not in layouts:
-            layouts[layout] = _allocate_receive_buffer(layer_views)
-            group_buffers.append(layouts[layout])
-        buffers_by_layer.append(layouts[layout])
+            buffer = _allocate_receive_buffer(layer_views)
+            group_buffers.append(buffer)
+            layouts[layout] = ExpertBufferLayout(buffer)
+        buffers_by_layer.append(layouts[layout].bind(layer_views))
     return buffers_by_layer, group_buffers
 
 
