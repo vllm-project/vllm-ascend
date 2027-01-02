@@ -1,0 +1,11 @@
+pr: 28688
+entries:
+  - category: bugfix
+    text: >-
+      Fixed DeepSeek-V4.1-Flash crashing mid-request on 950 products when
+      --tensor-parallel-size is greater than 1. The engine now rejects this
+      configuration at startup and points to --tensor-parallel-size 1 with
+      data parallelism, expert parallelism, or prefill context parallelism
+      for scaling.
+    model: deepseek-v4.1
+    hardware: [A5]
