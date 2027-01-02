@@ -27,7 +27,7 @@ def _engram_gate_kernel(
     HC: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     branch = tl.program_id(1)
     col = tl.arange(0, BLOCK)
     valid = col < DIM

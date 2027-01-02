@@ -92,7 +92,7 @@ def _engram_residual(
     BLOCK: tl.constexpr,
     NORMALIZE: tl.constexpr,
 ):
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     channel = tl.program_id(1)
     col = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
     head = tl.arange(0, triton.next_power_of_2(HEADS))
@@ -159,7 +159,7 @@ def _engram_gate_residual(
     ROWS: tl.constexpr,
     COLS: tl.constexpr,
 ):
-    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    row = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     channel = tl.program_id(1)
     col = tl.program_id(2) * COLS + tl.arange(0, COLS)
     head = tl.arange(0, triton.next_power_of_2(HEADS))
