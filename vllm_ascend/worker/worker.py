@@ -1339,7 +1339,11 @@ class NPUWorker(GPUWorker):
                                     )
 
         npugraph_memory_bytes = 0
-        if not self.model_config.enforce_eager:
+        # Unit tests substitute a MagicMock runner, which would fabricate any attribute; inspect
+        # the runner class so only a real NPUModelRunner can request draft-only graph capture.
+        draft_probe = getattr(type(self.model_runner), "_draft_graph_capture_needed", None)
+        draft_capture = draft_probe is not None and draft_probe(self.model_runner)
+        if not self.model_config.enforce_eager or draft_capture:
             npugraph_memory_bytes = self.model_runner.capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.

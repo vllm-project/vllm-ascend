@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 from vllm.config import VllmConfig, replace, set_current_vllm_config
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_dcp_group
 from vllm.v1.attention.backend import AttentionBackend
@@ -40,7 +40,11 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
+from vllm_ascend.ascend_config import (
+    draft_config_context,
+    get_ascend_config,
+    xlite_draft_aclgraph_enabled,
+)
 from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
@@ -144,6 +148,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         """Build the runtime config the way V1's proposer does: validate the
         target-derived config, then swap in the draft model config without
         re-validating it."""
+        self._xlite_draft_aclgraph = xlite_draft_aclgraph_enabled(self.vllm_config)
         source_parallel_config = self.vllm_config.parallel_config
         parallel_config = replace(
             source_parallel_config,
@@ -164,7 +169,76 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         draft_config.model_config = self.draft_model_config
         # replace() used to re-run post_init's is_moe_model recompute; mirror it.
         draft_config.parallel_config.is_moe_model = self.draft_model_config.is_moe
+        if self._xlite_draft_aclgraph:
+            draft_config.compilation_config = self._build_draft_compilation_config()
         return draft_config
+
+    def _build_draft_compilation_config(self):
+        """Draft-only graph capture policy for xlite full mode.
+
+        In full mode the xlite target is eager (``cudagraph_mode=NONE`` and
+        ``model_config.enforce_eager=True``), which also zeroes the global graph
+        capture sizes. The draft model is an ordinary AR speculator and runs
+        compiled with ``FULL_AND_PIECEWISE``: decode passes plus the captured
+        draft prompt-prefill graph (query length ``num_spec+1`` for the draft
+        prefill step), avoiding eager draft prefill on long prompts. The target
+        keeps its eager execution because its graph manager is built with the
+        target's ``NONE`` mode. This policy is automatic; no user switch is added.
+        """
+        from copy import copy as shallow_copy
+
+        from vllm.config.compilation import decode_cudagraph_capture_grid
+
+        target_comp = self.vllm_config.compilation_config
+        draft_comp = shallow_copy(target_comp)
+        scheduler_config = self.vllm_config.scheduler_config
+        max_num_seqs = scheduler_config.max_num_seqs
+        query_lens = self.vllm_config.get_decode_cudagraph_query_lens(self.num_speculative_steps + 1)
+        decode_sizes = list(target_comp.decode_cudagraph_capture_request_sizes or [])
+        if not decode_sizes:
+            decode_sizes = decode_cudagraph_capture_grid(max_num_seqs)
+        # One-token draft decodes use the request-count grid up to max_num_seqs.
+        draft_req_sizes = decode_cudagraph_capture_grid(max_num_seqs)
+        prefill_sizes = list(target_comp.prefill_cudagraph_capture_token_sizes or [])
+        token_sizes = {n * q for q, max_reqs in query_lens.items() for n in decode_sizes if n <= max_reqs}
+        token_sizes.update(draft_req_sizes)
+        token_sizes.update(prefill_sizes)
+        max_tokens = min(max(token_sizes, default=1), scheduler_config.max_num_batched_tokens)
+        draft_comp.mode = CompilationMode.VLLM_COMPILE
+        draft_comp.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+        draft_comp.cudagraph_capture_sizes = sorted(token_sizes)
+        draft_comp.max_cudagraph_capture_size = max_tokens
+        draft_comp.decode_cudagraph_capture_request_sizes = decode_sizes
+        draft_comp.max_decode_cudagraph_capture_requests = max(decode_sizes, default=0)
+        draft_comp.max_decode_cudagraph_capture_tokens = max_tokens
+        draft_comp.prefill_cudagraph_capture_token_sizes = prefill_sizes
+        draft_comp.max_prefill_cudagraph_capture_tokens = max(prefill_sizes, default=0)
+        # Mirror Ascend's PIECEWISE FX splits (see platform._setup_compile_backend):
+        # split at attention ops so compiled pieces can be replayed per batch.
+        draft_comp.use_breakable_cudagraph = False
+        draft_comp.splitting_ops = None
+        parallel_config = self.vllm_config.parallel_config
+        draft_comp.set_splitting_ops_for_v1(
+            all2all_backend=parallel_config.all2all_backend,
+            data_parallel_size=parallel_config.data_parallel_size,
+        )
+        draft_comp.splitting_ops = list(draft_comp.splitting_ops or []) + [
+            "vllm::mla_forward",
+            "vllm::dsa_forward",
+            "vllm::dsa_v41_forward",
+            "vllm::minimax_m3_sparse_forward",
+            "vllm::minimax_m3_fused_sparse_forward",
+            "vllm::glm5next_kda_forward_with_output",
+            "vllm::step5_sparse_attention_forward",
+        ]
+        draft_comp.__dict__.setdefault("_xlite_draft_aclgraph", True)
+        logger.info(
+            "xlite full: draft ACL graph capture enabled (mode=%s, decode_req_sizes=%d, max_tokens=%d)",
+            draft_comp.cudagraph_mode.name,
+            len(decode_sizes),
+            max_tokens,
+        )
+        return draft_comp
 
     @property
     def attn_vllm_config(self) -> VllmConfig:
@@ -224,6 +298,11 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         target_config = self.vllm_config
         loading_config = copy(target_config)
         loading_config.parallel_config = self.draft_vllm_config.parallel_config
+        if getattr(self, "_xlite_draft_aclgraph", False):
+            # Model construction (and @support_torch_compile) must see the draft
+            # model config (enforce_eager=False) and the draft compilation policy.
+            loading_config.model_config = self.draft_vllm_config.model_config
+            loading_config.compilation_config = self.draft_vllm_config.compilation_config
         self.vllm_config = loading_config
         try:
             # Upstream passes the draft ModelConfig separately to the loader,
@@ -247,10 +326,31 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         return draft_model
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        draft_config = getattr(self, "draft_vllm_config", None)
+        draft_graph_mode = getattr(
+            getattr(draft_config, "compilation_config", None), "cudagraph_mode", CUDAGraphMode.NONE
+        )
         if self.speculative_config.enforce_eager:
             cudagraph_mode = CUDAGraphMode.NONE
-        with mrv2_draft_routing_context(self.draft_vllm_config):
-            super().init_cudagraph_manager(cudagraph_mode)
+        elif getattr(self, "_xlite_draft_aclgraph", False) and draft_graph_mode != CUDAGraphMode.NONE:
+            # xlite full mode: the target manager stays NONE (eager xlite model),
+            # the draft managers use the draft's own capture policy/config.
+            cudagraph_mode = draft_graph_mode
+        saved_config = getattr(self, "vllm_config", None)
+        swap_config = (
+            saved_config is not None
+            and getattr(self, "_xlite_draft_aclgraph", False)
+            and cudagraph_mode != CUDAGraphMode.NONE
+            and draft_graph_mode != CUDAGraphMode.NONE
+        )
+        if swap_config:
+            self.vllm_config = draft_config
+        try:
+            with mrv2_draft_routing_context(self.draft_vllm_config):
+                super().init_cudagraph_manager(cudagraph_mode)
+        finally:
+            if swap_config:
+                self.vllm_config = saved_config
         assert self.prefill_cudagraph_manager is not None
         assert self.decode_cudagraph_manager is not None
         # The Ascend graph managers are patched onto the upstream module and

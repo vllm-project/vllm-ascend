@@ -8,7 +8,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, xlite_draft_aclgraph_enabled
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
@@ -74,6 +74,18 @@ def initialize_kv_cache(
         dcp_sharded.append(kv_cache_group.dcp_sharded)
         sliding_window_reach.append(kv_cache_group.sliding_window_reach)
         max_num_blocks_per_group.append(kv_cache_group.block_table_width(self.vllm_config, block_table_max_model_len))
+
+    if xlite_draft_aclgraph_enabled(self.vllm_config) and self.speculator is not None:
+        draft_compilation = getattr(getattr(self.speculator, "draft_vllm_config", None), "compilation_config", None)
+        draft_cudagraph_mode = getattr(draft_compilation, "cudagraph_mode", CUDAGraphMode.NONE)
+        if draft_compilation is not None and draft_cudagraph_mode != CUDAGraphMode.NONE:
+            # The target stays eager (its graph manager below is built with NONE), but the
+            # native target attention metadata builders created here size their capture
+            # staging from compilation_config, and draft graph capture rebuilds target
+            # metadata through prepare_inputs_to_capture. Restore the resolved capture
+            # sizes (enforce_eager zeroed them) so those builders accept the draft graphs.
+            self.compilation_config.max_cudagraph_capture_size = draft_compilation.max_cudagraph_capture_size
+            self.compilation_config.cudagraph_capture_sizes = list(draft_compilation.cudagraph_capture_sizes)
 
     target_attn_layer_names = None
     draft_attn_layer_names = None

@@ -20,6 +20,7 @@ from vllm_ascend.ascend_config import (
     get_ascend_config,
     is_deepgemm_mega_moe_requested,
     is_mega_moe_supported,
+    xlite_draft_aclgraph_enabled,
 )
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.hardware_profile import (
@@ -364,6 +365,12 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
             )
     else:
         max_num_tokens = max_num_reqs * uniform_decode_query_len
+    if xlite_draft_aclgraph_enabled(vllm_config):
+        # xlite full keeps the target eager (its graph capture sizes are zeroed), but
+        # the draft is captured: size MC2 for the draft prefill graphs as well, so
+        # their MoE runs on the capturable MC2 path instead of AllToAll (host sync).
+        prefill_sizes = vllm_config.compilation_config.prefill_cudagraph_capture_token_sizes or []
+        max_num_tokens = max(max_num_tokens, max(prefill_sizes, default=0))
     tp_size = vllm_config.parallel_config.tensor_parallel_size
 
     # Use integer arithmetic for ceiling division.
