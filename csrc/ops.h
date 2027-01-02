@@ -88,4 +88,12 @@ namespace vllm_ascend {
         uint32_t slice_offset,
         uint32_t output_full_dim);
 
+    extern void gate_up_swiglu_impl(
+        void* stream,
+        void* x,
+        void* weight,
+        void* out,
+        uint32_t hidden,
+        uint32_t intermediate);
+
 }

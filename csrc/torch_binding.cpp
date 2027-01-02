@@ -2902,6 +2902,49 @@ at::Tensor restore_tensor(uintptr_t ptr_val, const std::vector<int64_t>& shape,
   return torch::from_blob(reinterpret_cast<void*>(ptr_val), shape, options);
 }
 
+
+#if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS)
+at::Tensor npu_gate_up_swiglu(const at::Tensor& x, const at::Tensor& weight)
+{
+    constexpr int64_t kMaxHidden = 2048;
+    constexpr int64_t kMaxPairsPerBlock = 192;
+    constexpr int64_t kVectorCores = 40;
+    constexpr int64_t kBlockBytes = 32;
+    TORCH_CHECK(x.dim() == 2 && x.size(0) == 1,
+                "npu_gate_up_swiglu currently supports single-token decode (T=1) only");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && weight.scalar_type() == at::kBFloat16,
+                "npu_gate_up_swiglu requires bfloat16 tensors");
+    TORCH_CHECK(x.is_contiguous() && weight.is_contiguous(),
+                "npu_gate_up_swiglu requires contiguous tensors");
+    const int64_t hidden = x.size(1);
+    const int64_t align_elems = kBlockBytes / x.element_size();
+    TORCH_CHECK(hidden > 0 && hidden <= kMaxHidden && hidden % align_elems == 0,
+                "npu_gate_up_swiglu requires hidden size a multiple of ", align_elems, " and <= 2048");
+    TORCH_CHECK(weight.dim() == 2 && weight.size(1) == hidden && weight.size(0) > 0 &&
+                weight.size(0) % 2 == 0,
+                "npu_gate_up_swiglu expects weight shape [2 * intermediate, hidden]");
+    const int64_t intermediate = weight.size(0) / 2;
+    int64_t block_dim = intermediate < kVectorCores ? intermediate : kVectorCores;
+    int64_t pairs_per_block = (intermediate + block_dim - 1) / block_dim;
+    pairs_per_block = (pairs_per_block + align_elems - 1) / align_elems * align_elems;
+    TORCH_CHECK(pairs_per_block <= kMaxPairsPerBlock,
+                "npu_gate_up_swiglu does not support intermediate=", intermediate);
+    TORCH_CHECK(x.device().is_privateuseone() && weight.device() == x.device(),
+                "npu_gate_up_swiglu requires all tensors to be on the same NPU device");
+
+    auto out = at::empty({1, intermediate}, x.options());
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    gate_up_swiglu_impl(
+        stream,
+        x.data_ptr(),
+        weight.data_ptr(),
+        out.data_ptr(),
+        static_cast<uint32_t>(hidden),
+        static_cast<uint32_t>(intermediate));
+    return out;
+}
+#endif
+
 #endif
 
 } // namespace vllm_ascend
@@ -3137,6 +3180,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);
+    ops.def(
+        "npu_gate_up_swiglu(Tensor x, Tensor weight) -> Tensor");
+    ops.impl("npu_gate_up_swiglu", torch::kPrivateUse1, &vllm_ascend::npu_gate_up_swiglu);
 #endif
 
     // swap_blocks_batch takes CPU tensors (int64 pointer/size arrays), not NPU
