@@ -651,11 +651,18 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                 raise ValueError("QuantFlashMLA DCP query descale must match the gathered token/head axes")
         if flash is None:
             assert cache_k_pe is not None
-            history_k_nope = cache_k_nope.view(-1, self.num_kv_heads, block_size, self.kv_lora_rank)
+            cache_rank = getattr(self, "kv_cache_lora_rank", self.kv_lora_rank)
+            if cache_rank > self.kv_lora_rank:
+                # Mistral 4 pads its physical MLA KV cache (e.g. 256 -> 512); the FIA kernel
+                # requires query/key D in {128, 512} with RoPE, so pad the absorbed query the
+                # same way the non-DCP decode path does.
+                q_nope = torch.nn.functional.pad(q_nope, (0, cache_rank - self.kv_lora_rank))
+            history_k_nope = self._view_dcp_decode_nope_cache(cache_k_nope, block_size, cache_rank)
             history_k_pe = cache_k_pe.view(-1, self.num_kv_heads, block_size, self.qk_rope_head_dim)
         else:
             # FlashMLA consumes the original paged cache, including its strides.
             history_k_nope, history_k_pe = cache_k_nope, None
+            cache_rank = self.kv_lora_rank
 
         has_current = flash is None or flash.current is not None
         if has_current:
@@ -664,7 +671,32 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             current_q_descale = (
                 self._local_decode_query(q_descale, num_heads=self.num_heads)[0] if self.use_quant_flashmla else None
             )
-            current_k_nope = current_k_nope.view(num_tokens, self.num_kv_heads, self.kv_lora_rank).contiguous()
+            if flash is None:
+                width = current_k_nope.shape[-1]
+                if width not in (self.kv_lora_rank, cache_rank):
+                    raise ValueError(
+                        "MLA DCP decode got current-token NoPE KV with width "
+                        f"{width}, expected {self.kv_lora_rank} or {cache_rank}"
+                    )
+                # Validate the leading dimension and element count before reshaping: view()
+                # alone could fold tokens or heads together (e.g. [1, 2, R] -> [2, 1, R]).
+                if (
+                    current_k_nope.ndim not in (2, 3, 4)
+                    # exec_kv_decode also returns [tokens, heads, 1, width] from the unfused writer.
+                    or (current_k_nope.ndim == 4 and current_k_nope.shape[2] != 1)
+                    or current_k_nope.shape[0] != num_tokens
+                    or current_k_nope.numel() != num_tokens * self.num_kv_heads * width
+                ):
+                    raise ValueError(
+                        f"MLA DCP decode got current-token NoPE KV with shape {tuple(current_k_nope.shape)}, "
+                        f"expected {num_tokens} tokens with {self.num_kv_heads} KV heads"
+                    )
+                current_k_nope = current_k_nope.view(num_tokens, self.num_kv_heads, width)
+                if width < cache_rank:
+                    current_k_nope = torch.nn.functional.pad(current_k_nope, (0, cache_rank - width))
+            else:
+                current_k_nope = current_k_nope.view(num_tokens, self.num_kv_heads, self.kv_lora_rank)
+            current_k_nope = current_k_nope.contiguous()
             current_k_pe = current_k_pe.view(num_tokens, self.num_kv_heads, self.qk_rope_head_dim).contiguous()
 
         if flash is None:
@@ -780,7 +812,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         # once, reading current tensors directly without packing them.
         attn_output = fused_dcp_lse_combine(
             history_recv,
-            self.kv_lora_rank,
+            cache_rank,
             scatter_dim=1,
             local_output=current_output,
             local_lse=current_lse,
@@ -790,7 +822,43 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                 else {}
             ),
         )
+        if cache_rank > self.kv_lora_rank:
+            attn_output = attn_output[..., : self.kv_lora_rank]
         return self._v_up_proj_batch_major(attn_output)
+
+    def _view_dcp_decode_nope_cache(self, k_nope: torch.Tensor, block_size: int, cache_rank: int) -> torch.Tensor:
+        """Reshape the NoPE part of the paged KV cache.
+
+        The result has the shape [num_blocks, num_kv_heads, block_size, cache_rank].
+        ``view(-1, ...)`` is avoided on purpose: with a physically padded cache, a
+        ``cache_rank`` that does not match the cache would change the block count
+        silently instead of failing.
+        """
+        if cache_rank < self.kv_lora_rank:
+            raise ValueError(
+                "MLA physical KV cache rank cannot be smaller than its "
+                f"semantic rank: cache={cache_rank}, semantic={self.kv_lora_rank}"
+            )
+        if k_nope.shape[-1] != cache_rank:
+            raise ValueError(
+                "MLA DCP decode got a NoPE KV cache of width "
+                f"{k_nope.shape[-1]}, expected {cache_rank} (the physical cache rank)"
+            )
+        if k_nope.dim() == 3:
+            # Token-major [num_blocks * block_size, num_kv_heads, cache_rank].
+            if k_nope.shape[0] % block_size:
+                raise ValueError(
+                    f"MLA DCP decode got {k_nope.shape[0]} cached tokens, not a multiple of block size {block_size}"
+                )
+            num_blocks = k_nope.shape[0] // block_size
+        else:
+            num_blocks = k_nope.shape[0]
+            if k_nope.numel() != num_blocks * self.num_kv_heads * block_size * cache_rank:
+                raise ValueError(
+                    f"MLA DCP decode got a NoPE KV cache with shape {tuple(k_nope.shape)}, which does not hold "
+                    f"{num_blocks} blocks of {self.num_kv_heads} x {block_size} x {cache_rank}"
+                )
+        return k_nope.view(num_blocks, self.num_kv_heads, block_size, cache_rank)
 
     def _forward_decode(
         self,
@@ -822,8 +890,9 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         # shape of knope/k_pe for npu graph mode should be:
         # [num_blocks, num_kv_heads, block_size, self.kv_lora_rank/self.qk_rope_head_dim]
         num_heads = q_nope.size(1)
+        cache_rank = getattr(self, "kv_cache_lora_rank", self.kv_lora_rank)
         # Use DCP-local computed token counts to build sequence lengths and masks.
-        k_nope = k_nope.view(-1, self.num_kv_heads, block_size, self.kv_lora_rank)
+        k_nope = self._view_dcp_decode_nope_cache(k_nope, block_size, cache_rank)
         k_pe = k_pe.view(-1, self.num_kv_heads, block_size, self.qk_rope_head_dim)
 
         actual_seq_lengths = None
@@ -860,6 +929,12 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             q_pe = q_pe.view(num_tokens, num_heads, 1, -1)
             sparse_mode = 0
             spec_attn_mask = None
+
+        if cache_rank > self.kv_lora_rank:
+            # Mistral 4 pads its physical MLA KV cache (e.g. 256 -> 512); the
+            # FIA kernel requires query/key D in {128, 512} with RoPE, so pad
+            # the absorbed query the same way the non-DCP decode path does.
+            q_nope = torch.nn.functional.pad(q_nope, (0, cache_rank - self.kv_lora_rank), "constant", 0)
 
         common_kwargs = {
             "query_rope": q_pe,
@@ -936,6 +1011,8 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
 
         # Update out&lse
         attn_output = self._merge_dcp_attention_output(attn_output, softmax_lse)
+        if cache_rank > self.kv_lora_rank:
+            attn_output = attn_output[..., : self.kv_lora_rank]
         return self._v_up_proj_batch_major(attn_output)
 
     def _reorg_kvcache(
@@ -954,5 +1031,9 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         if indices.numel() == 0:
             return kv_c_normed[:0], k_pe[:0]
         packed = gathered.index_select(0, indices)
-        latent, rope = packed.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        # The latent cache may be physically padded (e.g. Mistral 4: 256 -> 512);
+        # split at the physical rank and let the caller slice back to the
+        # semantic rank, as the non-DCP prefill path does.
+        cache_rank = getattr(self, "kv_cache_lora_rank", self.kv_lora_rank)
+        latent, rope = packed.split([cache_rank, self.qk_rope_head_dim], dim=-1)
         return latent.contiguous(), rope.contiguous()
