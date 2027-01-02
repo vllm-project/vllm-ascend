@@ -143,7 +143,9 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # (aclrtMemcpy is rejected in GLOBAL capture). The helpers below keep
         # the lazy device-change fallback.
         device = torch.device("npu", torch.npu.current_device())
-        self._p_scale = torch.tensor([QFA_INT8_SCALE_LEVEL], dtype=torch.float32, device=device)
+        self._p_scale: torch.Tensor | None = None
+        self._empty_lse: torch.Tensor | None = None
+        self._capture_safe_constants(device)
         self._ones_v_scale = torch.ones(self.num_kv_heads, dtype=torch.float32, device=device)
 
     def _validate_supported_config(self) -> None:
@@ -166,10 +168,11 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             )
 
     def _capture_safe_constants(self, device):
-        """p_scale, built once per device."""
+        """Prepare the scale and disabled-LSE output once per device."""
         if self._p_scale is None or self._p_scale.device != device:
+            self._empty_lse = torch.empty(0, dtype=torch.float32, device=device)
             self._p_scale = torch.tensor([QFA_INT8_SCALE_LEVEL], dtype=torch.float32, device=device)
-        return self._p_scale
+        return self._p_scale, self._empty_lse
 
     # ------------------------------------------------------------------
     # per-step derivations (graph-replay safe; shared across layers via
@@ -431,7 +434,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         q_int8, q_descale = torch_npu.npu_dynamic_quant(query[:num_tokens], dst_type=torch.int8)
         q_descale_nt = q_descale.t().contiguous()  # NT: (Q_N, Q_T)
 
-        p_scale = self._capture_safe_constants(query.device)
+        p_scale, empty_lse = self._capture_safe_constants(query.device)
 
         cu_seqlens_q, seqused_kv = self._step_lengths(attn_metadata, num_tokens)
         max_seqlen_q = attn_metadata.max_query_len or num_tokens
@@ -442,6 +445,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         with attention_transfer_window():
             options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
             paged_metadata = self._step_paged_metadata(attn_metadata, options)
+            target = output[:num_tokens]
             attn_out, _ = flashinfer.quant_flash_attn(
                 q_int8,
                 k_nz,
@@ -455,9 +459,11 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 softmax_scale=self.scale,
                 win_left=-1,
                 win_right=-1,
+                out=(target, empty_lse),
                 **options,
             )
-            output[:num_tokens] = attn_out.view(num_tokens, self.num_heads, self.head_size)
+            if attn_out is not target:
+                target.copy_(attn_out.view_as(target))
             return output
 
     def _qfa_block_table(self, attn_metadata, batch_size: int) -> torch.Tensor:

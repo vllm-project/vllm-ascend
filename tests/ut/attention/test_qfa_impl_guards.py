@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Tests for QFA INT8 startup guards and batch metadata."""
+"""Tests for QFA INT8 startup guards, batch metadata and output buffers."""
 
+import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -10,12 +11,15 @@ import pytest
 import torch
 from vllm.v1.attention.backend import AttentionType
 
+from vllm_ascend.attention import attention_int8_gqa as qfa
 from vllm_ascend.attention.attention_int8_gqa import (
     AscendQFA3Int8Impl,
     qfa_int8_cache_spec,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionBackendImpl
 from vllm_ascend.compilation import updatable_graph
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
 
 PROFILE_PATCH = "vllm_ascend.attention.attention_int8_gqa.get_current_hardware_profile"
@@ -44,6 +48,71 @@ def _config(pcp=1, skip_layers=()):
 def test_supported_config_passes():
     with patch(PROFILE_PATCH, return_value=_profile(True)):
         _impl_with(_config(pcp=2))._validate_supported_config()
+
+
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
+@pytest.mark.parametrize("mode", ["direct", "separate-result", "rejected-dtype"])
+def test_qfa_output_buffer(device_type, mode):
+    impl = _impl_with(_config())
+    impl.vllm_config.model_config = SimpleNamespace(max_model_len=128)
+    impl.num_heads, impl.num_kv_heads, impl.head_size = 2, 1, 128
+    impl.attn_type = AttentionType.DECODER
+    impl.sliding_window = impl._p_scale = None
+    impl.scale = 128**-0.5
+    layer = SimpleNamespace(v_cache_scale=torch.ones(1))
+    meta = SimpleNamespace(
+        num_actual_tokens=2,
+        max_query_len=2,
+        query_start_loc_gpu=torch.tensor([0, 2], dtype=torch.int32),
+        seq_lens_gpu=torch.tensor([2], dtype=torch.int32),
+        block_tables=torch.zeros(1, 1, dtype=torch.int32),
+    )
+    query = torch.zeros(4, 2, 128, dtype=torch.bfloat16)
+    cache = (torch.empty(0), torch.empty(1, 1, 128, 1), torch.empty(0))
+    quantized = (query[:2].to(torch.int8), torch.ones(2, 2))
+    supplied = []
+
+    def attention(*args, **kwargs):
+        target, lse = kwargs["out"]
+        supplied.append((target, lse))
+        if target.dtype != torch.bfloat16:
+            raise ValueError("out shape/dtype differs from operator output metadata")
+        if mode == "separate-result":
+            return torch.full_like(target, 7), lse
+        return target.fill_(7), lse
+
+    wheel = SimpleNamespace(
+        quant_flash_attn=attention,
+        quant_flash_attn_metadata=MagicMock(return_value=torch.empty(0)),
+    )
+
+    with (
+        patch(PROFILE_PATCH, return_value=get_hardware_profile(device_type)),
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=False),
+        patch.dict(sys.modules, {"flashinfer": wheel}),
+        patch.object(qfa.torch_npu, "npu_dynamic_quant", return_value=quantized, create=True),
+    ):
+        impl._validate_supported_config()
+        if mode == "rejected-dtype":
+            output = torch.full_like(query, -1, dtype=torch.float16)
+            with pytest.raises(ValueError, match="out shape/dtype"):
+                impl.forward(layer, query, None, None, cache, meta, output)
+            assert len(supplied) == 1
+            assert torch.all(output == -1)
+            return
+
+        buffers = [torch.full_like(query, -1) for _ in range(2)]
+        for output in buffers:
+            assert impl.forward(layer, query, None, None, cache, meta, output) is output
+            assert torch.all(output[:2] == 7)
+            assert torch.all(output[2:] == -1)
+            assert "out" not in meta.qfa_int8_step_cache["qfa_options"]
+    assert "out" not in wheel.quant_flash_attn_metadata.call_args.kwargs
+    for (target, lse), output in zip(supplied, buffers, strict=True):
+        assert target.data_ptr() == output.data_ptr()
+        assert target.shape == (2, 2, 128)
+        assert lse.dtype == torch.float32 and lse.shape == (0,)
+    assert supplied[0][1] is supplied[1][1]
 
 
 @pytest.mark.parametrize("sharded", [False, True], ids=["replicated-decode", "sharded-decode"])
