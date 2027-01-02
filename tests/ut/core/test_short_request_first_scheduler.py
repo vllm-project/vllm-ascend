@@ -217,6 +217,31 @@ def test_skipped_long_requests_age_in_restored_order(policy):
         assert q.pop_request() is short
 
 
+def test_restore_only_skipped_promotions_in_cache_order():
+    clock = FakeClock()
+    with patch("vllm_ascend.core.short_request_first_scheduler.time", clock):
+        queue = make_queue(long_max_wait_ms=100)
+        first, admitted, last, warm = [long_req(rid) for rid in ("first", "admitted", "last", "warm")]
+        for request in (first, admitted, last):
+            queue.add_request(request)
+        clock.advance(0.2)
+        queue.add_request(warm)
+        queue.remove_requests([first, admitted, last, warm])
+        for request in (first, admitted, last, warm):
+            queue.prepend_request(request)
+        short = short_req()
+        queue.add_request(short)
+        assert [queue.pop_request() for _ in range(3)] == [first, admitted, last]
+        queue.prepend_requests([last, first])
+        assert list(queue) == [short, warm, last, first]
+        assert queue.pop_request() is short
+        assert queue.pop_request() is warm
+        clock.advance(0.2)
+        queue.add_request(short)
+        assert queue.pop_request() is last
+        assert queue.pop_request() is first
+
+
 def test_skipping_an_aged_batch_does_not_rescan_the_long_queue():
     clock = FakeClock()
     with patch("vllm_ascend.core.short_request_first_scheduler.time", clock):

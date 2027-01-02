@@ -22,7 +22,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from itertools import count
-from typing import Literal
+from typing import Literal, cast
 from weakref import ref
 
 from vllm.logger import logger
@@ -87,26 +87,94 @@ class _SJFRequestQueue(RequestQueue):
 
 
 class _IndexedFCFSRequestQueue(RequestQueue):
-    """Use the FCFS order itself for constant-time lookups by request ID."""
+    """Keep cache order across V1's pop and batch return.
+
+    V1 pops both admissions and skips. After a reorder, a weak reference
+    reserves the original slot without keeping an admitted request alive.
+    A skip fills that slot, or goes back to the front if peek passed it.
+    """
 
     def __init__(self) -> None:
-        self._items: OrderedDict[str, Request] = OrderedDict()
+        self._items: OrderedDict[str, Request | ref[Request]] = OrderedDict()
+        self._reserved: dict[ref[Request], str] = {}
+        # Ranks belong to live IDs, or to the specific weak key of a slot
+        # passed by peek. A replacement with the same ID cannot inherit it.
+        self._position: dict[str | ref[Request], int] = {}
+        self._sequence = count(1)
+
+    def discard(self, key: ref[Request]) -> None:
+        rid = self._reserved.pop(key, None)
+        if rid is not None:
+            del self._items[rid]
+            self._position.pop(rid, None)
+        else:
+            self._position.pop(key, None)
 
     def add_request(self, request: Request) -> None:
-        self._items[request.request_id] = request
+        rid = request.request_id
+        if self._position:
+            self._position.pop(ref(request), None)
+        if self._reserved:
+            previous = self._items.get(rid)
+            if isinstance(previous, ref):
+                self.discard(previous)
+        self._items[rid] = request
 
     def prepend_request(self, request: Request) -> None:
         self.add_request(request)
         self._items.move_to_end(request.request_id, last=False)
+        self._position[request.request_id] = -next(self._sequence)
+
+    def reserve(self, request: Request, key: ref[Request]) -> None:
+        if self._position:
+            self._reserved[key] = request.request_id
+            self._items[request.request_id] = key
+
+    def order_skips(self, skipped: list[Request], *, has_waiters: bool) -> None:
+        # V1 returns skips in reverse dispatch order. Only the prepended
+        # prefix needs ranks. Tail requests keep their relative order.
+        ranks = self._position
+        if ranks:
+            for request in skipped:
+                rank = ranks.pop(ref(request), None)
+                if rank is not None:
+                    ranks[request.request_id] = rank
+            if len(skipped) > 1:
+                end = next(self._sequence)
+                skipped.sort(key=lambda r: ranks.get(r.request_id, end), reverse=True)
+        # Once all waits restart together, physical and wait order agree.
+        if not has_waiters:
+            ranks.clear()
+        else:
+            for request in reversed(skipped):
+                if request.request_id not in ranks:
+                    ranks[request.request_id] = next(self._sequence)
 
     def prepend_requests(self, requests: Iterable[Request]) -> None:
         for request in requests:
-            self.prepend_request(request)
+            rid = request.request_id
+            self._items[rid] = request
+            if not self._reserved or self._reserved.pop(ref(request), None) is None:
+                self._items.move_to_end(rid, last=False)
+        # Slots that did not come back were successful admissions.
+        for key, rid in self._reserved.items():
+            if self._items.get(rid) is key:
+                del self._items[rid]
+                self._position.pop(rid, None)
+        self._reserved.clear()
 
     def peek_request(self) -> Request:
-        if not self._items:
-            raise IndexError("peek from an empty queue")
-        return next(iter(self._items.values()))
+        while self._items:
+            request = next(iter(self._items.values()))
+            if not isinstance(request, ref):
+                return request
+            # We passed this slot. Keep its rank only for this request object
+            # so it can be restored ahead of all remaining slots if skipped.
+            self._items.popitem(last=False)
+            rid = self._reserved.pop(request)
+            if rid in self._position:
+                self._position[request] = self._position.pop(rid)
+        raise IndexError("peek from an empty queue")
 
     def pop_request(self) -> Request:
         request = self.peek_request()
@@ -114,26 +182,34 @@ class _IndexedFCFSRequestQueue(RequestQueue):
         return request
 
     def remove_request(self, request: Request) -> None:
-        del self._items[request.request_id]
+        # A reserved slot stays in order, but no longer counts as queued.
+        if not self._reserved or self._items[request.request_id] is request:
+            del self._items[request.request_id]
+            if self._position:
+                self._position.pop(request.request_id, None)
 
     def remove_requests(self, requests: Iterable[Request]) -> None:
         for request in requests:
             self._items.pop(request.request_id, None)
+            self._position.pop(request.request_id, None)
 
     def contains_request(self, request: Request) -> bool:
         return self._items.get(request.request_id) is request
 
     def has_id(self, rid: str) -> bool:
-        return rid in self._items
+        item = self._items.get(rid)
+        return item is not None and not isinstance(item, ref)
 
     def __iter__(self) -> Iterator[Request]:
-        return iter(self._items.values())
+        if not self._reserved:
+            return cast(Iterator[Request], iter(self._items.values()))
+        return (r for r in self._items.values() if not isinstance(r, ref))
 
     def __len__(self) -> int:
-        return len(self._items)
+        return len(self._items) - len(self._reserved)
 
     def __bool__(self) -> bool:
-        return bool(self._items)
+        return len(self._items) > len(self._reserved)
 
 
 class ShortRequestFirstRequestQueue(RequestQueue):
@@ -177,11 +253,14 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         # Cache order and wait order can differ. OrderedDict keeps the oldest
         # entry accessible in O(1) even after many successive head removals.
         # Weak keys preserve ages across cache reorders without retaining
-        # cancelled requests.
+        # cancellations or requests admitted instead of skipped.
         waits: OrderedDict[ref[Request], float] = OrderedDict()
+        index = self._long_index
 
         def discard_wait(key: ref[Request]) -> None:
             waits.pop(key, None)
+            if index is not None:
+                index.discard(key)
 
         self._long_enqueue_at = waits
         self._discard_wait = discard_wait
@@ -345,9 +424,11 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         if queue is self._long_queue and self._long_index is not None:
             if self._short_by_id:
                 # The oldest timer was selected ahead of a short request.
-                self._long_enqueue_at.popitem(last=False)
+                key, _ = self._long_enqueue_at.popitem(last=False)
             else:
-                self._long_enqueue_at.pop(ref(request))
+                key = ref(request, self._discard_wait)
+                self._long_enqueue_at.pop(key)
+            self._long_index.reserve(request, key)
             queue.remove_request(request)
         else:
             queue.pop_request()
@@ -410,6 +491,8 @@ class ShortRequestFirstRequestQueue(RequestQueue):
             else:
                 self._prepend_request(request, queue)
         if skipped_longs:
+            assert self._long_index is not None
+            self._long_index.order_skips(skipped_longs, has_waiters=bool(self._long_enqueue_at))
             self._long_queue.prepend_requests(skipped_longs)
             self._prepend_counters["long"] += len(skipped_longs)
             if self._debug_logging_enabled:

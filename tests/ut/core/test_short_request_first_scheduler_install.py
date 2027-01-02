@@ -178,6 +178,53 @@ def test_oldest_long_request_promoted_after_cache_reorder(now, short_waiting, ex
         assert list(queue)[-1] is (warm if selected is cold else cold)
 
 
+@pytest.mark.parametrize("also_skip_warm", [False, True])
+def test_skipped_promotion_preserves_cache_order(also_skip_warm):
+    tally = QueuedWorkloadTally()
+    scheduler = make_scheduler(tally=tally)
+    scheduler.cache_aware_window = 3
+    scheduler.cache_aware_threshold = 0.5
+    cold, warm = make_request("cold", 1024), make_request("warm", 513)
+    short = make_request("short", 128)
+    scheduler.kv_cache_manager = SimpleNamespace(
+        usage=0.75, get_num_cached_tokens=lambda req: 512 if req is warm else 0
+    )
+
+    with patch("vllm_ascend.core.short_request_first_scheduler.time") as clock:
+        clock.monotonic.return_value = 0.0
+        queue = install_short_request_first_waiting_queue(scheduler, threshold=256, long_max_wait_ms=100)
+        queue.add_request(cold)
+        clock.monotonic.return_value = 0.125
+        queue.add_request(warm)
+        queue.add_request(short)
+        Scheduler._reorder_waiting_by_cached_prefix(scheduler)
+        assert list(queue) == [short, warm, cold]
+        tail = make_request("tail", 768)
+        queue.add_request(tail)
+
+        # max_loras blocks the promoted request. V1 collects skips with appendleft.
+        skipped = [queue.pop_request()]
+        assert skipped == [cold]
+        assert queue.pop_request() is short
+        if also_skip_warm:
+            skipped.insert(0, queue.pop_request())
+            # Advance beyond both temporarily empty slots.
+            assert queue.peek_request() is tail
+        queue.prepend_requests(skipped)
+
+        scheduler.kv_cache_manager.usage = 0.0
+        Scheduler._reorder_waiting_by_cached_prefix(scheduler)
+        assert list(queue) == [warm, cold, tail]
+        assert tally.summary().sum_prefill_tokens == warm.num_tokens + cold.num_tokens + tail.num_tokens
+        queue.remove_request(tail)
+        if also_skip_warm:
+            # Equal new waits must break ties in the restored cache order.
+            clock.monotonic.return_value = 0.250
+            queue.add_request(short)
+        assert queue.pop_request() is warm
+        assert queue.pop_request() is cold
+
+
 def test_long_promotion_keeps_workload_without_scanning_tallied_queue():
     tally = QueuedWorkloadTally()
     scheduler = make_scheduler(tally=tally)
