@@ -152,13 +152,12 @@ class JobDecodeEstimator:
         """
         job_stat = self._job_stats.get(job_name)
         if job_stat is None:
-            # Check max_jobs limit before creating a new job stat
-            if len(self._job_stats) >= self._config.max_jobs:
-                raise RuntimeError(
-                    f"Maximum number of jobs ({self._config.max_jobs}) exceeded in JobDecodeEstimator. "
-                    f"Cannot create new job stat for '{job_name}'. "
-                    f"Current number of jobs: {len(self._job_stats)}."
-                )
+            # Skip collecting statistics when the job limit is reached.
+            # Decode estimation is best-effort and must not interrupt
+            # request completion or resource cleanup.
+            if self._config.max_jobs and len(self._job_stats) >= self._config.max_jobs:
+                return
+
             job_stat = _JobStat()
             self._job_stats[job_name] = job_stat
 
