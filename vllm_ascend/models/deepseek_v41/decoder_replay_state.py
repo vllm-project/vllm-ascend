@@ -52,9 +52,9 @@ def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None
     compact to one fallback row while clamping subsequent chunks' SWA floor.
     """
     parallel = vllm_config.parallel_config
-    if getattr(parallel, "prefill_context_parallel_size", 1) != 1:
-        return None
     if getattr(parallel, "pipeline_parallel_size", 1) != 1:
+        return None
+    if getattr(parallel, "decode_context_parallel_size", 1) != 1:
         return None
 
     compilation = getattr(vllm_config, "compilation_config", None)
@@ -129,6 +129,8 @@ class _DecoderReplayPlan:
     skip_all_local: bool = False
     # Per-request SWA floor derived from upstream's stateless prompt-tail boundary.
     decoder_replay_floor: np.ndarray | None = None
+    # Global retained query token counts when PCP compaction is active.
+    pcp_global_kept_lens: np.ndarray | None = None
 
 
 class DecoderReplayState:
@@ -159,41 +161,99 @@ class DecoderReplayState:
         self.dp_tokens: torch.Tensor | None = None
         self.replay_pcp_context: AscendPCPAttentionContext | None = None
 
-    def _pcp_kept_lengths(self, inputs: DecoderReplayInputs) -> tuple[np.ndarray, int, torch.Tensor] | None:
+    def _compute_tail_bounds(
+        self,
+        batch: AscendInputBatch,
+        query_lens: np.ndarray,
+        trim_requests: np.ndarray,
+        skip_min_remaining: int | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, bool]:
+        num_reqs = batch.num_reqs
+        if num_reqs == 0 or not trim_requests.any():
+            return query_lens, np.zeros(num_reqs, dtype=np.int32), None, False
+        window = self.layers.window
+        kept_lens = np.where(trim_requests, np.minimum(query_lens, window), query_lens)
+        seq_lens = batch.seq_lens_np[:num_reqs]
+        base_floor = np.where(trim_requests & (query_lens > window), seq_lens - window, 0)
+        prefill_len_np = getattr(batch, "prefill_len_np", None)
+        computed_np = getattr(batch, "num_computed_prefill_tokens_np", None)
+        if prefill_len_np is None or computed_np is None or skip_min_remaining is None:
+            return kept_lens, base_floor, None, False
+
+        # Align with upstream's stateless prompt-tail boundary:
+        # far chunks (seq_len <= tail_start) keep 1 fallback row and vote for
+        # DP-wide zero-row skip; straddling or floored tail chunks clamp
+        # decoder replay_start while keeping the cut layer unclamped.
+        request_indices = batch.idx_mapping_np[:num_reqs]
+        tail_eligible = trim_requests & ~self.has_mm_req[request_indices]
+        tail_start = prefill_len_np[:num_reqs] - skip_min_remaining
+        kv_floor = np.where(
+            tail_eligible,
+            np.maximum(np.minimum(np.maximum(base_floor, tail_start), seq_lens - 1), 0),
+            base_floor,
+        )
+        kept_lens = np.where(tail_eligible, np.minimum(seq_lens - kv_floor, query_lens), kept_lens)
+        computed = computed_np[:num_reqs]
+        floored = tail_eligible & (kv_floor > np.maximum(computed - window + 1, 0))
+        needs_extra_floor = floored & (kv_floor > base_floor)
+        extra_floor = (
+            np.where(needs_extra_floor, kv_floor, 0).astype(np.int32) if bool(needs_extra_floor.any()) else None
+        )
+        skip_all_local = bool((tail_eligible & (seq_lens <= tail_start)).all())
+        return kept_lens, kv_floor, extra_floor, skip_all_local
+
+    def _pcp_tail_summary(
+        self, inputs: DecoderReplayInputs
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, bool, np.ndarray, bool] | None:
         context = inputs.pcp_context
         if context is None or inputs.batch.is_dummy:
             return None
-        batch = inputs.batch
         global_batch = context.global_batch
         num_global_reqs = global_batch.num_reqs
         global_lens = np.diff(global_batch.query_start_loc_np[: num_global_reqs + 1])
-        trim = (
-            global_batch.is_prefilling_np[:num_global_reqs]
-            & ~self.keeps_rows[global_batch.idx_mapping_np[:num_global_reqs]]
+        global_req_indices = global_batch.idx_mapping_np[:num_global_reqs]
+        trim = global_batch.is_prefilling_np[:num_global_reqs] & ~self.keeps_rows[global_req_indices]
+        global_kept, kv_floor, global_extra_floor, skip_all_local = self._compute_tail_bounds(
+            global_batch, global_lens, trim, self._get_skip_tail_min_remaining()
         )
-        global_kept = np.where(trim, np.minimum(global_lens, self.layers.window), global_lens)
         trimmed = global_kept < global_lens
-        if not trimmed.any():
-            return None
         global_kept_count = int(global_kept.sum())
         # A prefix hit re-indexes the replay window across ranks, so the PCP
         # branch must compact even when the global window is wider than one
         # rank's shard. Without cached context, keep ordinary replay when the
         # global window is at least as wide as the nominal shard. Both counts
         # come from the global batch, so every PCP rank takes the same branch.
-        has_cached_context = bool((trimmed & (global_batch.seq_lens_np[:num_global_reqs] > global_lens)).any())
+        has_cached_context = (
+            bool((trimmed & (global_batch.seq_lens_np[:num_global_reqs] > global_lens)).any())
+            if trimmed.any()
+            else False
+        )
         global_extent = int(global_batch.query_start_loc_np[num_global_reqs])
         pcp_size = max(getattr(self.config.parallel_config, "prefill_context_parallel_size", 1), 1)
         rank_shard = -(-global_extent // pcp_size)
-        if global_kept_count >= rank_shard and not has_cached_context:
+        should_compact = bool(trimmed.any()) and (global_kept_count < rank_shard or has_cached_context)
+        return global_kept, kv_floor, global_extra_floor, skip_all_local, trimmed, should_compact
+
+    def _pcp_kept_lengths(self, inputs: DecoderReplayInputs) -> tuple[np.ndarray, int, torch.Tensor] | None:
+        summary = self._pcp_tail_summary(inputs)
+        if summary is None:
             return None
+        global_kept, kv_floor, global_extra_floor, _, trimmed, should_compact = summary
+        if not should_compact:
+            return None
+        context = inputs.pcp_context
+        assert context is not None
+        batch = inputs.batch
+        global_batch = context.global_batch
+        num_global_reqs = global_batch.num_reqs
+        global_req_indices = global_batch.idx_mapping_np[:num_global_reqs]
+        pcp_size = max(getattr(self.config.parallel_config, "prefill_context_parallel_size", 1), 1)
 
         starts = np.zeros(self.keeps_rows.size, dtype=np.int32)
-        starts[global_batch.idx_mapping_np[:num_global_reqs]] = np.where(
-            global_kept < global_lens,
-            global_batch.seq_lens_np[:num_global_reqs] - self.layers.window,
-            0,
-        )
+        req_floors = np.where(trimmed, kv_floor, 0)
+        if global_extra_floor is not None:
+            req_floors = np.maximum(req_floors, global_extra_floor)
+        starts[global_req_indices] = req_floors
         local_starts = starts[batch.idx_mapping_np[: batch.num_reqs]]
         local_lens = np.diff(batch.query_start_loc_np[: batch.num_reqs + 1])
         kept_lens = np.clip(batch.seq_lens_np[: batch.num_reqs] - local_starts, 0, local_lens)
@@ -207,7 +267,7 @@ class DecoderReplayState:
         # including empty ranks. Derive the collective width from this shared
         # layout to keep replay within the original per-rank MegaMoe budget.
         original_rank_width = inputs.slot_mappings.shape[1] // pcp_size
-        replay_num_tokens = min(global_kept_count, original_rank_width)
+        replay_num_tokens = min(self._pad_compact_num_tokens(int(global_kept.sum())), original_rank_width)
         assert kept_lens.sum() <= replay_num_tokens, "PCP replay retains more rows than its padded width"
         return kept_lens, replay_num_tokens, replay_start
 
@@ -429,6 +489,7 @@ class DecoderReplayState:
         num_reqs = batch.num_reqs
         query_lens = np.diff(batch.query_start_loc_np[: num_reqs + 1])
         pcp_replay = self._pcp_kept_lengths(inputs)
+        pcp_summary = self._pcp_tail_summary(inputs) if inputs.pcp_context is not None else None
         if pcp_replay is not None:
             kept_lens, replay_num_tokens, replay_start = pcp_replay
             # PCP retains owners of the global tail window; empty ranks still participate.
@@ -438,6 +499,30 @@ class DecoderReplayState:
                 num_tokens=replay_num_tokens,
                 requires_compaction=True,
                 uses_pcp_replay=True,
+                skip_all_local=pcp_summary[3] if pcp_summary is not None else False,
+                pcp_global_kept_lens=pcp_summary[0] if pcp_summary is not None else None,
+            )
+
+        if pcp_summary is not None:
+            _, _, global_extra_floor, skip_all_local, trimmed, _ = pcp_summary
+            uncompacted_floor = np.where(trimmed, 0, global_extra_floor) if global_extra_floor is not None else None
+            local_floor: np.ndarray | None = None
+            if uncompacted_floor is not None and bool(uncompacted_floor.any()) and num_reqs > 0:
+                assert inputs.pcp_context is not None
+                global_batch = inputs.pcp_context.global_batch
+                floors = np.zeros(self.keeps_rows.size, dtype=np.int32)
+                floors[global_batch.idx_mapping_np[: global_batch.num_reqs]] = uncompacted_floor
+                mapped = floors[batch.idx_mapping_np[:num_reqs]]
+                if bool(mapped.any()):
+                    local_floor = mapped
+            return _DecoderReplayPlan(
+                kept_lens=query_lens,
+                replay_inputs=inputs,
+                num_tokens=batch.num_tokens_after_padding,
+                requires_compaction=False,
+                uses_pcp_replay=False,
+                skip_all_local=skip_all_local,
+                decoder_replay_floor=local_floor,
             )
 
         # Trim only prefills that do not need full outputs. Map batch indices to request slots.
@@ -446,34 +531,12 @@ class DecoderReplayState:
         if batch.is_dummy or inputs.pcp_context is not None:
             # Without a PCP replay plan, do not independently trim each rank's local tail.
             trim_requests = np.zeros(num_reqs, dtype=np.bool_)
-        window = self.layers.window
-        kept_lens = np.where(trim_requests, np.minimum(query_lens, window), query_lens)
-        skip_all_local = False
-        decoder_replay_floor: np.ndarray | None = None
-
-        skip_min_remaining = self._get_skip_tail_min_remaining() if inputs.pcp_context is None else None
-        prefill_len_np = getattr(batch, "prefill_len_np", None)
-        if num_reqs > 0 and not batch.is_dummy and prefill_len_np is not None and skip_min_remaining is not None:
-            # Align with upstream's stateless prompt-tail boundary:
-            # far chunks (seq_len <= tail_start) keep 1 fallback row and vote for
-            # DP-wide zero-row skip; straddling or floored tail chunks clamp
-            # decoder replay_start while keeping the cut layer unclamped.
-            seq_lens = batch.seq_lens_np[:num_reqs]
-            base_floor = np.where(trim_requests & (query_lens > window), seq_lens - window, 0)
-            tail_eligible = trim_requests & ~self.has_mm_req[request_indices]
-            tail_start = prefill_len_np[:num_reqs] - skip_min_remaining
-            kv_floor = np.where(
-                tail_eligible,
-                np.maximum(np.minimum(np.maximum(base_floor, tail_start), seq_lens - 1), 0),
-                base_floor,
-            )
-            kept_lens = np.where(tail_eligible, np.minimum(seq_lens - kv_floor, query_lens), kept_lens)
-            computed = batch.num_computed_prefill_tokens_np[:num_reqs]
-            floored = tail_eligible & (kv_floor > np.maximum(computed - window + 1, 0))
-            needs_extra_floor = floored & (kv_floor > base_floor)
-            if bool(needs_extra_floor.any()):
-                decoder_replay_floor = np.where(needs_extra_floor, kv_floor, 0).astype(np.int32)
-            skip_all_local = bool((tail_eligible & (seq_lens <= tail_start)).all())
+        skip_min_remaining = (
+            self._get_skip_tail_min_remaining() if not batch.is_dummy and inputs.pcp_context is None else None
+        )
+        kept_lens, _, decoder_replay_floor, skip_all_local = self._compute_tail_bounds(
+            batch, query_lens, trim_requests, skip_min_remaining
+        )
 
         requires_compaction = bool((kept_lens < query_lens).any())
         if not requires_compaction:
@@ -534,15 +597,9 @@ class DecoderReplayState:
         else:
             self._gather(plan.replay_inputs)
         if plan.uses_pcp_replay:
-            assert inputs.pcp_context is not None
-            global_batch = inputs.pcp_context.global_batch
-            num_global_reqs = global_batch.num_reqs
-            global_lens = np.diff(global_batch.query_start_loc_np[: num_global_reqs + 1])
-            global_request_indices = global_batch.idx_mapping_np[:num_global_reqs]
-            global_trim = global_batch.is_prefilling_np[:num_global_reqs] & ~self.keeps_rows[global_request_indices]
-            global_kept = np.where(global_trim, np.minimum(global_lens, self.layers.window), global_lens)
+            assert inputs.pcp_context is not None and plan.pcp_global_kept_lens is not None
             # Update PCP's global batch and cross-rank restore indices to match the compact layout.
-            self.replay_pcp_context = self._build_replay_pcp_context(inputs, global_kept)
+            self.replay_pcp_context = self._build_replay_pcp_context(inputs, plan.pcp_global_kept_lens)
             self.layers.num_padded_rows = plan.num_tokens
 
         producer = None if plan.uses_pcp_replay else inputs.metadata_producer_stream
@@ -627,16 +684,22 @@ class DecoderReplayState:
     ) -> dict[str, AscendDSAV41Metadata]:
         batch = inputs.batch
         num_reqs = batch.num_reqs
+        pcp_context = self.replay_pcp_context if compact else inputs.pcp_context
         if compact:
             assert self.slots is not None
             positions = self.positions[: self.num_tokens]
             slot_mappings = self.slots[:, : self.num_tokens]
-            if self.replay_pcp_context is not None:
+            if pcp_context is not None:
                 slot_mappings = get_pcp_group().all_gather(self.slots[:, : self.num_tokens].contiguous(), dim=1)
             query_start_loc = self.offsets[: num_reqs + 1]
         else:
             positions = batch.positions[: self.num_tokens]
-            slot_mappings = inputs.slot_mappings[:, : self.num_tokens]
+            pcp_size = (
+                max(getattr(self.config.parallel_config, "prefill_context_parallel_size", 1), 1)
+                if pcp_context is not None
+                else 1
+            )
+            slot_mappings = inputs.slot_mappings[:, : pcp_size * self.num_tokens]
             query_start_loc = batch.query_start_loc[: num_reqs + 1]
         rope = get_cos_and_sin_dsa(positions, use_cache=False)
         batch_shared: dict[str, Any] = {}
@@ -669,8 +732,8 @@ class DecoderReplayState:
                 attn_state=batch.attn_state,
                 is_prefilling=is_prefilling,
                 replay_start=self.replay_start[:num_reqs],
-                pcp_context=self.replay_pcp_context,
-                pcp_cache_group_idx=group_id if self.replay_pcp_context is not None else None,
+                pcp_context=pcp_context,
+                pcp_cache_group_idx=group_id if pcp_context is not None else None,
             )
             value = builder.build(
                 0,
@@ -680,7 +743,7 @@ class DecoderReplayState:
                 common_v41_metadata=group_shared.setdefault(group_id, {}),
                 rope_views=rope,
                 # PCP replay starts after the last KV source layer.
-                build_compressor_metadata=self.replay_pcp_context is None,
+                build_compressor_metadata=pcp_context is None,
                 smla_plan_ratios=self.layers.smla_plan_ratios,
             )
             build_tasks = builder.take_device_metadata_tasks()

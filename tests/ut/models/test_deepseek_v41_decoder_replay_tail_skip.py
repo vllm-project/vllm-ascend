@@ -132,7 +132,7 @@ def _cfg(
         (_cfg(batched=2), None),
         (_cfg(long_th=2), None),
         (_cfg(draft=5, drop=3), None),
-        (_cfg(pcp=2), None),
+        (_cfg(pcp=2), 4),
         (_cfg(pp=2), None),
     ],
 )
@@ -225,3 +225,48 @@ def test_floor_only_preserves_padding_phase_and_cut_visibility(state, monkeypatc
         padded,
         list(range(q)) + [-1] * (padded - q),
     )
+
+
+@pytest.mark.parametrize(
+    ("q", "seq", "veto", "expect_skip", "expect_kept", "expect_floor"),
+    [
+        (200, 200, False, True, None, None),  # far chunk: global PCP skip
+        (200, 200, True, False, [1], [199]),  # far chunk + DP veto: 1-row PCP compact
+        (100, 300, False, False, [56], [244]),  # straddling tail_start: PCP compact
+        (40, 340, False, False, None, [244]),  # uncompacted tail: PCP floor-only metadata
+        (2, 2, True, False, None, None),  # cold far chunk without compaction: no inner floor
+    ],
+)
+def test_pcp_tail_skip(state, monkeypatch, q, seq, veto, expect_skip, expect_kept, expect_floor):
+    state.layers.window, state.config.scheduler_config.max_num_batched_tokens = 128, 8192
+    state.config.parallel_config.prefill_context_parallel_size = 2
+    state.config.model_config, state.rows = SimpleNamespace(max_model_len=1024), torch.zeros(256, dtype=torch.int64)
+    if veto:
+        _enable_dp(state, monkeypatch, peer_flags=C, peer_tokens=4)
+        state.config.parallel_config.tensor_parallel_size = 1
+    local = _chunk(q // 2, seq, 500)
+    pcp_ctx = SimpleNamespace(global_batch=_chunk(q, seq, 500).batch)
+    slots = torch.arange(q, dtype=torch.int64).unsqueeze(0)
+    inp = replay_mod.DecoderReplayInputs(
+        local.batch, local.block_tables, slots, [], local.encoder_replay_start, pcp_ctx
+    )
+    build_pcp = Mock(return_value=object())
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(state, "_build_replay_pcp_context", build_pcp)
+    if expect_kept is None and expect_floor is not None:
+        monkeypatch.setattr(replay_mod, "get_cos_and_sin_dsa", lambda pos, use_cache=False: (pos, pos))
+        b = SimpleNamespace(build=lambda _i, c, **kw: seen.update(c=c, kw=kw), take_device_metadata_tasks=lambda: [])
+        state.builders = [(0, ["dec.swa"], b)]
+        monkeypatch.setattr(state, "_build_metadata", replay_mod.DecoderReplayState._build_metadata.__get__(state))
+
+    state.prepare(inp, CUDAGraphMode.NONE)
+    assert state.layers.skip_decoder is expect_skip
+    if expect_kept is not None:
+        assert build_pcp.call_args.args[1].tolist() == expect_kept
+        assert state._gather.call_args.args[0].encoder_replay_start.tolist() == expect_floor
+    elif expect_floor is not None:
+        assert state.layers.rows is None and seen["c"].pcp_context is pcp_ctx and seen["c"].pcp_cache_group_idx == 0
+        assert seen["c"].replay_start.tolist() == expect_floor and seen["c"].slot_mapping.tolist() == list(range(q))
+        assert seen["kw"]["build_compressor_metadata"] is False
+    else:
+        assert not build_pcp.called and not state._gather.called and not state._has_floor_metadata

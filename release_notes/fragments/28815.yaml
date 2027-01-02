@@ -1,0 +1,14 @@
+pr: 28815
+entries:
+  - category: performance
+    text: >-
+      DeepSeek-V4.1 models running PCP>1 chunked prefill with
+      `--swa-bounded-replay` now skip decoder layers on far non-final prefill
+      chunks and trim straddling chunks without configuration changes. On eight
+      Ascend A2 NPUs running DeepSeek-V4.1-Flash W4A8 with DP4/PCP2/EP8
+      (`--enforce-eager`, 4096 batched tokens) across cold 16K, 32K, and 48K
+      prompts at concurrency 16, per-NPU prefill throughput rose from
+      3,417–3,559 to 4,388–4,598 tok/s/NPU (+23.3% to +34.6%) and median batch
+      prefill latency fell by 18.9% to 25.7%.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A2, A3, A5]
