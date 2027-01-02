@@ -453,3 +453,22 @@ def test_sleep_wake_delegates_loader_hooks(monkeypatch, worker, calls):
         call.synchronize_device(),
     ]
     calls.connector.restore_kv_caches.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("operation", "should_clear"),
+    [
+        ("sleep", True),
+        ("discard_kv", True),
+        ("discard_weights", False),
+    ],
+)
+def test_sleep_and_kv_discard_invalidate_cached_cow_plans(worker, operation, should_clear):
+    worker.model_runner._cow_page_views = {0: ((4, ()), object())}
+    if operation == "sleep":
+        worker.sleep(level=1)
+    elif operation == "discard_kv":
+        worker.discard(("kv_cache",))
+    else:
+        worker.discard(("weights",))
+    assert (not worker.model_runner._cow_page_views) is should_clear
