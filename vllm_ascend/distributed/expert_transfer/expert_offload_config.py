@@ -36,6 +36,35 @@ def validate_expert_offload_config(
         raise ValueError("DSpark expert-pool routing requires enabled expert offload")
     if not expert_offload_config.enabled:
         return
+    weight_offload_config = vllm_config.offload_config
+    if weight_offload_config.uva.cpu_offload_gb or weight_offload_config.prefetch.offload_group_size:
+        raise ValueError("expert offload cannot be combined with generic CPU weight offload")
+    if vllm_config.model_config.enable_sleep_mode:
+        raise ValueError(
+            "expert offload has no sleep/wake protocol for resident slots and graph buffers; disable sleep mode"
+        )
+    parallel_config = vllm_config.parallel_config
+    if ascend_config.rl_config.enabled:
+        raise ValueError("expert offload cannot rebuild prepared host bytes and graphs during RL weight reloading")
+
+    for name in ("mix_placement", "enable_force_eplb"):
+        if getattr(ascend_config, name):
+            raise ValueError(f"expert offload requires fixed expert placement, disable {name}")
+    for name in ("enable_eplb", "enable_dbo"):
+        if getattr(parallel_config, name, False):
+            raise ValueError(f"expert offload does not support {name}")
+    if vllm_config.lora_config is not None:
+        raise ValueError("expert offload does not support lora_config")
+
+    if expert_offload_config.use_fixed_placement(vllm_config):
+        if pool_enabled:
+            raise ValueError("DSpark expert-pool routing requires dynamic residency")
+        if not vllm_config.model_config.enforce_eager:
+            raise ValueError("prefill expert offload requires eager execution (--enforce-eager)")
+        return
+
+    if expert_offload_config.prefill_host_allocator != "torch":
+        raise ValueError('prefill_host_allocator="memfabric" requires kv_role="kv_producer"')
     if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
         raise ValueError("expert offload currently requires Ascend 950 (A5) hardware")
     if not vllm_config.model_config.enforce_eager:
@@ -50,11 +79,6 @@ def validate_expert_offload_config(
                 "expert offload graph requires compilation mode=NONE and cudagraph_mode=FULL_DECODE_ONLY "
                 "(or NONE for eager); compiled/piecewise and mixed graphs are unsupported"
             )
-    if vllm_config.model_config.enable_sleep_mode:
-        raise ValueError(
-            "expert offload has no sleep/wake protocol for resident slots and graph buffers; disable sleep mode"
-        )
-    parallel_config = vllm_config.parallel_config
     for name in (
         "tensor_parallel_size",
         "data_parallel_size",
@@ -64,20 +88,10 @@ def validate_expert_offload_config(
     ):
         if getattr(parallel_config, name) != 1:
             raise ValueError(f"expert offload uses worker-local expert ownership and requires {name}=1")
-    conflicts = {
-        "enable_expert_parallel": "expert slots do not implement distributed expert ownership",
-        "enable_eplb": "external expert remapping is not coordinated with the residency map",
-        "enable_dbo": "overlapping forwards cannot share the serialized expert pool",
-    }
-    for name, reason in conflicts.items():
-        if getattr(parallel_config, name, False):
-            raise ValueError(f"expert offload does not support {name}: {reason}; disable {name}")
-    for name, reason in {
-        "lora_config": "LoRA composition with prepared expert weights is not implemented",
-        "kv_transfer_config": "split-worker loading and offload lifecycle coordination is not implemented",
-    }.items():
-        if getattr(vllm_config, name, None) is not None:
-            raise ValueError(f"expert offload does not support {name}: {reason}; remove {name}")
+    if getattr(parallel_config, "enable_expert_parallel", False):
+        raise ValueError("dynamic expert offload does not support enable_expert_parallel")
+    if getattr(vllm_config.kv_transfer_config, "kv_role", None) == "kv_consumer":
+        raise ValueError("dynamic expert offload does not support a dedicated KV consumer")
     speculative_config = vllm_config.speculative_config
     if speculative_config is not None:
         # Speculative decoding is optional. This guard only limits the supported
@@ -109,19 +123,14 @@ def validate_expert_offload_config(
                 "expert offload speculative_config supports only checkpoint-native DeepSeek V4 DSpark "
                 "or GLM-5.3-Flash MTP, with eager drafting and fixed verification"
             )
-    weight_offload_config = vllm_config.offload_config
-    if weight_offload_config.uva.cpu_offload_gb or weight_offload_config.prefetch.offload_group_size:
-        raise ValueError("expert offload cannot be combined with generic CPU weight offload")
     if str(vllm_config.load_config.load_format) not in ("auto", "safetensors", "pt"):
         raise ValueError(
             "expert offload requires per-expert checkpoint loading and completeness tracking; "
             "use auto, safetensors, or pt checkpoint loading"
         )
-    for name in ("mix_placement", "enable_force_eplb", "enable_fused_mc2", "multistream_overlap_shared_expert"):
+    for name in ("enable_fused_mc2", "multistream_overlap_shared_expert"):
         if getattr(ascend_config, name):
             raise ValueError(f"expert offload has no slot/pool integration for {name}; disable {name}")
-    if ascend_config.rl_config.enabled:
-        raise ValueError("expert offload cannot rebuild prepared host bytes and graphs during RL weight reloading")
 
     if not pool_enabled:
         return

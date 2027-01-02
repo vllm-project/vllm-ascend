@@ -79,7 +79,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
-| `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `expert_offload_config` | dict | `{}` | MoE expert offload with a dynamic cache or a fixed resident prefix, plus optional DSpark routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 | `ascend_log_path`                   | str  | `"~/ascend/log/vllm_ascend"` | Deprecated: use `ascend_log_config` with `config_enabled: true` instead; this option will be removed in a future release. Directory for vLLM Ascend service log files when `ascend_log_config.config_enabled` is `false` (the default). Files are named `vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log`. Keep this path on local disk. See [Unified output directory](unified_output_directory.md#unified-output-directory) for the full logging layout and examples. |
 | `ascend_log_config`                 | dict | `{}`    | Ascend service file-log writer selection and settings. `config_enabled` selects the legacy writer or the configurable writer; the optional `file` object controls `enable`, `path`, `level`, `max_bytes`, and `backup_count`. See <a href="#ascend_log_config">ascend_log_config</a>. |
@@ -123,10 +123,15 @@ For a complete example and interaction with other output paths, see
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
-Single-device expert offload stores routed expert weights in CPU memory
-and caches selected experts on the NPU. It requires compatible quantized
-expert layers and Ascend 950 hardware. Tensor, data, pipeline, expert,
-and context parallelism are not supported by this offload path.
+When expert offload is enabled, the worker automatically selects placement from `kv_role` in `--kv-transfer-config`.
+Only `kv_role="kv_producer"` selects fixed placement across EP ranks. This requires Model Runner V2 and `--enforce-eager`.
+
+Workers with no KV role or `kv_role="kv_both"` use a dynamic cache for mixed prefill and decode on one Ascend 950.
+This requires compatible quantized experts and excludes tensor, data, pipeline, expert and context parallelism.
+Dedicated KV consumers are unsupported.
+
+Both layouts prefetch experts automatically during prefill. Workers with more than two MoE layers also
+prefetch layers 0 and 1 for the next batch. Dynamic workers wait for outstanding copies before decode.
 
 See the [MoE Expert Offload Guide](../feature_guide/moe_expert_offload.md)
 for a complete launch command, verification steps, and memory tuning.
@@ -134,7 +139,8 @@ for a complete launch command, verification steps, and memory tuning.
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enabled` | bool | `false` | Enable expert-weight offload. |
-| `num_device_experts` | int or null | `null` | Required when enabled. Resident expert slots per layer; must satisfy `top_k <= num_device_experts < num_experts`. |
+| `prefill_host_allocator` | str | `"torch"` | `"torch"` uses pinned memory and asynchronous ACL copies. `"memfabric"` uses a HugeTLB pool and AICPU sparse copies. Startup fails if you select `"memfabric"` without `kv_role="kv_producer"`. |
+| `num_device_experts` | int or null | `null` | Required when enabled. For `E` local experts per layer, keep `S` resident on each rank. Fixed placement requires `0 < S < E`. Dynamic caching requires `top_k <= S < E`. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
 
@@ -143,6 +149,24 @@ The following example reserves 84 slots per layer.
 
 ```bash
 --additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84}}'
+```
+
+If Torch pinned memory allocation fails at startup, dedicated prefill workers can use `prefill_host_allocator="memfabric"`.
+Install the memfabric LOCAL/AICPU runtime and its AICPU kernels on each worker.
+Before starting the workers, reserve 2 MiB HugeTLB pages on each host for all
+local ranks and set `MF_HYBM_ENABLE_4K_PAGE=0` in the worker environment.
+Each rank reserves space for the larger of each layer's checkpoint and runtime layouts, including padding.
+Check the free page count on the host and allow for any pages already reserved by other jobs.
+
+```bash
+grep -E 'HugePages_(Free|Rsvd)|Hugepagesize' /proc/meminfo
+export MF_HYBM_ENABLE_4K_PAGE=0
+```
+
+Pass the following option to the dedicated prefill worker.
+
+```bash
+--additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":40,"prefill_host_allocator":"memfabric"}}'
 ```
 
 The optional DSpark expert pool is a **lossy optimization**: restricting expert
@@ -169,6 +193,14 @@ profiling, and incompatible routers use native routing.
 
 For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
+
+**Static placement** requires ModelRunner V2, `--enforce-eager` and CANN VMM. Each rank keeps the first `S` of its `E` local experts on device and stores only the rest on the host.
+Two virtual views per layer share the resident prefix and map the two rotating slots. Disable EPLB, overlapping forwards, LoRA, sleep, weight reload and generic CPU offload.
+On Ascend 950, modes 0 and 1 use regular weights. Mode 2 selects the CANN MegaMoE layout for W4A8 MXFP when available.
+For MegaMoE, the host waits for the previous reader of each slot before submitting more work to limit temporary memory use. H2D prefetch remains asynchronous.
+Shared-expert fusion (mode 3) is unsupported with prefill offload.
+
+Workers check the full memfabric allocation in `/proc/self/smaps` and stop if any part uses ordinary pages.
 
 <span id="engram_config"></span>**engram_config: local storage and shared pools**
 

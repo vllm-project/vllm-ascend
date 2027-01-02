@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 import sys
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+from vllm_ascend.distributed.expert_transfer import memfabric
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import HostExpertStore
 from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import TorchExpertTransfer
 
@@ -48,7 +50,8 @@ def test_native_storage_chunking_transfer_and_full_pool(expert_factory, manager_
             assert tensor.data_ptr() == addresses[name]
 
 
-def test_nz_transfer_counts_physical_padding_and_slot_offset(native_runtime):
+@pytest.mark.parametrize("first", [0, 2])
+def test_nz_transfer_counts_physical_padding_and_slot_offset(native_runtime, first):
     source = torch.arange(12, dtype=torch.float32).reshape(1, 2, 6)[..., :3]
     adapter = SimpleNamespace(load_experts=lambda *_: {"weight": source})
     store = HostExpertStore(SimpleNamespace(local_num_experts=1), ("weight",))
@@ -57,6 +60,10 @@ def test_nz_transfer_counts_physical_padding_and_slot_offset(native_runtime):
     assert source.numel() * source.element_size() == 24
     assert store.prepared["weight"].expert_bytes == 48
     destination = torch.zeros(3, 2, 6, dtype=torch.float32)
+    if first:
+        layer = SimpleNamespace(local_num_experts=3, weight=torch.zeros(2, 2, 6)[..., :3])
+        store = HostExpertStore(layer, ("weight",))
+        store.prepare_suffix(layer, SimpleNamespace(weight=source), first)
     TorchExpertTransfer.copy_experts(adapter, store, {"weight": destination}, ((0, 2),), "cpu")
     assert not destination[:2].count_nonzero()
     torch.testing.assert_close(destination[2].reshape(-1), torch.arange(12, dtype=torch.float32))
@@ -114,3 +121,45 @@ def test_native_storage_rejects_inconsistent_expert_sizes_before_copy(native_run
     assert copy.call_args.args[1] == 48
     assert store.prepared == {}
     assert "weight" in store.tensors
+
+
+@pytest.mark.parametrize("kb,flags", [(2048, "ht"), (4, "ht"), (2048, "hg")])
+def test_memfabric_requires_explicit_hugepages(monkeypatch, kb, flags):
+    smaps = f"0-1000 rw-p 0 00:00 0\nKernelPageSize: {kb} kB\nVmFlags: rd wr {flags}\n"
+    monkeypatch.setattr(memfabric, "open", lambda *a, **kw: StringIO(smaps), raising=False)
+    if kb == 2048 and flags == "ht":
+        memfabric.verify_hugetlb(8, 16)
+    else:
+        with pytest.raises(RuntimeError, match="HugeTLB"):
+            memfabric.verify_hugetlb(8, 16)
+
+
+def test_prefill_pinned_failure_suggests_memfabric(monkeypatch, native_runtime):
+    layer = SimpleNamespace(local_num_experts=3, weight=torch.zeros(2, 8))
+    store = HostExpertStore(layer, ("weight",))
+    staging = SimpleNamespace(weight=torch.zeros(1, 8))
+    failure = RuntimeError("207001")
+    monkeypatch.setattr(torch, "empty", Mock(side_effect=failure))
+    with pytest.raises(RuntimeError, match='prefill_host_allocator="memfabric"') as error:
+        store.prepare_suffix(layer, staging, 2)
+    assert error.value.__cause__ is failure
+
+
+def test_memfabric_reuses_each_layer_for_its_native_layout(monkeypatch, native_runtime):
+    modules = {0: torch.nn.Module(), 1: torch.nn.Module()}
+    modules[0].weight_packed = torch.nn.Parameter(torch.empty(1, 8, dtype=torch.uint8), False)
+    modules[1].weight_packed = torch.nn.Parameter(torch.empty(1, 2 << 20, dtype=torch.bfloat16), False)
+    pool = memfabric.MemfabricPool()
+    allocate = Mock(side_effect=bytearray)
+    monkeypatch.setattr(pool, "_allocate", allocate)
+    views = pool.bind_staging(modules, {"scale_fp32": 32, "weight": 2048})
+    allocate.assert_called_once_with(6 << 20)
+    modules[1].weight_packed.fill_(7)
+    assert views[0]["weight"].data_ptr() - modules[0].weight_packed.data_ptr() == 512
+    layer = SimpleNamespace(local_num_experts=3, weight=torch.empty(2, 512), scale_fp32=torch.empty(2, 8))
+    staging = SimpleNamespace(weight=torch.ones(1, 512), scale_fp32=torch.full((1, 8), 3.0))
+    store = HostExpertStore(layer, ("weight", "scale_fp32"))
+    store.prepare_suffix(layer, staging, 2, reuse=views[0])
+    assert not native_runtime.allocations
+    assert torch.all(store.prepared["scale_fp32"].data.view(torch.float32) == 3)
+    assert torch.all(modules[1].weight_packed == 7)

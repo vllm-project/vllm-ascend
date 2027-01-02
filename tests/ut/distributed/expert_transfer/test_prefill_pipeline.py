@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
+from vllm_ascend.ascend_config import ExpertOffloadConfig
 from vllm_ascend.distributed.expert_transfer import expert_offload_manager as mod
+from vllm_ascend.distributed.expert_transfer import static_policy
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import prepare_batch
+from vllm_ascend.models.host_offload import track_host_offload_owners
 
 
 class Task:
@@ -34,6 +38,12 @@ class Stream:
     def wait_stream(self, other):
         self.calls.append((self.name, "wait", other.name))
         self.submit(dependencies=(other.tail,) if other.tail else ())
+
+    def record_event(self):
+        return self.submit()
+
+    def wait_event(self, event):
+        self.submit(dependencies=(getattr(event, "task", event),))
 
     def synchronize(self):
         self.calls.append((self.name, "sync"))
@@ -81,11 +91,21 @@ def make_pool(monkeypatch, layers=4):
         compute.synchronize()
         load.synchronize()
 
+    class Event:
+        def synchronize(self):
+            self.task.run()
+
+        def record(self, stream=None):
+            self.task = (stream or state.compute).record_event()
+
     monkeypatch.setattr(
         mod.torch,
         "npu",
         SimpleNamespace(
-            current_stream=lambda _: state.compute,
+            current_stream=lambda *_: state.compute,
+            is_current_stream_capturing=lambda: False,
+            Event=Event,
+            stream=lambda _: nullcontext(),
             synchronize=synchronize,
             Stream=lambda **kwargs: load,
         ),
@@ -96,7 +116,13 @@ def make_pool(monkeypatch, layers=4):
 
 
 def submit_compute(pool, binding, state):
-    weights, _ = pool.load_layer(binding)
+    if pool.static_policy:
+        layer = SimpleNamespace(ascend_expert_map=object())
+        view, *_ = static_policy.StaticLayerBinding.prepare(binding, layer, None, None)
+        assert view.ascend_expert_map is layer.ascend_expert_map
+        weights = binding.weights[pool.owners.index(binding)]
+    else:
+        weights, _ = pool.load_layer(binding)
 
     def read():
         assert weights["layer"] == binding.adapter, "buffer overwritten before computation finished"
@@ -107,6 +133,7 @@ def submit_compute(pool, binding, state):
 @pytest.mark.parametrize("load_first", [False, True])
 def test_prefetch_overlaps_compute_and_preserves_weights(monkeypatch, load_first):
     _, pool, bindings, state, load, calls = make_pool(monkeypatch)
+    pool.wrap_prefetch = False
     addresses = list(map(id, pool.buffers))
     for _ in range(2):
         for index, binding in enumerate(bindings):
@@ -200,6 +227,7 @@ def test_prompt_tail_full_replay_drains_and_fences_before_pool_miss(monkeypatch)
 
 def test_graph_decode_returns_to_prefetch_with_one_fence(monkeypatch):
     manager, pool, bindings, state, load, calls = make_pool(monkeypatch)
+    pool.wrap_prefetch = False
     manager.graph_streams.add(object())
     for _ in range(2):
         manager.has_prefill = False
@@ -263,10 +291,11 @@ def test_single_layer_keeps_two_buffers_without_prefetch(monkeypatch):
 
 
 @pytest.mark.parametrize("layers", [1, 2, 4])
-@pytest.mark.parametrize("device_type", ["cpu", "npu"])
-def test_native_allocation_always_uses_two_buffers(monkeypatch, layers, device_type):
+@pytest.mark.parametrize("device_type,enabled", [("cpu", True), ("npu", True), ("npu", False)])
+def test_native_allocation_always_uses_two_buffers(monkeypatch, layers, device_type, enabled):
     _, _, bindings, _, load, _ = make_pool(monkeypatch, layers=layers)
     pool = mod.FullExpertPool()
+    pool.prefetch_enabled = enabled
     for binding in bindings:
         binding.device = SimpleNamespace(type=device_type)
         binding.adapter = SimpleNamespace(allocate_weights=lambda *args: {"layer": None})
@@ -275,4 +304,51 @@ def test_native_allocation_always_uses_two_buffers(monkeypatch, layers, device_t
     pool.allocate(bindings)
     assert len(pool.buffers) == 2
     assert len({id(buffer) for buffer in pool.buffers}) == 2
-    assert (pool.load_stream is not None) == (device_type == "npu")
+    assert (pool.load_stream is not None) == (enabled and device_type == "npu")
+
+
+@pytest.mark.parametrize("layers", [1, 2, 3, 4])
+@pytest.mark.parametrize("mode", [None, 0, 2])
+def test_wrap_prefetch(monkeypatch, layers, mode):
+    manager, pool, bindings, state, load, calls = make_pool(monkeypatch, layers)
+    if mode is not None:
+        monkeypatch.setattr("vllm_ascend.ascend_forward_context._EXTRA_CTX", SimpleNamespace(moe_comm_method=None))
+        monkeypatch.setattr(static_policy, "use_cann_megamoe", lambda m: m == 2)
+        opts = ExpertOffloadConfig(enabled=True, num_device_experts=2)
+        with track_host_offload_owners():
+            policy = static_policy.StaticExpertPolicy.for_current_load(opts, mode)
+        policy.bindings = bindings
+        for i, b in enumerate(bindings):
+            b.static_policy, b.moe_instance_id = policy, i
+            b.num_static, b.num_rotating, b.weights, b.plans = 2, 2, pool.buffers, []
+            b.host_store = i
+        copy = mod.TorchExpertTransfer.copy_experts
+
+        def plan(i, dst, loads, *_):
+            assert loads == ((0, 2), (1, 3))
+            return i, dst
+
+        monkeypatch.setattr(mod.TorchExpertTransfer, "_copy_parameters", plan)
+        monkeypatch.setattr(static_policy, "submit_acl", lambda p, s: copy(p[0], None, p[1], (), None, stream=s))
+        pool.allocate(reversed(bindings))
+        assert pool.bindings is policy.bindings
+        manager.prepare_graph_capture(None, lambda: pytest.fail("eager prefill must skip graph setup"))
+
+    for epoch in range(3):
+        manager.prepare_batch(None)
+        for i, binding in enumerate(bindings):
+            reader = submit_compute(pool, binding, state)
+            if i == 0:
+                first = reader
+            elif i == 2:
+                assert first.done is (mode == 2)
+                assert not state.copies[i].done
+            pool.finish_layer(binding)
+            if i == 0 and epoch and layers > 2:
+                assert reader.depends_on(state.copies[0]) and not reader.depends_on(state.copies[1])
+        if layers > 2:
+            assert not state.copies[0].depends_on(reader) and state.copies[1].depends_on(reader)
+        load.synchronize()
+        state.compute.synchronize()
+    expected = list(range(layers))
+    assert [c[2] for c in calls if c[1] == "copy"] == (expected * 3 + [0, 1] if layers > 2 else expected)

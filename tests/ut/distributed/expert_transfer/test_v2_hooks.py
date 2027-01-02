@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.config import set_current_vllm_config
 
 from vllm_ascend.ascend_config import ExpertOffloadConfig
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
@@ -272,11 +273,6 @@ def quant_methods(monkeypatch, request):
             expert_offload_config=state.config, ascend_compilation_config=SimpleNamespace(enable_static_kernel=False)
         ),
     )
-    monkeypatch.setattr(
-        routed_experts,
-        "get_current_vllm_config",
-        lambda: SimpleNamespace(model_config=SimpleNamespace(runner_type="generate")),
-    )
     monkeypatch.setattr("vllm_ascend.distributed.expert_transfer.expert_offload_manager.LayerOffloadBinding", binding)
     monkeypatch.setattr("vllm.compilation.backends.model_tag", "backbone")
     return SimpleNamespace(
@@ -298,7 +294,8 @@ def test_offload_layer_preserves_native_resolution_and_draft(quant_methods, monk
     config = ExpertOffloadConfig(enabled=enabled, num_device_experts=2 if enabled else None)
     q.state.config = config
     monkeypatch.setattr("vllm.compilation.backends.model_tag", model_tag)
-    with torch.device("meta"):
+    vc = SimpleNamespace(model_config=SimpleNamespace(runner_type="generate"), kv_transfer_config=None)
+    with set_current_vllm_config(vc), torch.device("meta"):
         layer = q.make_layer()
         assert torch.empty(1).device.type == "meta"
     method = layer.quant_method

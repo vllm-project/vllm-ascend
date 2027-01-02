@@ -7,11 +7,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import torch
+from vllm.config import get_current_vllm_config
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
     from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+EXPERTS_PER_HOST_CHUNK = 32
 
 
 class ExpertMapBuffer:
@@ -41,6 +44,17 @@ class PreparedExpertTensor:
     expert_bytes: int
     extra_data: tuple[torch.Tensor, ...] = ()
 
+    @classmethod
+    def allocate_pinned(cls, count, expert_bytes):
+        # Bound Torch pinned allocator rounding for large layers.
+        chunks = tuple(
+            torch.empty(
+                (min(EXPERTS_PER_HOST_CHUNK, count - i), expert_bytes), dtype=torch.uint8, device="cpu", pin_memory=True
+            )
+            for i in range(0, count, EXPERTS_PER_HOST_CHUNK)
+        )
+        return cls(chunks[0], expert_bytes, chunks[1:])
+
     @property
     def num_experts(self) -> int:
         if not self.extra_data:
@@ -67,7 +81,7 @@ class ExpertWeightView:
 
 @contextmanager
 def expert_offload_weights(layer, ascend_config):
-    """Keep native expert creation on CPU, then attach target-only offload."""
+    """Choose resident or host construction before allocating the checkpoint tensors."""
     expert_offload_config = getattr(ascend_config, "expert_offload_config", None)
     if expert_offload_config is None or not expert_offload_config.enabled:
         yield
@@ -79,14 +93,31 @@ def expert_offload_weights(layer, ascend_config):
         yield
         return
 
+    vllm_config = get_current_vllm_config()
+    if expert_offload_config.use_fixed_placement(vllm_config):
+        from .static_policy import StaticExpertPolicy
+
+        with StaticExpertPolicy.for_current_load(expert_offload_config, vllm_config).resident_rows(layer):
+            yield
+        return
+
     with torch.device("cpu"):
         yield
+
+    from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
+    from vllm_ascend.quantization.quant_type import QuantType
 
     from .expert_offload_manager import LayerOffloadBinding
     from .expert_offload_method import ExpertOffloadMoEMethod
 
-    layer.quant_method = ExpertOffloadMoEMethod(layer.quant_method, layer.moe_config, expert_offload_config)
-    layer._expert_offload_binding = LayerOffloadBinding(layer, layer.quant_method.quant_method, expert_offload_config)
+    native = layer.quant_method
+    if not isinstance(native, AscendFusedMoEMethod) or native.quant_method.quant_type not in (
+        QuantType.W4A8MXFP,
+        QuantType.W8A8MXFP,
+    ):
+        raise ValueError("dynamic expert offload supports only W4A8-MXFP and W8A8-MXFP")
+    layer.quant_method = ExpertOffloadMoEMethod(native.quant_method, layer.moe_config)
+    layer._expert_offload_binding = LayerOffloadBinding(layer, native.quant_method, expert_offload_config)
 
 
 def get_manager(model: torch.nn.Module | None) -> ExpertOffloadManager | None:

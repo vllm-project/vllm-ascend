@@ -1,0 +1,7 @@
+pr: 26729
+entries:
+  - category: feature
+    text: >-
+      Model Runner V2 selects fixed expert placement for dedicated KV producers using `--enforce-eager`.
+      Set `num_device_experts` per rank and optionally use `prefill_host_allocator="memfabric"` for huge pages and AICPU transfers.
+      Workers with more than two MoE layers automatically prefetch experts for the next batch.

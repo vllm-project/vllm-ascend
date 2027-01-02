@@ -722,7 +722,7 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
 
 @config(config=ConfigDict(frozen=True))
 class ExpertOffloadConfig:
-    """Single-worker expert offload with optional lossy DSpark routing."""
+    """Expert storage per EP rank, with either fixed placement or a dynamic cache."""
 
     enabled: bool = False
     num_device_experts: int | None = Field(default=None, gt=0)
@@ -730,6 +730,10 @@ class ExpertOffloadConfig:
     # Protected positions include the anchor; suffix experts may be zero.
     protected_positions: int | None = None
     suffix_experts: int | None = None
+    prefill_host_allocator: Literal["torch", "memfabric"] = "torch"
+
+    def use_fixed_placement(self, vllm_config: VllmConfig) -> bool:
+        return self.enabled and getattr(vllm_config.kv_transfer_config, "kv_role", None) == "kv_producer"
 
     @model_validator(mode="after")
     def _validate_capacity(self):
@@ -1347,6 +1351,12 @@ class AscendConfig:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
             self.megamoe_shared_expert_fusion = False
+        if (
+            self.expert_offload_config.use_fixed_placement(vc)
+            and self.enable_fused_mc2
+            and (self.megamoe_shared_expert_fusion or (not self._megamoe_supported and not is_950()))
+        ):
+            raise ValueError("prefill expert offload does not support dispatch_ffn_combine or shared-expert fusion")
         if is_breakable_cudagraph_enabled(vc.compilation_config):
             # Breakable skips model compilation. The worker only compiles static kernels
             # during graph warmup when enable_npugraph_ex is False.
