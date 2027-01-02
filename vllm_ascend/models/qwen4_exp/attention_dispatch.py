@@ -117,6 +117,125 @@ def build_qsa_request_plan(
     return QSARequestPlan(requests_tuple, union_batches, tuple(decode_spans), covered_rows=covered)
 
 
+_UNION_STAGING_RING_SLOTS = 4
+
+
+class UnionStagingRingBuffer:
+    """Pinned host ring buffer for non-blocking QSA Union H2D staging."""
+
+    def __init__(self, num_slots: int = _UNION_STAGING_RING_SLOTS) -> None:
+        self._num_slots = max(1, int(num_slots))
+        self._slots: list[torch.Tensor | None] = [None] * self._num_slots
+        self._events: list[Any] = [None] * self._num_slots
+        self._pending: list[bool] = [False] * self._num_slots
+        self._cursor = 0
+        self._last_slot: int | None = None
+
+    def ensure_capacity(self, num_batches: int) -> None:
+        """Grow ring capacity to at least num_batches without resetting the cursor.
+
+        Preserving the monotonic cursor across steps avoids immediately
+        overwriting step t's slot 0 during step t+1 while its async H2D DMA
+        may still be in flight.
+        """
+        if num_batches > self._num_slots:
+            extra = num_batches - self._num_slots
+            self._slots.extend([None] * extra)
+            self._events.extend([None] * extra)
+            self._pending.extend([False] * extra)
+            self._num_slots = num_batches
+
+    @staticmethod
+    def _is_stream_capturing(device: torch.device) -> bool:
+        if device.type == "npu" and hasattr(torch, "npu"):
+            fn = getattr(torch.npu, "is_current_stream_capturing", None)
+            return bool(fn()) if fn is not None else False
+        return False
+
+    @staticmethod
+    def _create_event(device: torch.device) -> Any:
+        if device.type == "npu" and hasattr(torch, "npu"):
+            event_cls = getattr(torch.npu, "Event", None)
+            if event_cls is not None:
+                try:
+                    return event_cls()
+                except (RuntimeError, AttributeError):
+                    return None
+        return None
+
+    @staticmethod
+    def _current_stream(device: torch.device) -> Any:
+        if device.type == "npu" and hasattr(torch, "npu"):
+            fn = getattr(torch.npu, "current_stream", None)
+            if fn is not None:
+                try:
+                    return fn()
+                except (RuntimeError, AttributeError):
+                    return None
+        return None
+
+    def acquire(self, words: int, device: torch.device) -> torch.Tensor:
+        if device.type != "npu":
+            self._last_slot = None
+            return torch.empty(words, dtype=torch.int32, device="cpu")
+        slot_idx = self._cursor
+        self._cursor = (slot_idx + 1) % self._num_slots
+        self._last_slot = slot_idx
+        if not self._is_stream_capturing(device) and self._pending[slot_idx]:
+            event = self._events[slot_idx]
+            if event is not None:
+                event.synchronize()
+            self._pending[slot_idx] = False
+        buf = self._slots[slot_idx]
+        if buf is None or buf.numel() < words:
+            buf = torch.empty(words, dtype=torch.int32, device="cpu", pin_memory=True)
+            self._slots[slot_idx] = buf
+        return buf[:words]
+
+    def prepare_async_copy(self, device: torch.device) -> bool:
+        """Acquire the per-slot NPU event before enqueueing an async H2D copy.
+
+        Returns True when a non-blocking H2D copy is safe (either stream capture
+        is active or a per-slot completion event is ready), and False when event
+        creation fails outside capture so callers fall back to a blocking copy.
+        """
+        slot_idx = self._last_slot
+        if slot_idx is None or device.type != "npu":
+            return False
+        if self._is_stream_capturing(device):
+            return True
+        event = self._events[slot_idx]
+        if event is None:
+            event = self._create_event(device)
+            if event is None:
+                return False
+            self._events[slot_idx] = event
+        return True
+
+    def record(self, device: torch.device) -> None:
+        """Record completion of the async H2D copy for the most recently acquired slot."""
+        slot_idx = self._last_slot
+        if slot_idx is None or device.type != "npu" or self._is_stream_capturing(device):
+            return
+        event = self._events[slot_idx]
+        if event is None:
+            event = self._create_event(device)
+            if event is None:
+                return
+            self._events[slot_idx] = event
+        stream = self._current_stream(device)
+        try:
+            if stream is not None:
+                event.record(stream)
+            else:
+                event.record()
+        except Exception:
+            if stream is not None and hasattr(stream, "synchronize"):
+                stream.synchronize()
+            raise
+        self._pending[slot_idx] = True
+
+
 def _union_metadata_tensor(
     values: tuple[int, ...] | tuple[tuple[int, ...], ...], *, dtype: torch.dtype, device: torch.device
 ) -> torch.Tensor:
@@ -133,31 +252,54 @@ def prepare_qsa_union_batches(
     *,
     candidate_slots: int,
     gbsa_metadata_config: tuple[int, int, int, str, gbsa.GBSAQuantMode] | None = None,
+    seq_lens_cpu: torch.Tensor | None = None,
+    staging_ring: UnionStagingRingBuffer | None = None,
 ) -> QSARequestPlan:
     """Materialize request-invariant Union metadata once per model step."""
     prepared: list[QSAUnionPreparedBatch] = []
+    if staging_ring is not None:
+        staging_ring.ensure_capacity(len(request_plan.union_batches))
+    is_npu = seq_lens.device.type == "npu"
     for batch in request_plan.union_batches:
         cu_q_cpu = torch.tensor(batch.query_starts, dtype=torch.int64, device="cpu")
         request_indices = batch.request_indices
         first = request_indices[0]
-        if request_indices == tuple(range(first, first + len(request_indices))):
+        is_contiguous = request_indices == tuple(range(first, first + len(request_indices)))
+        if is_contiguous:
             selected_lengths = seq_lens[first : first + len(request_indices)]
             selected_table = block_table[first : first + len(request_indices)]
         else:
             selected = _union_metadata_tensor(request_indices, dtype=torch.int64, device=seq_lens.device)
             selected_lengths = seq_lens.index_select(0, selected)
             selected_table = block_table.index_select(0, selected)
-        seq_lens_cpu = selected_lengths.to(device="cpu", dtype=torch.int32)
+        use_cpu_lengths = (
+            seq_lens_cpu is not None
+            and seq_lens_cpu.device.type == "cpu"
+            and (
+                (is_contiguous and first + len(request_indices) <= seq_lens_cpu.shape[0])
+                or (not is_contiguous and max(request_indices) < seq_lens_cpu.shape[0])
+            )
+        )
+        if use_cpu_lengths:
+            assert seq_lens_cpu is not None
+            if is_contiguous:
+                selected_lengths_cpu = seq_lens_cpu[first : first + len(request_indices)].to(dtype=torch.int32)
+            else:
+                selected_lengths_cpu = seq_lens_cpu.index_select(
+                    0, torch.tensor(request_indices, dtype=torch.int64, device="cpu")
+                ).to(dtype=torch.int32)
+        else:
+            selected_lengths_cpu = selected_lengths.to(device="cpu", dtype=torch.int32)
         if len(request_indices) == 1:
             max_query_length = batch.query_end - batch.query_start
             fixed_q_length = max_query_length
-            fixed_kv_length = int(seq_lens_cpu[0])
+            fixed_kv_length = int(selected_lengths_cpu[0])
             if gbsa_metadata_config is not None:
                 groups = (max_query_length + 7) // 8
                 max_kv_length = fixed_kv_length
         else:
             q_lengths = cu_q_cpu.diff().tolist()
-            kv_lengths = seq_lens_cpu.tolist()
+            kv_lengths = selected_lengths_cpu.tolist()
             max_query_length = max(q_lengths)
             fixed_q_length = q_lengths[0] if len(set(q_lengths)) == 1 else None
             fixed_kv_length = kv_lengths[0] if len(set(kv_lengths)) == 1 else None
@@ -174,14 +316,25 @@ def prepare_qsa_union_batches(
             capacity = min(8 * (candidate_slots + 1), max(1, (max_kv_length + 3) // 4))
             cap_start = ((cap_start + 127) // 128) * 128
             words = cap_start + groups * kh
-            staging = torch.empty(words, dtype=torch.int32, device="cpu")
-            staging[cap_start:].zero_()
         else:
-            staging = torch.empty(cap_start, dtype=torch.int32, device="cpu")
+            words = cap_start
+        if staging_ring is not None:
+            staging = staging_ring.acquire(words, seq_lens.device)
+            use_non_blocking = is_npu and staging_ring.prepare_async_copy(seq_lens.device)
+        elif is_npu:
+            staging = torch.empty(words, dtype=torch.int32, device="cpu", pin_memory=True)
+            use_non_blocking = True
+        else:
+            staging = torch.empty(words, dtype=torch.int32, device="cpu")
+            use_non_blocking = False
+        if gbsa_metadata_config is not None:
+            staging[cap_start:].zero_()
         staging[:boundary_words].view(torch.int64).copy_(cu_q_cpu)
         staging[boundary_words:count_offset].zero_()
         staging[count_offset:cap_start].fill_(candidate_slots)
-        packed = staging.to(device=seq_lens.device)
+        packed = staging.to(device=seq_lens.device, non_blocking=use_non_blocking)
+        if staging_ring is not None and use_non_blocking:
+            staging_ring.record(seq_lens.device)
         cu_q = packed[:boundary_words].view(torch.int64)
         sparse_counts = packed[count_offset : count_offset + num_rows].view(1, num_rows)
         metadata = None
@@ -207,7 +360,7 @@ def prepare_qsa_union_batches(
                 fixed_q_length=fixed_q_length,
                 fixed_kv_length=fixed_kv_length,
                 cu_q_cpu=cu_q_cpu,
-                seq_lens_cpu=seq_lens_cpu,
+                seq_lens_cpu=selected_lengths_cpu,
                 cu_q=cu_q,
                 seq_lens=selected_lengths,
                 block_table=selected_table,

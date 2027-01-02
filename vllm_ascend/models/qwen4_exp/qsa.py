@@ -1628,7 +1628,10 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         prepared_metadata_ids: set[int],
     ) -> None:
         """Prepare shared QSA inputs after all cache metadata has been built."""
-        from vllm_ascend.models.qwen4_exp.attention_dispatch import prepare_qsa_union_batches
+        from vllm_ascend.models.qwen4_exp.attention_dispatch import (
+            UnionStagingRingBuffer,
+            prepare_qsa_union_batches,
+        )
 
         try:
             lengths_ops = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton")
@@ -1751,12 +1754,18 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             candidate_slots, gbsa_metadata_config = config
         else:
             gbsa_metadata_config = None
+        staging_ring = getattr(self, "_union_staging_ring", None)
+        if staging_ring is None:
+            staging_ring = UnionStagingRingBuffer()
+            self._union_staging_ring = staging_ring
         main_metadata.qsa_request_plan = prepare_qsa_union_batches(
             request_plan,
             compressed_metadata.seq_lens,
             main_metadata.block_table,
             candidate_slots=candidate_slots,
             gbsa_metadata_config=gbsa_metadata_config,
+            seq_lens_cpu=getattr(main_metadata, "qsa_seq_lens_cpu", None),
+            staging_ring=staging_ring,
         )
         prepared_metadata_ids.add(id(main_metadata))
 
@@ -1844,6 +1853,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                 common_attn_metadata.num_actual_tokens,
                 phases,
             )
+            if pcp_context is None:
+                metadata.qsa_seq_lens_cpu = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)
             if not isinstance(self.kv_cache_spec, QSAMXSpec):
                 return metadata
             # QLI read64 requires a complete prefill suffix on this rank.

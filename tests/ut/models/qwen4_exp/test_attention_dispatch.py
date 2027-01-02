@@ -379,3 +379,268 @@ def test_idle_attention_is_scoped_and_never_captured(builder):
     assert builder.build(0, common, is_runtime_idle_dp=True).qsa_idle_eager
     assert not getattr(builder.build(0, common, for_capture=True, is_runtime_idle_dp=True), "qsa_idle_eager", False)
     assert not builder.build(0, common).qsa_idle_eager
+
+
+@pytest.mark.parametrize(
+    ("starts", "phases", "kv_lengths", "expected_kv"),
+    [
+        pytest.param([0, 4, 10], [True, True], [4096, 4096], [4096, 4096], id="contiguous"),
+        pytest.param([0, 5, 5, 12], [True, True, True], [32768, 0, 65536], [32768, 65536], id="with-gap"),
+    ],
+)
+def test_prepare_union_batches_reuses_cpu_seq_lens_without_d2h(monkeypatch, starts, phases, kv_lengths, expected_kv):
+    plan = attention_dispatch.build_qsa_request_plan(
+        torch.tensor(starts, dtype=torch.int32), starts[-1], torch.tensor(phases, dtype=torch.bool)
+    )
+    seq_lens = torch.tensor(kv_lengths, dtype=torch.int32)
+    seq_lens_cpu = torch.tensor(kv_lengths, dtype=torch.int64)
+    table = torch.arange(len(phases) * 4, dtype=torch.int32).reshape(len(phases), 4)
+    orig_to = torch.Tensor.to
+
+    def guarded_to(self, *args, **kwargs):
+        if kwargs.get("device") == "cpu" and kwargs.get("dtype") == torch.int32:
+            raise AssertionError("Unexpected D2H copy of seq_lens when seq_lens_cpu is provided")
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", guarded_to)
+    prepared = attention_dispatch.prepare_qsa_union_batches(
+        plan, seq_lens, table, candidate_slots=4, seq_lens_cpu=seq_lens_cpu
+    ).prepared_union_batches[0]
+    assert prepared.seq_lens_cpu.dtype == torch.int32
+    assert prepared.seq_lens_cpu.tolist() == expected_kv
+    assert prepared.fixed_kv_length == (expected_kv[0] if len(set(expected_kv)) == 1 else None)
+
+
+def test_prepare_union_batches_falls_back_when_cpu_seq_lens_too_short():
+    plan = attention_dispatch.build_qsa_request_plan(
+        torch.tensor([0, 5, 5, 12], dtype=torch.int32), 12, torch.tensor([True, True, True], dtype=torch.bool)
+    )
+    seq_lens = torch.tensor([32768, 0, 65536], dtype=torch.int32)
+    table = torch.arange(12, dtype=torch.int32).reshape(3, 4)
+    prepared = attention_dispatch.prepare_qsa_union_batches(
+        plan, seq_lens, table, candidate_slots=4, seq_lens_cpu=torch.tensor([1], dtype=torch.int32)
+    ).prepared_union_batches[0]
+    assert prepared.seq_lens_cpu.tolist() == [32768, 65536]
+
+
+def test_union_staging_ring_buffer_cycles_and_grows_on_npu(monkeypatch):
+    allocations: list[tuple[int, bool]] = []
+    orig_empty = torch.empty
+
+    def fake_empty(size, *args, **kwargs):
+        pin = bool(kwargs.pop("pin_memory", False))
+        allocations.append((int(size), pin))
+        return orig_empty(size, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    ring = attention_dispatch.UnionStagingRingBuffer(num_slots=4)
+    npu_dev = SimpleNamespace(type="npu")
+    ptrs = [ring.acquire(16, npu_dev).data_ptr() for _ in range(4)]
+    assert len(set(ptrs)) == 4
+    assert all(pin for _, pin in allocations)
+    # Fifth acquire wraps to slot 0 and reuses the existing pinned buffer.
+    assert ring.acquire(12, npu_dev).data_ptr() == ptrs[0]
+    assert len(allocations) == 4
+    # Larger request on slot 1 reallocates that slot.
+    grown = ring.acquire(64, npu_dev)
+    assert grown.numel() == 64
+    assert len(allocations) == 5
+    assert allocations[-1] == (64, True)
+
+
+def test_union_staging_ring_buffer_expands_without_resetting_cursor(monkeypatch):
+    orig_empty = torch.empty
+
+    def fake_empty(size, *args, **kwargs):
+        kwargs.pop("pin_memory", False)
+        return orig_empty(size, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    ring = attention_dispatch.UnionStagingRingBuffer(num_slots=4)
+    npu_dev = SimpleNamespace(type="npu")
+
+    # Step 1: 2 union batches occupy slots 0 and 1.
+    ring.ensure_capacity(2)
+    step1_ptrs = [ring.acquire(16, npu_dev).data_ptr() for _ in range(2)]
+    assert ring._cursor == 2
+
+    # Step 2: 2 union batches must continue from slot 2 (not reset to slot 0).
+    ring.ensure_capacity(2)
+    step2_ptrs = [ring.acquire(16, npu_dev).data_ptr() for _ in range(2)]
+    assert set(step1_ptrs).isdisjoint(set(step2_ptrs))
+
+    # Step 3: 6 union batches (>4) dynamically expand the ring with zero intra-step wrap.
+    ring.ensure_capacity(6)
+    assert ring._num_slots == 6
+    assert len(ring._slots) == 6
+    assert len(ring._events) == 6
+    step3_ptrs = [ring.acquire(16, npu_dev).data_ptr() for _ in range(6)]
+    assert len(set(step3_ptrs)) == 6
+
+
+def test_union_staging_ring_buffer_syncs_event_on_reuse_and_skips_during_capture(monkeypatch):
+    orig_empty = torch.empty
+
+    def fake_empty(size, *args, **kwargs):
+        kwargs.pop("pin_memory", False)
+        return orig_empty(size, *args, **kwargs)
+
+    capturing = {"flag": False}
+    events_created: list[object] = []
+
+    class _FakeEvent:
+        def __init__(self) -> None:
+            self.records: list[object] = []
+            self.syncs = 0
+            events_created.append(self)
+
+        def record(self, stream=None) -> None:
+            self.records.append(stream)
+
+        def synchronize(self) -> None:
+            self.syncs += 1
+
+    fake_npu = SimpleNamespace(
+        Event=_FakeEvent,
+        current_stream=lambda: "stream0",
+        is_current_stream_capturing=lambda: capturing["flag"],
+    )
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+
+    ring = attention_dispatch.UnionStagingRingBuffer(num_slots=2)
+    npu_dev = SimpleNamespace(type="npu")
+
+    ring.acquire(16, npu_dev)
+    ring.record(npu_dev)
+    ring.acquire(16, npu_dev)
+    ring.record(npu_dev)
+    assert len(events_created) == 2
+    assert events_created[0].records == ["stream0"]
+    assert events_created[0].syncs == 0
+
+    # Reusing slot 0 must synchronize its recorded event first.
+    ring.acquire(16, npu_dev)
+    assert events_created[0].syncs == 1
+    ring.record(npu_dev)
+    assert len(events_created[0].records) == 2
+
+    # During graph capture, skip both event.synchronize() and event.record().
+    capturing["flag"] = True
+    ring.acquire(16, npu_dev)
+    ring.record(npu_dev)
+    assert events_created[1].syncs == 0
+    assert len(events_created[1].records) == 1
+
+
+def test_prepare_union_batches_ensures_ring_capacity_for_many_batches():
+    # Six prefill requests separated by decode requests yield 6 union batches.
+    phases = [True, False] * 6
+    starts = list(range(len(phases) + 1))
+    plan = attention_dispatch.build_qsa_request_plan(
+        torch.tensor(starts, dtype=torch.int32),
+        len(phases),
+        torch.tensor(phases, dtype=torch.bool),
+    )
+    assert len(plan.union_batches) == 6
+    ring = attention_dispatch.UnionStagingRingBuffer(num_slots=4)
+    seq_lens = torch.full((len(phases),), 64, dtype=torch.int32)
+    table = torch.zeros((len(phases), 4), dtype=torch.int32)
+    prepared = attention_dispatch.prepare_qsa_union_batches(
+        plan,
+        seq_lens,
+        table,
+        candidate_slots=4,
+        seq_lens_cpu=seq_lens,
+        staging_ring=ring,
+    )
+    assert len(prepared.prepared_union_batches) == 6
+    assert ring._num_slots == 6
+
+
+def test_prepare_union_batches_falls_back_to_blocking_copy_on_event_creation_error(monkeypatch):
+    copy_flags: list[bool] = []
+    npu_dev = SimpleNamespace(type="npu")
+    orig_empty = torch.empty
+
+    class _FakeStagingTensor:
+        def __init__(self, data: torch.Tensor) -> None:
+            self._data = data
+
+        def numel(self) -> int:
+            return self._data.numel()
+
+        def __getitem__(self, item):
+            return _FakeStagingTensor(self._data[item])
+
+        def view(self, *args):
+            return _FakeStagingTensor(self._data.view(*args))
+
+        def copy_(self, other):
+            self._data.copy_(other._data if isinstance(other, _FakeStagingTensor) else other)
+            return self
+
+        def zero_(self):
+            self._data.zero_()
+            return self
+
+        def fill_(self, value):
+            self._data.fill_(value)
+            return self
+
+        def to(self, *args, **kwargs):
+            copy_flags.append(bool(kwargs.get("non_blocking", False)))
+            return self._data.clone()
+
+    class _FakeNpuTensor:
+        def __init__(self, data: torch.Tensor) -> None:
+            self._data = data
+            self.device = npu_dev
+            self.shape = data.shape
+
+        def __getitem__(self, item):
+            return _FakeNpuTensor(self._data[item])
+
+        def to(self, *args, **kwargs):
+            return self._data.to(*args, **kwargs)
+
+    def fake_empty(size, *args, **kwargs):
+        kwargs.pop("pin_memory", False)
+        return _FakeStagingTensor(orig_empty(size, *args, **kwargs))
+
+    def broken_event():
+        raise RuntimeError("NPU event allocation failed")
+
+    fake_npu = SimpleNamespace(
+        Event=broken_event,
+        current_stream=lambda: "stream0",
+        is_current_stream_capturing=lambda: False,
+    )
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+
+    plan = attention_dispatch.build_qsa_request_plan(
+        torch.tensor([0, 4], dtype=torch.int32),
+        4,
+        torch.tensor([True], dtype=torch.bool),
+    )
+    ring = attention_dispatch.UnionStagingRingBuffer(num_slots=2)
+    seq_lens = _FakeNpuTensor(torch.tensor([64], dtype=torch.int32))
+    seq_lens_cpu = torch.tensor([64], dtype=torch.int32)
+    table = _FakeNpuTensor(torch.zeros((1, 4), dtype=torch.int32))
+
+    # Run 3 steps (> num_slots=2) so slot 0 is reused; every copy must fall back
+    # to non_blocking=False and never leave an unmarked in-flight slot.
+    for _ in range(3):
+        attention_dispatch.prepare_qsa_union_batches(
+            plan,
+            seq_lens,
+            table,
+            candidate_slots=4,
+            seq_lens_cpu=seq_lens_cpu,
+            staging_ring=ring,
+        )
+
+    assert copy_flags == [False, False, False]
+    assert ring._pending == [False, False]
+    assert ring._events == [None, None]
