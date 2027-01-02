@@ -111,7 +111,17 @@ def _supported_query(q, rope):
     )
 
 
-def _pack_query(q, rope):
+def _pack_query(q, rope, *, reuse_views=False):
+    if (
+        reuse_views
+        and q.shape[1:] == (_KERNEL_HEADS, 512)
+        and rope.shape == (*q.shape[:2], 64)
+        and q.dtype == rope.dtype
+        and q.stride() == rope.stride() == (_KERNEL_HEADS * 576, 576, 1)
+        and rope.storage_offset() == q.storage_offset() + 512
+        and q.untyped_storage() is rope.untyped_storage()
+    ):
+        return q.as_strided((*q.shape[:2], 576), q.stride())
     query = torch.cat((q, rope), dim=-1)
     # TODO: Drop TP8 head padding once the FP8 wheel accepts local head counts.
     # Heads are independent and the projection only consumes the local slice.
@@ -124,6 +134,34 @@ def native_plan(plan, topk):
     rows = plan.shape[0]
     width = topk + HOST_PLAN_BITMAP_WORDS
     return plan.view(-1)[: rows * width].view(rows, width)
+
+
+def _c8_pages(flat: torch.Tensor, block: int, stride: int) -> torch.Tensor | None:
+    """Expose whole CATLASS pages without changing any resolver row IDs."""
+    rows = flat.shape[0]
+    tail = -rows % _PAGE_SIZE
+    if tail:
+        # HMA may interleave 128-row blocks at a 576-row stride. With an
+        # even block count the last valid row ends halfway through a page.
+        # The resolver never addresses the tail. Alias only existing storage
+        # in the last stride, preserving the layer's offset and logical size.
+        end = flat.storage_offset() + (rows + tail) * C8_ROW_BYTES
+        if (
+            block != _PAGE_SIZE
+            or block + tail > stride
+            or rows + tail >= 2**31
+            or end * flat.element_size() > flat.untyped_storage().nbytes()
+        ):
+            logger.warning_once(
+                "HiSparse CATLASS cannot expose a complete final page (rows=%d, block=%d, stride=%d). "
+                "Using native attention.",
+                rows,
+                block,
+                stride,
+            )
+            return None
+        flat = flat.as_strided((rows + tail, 1, C8_ROW_BYTES), flat.stride())
+    return flat.view(-1, _PAGE_SIZE, 1, C8_ROW_BYTES)
 
 
 class QSFAGather:
@@ -158,10 +196,11 @@ class QSFAGather:
             return None
         # The resolver already mapped the slots across interleaved pages. Preserve
         # the physical gaps and alias the actual allocation for in-place refill.
-        flat_cache, _, _, _ = c8_storage_view(cache)
-        if flat_cache.shape[0] % _PAGE_SIZE:
+        flat_cache, block, stride, _ = c8_storage_view(cache)
+        pages = _c8_pages(flat_cache, block, stride)
+        if pages is None:
             return None
-        hot_pages = flat_cache.view(torch.uint8).view(-1, _PAGE_SIZE, 1, C8_ROW_BYTES)
+        hot_pages = pages.view(torch.uint8)
 
         capturing = torch.npu.is_current_stream_capturing()
         if self._host_cache_ref is None or self._host_cache_ref() is not host_cache:
@@ -209,7 +248,7 @@ class QSFAGather:
         return out.clone(memory_format=torch.contiguous_format)
 
 
-def _history_pages(q, cache, slots, slots_are_mapped, *, dtype=torch.float8_e4m3fn):
+def _history_pages(q, cache, slots, slots_are_mapped, *, dtype=torch.float8_e4m3fn, fuse_indices=False):
     if (
         cache.device != q.device
         or cache.dtype != dtype
@@ -221,7 +260,8 @@ def _history_pages(q, cache, slots, slots_are_mapped, *, dtype=torch.float8_e4m3
     ):
         return None
     flat, block, stride, capacity = c8_storage_view(cache)
-    if flat.shape[0] % _PAGE_SIZE:
+    kv = _c8_pages(flat, block, stride)
+    if kv is None:
         return None
     if not slots_are_mapped:
         slots = map_c8_physical_indices(slots, block, stride, capacity)
@@ -229,17 +269,22 @@ def _history_pages(q, cache, slots, slots_are_mapped, *, dtype=torch.float8_e4m3
     # TODO: Remove this translation when FlashInfer accepts physical row IDs.
     # Each Top-K column owns one virtual page. A negative *index* terminates
     # traversal, so use a negative *page* to skip holes and retain duplicates.
+    if fuse_indices and q.device.type == "npu" and slots.is_contiguous() and slots.shape[0] > 0:
+        from vllm_ascend.ops.triton.qsfa_page_indices import qsfa_page_indices
+
+        pages, indices = qsfa_page_indices(slots, _PAGE_SIZE)
+        return kv, pages, indices
     pages = slots // _PAGE_SIZE
     bases = torch.arange(0, GLM54_INDEX_TOPK * _PAGE_SIZE, _PAGE_SIZE, device=q.device, dtype=torch.int32)
     indices = bases + slots.remainder(_PAGE_SIZE)
-    return flat.view(-1, _PAGE_SIZE, 1, C8_ROW_BYTES), pages.contiguous(), indices.contiguous()
+    return kv, pages.contiguous(), indices.contiguous()
 
 
-def try_qsfa(qsfa_kernel, q, rope, cache, slots, slots_are_mapped, scale):
+def try_qsfa(qsfa_kernel, q, rope, cache, slots, slots_are_mapped, scale, *, fuse_indices=False):
     """Run only after residency resolution and refill have completed."""
     if not _supported_query(q, rope):
         return None
-    history = _history_pages(q, cache, slots, slots_are_mapped)
+    history = _history_pages(q, cache, slots, slots_are_mapped, fuse_indices=fuse_indices)
     if history is None:
         return None
     kv, pages, indices = history
@@ -247,7 +292,7 @@ def try_qsfa(qsfa_kernel, q, rope, cache, slots, slots_are_mapped, scale):
     # query is a separate one-token request in the synthetic address space.
     lengths = indices.new_full((q.shape[0],), GLM54_INDEX_TOPK * _PAGE_SIZE)
     out, _ = qsfa_kernel(
-        _pack_query(q, rope),
+        _pack_query(q, rope, reuse_views=fuse_indices),
         kv,
         indices,
         pages,

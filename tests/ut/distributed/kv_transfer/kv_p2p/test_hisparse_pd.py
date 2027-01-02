@@ -765,19 +765,21 @@ def test_memfabric_layout_validation_distinguishes_p_and_d():
 
 
 @pytest.mark.parametrize(
-    "indexer,pages,dtype,scale_dtype",
+    "indexer,pages,dtype,scale_dtype,scale_dim",
     [
-        (False, 1, torch.float8_e4m3fn, torch.float32),
-        (True, 1, torch.int8, torch.float16),
-        (True, 2, torch.float8_e4m3fn, torch.float32),
-        (True, 2, torch.int8, torch.float16),
+        (False, 1, torch.float8_e4m3fn, torch.float32, 1),
+        (True, 1, torch.int8, torch.float16, 1),
+        (True, 2, torch.float8_e4m3fn, torch.float32, 1),
+        (True, 2, torch.int8, torch.float16, 1),
+        (True, 1, torch.float8_e4m3fn, torch.float8_e8m0fnu, 4),
+        (True, 2, torch.float8_e4m3fn, torch.float8_e8m0fnu, 4),
     ],
 )
-def test_pull_c8_pages_preserves_shared_slab_padding(indexer, pages, dtype, scale_dtype):
+def test_pull_c8_pages_preserves_shared_slab_padding(indexer, pages, dtype, scale_dtype, scale_dim):
     thread, remote = pull_layout()
     thread.layer_names = ["layer"]
     tokens = 128
-    width = 128 + scale_dtype.itemsize if indexer else C8_ROW_BYTES
+    width = 128 + scale_dim * scale_dtype.itemsize if indexer else C8_ROW_BYTES
     backing = torch.full((4, pages + 1, tokens * width), 255, dtype=torch.uint8)
     cache = backing[:, :pages].view(dtype)
     thread.block_size_scales = [[1]]
@@ -788,7 +790,7 @@ def test_pull_c8_pages_preserves_shared_slab_padding(indexer, pages, dtype, scal
             head_size=128,
             dtype=cache.dtype,
             scale_dtype=scale_dtype,
-            scale_dim=1,
+            scale_dim=scale_dim,
             cache_sparse_li_c8=True,
         )
         caches = {"layer": cache.view(4, 1, tokens * pages, width)}
@@ -1410,12 +1412,21 @@ def test_contiguous_page_ranges(
     assert (local_starts.tolist(), remote_starts.tolist(), counts.tolist()) == expected
 
 
-@pytest.mark.parametrize("dtype,scale_dtype", [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)])
-def test_push_writes_k_and_scale_across_expanded_indexer_pages(dtype, scale_dtype):
+@pytest.mark.parametrize(
+    "dtype,scale_dtype,scale_dim",
+    [
+        (torch.int8, torch.float16, 1),
+        (torch.float8_e4m3fn, torch.float32, 1),
+        (torch.float8_e4m3fn, torch.float8_e8m0fnu, 4),
+    ],
+)
+def test_push_writes_k_and_scale_across_expanded_indexer_pages(dtype, scale_dtype, scale_dim):
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     tokens = 128
-    spec = replace(make_sfa_indexer_spec(tokens, 1), head_size=128, dtype=dtype, scale_dim=1, scale_dtype=scale_dtype)
-    sizes = [128 * tokens, scale_dtype.itemsize * tokens]
+    spec = replace(
+        make_sfa_indexer_spec(tokens, 1), head_size=128, dtype=dtype, scale_dim=scale_dim, scale_dtype=scale_dtype
+    )
+    sizes = [128 * tokens, scale_dim * scale_dtype.itemsize * tokens]
     page_bytes = sum(sizes)
     source = [ctypes.create_string_buffer(bytes([33 + i]) * (3 * size)) for i, size in enumerate(sizes)]
     target = ctypes.create_string_buffer(bytes([255]) * (7 * page_bytes))

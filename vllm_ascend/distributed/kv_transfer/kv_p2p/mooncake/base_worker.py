@@ -130,6 +130,23 @@ class MooncakeTransferAddressMixin:
     block_strides: list[list[int]]
     block_lens: list[list[int]]
 
+    @staticmethod
+    def _validate_indexer_scales(spec: KVCacheSpec, peer: MooncakePPTransferMetadata, index: int) -> None:
+        if not isinstance(spec, AscendSFAIndexerCacheSpec) or not spec.cache_sparse_li_c8:
+            return
+        shapes = peer.block_shapes[index]
+        # Compare like-sized keys only. Packed C4 keys have a different width.
+        if len(shapes) != 2 or shapes[0][1:] != (spec.num_kv_heads, spec.head_size):
+            return
+        # Equal byte lengths can encode different numbers of scales per key.
+        # Ignore the page and head axes and allow equivalent grouped views.
+        peer_scale_dim = math.prod(shapes[1][2:])
+        if peer_scale_dim != spec.scale_dim:
+            raise ValueError(
+                f"Mooncake SFA indexer scale mismatch for layer {peer.layer_names[index]!r}: "
+                f"local={spec.scale_dim}, remote={peer_scale_dim} scales per key"
+            )
+
     def _validate_nhd_tp(
         self, layer_name: str, remote_metadata: MooncakePPTransferMetadata, remote_tp_size: int
     ) -> bool:

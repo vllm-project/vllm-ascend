@@ -453,7 +453,7 @@ def test_private_host_allocator_selects_explicit_memfabric(
     )
     if nested:
         transfer = NS(kv_connector="MultiConnector", kv_connector_extra_config={"connectors": [vars(transfer)]})
-    vllm_config = NS(kv_transfer_config=transfer)
+    vllm_config = NS(kv_transfer_config=transfer, attention_config=NS(hisparse_config=None))
     monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: vllm_config if active_config else None)
     monkeypatch.setattr(ascend_config, "_INIT_VLLM_CONFIG", None if active_config else vllm_config)
     monkeypatch.setattr(core_backend, "get_hisparse_backend", AscendHiSparseBackend)
@@ -1036,6 +1036,7 @@ def prefill_mask_builder(monkeypatch):
     builder.device = torch.device("cpu")
     builder._row_capacity = 16
     builder._request_row_buffers = {}
+    builder._fused_decode = False
     monkeypatch.setattr(AscendSFAMetadataBuilder, "_build", lambda self, common, *args: common.metadata)
     monkeypatch.setattr(sfa_hisparse, "compute_token_to_req_indices", lambda query, buffer, actual, rows: buffer[:rows])
     monkeypatch.setattr(sfa_hisparse, "build_hisparse_prefill_staging_plan", lambda *args: NS())
@@ -1076,6 +1077,8 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
     observed = []
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.ascend_hisparse_cache_handle = None
+    impl._fused_plan = None
+    impl._fused_enabled = False
     impl.index_group_index = 0
     impl.index_group = NS(set_logical_topk_ready=lambda index: None, physical_kv_cache=lambda index: None)
     impl.enable_sparse_sfa_c8 = False
@@ -1375,6 +1378,9 @@ def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_
         cache._forwards[None] = replace(cache.forward, prefetch_decode_group=True)
     handle = sfa_hisparse.AscendHiSparseCacheHandle(cache)
     impl.ascend_hisparse_cache_handle = handle
+    impl._fused_plan = None
+    impl._fused_checked = True
+    impl._fused_enabled = False
     impl.hisparse_cache = cache
     impl.index_group = NS(prepare_for_batch=lambda *args: None)
     monkeypatch.setattr(sfa_hisparse, "prepare_pcp_query_states", lambda *args: None)
@@ -1539,6 +1545,64 @@ def test_bf16_hisparse_indexer_passes_through_page_scatter_indices(monkeypatch):
     monkeypatch.setattr(writer, "_write_cache_tensor", write_cache_tensor)
     writer.write_cache(keys, None, slots, scatter_indices)
     assert len(calls) == 1 and calls[0] is scatter_indices
+
+
+@pytest.mark.parametrize(
+    "dtype,scale_dtype,scale_dim",
+    [
+        (torch.float8_e4m3fn, torch.float32, 4),
+        (torch.float8_e4m3fn, torch.float8_e8m0fnu, 1),
+        (torch.int8, torch.float8_e8m0fnu, 4),
+    ],
+)
+def test_hisparse_rejects_mismatched_indexer_scales(indexer_spec, dtype, scale_dtype, scale_dim):
+    spec = replace(
+        indexer_spec,
+        block_size=128,
+        head_size=128,
+        dtype=dtype,
+        scale_dtype=scale_dtype,
+        scale_dim=scale_dim,
+        cache_sparse_li_c8=True,
+    )
+    with pytest.raises(ValueError, match="supported K128 scales"):
+        align_hisparse_indexer_specs({"indexer": spec})
+
+
+@pytest.mark.parametrize("manager_size,padding", [(128, 0), (128, 256), (256, 3 * 128 * 132)])
+def test_hisparse_mx_scale_views_preserve_shared_slab_bytes(indexer_spec, manager_size, padding):
+    spec = replace(
+        indexer_spec,
+        block_size=manager_size,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        scale_dim=4,
+        scale_dtype=torch.float8_e8m0fnu,
+        cache_sparse_li_c8=True,
+    )
+    spec = align_hisparse_indexer_specs({"indexer": spec})["indexer"]
+    assert spec.page_size_padded == manager_size * 132
+    offset, stride = 256, manager_size * 132 + padding
+    raw = torch.full((offset + 2 * stride,), 165, dtype=torch.uint8)
+    cache = raw.view(spec.dtype).as_strided((2, 1, manager_size, 132), (stride, manager_size * 132, 132, 1), offset)
+    layer = NS()
+    caches = {"indexer": cache}
+    _bind_indexer_views(caches, {"indexer": spec}, {"indexer": layer})
+    key, scale = caches["indexer"]
+    assert scale.shape == (*key.shape[:3], 4) and scale.dtype == torch.float8_e8m0fnu
+    assert scale.stride(0) == key.stride(0)
+    # Write all four distinct scale bytes on both sides of each 128-token page.
+    expected = raw.clone()
+    for manager in range(2):
+        for subpage in range(manager_size // 128):
+            page = manager * layer.hisparse_block_stride + subpage
+            start = offset + manager * stride + subpage * 128 * 132
+            for row in (0, 127):
+                values = torch.arange(4, dtype=torch.uint8) + row + page
+                scale.view(torch.uint8)[page, row, 0].copy_(values)
+                pos = start + 128 * 128 + row * 4
+                expected[pos : pos + 4] = values
+    torch.testing.assert_close(raw, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("padding", [0, 256])

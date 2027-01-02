@@ -36,7 +36,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 )
 from vllm_ascend.models.deepseek_v4 import cache_reuse
 
-from .helpers import make_attention_spec, make_group, make_mamba_spec
+from .helpers import make_attention_spec, make_group, make_mamba_spec, make_sfa_indexer_spec
 
 
 class Event:
@@ -359,6 +359,27 @@ def test_partial_block_waits_for_later_chunk(worker):
     worker.start_load_kv(source_meta(3, 5))
     worker.wait_for_save()
     wait_for_completions(worker)
+
+
+def test_push_rejects_native_peer_for_mxfp8_indexer(worker):
+    worker.kv_cache_specs = [
+        replace(
+            make_sfa_indexer_spec(block_size=128, replication_size=1),
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+            cache_sparse_li_c8=True,
+            scale_dim=4,
+            scale_dtype=torch.float8_e8m0fnu,
+        )
+    ]
+    remote = remote_metadata()
+    pp = remote.metadata_by_pp_rank[0]
+    pp.block_shapes[0] = [(128, 1, 128), (128, 1, 1)]
+    pp.block_lens[0] = [16384, 512]
+    with pytest.raises(ValueError, match="indexer scale mismatch"):
+        worker._get_transfer_partitions(remote, (0, 0, 0))
+    pp.block_shapes[0][1] = (128, 1, 4)
+    assert worker._get_transfer_partitions(remote, (0, 0, 0)) == {"model.layers.0.attn": (0, 0, 1)}
 
 
 @pytest.mark.parametrize("trimmed", [False, True])

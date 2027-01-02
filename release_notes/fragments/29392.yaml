@@ -1,0 +1,28 @@
+pr: 29392
+entries:
+  - category: feature
+    text: >-
+      GLM-5.3 on Ascend 950 supports FlashInfer Ascend MLAProlog and QSFA
+      through `attention_config.backend_per_kind.mla_attention=FLASHINFER_MLA_SPARSE`.
+      With FP8 indexer storage, `--sparse-indexer-topk-backend flashinfer`
+      selects MXFP8 pages. Use the same indexer backend on both sides
+      and restart with fresh pages when switching.
+    model: GLM-5.3
+    hardware: [A5]
+  - category: feature
+    text: >-
+      GLM-5.3 HiSparse Decode can use FlashInfer MLAProlog with interleaved
+      FP8 KV caches. Set `GLM53_FI_D_MLA=1` on Decode. To keep native
+      overlap on group leaders and use paged CATLASS QSFA on followers,
+      set `GLM53_FI_NATIVE_LEADER=1` and `GLM53_FI_FUSED_D=0`.
+    model: GLM-5.3
+    hardware: [A5]
+  - category: feature
+    text: >-
+      HiSparse Decode can use CATLASS QSFA with either indexer format.
+      With native C8 pages,
+      `GLM53_FI_FUSED_D=1` enables fused HiSparse decode on compatible
+      workers. This requires the FlashInfer Ascend HiSparse operators and
+      can reduce the available KV block count due to whole-page alignment.
+    model: GLM-5.3
+    hardware: [A5]

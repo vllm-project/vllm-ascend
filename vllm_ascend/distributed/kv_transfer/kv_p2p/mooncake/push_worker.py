@@ -619,6 +619,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             return None
         local_dcp_size, remote_dcp_size = self._get_layer_dcp_sizes(layer_name, remote, rank)
         spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
+        self._validate_indexer_scales(spec, pp, remote_index)
         local_rank = self.tp_rank
         remote_rank = rank[2]
         local_size, remote_size = self.tp_size, remote.tp_size

@@ -354,6 +354,7 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
     builder.device = torch.device("cpu")
     builder.is_pcp_decode_sharded = True
     builder._row_capacity = padded
+    builder._fused_decode = False
     builder._request_row_buffers = {}
     builder._pcp_request_state_indices = torch.empty(num_reqs, dtype=torch.int32)
     context = NS(local_request_state_indices=torch.arange(num_reqs)) if use_pcp else None
@@ -584,6 +585,8 @@ def _make_prefill_case(
     impl.sfa_qsfa_packed_kv_head_dim = row_width
     impl.ascend_hisparse_cache_handle = None
     impl.kv_lora_rank, impl.qk_rope_head_dim, impl.index_group_index = 8, 4, 0
+    impl._fused_enabled = False
+    impl._fused_plan = None
 
     backing = torch.zeros(offset_rows + pages * stride_rows, row_width, dtype=dtype)
     cache_view = torch.as_strided(

@@ -475,6 +475,38 @@ def test_build_remote_layout_rejects_remote_kv_parallel_with_remote_dcp(ordinary
         thread._build_remote_transfer_layout(groups)
 
 
+@pytest.mark.parametrize("mx", [False, True])
+def test_pull_checks_each_indexer_scale_layout_before_reusing_rank_groups(mx):
+    spec = replace(
+        make_sfa_indexer_spec(block_size=128, replication_size=1),
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        cache_sparse_li_c8=True,
+        scale_dim=4 if mx else 1,
+        scale_dtype=torch.float8_e8m0fnu if mx else torch.float32,
+    )
+    names = ["index.0", "index.1"]
+    thread = make_thread(layer_names=names, spec_indices=[0, 0], kv_cache_specs=[spec])
+    key = (128, 1, 128)
+    native, flat = (128, 1, 1), (128, 1, 4)
+    scale = flat if mx else native
+    pp = make_pp_metadata(
+        layer_names=names,
+        block_shapes=[[key, scale], [key, scale]],
+        block_lens=[[16384, 512]] * 2,
+        block_size_scales=[[1, 1]] * 2,
+    )
+    groups = make_metadata_groups(pp_metadata=pp)
+    _, pairs = thread._build_remote_transfer_layout(groups)
+    assert pairs == {0: [(0, 0), (1, 1)]}
+    if mx:
+        pp.block_shapes[1][1] = (128, 1, 2, 2)
+        assert thread._build_remote_transfer_layout(groups)[1] == pairs
+    pp.block_shapes[1][1] = native if mx else flat
+    with pytest.raises(ValueError, match="indexer scale mismatch.*index.1"):
+        thread._build_remote_transfer_layout(groups)
+
+
 def test_build_remote_layout_rejects_missing_local_layer() -> None:
     thread = make_thread(layer_names=["layer.0", "missing"], spec_indices=[0, 0])
     thread._get_layer_remote_tp_rank_groups = MagicMock(return_value=[[0]])  # type: ignore[method-assign]

@@ -475,6 +475,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 layer_index_pairs.append(layer_pair)
                 matched_local_layer_indices.add(local_layer_index)
                 local_spec_index = self.spec_indices[local_layer_index]
+                self._validate_indexer_scales(self.kv_cache_specs[local_spec_index], pp_metadata, remote_layer_index)
                 layout_key = (
                     local_spec_index,
                     pp_metadata.layer_dcp_sizes[remote_layer_index],

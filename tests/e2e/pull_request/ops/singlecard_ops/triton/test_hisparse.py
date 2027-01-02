@@ -23,9 +23,57 @@ from vllm_ascend.ops.triton.hisparse import (
     build_urma_descriptors,
     sync_cached_tokens,
 )
+from vllm_ascend.ops.triton.qsfa_page_indices import qsfa_page_indices, resident_write_rows
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 requires_950 = pytest.mark.skipif(not is_950(), reason="requires Ascend 950 (A5)")
+
+
+@pytest.mark.parametrize("size", [1, 6, 96, 128, 240, 513])
+@requires_950
+def test_resident_write_rows(size):
+    slots = torch.zeros(size, device="npu", dtype=torch.int64)
+    resident_write_rows(slots, 576, 512)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output = resident_write_rows(slots, 576, 512)
+    try:
+        for offset in (0, 128):
+            v = torch.tensor([0, 127, 128, 255, -1, 512, 511, 2**32]).repeat(size)[:size] + offset
+            expected = torch.where((v >= 0) & (v < 512), v // 128 * 576 + v % 128, -1).int()
+            slots.copy_(v)
+            graph.replay()
+            torch.testing.assert_close(output.cpu(), expected)
+            torch.testing.assert_close(resident_write_rows(slots, 576, 512).cpu(), expected)
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
+
+
+@pytest.mark.parametrize("capture", [False, True])
+@requires_950
+def test_qsfa_page_indices(capture):
+    graph = torch.npu.NPUGraph() if capture else None
+    slots = torch.zeros((96, 2048), dtype=torch.int32, device="npu")
+    qsfa_page_indices(slots, 128)
+    try:
+        if graph is not None:
+            with torch.npu.graph(graph):
+                pages, indices = qsfa_page_indices(slots, 128)
+        for offset in (0, 576):
+            values = torch.arange(slots.numel(), dtype=torch.int32).view_as(slots) + offset
+            values[:, :8] = torch.tensor([-1, 0, 127, 128, -1, 128, 23252671, -129])
+            slots.copy_(values)
+            if graph is None:
+                pages, indices = qsfa_page_indices(slots, 128)
+            else:
+                graph.replay()
+            assert torch.equal(pages.cpu(), values // 128)
+            assert torch.equal(indices.cpu(), torch.arange(2048) * 128 + values % 128)
+    finally:
+        if graph is not None:
+            torch.npu.synchronize()
+            graph.reset()
 
 
 @pytest.mark.parametrize("capture", [False, True])

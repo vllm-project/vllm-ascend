@@ -52,10 +52,23 @@ def is_hisparse_c8_source_spec(spec: KVCacheSpec) -> bool:
 
 
 def _align_c8_sparse_mla_spec(spec: MLAAttentionSpec, packed_row_bytes: int) -> MLAAttentionSpec:
-    """Declare 16-row C8 PA_BSND sub-page alignment on 16-divisible sparse MLA blocks."""
+    """Declare C8 PA_BSND alignment on 16-divisible sparse MLA blocks.
+
+    Whole LIM pages with the fused kernels on, else 16-row sub-pages."""
     if spec.block_size < PA_BLOCK_ALIGNMENT or spec.block_size % PA_BLOCK_ALIGNMENT != 0:
         return spec
+    from vllm_ascend.hisparse.fused_ops import fused_ops_enabled
+
     existing = spec.block_stride_alignment
+    if fused_ops_enabled():
+        from vllm_ascend.hisparse.fused_ops import LIM_CACHE_BLOCK_SIZE
+
+        # The fused LIM and Copy-SFA kernels address the hot slab through a dense
+        # whole-page alias and take the block stride as a multiple of the 128-row
+        # page (AscendHiSparseLIMCopySFA._page_stride). MultipleOf(128) imposes no
+        # constraint on a 128-token block, so the requirement is declared in bytes.
+        target_bytes = math.lcm(spec.get_block_stride_alignment(), LIM_CACHE_BLOCK_SIZE * packed_row_bytes)
+        return replace(spec, block_stride_alignment=target_bytes) if target_bytes != existing else spec
     if existing in (None, 1) or isinstance(existing, MultipleOf):
         base = existing.base if isinstance(existing, MultipleOf) else 1
         target = MultipleOf(math.lcm(base, PA_BLOCK_ALIGNMENT))
@@ -65,7 +78,10 @@ def _align_c8_sparse_mla_spec(spec: MLAAttentionSpec, packed_row_bytes: int) -> 
 
 
 def customize_hisparse_source_spec(spec: MLAAttentionSpec) -> MLAAttentionSpec:
-    """Declare sub-page/row stride alignment so customize_attention_spec skips MultipleOf(128)."""
+    """Declare sub-page/row stride alignment so customize_attention_spec skips MultipleOf(128).
+
+    With the fused kernels on, the C8 layout keeps whole-page alignment instead:
+    they address the hot slab through a dense whole-page alias."""
     if is_hisparse_c8_source_spec(spec):
         spec = _align_c8_sparse_mla_spec(spec, spec.head_size)
     if spec.block_stride_alignment is None:
@@ -363,8 +379,10 @@ def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpe
     width = spec.head_size
     key_bytes = block * heads * width
     scale_size = spec.scale_dtype.itemsize
-    scale_dim = 4 if spec.scale_dtype == torch.float8_e8m0fnu else 1
-    scale_bytes = block * heads * scale_size * scale_dim
+    scale_dim = spec.scale_dim
+    # Each store writes one native scale or four packed E8M0 bytes per key.
+    scale_row_bytes = scale_dim * scale_size
+    scale_bytes = block * heads * scale_row_bytes
     offset = cache.storage_offset()
     # Core's view covers all bytes reserved for each token. The Indexer
     # kernels use a page with contiguous K followed by contiguous scales.
@@ -376,8 +394,8 @@ def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpe
         or pages <= 0
         or stride < manager_size * row_bytes
         or stride % width
-        or (offset + key_bytes) % (scale_size * scale_dim)
-        or stride % scale_size
+        or (offset + key_bytes) % scale_row_bytes
+        or stride % scale_row_bytes
         or offset + (pages - 1) * stride + manager_size * row_bytes > cache.untyped_storage().nbytes()
     ):
         raise ValueError("Invalid HiSparse C8 indexer K/scale page geometry.")
@@ -398,7 +416,7 @@ def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpe
     scale = torch.as_strided(
         raw,
         (pages, block, heads, scale_dim),
-        (stride // scale_size, scale_dim, scale_dim, 1),
+        (stride // scale_size, heads * scale_dim, scale_dim, 1),
         storage_offset=(offset + key_bytes) // scale_size,
     )
     return key, scale

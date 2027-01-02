@@ -25,6 +25,8 @@
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <torch_npu/csrc/framework/utils/OpPreparation.h>
 #include <torch_npu/csrc/aten/common/from_blob.h>
+#include <torch_npu/csrc/core/NPUBridge.h>
+#include <torch_npu/csrc/core/NPUStorageImpl.h>
 #include "torch_npu/csrc/core/npu/NPUGuard.h"
 #include <torch_npu/csrc/npu/Module.h>
 #include "ops.h"
@@ -162,8 +164,18 @@ at::Tensor hisparse_mapped_host_view(const at::Tensor& cpu_tensor, int64_t mappe
     // and captured graphs. No access or graph replay is valid after unregistering.
     auto keep_cpu_alive = [owner = cpu_tensor](void*) {};
     auto* mapped = reinterpret_cast<void*>(static_cast<uintptr_t>(mapped_address));
-    return at_npu::native::from_blob(mapped, cpu_tensor.sizes(), cpu_tensor.strides(),
-                                     0, keep_cpu_alive, cpu_tensor.options().device(device), device);
+    auto view = at_npu::native::from_blob(mapped, cpu_tensor.sizes(), cpu_tensor.strides(), 0, keep_cpu_alive,
+                                          cpu_tensor.options().device(device), device);
+    // from_blob records a 4-D tensor as ACL_FORMAT_NCHW, and StorageDescHelper::SetDesc rewrites
+    // an explicit ACL_FORMAT_ND back to NCHW for 4-D tensors. The mapped pool is plain row-major
+    // bytes, so record ND on the storage directly: consumers that check
+    // torch_npu.get_npu_format(), such as the flashinfer-ascend tensor adapter, accept ND (and NZ)
+    // tensors only and reject a view that reports NCHW.
+    auto* storage = torch_npu::NPUBridge::GetNpuStorageImpl(view);
+    TORCH_CHECK(storage != nullptr, "HiSparse requires the mapped host view to live in an NPU storage");
+    storage->npu_desc_.origin_format_ = ACL_FORMAT_ND;
+    storage->npu_desc_.npu_format_ = ACL_FORMAT_ND;
+    return view;
 }
 
 // user_device_id is the ordinal passed to torch.npu.set_device/aclrtSetDevice,
