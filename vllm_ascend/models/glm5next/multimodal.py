@@ -760,7 +760,7 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         if video_fps is None or not np.isfinite(video_fps) or video_fps <= 0:
             raise ValueError("Video metadata must contain a finite, positive fps.")
 
-        if not metadata.get("do_sample_frames", True):
+        if not metadata.get("do_sample_frames", video_kwargs.get("do_sample_frames", True)):
             indices = metadata.get("frames_indices")
             if indices is None or (total_frames is not None and len(indices) != total_frames):
                 raise ValueError("Pre-sampled video frames and frame indices must have the same length.")
@@ -906,12 +906,12 @@ class Glm5NextMultiModalProcessor(Glm4vMultiModalProcessor):
         if "video" not in mm_items or isinstance(mm_items["video"], DictEmbeddingItems):
             return list(updates)
         hf_processor = self.info.get_hf_processor()
-        # Resolve flat and videos_kwargs overrides exactly as the pixel path
-        # does. Keep this request-local: the HF processor is shared and cached.
+        # call_hf_processor merges engine defaults before sampling the pixels.
+        # Use the same settings here so timestamps follow the sampled frames.
         video_kwargs = hf_processor._merge_kwargs(
             Glm5NextProcessorKwargs,
             tokenizer_init_kwargs=hf_processor.tokenizer.init_kwargs,
-            **hf_processor_mm_kwargs,
+            **self.info.ctx.get_merged_mm_kwargs(hf_processor_mm_kwargs),
         )["videos_kwargs"]
 
         def get_video_replacement(item_idx: int):

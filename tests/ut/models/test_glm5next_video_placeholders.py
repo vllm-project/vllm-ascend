@@ -16,6 +16,7 @@ from vllm.config import SchedulerConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.model_executor.models.glm4_1v import Glm4vDummyInputsBuilder
 from vllm.multimodal.parse import VideoProcessorItems
+from vllm.multimodal.processing import InputProcessingContext
 from vllm.v1.core.encoder_cache_manager import compute_mm_encoder_budget
 
 from vllm_ascend.models.glm5next.multimodal import Glm5NextMultiModalProcessor, Glm5NextProcessingInfo
@@ -45,7 +46,11 @@ def processor(request):
     )
     config = SimpleNamespace(image_start_token_id=3, image_end_token_id=4, video_start_token_id=5, video_end_token_id=6)
     info = object.__new__(getattr(request, "param", Glm5NextProcessingInfo))
-    info.ctx = SimpleNamespace(get_tokenizer=lambda: tokenizer, get_hf_config=lambda *args, **kwargs: config)
+    info.ctx = SimpleNamespace(
+        get_tokenizer=lambda: tokenizer,
+        get_hf_config=lambda *args, **kwargs: config,
+        get_merged_mm_kwargs=lambda kwargs: kwargs,
+    )
     info._glm5_next_hf_processor = hf_processor
     result = object.__new__(Glm5NextMultiModalProcessor)
     result.info = info
@@ -61,19 +66,19 @@ def check_video(processor, duration, overrides=None, *, sampled=True, frames=Non
         total_num_frames=count,
         duration=duration,
         frames_indices=list(range(count)) if indices is None else indices,
-        do_sample_frames=sampled,
     )
+    if sampled is not None:
+        metadata["do_sample_frames"] = sampled
     kwargs = {"do_resize": False, **(overrides or {})}
     # Exercise the complete local HF wrapper, including flat/nested kwargs
     # resolution and the actual pixel sampler/patchifier.
     hf = processor.info.get_hf_processor()
+    data, pixel_kwargs = processor._get_direct_path_inputs({"videos": [(video, metadata)]}, kwargs)
     output = hf(
         text="<|video|>",
-        videos=[video],
-        video_metadata=[VideoMetadata(**{k: v for k, v in metadata.items() if k != "do_sample_frames"})],
-        do_sample_frames=sampled,
         return_tensors="pt",
-        **kwargs,
+        **data,
+        **processor.info.ctx.get_merged_mm_kwargs(pixel_kwargs),
     )
     grid = output["video_grid_thw"][0]
     updates = processor._get_prompt_updates(
@@ -111,6 +116,25 @@ def test_default_sampling_matches_pixel_grid(processor, duration):
 )
 def test_request_overrides_match_pixel_grid(processor, duration, overrides, expected):
     _, grid_t = check_video(processor, duration, overrides)
+    assert grid_t == expected
+
+
+@pytest.mark.parametrize(
+    "defaults,overrides,metadata_flag,expected",
+    [
+        ({"fps": 1.0}, {}, True, 5),
+        ({"videos_kwargs": {"max_frame_count_dynamic": 4}}, {}, True, 2),
+        ({"videos_kwargs": {"fps": 1.0}}, {"fps": 4.0}, True, 20),
+        ({"do_sample_frames": False}, {}, None, 120),
+        ({"do_sample_frames": False}, {"do_sample_frames": True}, None, 10),
+        ({"do_sample_frames": False}, {}, True, 10),
+    ],
+)
+def test_video_sampling_uses_engine_defaults(processor, defaults, overrides, metadata_flag, expected):
+    mm = MultiModalConfig(mm_processor_kwargs=defaults)
+    ctx = InputProcessingContext(model_config=SimpleNamespace(get_multimodal_config=lambda: mm), tokenizer=None)
+    processor.info.ctx.get_merged_mm_kwargs = ctx.get_merged_mm_kwargs
+    _, grid_t = check_video(processor, 10, overrides, sampled=metadata_flag)
     assert grid_t == expected
 
 
