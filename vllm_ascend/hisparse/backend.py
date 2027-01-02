@@ -211,17 +211,19 @@ class AscendHiSparseBackend(HiSparseBackend):
     # Verified for row and page D2H on the installed A5 runtime. Use this
     # conservative bound so the driver never receives an oversized batch.
     _D2H_BATCH_LIMIT = 2047
+    # Short vector kernels let decode make progress between mapped copies.
+    _MAPPED_RESTORE_WINDOW = 256
 
     def __init__(self) -> None:
         self._failed_dma_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-        self._dma_restore: ContextVar[tuple[bool, MappedHostTensor | None]] = ContextVar(
-            "hisparse_dma_restore", default=(False, None)
+        self._dma_restore: ContextVar[tuple[bool, MappedHostTensor | None, bool]] = ContextVar(
+            "hisparse_dma_restore", default=(False, None, False)
         )
 
     @contextmanager
-    def host_to_device_dma(self, mapping: MappedHostTensor | None = None):
+    def host_to_device_dma(self, mapping: MappedHostTensor | None = None, *, background: bool = False):
         # Core's descriptor API shares one entry point for restore and writeback.
-        token = self._dma_restore.set((True, mapping))
+        token = self._dma_restore.set((True, mapping, background))
         try:
             yield
         finally:
@@ -365,15 +367,18 @@ class AscendHiSparseBackend(HiSparseBackend):
     def swap_blocks_batch(self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor) -> None:
         if self._failed_dma_batches:
             raise RuntimeError("HiSparse DMA submission previously failed; restart this worker.")
+        restoring, mapping, background = self._dma_restore.get()
         limit = self._D2H_BATCH_LIMIT
         count = src.size(0)
         if count > limit and any(t.ndim != 1 or t.size(0) != count or not t.is_contiguous() for t in (src, dst, sizes)):
             raise ValueError("HiSparse DMA split requires equal-length contiguous descriptor arrays.")
-        restoring, mapping = self._dma_restore.get()
         direction = 0 if restoring else 1
         try:
             if mapping is not None:
-                self._restore_mapped_pages(src, dst, sizes, mapping)
+                if background:
+                    self._restore_owner_pages(src, dst, sizes, mapping)
+                else:
+                    self._restore_mapped_pages(src, dst, sizes, mapping)
                 return
             submit = torch.ops._C_ascend.swap_blocks_batch
             if count <= limit:
@@ -391,12 +396,31 @@ class AscendHiSparseBackend(HiSparseBackend):
             self._failed_dma_batches.append((src, dst, sizes))
             raise
 
+    def _restore_owner_pages(
+        self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor, mapping: MappedHostTensor
+    ) -> None:
+        if not src.numel():
+            return
+        # Validate the entire CPU batch before translating Host addresses.
+        if (
+            mapping.closed
+            or int(src.min()) < mapping.host_address
+            or int(sizes.min()) <= 0
+            or int(sizes.max()) > torch.iinfo(torch.int32).max
+            or int((src - mapping.host_address + sizes).max()) > mapping.nbytes
+        ):
+            raise ValueError("Invalid HiSparse restore range in mapped Host memory")
+        # Core records the completion event after all slices on this stream.
+        for start in range(0, src.numel(), self._MAPPED_RESTORE_WINDOW):
+            end = start + self._MAPPED_RESTORE_WINDOW
+            self._restore_mapped_pages(src[start:end], dst[start:end], sizes[start:end], mapping)
+
     def _restore_mapped_pages(
         self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor, mapping: MappedHostTensor
     ) -> None:
         from memfabric_hybrid import offload
 
-        # Followers import a device mapping. Their CPU tensors only describe the owner's offsets.
+        # Translate the owner's Host addresses to this rank's device mapping.
         device = mapping.device
         mapped_src = src.to(device=device, non_blocking=True) + (mapping.device_ptr - mapping.host_address)
         device_dst = dst.to(device=device, non_blocking=True)
