@@ -58,6 +58,11 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.metaserver_utils import (
+    InvalidMetaserverURLError,
+    build_metaserver_timeout,
+    validate_metaserver_url,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import GET_META_MSG
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
@@ -909,12 +914,16 @@ class MooncakeLayerwiseConnectorScheduler:
         self.cert_path = (ssl_certfile, ssl_keyfile, ssl_keyfile_password)
         self.ssl_enable = tls_config.get("ssl_enable", False)
         self.ca_path = ssl_ca_certs
+        timeout = build_metaserver_timeout()
         if self.ssl_enable:
             self.metaserver_client = httpx.Client(
-                limits=httpx.Limits(max_connections=100000), timeout=None, cert=self.cert_path, verify=self.ca_path
+                limits=httpx.Limits(max_connections=100000),
+                timeout=timeout,
+                cert=self.cert_path,
+                verify=self.ca_path,
             )
         else:
-            self.metaserver_client = httpx.Client(limits=httpx.Limits(max_connections=100000), timeout=None)
+            self.metaserver_client = httpx.Client(limits=httpx.Limits(max_connections=100000), timeout=timeout)
 
     @staticmethod
     def _iter_kv_cache_specs(kv_cache_config: KVCacheConfig):
@@ -997,6 +1006,18 @@ class MooncakeLayerwiseConnectorScheduler:
         )
 
         if params is not None and params.get("do_remote_prefill"):
+            metaserver = params.get("metaserver")
+            if metaserver is not None and not params.get("do_virtual", False):
+                try:
+                    validate_metaserver_url(metaserver)
+                except InvalidMetaserverURLError as error:
+                    logger.error(
+                        "Invalid metaserver URL for request %s; skipping remote prefill: %s",
+                        request.request_id,
+                        error,
+                    )
+                    params["do_remote_prefill"] = False
+                    return 0, False
             # Remote prefill: get all prompt blocks from remote.
             assert num_computed_tokens % min(self.block_size) == 0
             count = max(self._hybrid_prefill_token_count(len(request.prompt_token_ids)) - num_computed_tokens, 0)
@@ -1018,6 +1039,18 @@ class MooncakeLayerwiseConnectorScheduler:
 
         if params is not None and params.get("do_remote_prefill"):
             do_virtual = params.get("do_virtual", False)
+            metaserver = params.get("metaserver")
+            if metaserver is not None and not do_virtual:
+                try:
+                    validate_metaserver_url(metaserver)
+                except InvalidMetaserverURLError as error:
+                    logger.error(
+                        "Invalid metaserver URL for request %s; skipping remote prefill: %s",
+                        request.request_id,
+                        error,
+                    )
+                    params["do_remote_prefill"] = False
+                    return
             local_block_ids = (blocks.get_block_ids()) if num_external_tokens > 0 else []
             remote_block_ids = self._trim_hybrid_remote_block_ids(local_block_ids, len(request.prompt_token_ids))
             remote_cached_tokens = request.num_computed_tokens
@@ -1170,12 +1203,19 @@ class MooncakeLayerwiseConnectorScheduler:
         return meta
 
     def _access_metaserver(self, url, message):
+        validate_metaserver_url(url)
         success = False
         retry = 0
         while retry < 3 and success is False:
             retry += 1
             try:
-                self.metaserver_client.post(url, json=message)
+                response = self.metaserver_client.post(url, json=message)
+                if getattr(response, "is_error", False):
+                    logger.warning(
+                        "Metaserver returned HTTP %s for request %s; treating it as delivered for compatibility",
+                        response.status_code,
+                        message.get("request_id"),
+                    )
                 success = True
             except Exception as e:
                 logger.error("Failed to connect to metaserver. url=%s, retry=%d. ", url, retry)
