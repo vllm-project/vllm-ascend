@@ -566,6 +566,12 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 num_speculative_steps,
             )
 
+    def _update_draft_decode_metadata(self, attn_metadata: dict[str, Any], num_reqs: int) -> None:
+        super()._update_draft_decode_metadata(attn_metadata, num_reqs)
+        adapter = getattr(self.model_state, "qsa_prepared_input_adapter", None)
+        if adapter is not None:
+            adapter.prepare_attention_metadata(attn_metadata, full_graph=True)
+
     def _multi_step_decode(
         self,
         num_reqs: int,
