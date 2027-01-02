@@ -439,3 +439,21 @@ class ComplexExpRotaryEmbedding(nn.Module):
 
     def extra_repr(self) -> str:
         return f"layername={self.layername}, rotary_dim={self.rotary_dim}"
+
+
+def snapshot_default_rope(rows: int):
+    """Expose only the default RoPE sources and their active output views."""
+    state = _ROPE_STATE
+    by_config = {}
+    for key, groups in state.registry_summary.items():
+        if "default" in groups and key in state.full_rope_cache:
+            pair = state.runtime_buffer.get(key, {}).get("default")
+            if pair is None:
+                return None
+            by_config[key] = {"default": tuple(t[:rows] for t in pair)}
+    proxy = RopeDataProxy(by_config, is_cos=True), RopeDataProxy(by_config, is_cos=False)
+    return (
+        proxy,
+        [t for k in by_config for t in state.full_rope_cache[k]],
+        [t for pair in by_config.values() for t in pair["default"]],
+    )

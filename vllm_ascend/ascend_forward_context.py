@@ -397,7 +397,14 @@ def set_mc2_mask(vllm_config, device):
     global _reserved_mc2_mask
     if _reserved_mc2_mask is not None:
         return
-    if is_moe_model(vllm_config):
+    # Pure TP8 specialized decode uses AllGather for target and draft, never MC2.
+    p = vllm_config.parallel_config
+    skip_mc2 = (
+        not p.enable_expert_parallel
+        and p.tensor_parallel_size == 8
+        and getattr(get_ascend_config(), "decode_backend", "auto") == "latency_specialized"
+    )
+    if not skip_mc2 and is_moe_model(vllm_config):
         _reserved_mc2_mask = torch.zeros(
             vllm_config.scheduler_config.max_num_batched_tokens, dtype=torch.bool, device=device
         )

@@ -335,7 +335,7 @@ class DecoderReplayState:
             warmup=warmup,
         )
 
-    def prepare(self, inputs: DecoderReplayInputs, mode: CUDAGraphMode, *, for_capture: bool = False) -> None:
+    def reset_batch(self) -> None:
         # Default to the original batch so no replay state leaks across steps.
         self.layers.rows = None
         self.layers.skip_decoder = False
@@ -346,6 +346,8 @@ class DecoderReplayState:
         self.metadata = {}
         self._has_floor_metadata = False
 
+    def prepare(self, inputs: DecoderReplayInputs, mode: CUDAGraphMode, *, for_capture: bool = False) -> None:
+        self.reset_batch()
         # Initialize before early exits: capture and profile may also need warmup.
         if self.slots is None:
             self._initialize(inputs)

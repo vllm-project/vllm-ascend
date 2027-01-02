@@ -269,6 +269,15 @@ def qsmla(
         raise RuntimeError(f"A5 MLA plan c{ratio} was not prepared by the metadata builder")
     task_metadata = plans[ratio]
     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
+    # DSV4.1 builds a 64-head TND plan. TP8 has eight Q heads sharing one KV head.
+    heads = q.shape[1]
+    if sinks is None:
+        raise ValueError("QSMLA requires attention sinks")
+    if heads == 8:
+        if sinks.shape != (heads,):
+            raise ValueError("Expected one attention sink per query head")
+        q = torch.nn.functional.pad(q, (0, 0, 0, 64 - heads))
+        sinks = torch.nn.functional.pad(sinks, (0, 64 - heads))
     output, _ = ops.mixed_quant_sparse_flash_mla(
         q,
         ori_kv=ori_kv,
@@ -290,7 +299,7 @@ def qsmla(
         layout_kv="PA_BBND",
         return_softmax_lse=False,
     )
-    return output
+    return output[:, :heads].contiguous() if heads == 8 else output
 
 
 def write_attention_cache(

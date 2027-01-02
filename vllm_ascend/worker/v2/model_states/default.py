@@ -111,6 +111,7 @@ class AscendModelState(DefaultModelState):
     # TODO(vllm-project/vllm): Remove with C2Calibration once upstream supports isolated
     # non-zero calibration state pages and excludes oversized calibration batches.
     c2_calibration: "C2Calibration | None" = None
+    decode_specialization = None
     device_metadata: "TargetDeviceMetadata | None" = None
     _slot_mapping_rows: dict[int, tuple[torch.Tensor, tuple[torch.Tensor, ...]]] | None = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze

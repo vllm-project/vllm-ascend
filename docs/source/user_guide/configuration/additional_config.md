@@ -35,6 +35,7 @@ The following table lists additional configuration options available in vLLM Asc
 
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
+| `decode_backend` | str | `auto` | Select `latency_specialized` for a 40-layer DeepSeek V4.1 TP8 target without hash layers, `max_num_seqs=1`, `max_model_len<=131072`, five or seven fixed DSpark proposals, FULL decode and the compatible Ascend kernel wheel (`W4A8_MXFP` default, or `W4A4_MXFP4` via `--hf-overrides`). Unsupported layouts fail at startup. |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |

@@ -21,6 +21,7 @@ from vllm.distributed.device_communicators.base_device_communicator import Devic
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.distributed import ubmem_comm
 from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
     QuantizedAllReduce,
 )
@@ -151,6 +152,8 @@ class _NpuAll2AllManager:
 
 
 class NPUCommunicator(DeviceCommunicatorBase):
+    ubmem_ctx: "ubmem_comm.UbMemWindowContext | None" = None
+
     def __init__(
         self,
         cpu_group: dist.ProcessGroup,
@@ -205,7 +208,26 @@ class NPUCommunicator(DeviceCommunicatorBase):
                         self.quantized_ar.min_numel,
                     )
 
+        self.ubmem_ctx = ubmem_comm.open_window(self, unique_name, device_group, cpu_group)
+        self._retained_ubmem_ctx: ubmem_comm.UbMemWindowContext | None = None
+
+    def _close_ubmem(self, *, failed: bool = False) -> None:
+        ctx = self.ubmem_ctx
+        if ctx is not None:
+            self.ubmem_ctx = None
+            try:
+                ubmem_comm.close_ubmem_context(ctx, self.cpu_group, failed=failed)
+            except (TimeoutError, RuntimeError) as exc:
+                logger.warning("UbMem teardown failed, retaining mappings until process exit: %s", exc)
+                # Keep a strong reference so GC never unmaps IPC memory while remote peers may still write.
+                self._retained_ubmem_ctx = ctx
+
+    def destroy(self, *, failed: bool = False) -> None:
+        self._close_ubmem(failed=failed)
+        super().destroy()
+
     def retire_device_collectives(self) -> DeviceCommunicatorBase:
+        self._close_ubmem()
         # vLLM #68132 retires DP, EP and optionally EPLB after redistribution.
         # Only EP owns a live MC2/MegaMoe mask. Its transport uses a separate
         # MC2 group, so the mask survives retirement of the EP device group.
@@ -224,5 +246,16 @@ class NPUCommunicator(DeviceCommunicatorBase):
             return input_
         if self.quantized_ar is not None and self.world_size > 1:
             return self.quantized_ar.all_reduce(input_)
+        ctx = self.ubmem_ctx
+        if ctx is not None and ubmem_comm.is_decode_or_capture() and ctx.can_all_reduce(input_):
+            out = torch.empty_like(input_)
+            ctx.all_reduce(input_, out=out)
+            return out
         # vLLM registers all_reduce as an out-of-place custom op.
         return super().all_reduce(input_.clone())
+
+    def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        ctx = self.ubmem_ctx
+        if ctx is not None and ubmem_comm.is_decode_or_capture() and ctx.can_all_gather(input_, dim):
+            return ctx.all_gather_dim(input_, dim=dim)
+        return super().all_gather(input_, dim=dim)

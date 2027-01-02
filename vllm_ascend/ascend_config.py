@@ -41,6 +41,12 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_config import valida
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+    from vllm_ascend.models.deepseek_v41.low_latency import DecodeBackend
+else:
+    # Pydantic resolves dataclass annotations while model modules still import this config.
+    DecodeBackend = Any
+
+
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
 _DEFAULT_ASCEND_LOG_PATH = os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
@@ -988,6 +994,8 @@ class AscendConfig:
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
     tree_spec_config: TreeSpecConfig | None = None
+    # vLLM resolves --monokernel before Ascend validates the requested layout.
+    decode_backend: Literal["auto", "latency_specialized"] = "auto"
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
@@ -1018,6 +1026,7 @@ class AscendConfig:
     num_head_replica: int = 1
 
     # ---- private derived state (init=False) ----
+    _decode_plan: DecodeBackend | None = dataclasses.field(default=None, init=False, repr=False, compare=False)
     _megamoe_supported: bool = dataclasses.field(default=False, init=False, repr=False)
     _sparse_li_c8_layer_ids: set[int] = dataclasses.field(default_factory=set, init=False, repr=False)
     _sparse_li_c8_layer_names: set[str] = dataclasses.field(default_factory=set, init=False, repr=False)
@@ -1354,7 +1363,24 @@ class AscendConfig:
 
         if vc.parallel_config.enable_fault_tolerance and is_950():
             logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
+        self._resolve_decode_backend(vc)
         return self
+
+    def _resolve_decode_backend(self, vc: VllmConfig) -> None:
+        if self.decode_backend != "latency_specialized":
+            return
+
+        from vllm_ascend.models.deepseek_v41.low_latency import validate_backend
+
+        if "weight_nz_mode" not in (vc.additional_config or {}):
+            self.weight_nz_mode = 2
+            logger.info("Defaulting weight_nz_mode to 2 for latency_specialized decode.")
+        enabled, reason, plan = validate_backend(vc, self, draft=is_draft_config_context())
+        if not enabled:
+            raise ValueError(
+                f"decode_backend=latency_specialized: {reason}. Use decode_backend=auto for other layouts."
+            )
+        self._decode_plan = plan
 
     def _derive_eplb_config(self, vllm_config: VllmConfig) -> None:
         """Validate and derive the EPLB settings that come from ``additional_config``.
@@ -2521,3 +2547,14 @@ def get_ascend_config():
     if _ASCEND_CONFIG is None or not _is_ascend_config_initialized(_ASCEND_CONFIG):
         raise RuntimeError("Ascend config is not initialized. Please call init_ascend_config first.")
     return _ASCEND_CONFIG
+
+
+def get_decode_backend():
+    """Return the validated, config-local decode plan without loading optional operators."""
+    try:
+        cfg = get_ascend_config()
+    except RuntimeError:
+        return None
+    return (
+        getattr(cfg, "_decode_plan", None) if getattr(cfg, "decode_backend", "auto") == "latency_specialized" else None
+    )

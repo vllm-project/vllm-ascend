@@ -119,6 +119,10 @@ def init_speculator(
 
             return AscendDFlash2TreeSpeculator(vllm_config, device)
 
+    from vllm_ascend.ascend_config import get_decode_backend
+
+    if speculative_config.method == "dspark" and (backend := get_decode_backend()):
+        return backend.speculator_class()(vllm_config, device)
     target_qualname = _UPSTREAM_TO_ASCEND_SPECULATOR.get(qualname)
     if target_qualname is not None:
         factory = cast(Callable[..., Any], resolve_obj_by_qualname(target_qualname))
