@@ -1901,6 +1901,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     def embed_input_ids(self, input_ids):
         return self.embed_tokens(input_ids)
 
+    @staticmethod
+    @eager_break_during_capture
+    def _lookup_shared_engram(table: AscendParallelEngramEmbedding, hash_ids: torch.Tensor, rows: torch.Tensor) -> None:
+        """Consume this replay's device hashes and fill the decoder's fixed row buffer."""
+        table.lookup(hash_ids, rows)
+
     def prepare_engram(
         self,
         input_ids,
@@ -1919,6 +1925,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         mask_ready_event=None,
         valid_token_count=None,
         direct_packed=False,
+        break_lookup=False,
     ):
         """Hash on device with upstream NgramHashState, then look up head shards.
 
@@ -2017,7 +2024,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             else:
                 dead = engram_dead_mask(input_ids, image_token_id, image_pad_token_id)
                 if valid_token_count is not None:
-                    # FULL replay has a static token bucket. Request padding and
+                    # Graph replay has a static token bucket. Request padding and
                     # idle DP steps must not read real table entries. This device
                     # count changes on replay; never specialize on capture dummy.
                     dead = dead | (torch.arange(input_ids.shape[0], device=device) >= valid_token_count)
@@ -2115,11 +2122,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 if direct:
                     target = output_buffers[layer_id]
                     count = hashes.shape[0]
-                    table.lookup(
-                        gathered[:, slot].contiguous(),
-                        target[:count].view(count, table.n_hash_cols, table.dim),
-                        **lookup_options,
-                    )
+                    hash_ids = gathered[:, slot].contiguous()
+                    rows = target[:count].view(count, table.n_hash_cols, table.dim)
+                    if break_lookup:
+                        self._lookup_shared_engram(table, hash_ids, rows)
+                    else:
+                        table.lookup(hash_ids, rows, **lookup_options)
                     target[count:output_tokens].zero_()
                     lookups[layer_id] = target
                 else:
@@ -2170,25 +2178,31 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             CUDAGraphMode.FULL,
         )
 
-    def can_capture_engram_producer(self) -> bool:
-        """Capture supported MRV2 slotless lookup paths inside the graph."""
-        return (
-            self.has_engram
-            and getattr(self, "_engram_remote_reader", None) is None
-            and (self._engram_overlap_enabled or self._engram_edp_buffer is not None)
-            and self.engram_hash is not None
-            and not self.engram_hash.use_slot_cache
-            and not self.use_sequence_parallel
-            and get_pp_group().world_size == 1
-            and all(
-                (table.dp_size == 1 and (table.tp_size == 1 or self.engram_offload_pool is not None))
-                or (
-                    table.tp_size == 1
-                    and self._engram_edp_buffer is not None
-                    and getattr(table, "edp_row_sharded", False)
-                )
-                for table in (self.layers[layer].engram.embed_tokens for layer in self.local_engram_layer_ids)
+    def can_capture_engram_producer(self, *, piecewise_only: bool = False) -> bool:
+        """Check the slotless producer, or the PIECEWISE-only shared host lookup."""
+        if (
+            not self.has_engram
+            or getattr(self, "_engram_remote_reader", None) is not None
+            or self.engram_hash is None
+            or self.engram_hash.use_slot_cache
+            or self.use_sequence_parallel
+            or get_pp_group().world_size != 1
+        ):
+            return False
+        tables = (self.layers[layer].engram.embed_tokens for layer in self.local_engram_layer_ids)
+        if piecewise_only:
+            # Only local host lookups can write the final rows without communication.
+            return (
+                not self._engram_overlap_enabled
+                and self._engram_edp_buffer is None
+                and self.engram_offload_pool is None
+                and self.engram_dp_shared_memory
+                and all(table.cpu_offload and table.dp_size == 1 and table.tp_size == 1 for table in tables)
             )
+        return (self._engram_overlap_enabled or self._engram_edp_buffer is not None) and all(
+            (table.dp_size == 1 and (table.tp_size == 1 or self.engram_offload_pool is not None))
+            or (table.tp_size == 1 and self._engram_edp_buffer is not None and getattr(table, "edp_row_sharded", False))
+            for table in tables
         )
 
     @contextmanager
@@ -2229,6 +2243,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 output_tokens=num_tokens,
                 mask_output_buffer=mask_buffer,
                 valid_token_count=valid_token_count,
+                # Single-stream shared host lookup needs a break after hashing.
+                break_lookup=self._engram_edp_buffer is None,
             )
             yield {
                 "engram_lookups": buffers,
@@ -2825,6 +2841,10 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
     @property
     def supports_engram_graph_producer(self) -> bool:
         return self.model.can_capture_engram_producer()
+
+    @property
+    def supports_piecewise_engram_lookup(self) -> bool:
+        return self.model.can_capture_engram_producer(piecewise_only=True)
 
     def forward(
         self,

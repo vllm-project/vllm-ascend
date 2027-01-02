@@ -110,3 +110,5 @@ def test_wrapper_primes_the_same_graph_bucket_and_retires(registered_wrapper):
 def test_registered_wrapper_forwards_graph_producer_capability(registered_wrapper, enabled):
     registered_wrapper.language_model.supports_engram_graph_producer = enabled
     assert registered_wrapper.supports_engram_graph_producer is enabled
+    registered_wrapper.language_model.supports_piecewise_engram_lookup = not enabled
+    assert registered_wrapper.supports_piecewise_engram_lookup is not enabled

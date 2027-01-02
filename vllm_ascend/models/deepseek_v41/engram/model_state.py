@@ -22,7 +22,9 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 import torch
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture, is_breakable_cudagraph_enabled
 from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import get_forward_context
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -71,13 +73,12 @@ class EngramModelState(AscendModelState):
 
     The engram n-gram hash needs the ids of the ``depth`` tokens preceding
     each request's chunk start. The runner keeps the full token history on
-    device, so the window is gathered there every step. Lookup rows are then
-    produced inside the forward context on the model's auxiliary stream:
-    ``prepare_engram_inputs`` (with this step's ``cg_mode``) publishes
-    persistent buffers plus ready events the model waits on (see
-    ``DeepseekV41Model``).
+    device, so the window is gathered there every step. Graph producers read
+    persistent request coordinates. Deferred lookups publish row buffers and
+    optional ready events before the decoder runs.
     """
 
+    _piecewise_lookup_only = False
     _engram_graph_inputs: dict[str, torch.Tensor] | None = None
     _engram_inputs: dict[str, Any] | None = None
 
@@ -106,7 +107,14 @@ class EngramModelState(AscendModelState):
             model.register_forward_pre_hook(self._prepare_engram_before_forward, with_kwargs=True)
             # Persistent so a captured graph can read it on replay.
             self.lookback_token_ids = torch.full((self.max_num_reqs, depth), -1, dtype=torch.int32, device=device)
-            if getattr(model, "supports_engram_graph_producer", False):
+            graph_producer = getattr(model, "supports_engram_graph_producer", False)
+            self._piecewise_lookup_only = (
+                not graph_producer
+                and getattr(model, "supports_piecewise_engram_lookup", False)
+                and vllm_config.parallel_config.prefill_context_parallel_size == 1
+                and is_breakable_cudagraph_enabled(vllm_config.compilation_config)
+            )
+            if graph_producer or self._piecewise_lookup_only:
                 self._engram_graph_inputs = {
                     # Separate from FIA's max_reqs+2 query buffer: its padding
                     # row must not become a real Engram request/history row.
@@ -294,7 +302,10 @@ class EngramModelState(AscendModelState):
                 BLOCK_DEPTH=triton.next_power_of_2(depth),
             )
         model_inputs["lookback_token_ids"] = window
-        if self._engram_graph_inputs is not None and self._cg_mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
+        if self._engram_graph_inputs is not None and (
+            self._cg_mode == CUDAGraphMode.PIECEWISE
+            or (self._cg_mode == CUDAGraphMode.FULL and not self._piecewise_lookup_only)
+        ):
             graph_inputs = self._engram_graph_inputs
             query = graph_inputs["engram_query_start_loc"]
             valid_tokens = 0 if dummy else batch.num_tokens
@@ -302,7 +313,12 @@ class EngramModelState(AscendModelState):
             if not dummy:
                 query[: batch.num_reqs + 1].copy_(batch.query_start_loc[: batch.num_reqs + 1])
             graph_inputs["engram_valid_token_count"].fill_(valid_tokens)
-            model_inputs.update(graph_inputs)
+            if self._piecewise_lookup_only:
+                # Match dummy capture's tensor arguments (including addresses).
+                # The capture hook binds the persistent coordinates separately.
+                model_inputs.update(self.model.prepare_engram_graph_inputs(input_batch.num_tokens_after_padding))
+            else:
+                model_inputs.update(graph_inputs)
             # Replay reads these buffers directly, bypassing the model pre-hook.
             return model_inputs
         # DP lookup needs the forward context, which is not established yet.
@@ -330,8 +346,9 @@ class EngramModelState(AscendModelState):
             if self._engram_graph_inputs is not None:
                 for buffer in self._engram_graph_inputs.values():
                     buffer.zero_()
-                model_inputs.update(self._engram_graph_inputs)
-                return model_inputs
+                if not self._piecewise_lookup_only:
+                    model_inputs.update(self._engram_graph_inputs)
+                    return model_inputs
             prime_engram = getattr(self.model, "prime_engram_v2_graph_inputs", None)
             if prime_engram is not None:
                 model_inputs.update(prime_engram(num_tokens))
@@ -340,6 +357,15 @@ class EngramModelState(AscendModelState):
     def _prepare_engram_before_forward(self, model, args, kwargs) -> None:
         if self.has_pending_engram:
             kwargs.update(self.prepare_engram())
+        elif (
+            self._piecewise_lookup_only
+            and BreakableCUDAGraphCapture.is_active()
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+        ):
+            # Dummy preparation precedes mode selection. Bind coordinates only
+            # during PIECEWISE capture so FULL consumes the primed row buffers.
+            assert self._engram_graph_inputs is not None
+            kwargs.update(self._engram_graph_inputs)
 
     @property
     def has_pending_engram(self) -> bool:

@@ -314,6 +314,10 @@ class AscendDeepseekV41ForCausalLM(
     def supports_engram_graph_producer(self) -> bool:
         return self.language_model.supports_engram_graph_producer
 
+    @property
+    def supports_piecewise_engram_lookup(self) -> bool:
+        return self.language_model.supports_piecewise_engram_lookup
+
     def forward(
         self,
         input_ids: torch.Tensor,

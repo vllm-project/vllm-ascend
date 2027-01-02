@@ -3,6 +3,7 @@
 
 import sys
 from contextlib import contextmanager
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -619,11 +620,7 @@ def test_pcp_global_history_feeds_local_padded_lookup_buffers(runtime, monkeypat
     assert [tensor.data_ptr() for tensor in replay["engram_lookups"].values()] == pointers
 
 
-@pytest.mark.parametrize("failure", [None, "producer", "consumer"])
-@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
-def test_graph_producer_waits_and_joins_in_the_correct_segment(runtime, monkeypatch, failure, mode):
-    calls, context, aux, _ = runtime
-    context.cudagraph_runtime_mode = mode
+def mock_graph_capture(monkeypatch, context):
     # CPU graph doubles exercise stream ordering with super-kernel optimization disabled.
     monkeypatch.setattr(
         ascend_config,
@@ -642,6 +639,61 @@ def test_graph_producer_waits_and_joins_in_the_correct_segment(runtime, monkeypa
         "CUDAGraph",
         lambda: SimpleNamespace(capture_begin=lambda: None, capture_end=lambda: None, replay=lambda: None),
     )
+
+
+def test_shared_host_lookup_replays_current_hashes_into_decoder_buffers(runtime, monkeypatch):
+    _, context, _, _ = runtime
+    context.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
+    mock_graph_capture(monkeypatch, context)
+    model = make_model()
+    model._engram_overlap_enabled = False
+    model.engram_offload_pool = None
+    model.use_sequence_parallel = False
+    model.engram_hash = Mock(use_slot_cache=False)
+    model.engram_hash.ensure_cache.return_value = True
+    model.engram_hash.return_value = torch.zeros(4, 2, 4, dtype=torch.int32)
+    monkeypatch.setattr(model_mod, "gather_engram_hashes", lambda hashes, **kwargs: hashes)
+    captured_ids = {}
+
+    def lookup(layer, hash_ids, rows):
+        captured_ids[layer] = hash_ids
+        rows.copy_(hash_ids.unsqueeze(-1).expand_as(rows))
+
+    for layer in model.local_engram_layer_ids:
+        table = model.layers[layer].engram.embed_tokens
+        table.cpu_offload = True
+        table.dp_size = table.tp_size = 1
+        table.lookup = partial(lookup, layer)
+    assert model.can_capture_engram_producer(piecewise_only=True)
+    assert not model.can_capture_engram_producer()
+    table.tp_size = 2
+    assert not model.can_capture_engram_producer(piecewise_only=True)
+    table.tp_size = 1
+
+    with (
+        BreakableCUDAGraphCapture() as capture,
+        model.captured_engram_inputs(
+            torch.arange(4), torch.arange(4), torch.full((4, 2), -1), torch.zeros(5), torch.zeros(1)
+        ) as inputs,
+    ):
+        lookups = inputs["engram_lookups"]
+    assert capture.num_eager_breaks == 2
+    # Simulate the hash segment writing new values at its captured addresses.
+    for token in (7, 9, 7):
+        for layer in model.local_engram_layer_ids:
+            captured_ids[layer].fill_(token + layer)
+        capture.replay()
+        for layer in model.local_engram_layer_ids:
+            assert torch.all(lookups[layer][:4] == token + layer)
+    assert model.engram_hash.call_count == 1
+
+
+@pytest.mark.parametrize("failure", [None, "producer", "consumer"])
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
+def test_graph_producer_waits_and_joins_in_the_correct_segment(runtime, monkeypatch, failure, mode):
+    calls, context, aux, _ = runtime
+    context.cudagraph_runtime_mode = mode
+    mock_graph_capture(monkeypatch, context)
     model = make_model()
     valid = torch.tensor([0], dtype=torch.int32)
     input_ids, positions, lookback, query = torch.arange(4), torch.arange(4), torch.full((4, 2), -1), torch.zeros(5)
