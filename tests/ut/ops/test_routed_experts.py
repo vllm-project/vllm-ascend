@@ -500,32 +500,138 @@ def test_routing_fallback_preserves_scores(_oot_moe_config, monkeypatch, scoring
     torch.testing.assert_close(weights, expected_weights, rtol=0, atol=0)
 
 
+def _sigmoid_fallback(logits, bias, *, renormalize=False, scale=1.0):
+    router = AscendGroupedTopKRouter(
+        top_k=2,
+        global_num_experts=logits.shape[-1],
+        scoring_func="sigmoid",
+        renormalize=renormalize,
+        routed_scaling_factor=scale,
+        e_score_correction_bias=bias,
+    )
+    return router.select_experts(torch.zeros_like(logits), logits)
+
+
+@pytest.mark.parametrize(
+    ("logits_dtype", "bias_dtype", "renormalize", "routed_scaling_factor"),
+    [
+        pytest.param(torch.float32, torch.float32, False, 2.5, id="fp32-raw-scaled"),
+        pytest.param(torch.float16, torch.float32, False, 1.0, id="fp16-fp32-raw"),
+        pytest.param(torch.bfloat16, torch.float32, True, 2.5, id="bf16-fp32-renorm-scaled"),
+        pytest.param(torch.float16, torch.float16, False, 2.5, id="fp16-raw-scaled"),
+        pytest.param(torch.bfloat16, torch.bfloat16, True, 1.0, id="bf16-renorm"),
+    ],
+)
+def test_non_grouped_sigmoid_router_uses_unbiased_weights(logits_dtype, bias_dtype, renormalize, routed_scaling_factor):
+    logits = torch.tensor([[2.0, 0.0, -1.0, -2.0], [3.0, 4.0, -5.0, -2.0]], dtype=logits_dtype)
+    bias = torch.tensor([-0.05, 0.0, 0.8, 0.1], dtype=bias_dtype)
+    weights, ids = _sigmoid_fallback(logits, bias, renormalize=renormalize, scale=routed_scaling_factor)
+
+    # Bias moves expert 2 into the first token's top-k only.
+    torch.testing.assert_close(ids, torch.tensor([[2, 0], [1, 0]], dtype=torch.int32))
+    expected = torch.tensor([[-1.0, 2.0], [4.0, 3.0]]).sigmoid()
+    if renormalize:
+        expected /= expected.sum(dim=-1, keepdim=True)
+    expected = (expected * routed_scaling_factor).to(torch.promote_types(logits_dtype, bias_dtype))
+    torch.testing.assert_close(weights, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_non_grouped_sigmoid_router_ranks_before_rounding(dtype):
+    # All four sigmoid scores round to 1 in the input dtype, reversing the ranking.
+    logits = torch.tensor([[10.0, 11.0, 12.0, 13.0]], dtype=dtype)
+    _, ids = _sigmoid_fallback(logits, torch.tensor([1e-5, 2e-6, 1e-6, 0.0]))
+    torch.testing.assert_close(ids, torch.tensor([[3, 2]], dtype=torch.int32))
+
+
+@pytest.mark.parametrize("renormalize", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_non_grouped_sigmoid_router_handles_small_and_zero_weights(dtype, renormalize):
+    logits = torch.tensor([[-20.0, -19.0, -18.0, -17.0], [-1000.0] * 4], dtype=dtype)
+    weights, ids = _sigmoid_fallback(logits, torch.tensor([0.3, 0.2, 0.1, 0.0]), renormalize=renormalize)
+    expected = torch.tensor([-20.0, -19.0]).sigmoid()
+    if renormalize:
+        expected /= expected.sum()
+    torch.testing.assert_close(ids, torch.tensor([[0, 1], [0, 1]], dtype=torch.int32))
+    torch.testing.assert_close(weights[0], expected, atol=0, rtol=1e-6)
+    torch.testing.assert_close(weights[1], torch.zeros(2), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("grouped,scoring_func", [(True, "sigmoid"), (False, "softmax")])
+def test_other_biased_routes_preserve_unbiased_weights_and_dtype(grouped, scoring_func):
+    logits = torch.tensor([[2.0, 0.0, -1.0, -2.0]], dtype=torch.bfloat16)
+    router = AscendGroupedTopKRouter(
+        top_k=2,
+        global_num_experts=4,
+        use_grouped_topk=grouped,
+        num_expert_group=2 if grouped else None,
+        topk_group=1 if grouped else None,
+        scoring_func=scoring_func,
+        e_score_correction_bias=torch.tensor([-0.05, 0.0, 0.8, 0.1]),
+    )
+    weights, ids = router.select_experts(torch.zeros_like(logits), logits)
+    sorted_ids, order = ids.sort(dim=-1)
+    torch.testing.assert_close(sorted_ids, torch.tensor([[2, 3] if grouped else [0, 2]], dtype=torch.int32))
+    expected = logits[:, 2:].sigmoid() if grouped else logits.softmax(-1)[:, [0, 2]]
+    torch.testing.assert_close(weights.gather(1, order), expected / expected.sum(dim=-1, keepdim=True))
+
+
+@pytest.mark.parametrize("path", ["310p", "fused", "eplb"])
+def test_router_uses_bias_staged_by_weight_offloader(_oot_moe_config, monkeypatch, path):
+    from vllm_ascend._310p.fused_moe.pluggable_router import AscendBiasRouter310
+
+    def gating(x, *, k, bias, **kwargs):
+        assert bias.dtype == x.dtype
+        weights, ids = (x.sigmoid() + bias).topk(k, dim=-1)
+        return weights, ids, None
+
+    router_cls = AscendBiasRouter310 if path == "310p" else FusedTopKBiasRouter
+    kernel = Mock(side_effect=gating)
+    if path == "eplb":
+        monkeypatch.setattr(AscendBiasRouter, "_can_fuse_gating_map", lambda self: True)
+        monkeypatch.setattr(AscendBiasRouter, "_get_gating_map_table", lambda self: None)
+        monkeypatch.setattr(torch.ops._C_ascend, "moe_gating_top_k_hash", kernel, raising=False)
+    else:
+        monkeypatch.setattr(routers.torch_npu, "npu_moe_gating_top_k", kernel, raising=False)
+
+    class MoE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.bias = torch.nn.Parameter(torch.tensor([1.0, 0.0, 0.0, 0.0]))
+            self.router = router_cls(top_k=1, global_num_experts=4, e_score_correction_bias=self.bias)
+
+        def forward(self, logits):
+            return self.router.select_experts(torch.zeros_like(logits), logits)[1]
+
+    moe = MoE()
+    logits = torch.zeros(1, 4, dtype=torch.float16)
+    # Offload stages the parameter for one forward, then restores the original bias.
+    staged = {"bias": torch.tensor([0.0, 1.0, 0.0, 0.0])}
+    assert torch.func.functional_call(moe, staged, (logits,)).item() == 1
+    assert kernel.called == (path != "310p")
+    assert moe.router.e_score_correction_bias is moe.bias
+    assert moe(logits).item() == 0
+
+
 @pytest.mark.parametrize("use_310", [False, True])
 def test_bias_router_fallback_uses_unbiased_scores(_oot_moe_config, use_310):
     from vllm_ascend._310p.fused_moe.pluggable_router import AscendBiasRouter310
 
     bias = torch.tensor([0.2, 0.0, 0.0, 0.0], dtype=torch.float32)
     if use_310:
-        router = AscendBiasRouter310(
-            top_k=1,
-            global_num_experts=4,
-            e_score_correction_bias=bias,
-            renormalize=False,
-            scoring_func="sigmoid",
-        )
-    else:
-        router = router_factory.create_fused_moe_router(
-            top_k=1,
-            global_num_experts=4,
-            use_grouped_topk=True,
-            num_expert_group=1,
-            topk_group=1,
-            renormalize=False,
-            scoring_func="sigmoid",
-            e_score_correction_bias=bias,
-        )
-        assert type(router) is AscendBiasRouter
-
+        op_registry_oot.pop(FusedTopKBiasRouter.__name__)
+        FusedTopKBiasRouter.register_oot(AscendBiasRouter310)
+    router = router_factory.create_fused_moe_router(
+        top_k=1,
+        global_num_experts=4,
+        use_grouped_topk=True,
+        num_expert_group=1,
+        topk_group=1,
+        renormalize=False,
+        scoring_func="sigmoid",
+        e_score_correction_bias=bias,
+    )
+    assert type(router) is (AscendBiasRouter310 if use_310 else AscendBiasRouter)
     assert router.image_sentinel_lo == 0
     weights, ids = router.select_experts(torch.zeros(1, 16), torch.zeros(1, 4))
     assert ids.tolist() == [[0]]
