@@ -152,6 +152,20 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         A windowed FlashMLA group consumes the device KV lengths directly
         and needs the valid Q prefix when a proposal hits the model limit.
         """
+        manager = getattr(self, "query_cudagraph_manager", None)
+        if (
+            batch_desc.cg_mode == CUDAGraphMode.FULL
+            and step == self.num_query_per_req
+            and dcp_local_seq_lens is None
+            and manager is not None
+            and hasattr(manager, "prepare_packed")
+            and manager.prepare_packed(batch_desc, num_reqs) is True
+        ):
+            # Only the captured full graph runs below. Its update tasks consume
+            # the plan directly, so no previous batch metadata should survive.
+            self.draft_graph_replay_metadata = None
+            return {}
+
         num_reqs_padded = batch_desc.num_reqs or num_reqs
         # The draft forward may process padded inputs outside FULL graphs, but
         # attention only consumes the tokens owned by real requests there.
