@@ -62,10 +62,13 @@ All arguments are required; pass `None` for disabled optional tensors.
   `block_table`, `seq_lens` and `accepted` honor their input strides.
 - Query ranges and block-table columns must cover all selected tokens and
   cache blocks. `block_size` and `spec_width` are positive.
-- Mixed batches require `0 < num_spec_decodes < R`, exact group-sized output
-  views and a stable, disjoint `layout`. Its first column encodes speculative
-  row `d` as `d` and non-speculative row `d` as `-d - 1`; the second holds
-  group token offsets. Homogeneous batches pass `layout=None`.
+- Mixed batches require `0 < num_spec_decodes < R`, exact group-sized token
+  buffers (`spec_tokens`, `non_spec_tokens`) and non-speculative views, and a
+  stable, disjoint `layout` (speculative row-indexed outputs may include
+  trailing graph-padding rows in `[num_spec_decodes, spec_rows)`). Its first
+  column encodes speculative row `d` as `d` and non-speculative row `d` as
+  `-d - 1`; the second holds group token offsets. Homogeneous batches pass
+  `layout=None`.
 - Speculative batches require `accepted`; prefill requires `initial_state`
   and `prefill_query`. Unused phase outputs may be empty and must not be read.
 - The host builder checks aligned caches, contiguous convolution indices and
