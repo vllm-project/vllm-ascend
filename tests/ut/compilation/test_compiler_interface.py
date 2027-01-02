@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
 
 _installed_stub_names: tuple[str, ...] = ()
 try:
@@ -98,6 +99,64 @@ def test_sym_range_uses_decode_batch_sizes_otherwise(mode):
 
     assert options["_vllm_aclnn_static_kernel_sym_range"] == [1, 2, 4]
     mock_compute.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "prefix, eager_draft, expected",
+    [
+        ("backbone", True, [4, 8, 16, 32]),
+        ("backbone", False, [4, 8, 16, 32]),
+        ("eagle_head", False, [1, 2, 3, 4, 5, 6, 8, 10, 16, 32]),
+    ],
+)
+def test_mtp3_static_kernel_sizes(monkeypatch, prefix, eager_draft, expected):
+    """Keep draft-only sizes 5, 6 and 10 off the target and never round 10 up to 12."""
+    from vllm_ascend.compilation import compiler_interface as ci
+
+    draft_sizes = [1, 2, 3, 4, 5, 6, 8, 10]
+    spec = SimpleNamespace(
+        num_speculative_tokens=3,
+        enable_adaptive_verification=False,
+        enforce_eager=eager_draft,
+        prefill_context_kv_only=False,
+    )
+    spec.speculator_config = MTPSpeculatorConfig(spec)
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            cudagraph_capture_sizes=[*draft_sizes, 16, 32],
+            decode_cudagraph_capture_request_sizes=[1, 2, 4, 8],
+            max_cudagraph_capture_size=32,
+            max_decode_cudagraph_capture_tokens=32,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=10),
+        speculative_config=spec,
+        uniform_decode_query_len=4,
+        get_decode_cudagraph_query_lens=lambda q: {q: 10},
+        get_draft_decode_cudagraph_request_sizes=lambda: draft_sizes,
+    )
+    ascend = SimpleNamespace(enable_npugraph_ex=True, enable_static_kernel=True, enable_super_kernel=False)
+    monkeypatch.setattr(ci, "get_ascend_config", lambda: SimpleNamespace(ascend_compilation_config=ascend))
+    monkeypatch.setattr(ci, "initialize_static_kernel_runtime", MagicMock())
+    compiler = ci.AscendCompiler()
+    factors = compiler.compile_factors(config)
+
+    ranges = []
+
+    def record_options(_, payload):
+        ranges.append(payload["options"]["_vllm_aclnn_static_kernel_sym_range"])
+
+    def compile_graph(*args, **kwargs):
+        _configure_backend(SimpleNamespace(), ascend, config, record_options, **kwargs)
+        return None, None
+
+    monkeypatch.setattr(ci, "npugraph_ex_compile", compile_graph)
+    compiler.initialize_cache("", disable_cache=True, prefix=prefix)
+    compiler.compile(MagicMock(), [], {}, MagicMock())
+    compiler.load(("key", None), MagicMock(), [], 0, MagicMock())
+    assert ranges == [expected, expected]
+    assert factors["decode_token_sizes"] == [4, 5, 6, 8, 10, 16, 32]
+    assert factors["decode_token_sizes_by_prefix"][prefix] == expected
 
 
 def test_sym_range_covers_split_prefill_and_decode_grids():
