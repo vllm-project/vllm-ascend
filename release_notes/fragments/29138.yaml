@@ -1,0 +1,4 @@
+pr: 29138
+entries:
+  - category: performance
+    text: DyntraLB reduces CPU planning time for large data parallel batches by searching nearby waiting block counts when selecting swaps. Scheduling priorities and configuration are unchanged.

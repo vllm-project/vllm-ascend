@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+from bisect import bisect_left
 from collections.abc import Sequence
 from typing import Literal, TypedDict
 
@@ -181,8 +182,28 @@ class DyntraLBDPEngineCoreProc(DPEngineCoreProc):
             best_dist = abs(card["tot_blk"] - target_avg)
             best_newly_added = False
 
+            waiting = card["waiting"]
+            if not waiting or not card["running"]:
+                return None
+
+            # A swap moves the rank by delta and the mean by delta / dev_num.
+            # Only the two waiting sizes bracketing the ideal delta can win.
+            # For short queues a direct scan costs less than building and probing an index.
+            first_index: dict[int, int] = {}
+            if dev_num > 1 and len(waiting) > 8:
+                for index, item in enumerate(waiting):
+                    first_index.setdefault(item["blk_num"], index)
+                sizes = sorted(first_index)
+                ideal_delta = (target_avg - card["tot_blk"]) * dev_num / (dev_num - 1)
+
             for run_item in card["running"]:
-                for wait_item in card["waiting"]:
+                candidates = waiting
+                if first_index:
+                    pos = bisect_left(sizes, run_item["blk_num"] + ideal_delta)
+                    # Preserve queue order for equidistant choices and duplicate sizes.
+                    neighbors = sizes[max(0, pos - 1) : pos + 1]
+                    candidates = [waiting[i] for i in sorted(first_index[size] for size in neighbors)]
+                for wait_item in candidates:
                     delta = wait_item["blk_num"] - run_item["blk_num"]
                     if mode == "increase" and delta <= 0:
                         continue

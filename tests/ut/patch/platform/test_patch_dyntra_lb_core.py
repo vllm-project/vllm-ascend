@@ -399,6 +399,31 @@ def test_balance_load_threshold_below_one_is_normalized_ratio():
     ]
 
 
+def test_balance_load_breaks_equal_distance_ties_in_waiting_order():
+    balance = dyntra_lb_core.DyntraLBDPEngineCoreProc._balance_load
+    # Both 8 and 12 miss the ideal size of 10 by two. The first 12 must win.
+    increase = balance([([10], 1), ([4] + [12, 8, 12] * 3, 1)], dev_num=2, threshold=1.0)
+    assert increase[1] == {"out_blk": [4], "in_blk": [12], "freeze": False}
+
+    decrease = balance([([4], 1), ([10] + [2, 6, 2] * 3, 1)], dev_num=2, threshold=1.0)
+    assert decrease[1] == {"out_blk": [10], "in_blk": [2], "freeze": False}
+
+
+def test_balance_load_prefers_swapping_a_new_admission_on_a_tie():
+    # Rank 1 first pulls in 4. Both 2 -> 8 and 4 -> 10 balance the ranks.
+    modifications = dyntra_lb_core.DyntraLBDPEngineCoreProc._balance_load(
+        [([6, 6], 2), ([2, 4] + [8, 10] * 5, 1)], dev_num=2, max_num_seqs=2, threshold=1.0
+    )
+    assert modifications[1] == {"out_blk": [], "in_blk": [10], "freeze": False}
+
+
+def test_balance_load_reconsiders_waiting_sizes_after_swaps():
+    modifications = dyntra_lb_core.DyntraLBDPEngineCoreProc._balance_load(
+        [([9, 9], 2), ([5, 3, 2, 7, 11] + [2] * 8, 2)], dev_num=2, threshold=1.0
+    )
+    assert modifications[1] == {"out_blk": [3, 5], "in_blk": [11, 7], "freeze": False}
+
+
 def test_balance_load_does_not_drop_when_fixed_latency_dominates():
     modifications = dyntra_lb_core.DyntraLBDPEngineCoreProc._balance_load(
         [
