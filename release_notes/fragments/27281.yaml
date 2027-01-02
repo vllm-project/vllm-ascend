@@ -1,0 +1,10 @@
+pr: 27281
+entries:
+  - category: bugfix
+    text: >-
+      Direct callers of `torch.ops._C_ascend.swap_blocks` on Atlas A2 and A3
+      builds no longer risk silent out-of-bounds memory reads or writes from
+      one-past-the-end block indices or mismatched layouts, and now receive
+      explicit `RuntimeError` validation errors for invalid device pairings,
+      non-contiguous tensors, mismatched per-block byte sizes, or non-`int64`
+      block mappings.
