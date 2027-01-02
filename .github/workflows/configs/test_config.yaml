@@ -75,6 +75,7 @@ curated_tests:
     - tests/e2e/pull_request/four_card/test_engram_registration_performance.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py
+    - tests/e2e/pull_request/four_card/test_hy41_flash_pd.py
     - tests/e2e/pull_request/four_card/test_muse_glimmer.py
     - tests/e2e/pull_request/one_card/test_mla_empty_context.py
     - tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5.py
@@ -188,6 +189,8 @@ runner_mapping:
     default: a5-2
   # Match the four-device Ascend 950 PD validation environment.
   tests/e2e/pull_request/four_card/test_glm5_3_flash_pd\.py$:
+    default: a5-4
+  tests/e2e/pull_request/four_card/test_hy41_flash_pd\.py$:
     default: a5-4
   # Muse Glimmer BF16 text and multimodal inference is validated on four Ascend 950DT devices.
   tests/e2e/pull_request/four_card/test_muse_glimmer\.py$:
