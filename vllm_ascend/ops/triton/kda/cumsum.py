@@ -186,7 +186,7 @@ def chunk_local_cumsum_vector_kernel(
             (BT, BS),
             (1, 0),
         )
-    b_s = tl.load(p_s, boundary_check=(0, 1)).to(tl.float32)
+    b_s = tl.load(p_s, boundary_check=(0, 1), padding_option="zero").to(tl.float32)
     b_o = tl.dot(m_s, b_s, allow_tf32=False)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), boundary_check=(0, 1))
 
