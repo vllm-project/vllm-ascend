@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -33,7 +34,100 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.scheduler import PoolPDSchedule
 from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 
 from .test_shared_io import MemoryBackend
-from .test_shared_transfer import step, transfer
+from .test_shared_transfer import saved_request, step, transfer
+
+
+def test_tail_runs_during_previous_group_copy_but_output_waits(monkeypatch):
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock, is_current_stream_capturing=lambda: False))
+    backend = MemoryBackend()
+    common, caches = transfer(backend, 2, 0, True, True)
+    pool = SimpleNamespace(
+        shared_pool=common,
+        build_connector_worker_meta=lambda: "prior",
+        shutdown=common.close,
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=1)),
+    )
+    worker = PoolPDWorker(pool, extra_config={"producer_save_layers": 3, "producer_prefix_overlap": True})
+    connector = object.__new__(LayerwisePoolConnector)
+    connector.worker = worker
+    first, last = caches
+    blocked, resume = Event(), Event()
+    native = common.io.copy_save_layer
+    copies = []
+
+    def copy(sessions, owners, send):
+        copies.append(owners)
+        if len(copies) == 2:
+            blocked.set()
+            assert resume.wait(5)
+        native(sessions, owners, send)
+
+    monkeypatch.setattr(common.io, "copy_save_layer", copy)
+    try:
+        prefix = saved_request()
+        prefix.event_id = 7
+        worker.prepare(PoolPDMetadata(step(prefix)))
+        for name in (first, "b", "c", last):
+            worker.save_layer(name)
+        worker.finish()
+        assert blocked.wait(2)
+        assert copies == [{first, "b", "c"}, {last}]
+        assert connector.build_connector_worker_meta() == "prior"
+        assert connector.build_connector_worker_meta() is None
+        callback = MagicMock()
+        output = SimpleNamespace(take_kv_transfer_results=callback)
+        connector.bind_prefix_output(output)
+        with ThreadPoolExecutor(2) as executor:
+            result = executor.submit(output.take_kv_transfer_results, None)
+            try:
+                tail = PoolPDRequest(prefix.req_id, 6, "tail", [[1, 2]], prefix.block_hashes)
+                worker.prepare(PoolPDMetadata(step(), tails=[tail]))
+                worker.load_layer(first)
+                worker.save_layer(None)
+                guard = executor.submit(worker.load_layer, last)
+                for pending in (guard, result):
+                    with pytest.raises(TimeoutError):
+                        pending.result(timeout=0.05)
+                assert not common.completed_events and not backend.readable
+            finally:
+                resume.set()
+            guard.result(timeout=2)
+            result.result(timeout=2)
+        callback.assert_called_once_with(None)
+        worker.save_layer(last)
+        worker.finish()
+        assert copies[2:] == [{first, last}]
+        assert common.completed_events == {7: 1}
+        assert backend.readable and not backend.leases
+    finally:
+        resume.set()
+        worker.shutdown()
+
+
+@pytest.mark.parametrize("readmit", [False, True])
+def test_failed_publication_prevents_output_and_page_reuse(readmit):
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    connector = object.__new__(LayerwisePoolConnector)
+    worker = PoolPDWorker(MagicMock())
+    connector.worker = worker
+    worker.publication = Future()
+    worker.publication.set_exception(RuntimeError("publish failed"))
+    callback = MagicMock()
+    output = SimpleNamespace(take_kv_transfer_results=callback)
+    connector.bind_prefix_output(output)
+    with pytest.raises(RuntimeError, match="publish failed"):
+        output.take_kv_transfer_results(None)
+    callback.assert_not_called()
+    step = SchedulerOutput.make_empty()
+    step.total_num_scheduled_tokens = 1
+    connector.prepare_prefix_block_reuse(step)
+    if readmit:
+        step.scheduled_new_reqs.append(MagicMock(req_id="r"))
+    else:
+        step.preempted_req_ids = {"r"}
+    with pytest.raises(RuntimeError, match="publish failed"):
+        connector.prepare_prefix_block_reuse(step)
 
 
 def test_background_pd_receive_retains_destination_through_cancel(monkeypatch):
@@ -151,7 +245,7 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
     for rank in range(8):
         worker = object.__new__(KVPoolWorker)
         worker.shared_pool = SimpleNamespace(completed_events={meta.event_id: 1})  # type: ignore[assignment]
-        connector.worker = SimpleNamespace(pool=worker)  # type: ignore[assignment]
+        connector.worker = SimpleNamespace(pool=worker, publication=None)  # type: ignore[assignment]
         ack = connector.build_connector_worker_meta()
         assert connector.build_connector_worker_meta() is None
         connector.update_connector_output(
@@ -463,6 +557,14 @@ def test_partial_pd_copy_failure_invalidates_destination_and_preserves_pool(monk
     assert backend.readable == published and not backend.leases
 
 
+@pytest.mark.parametrize("tokens", [[0, 23], [24, 255], [256, 65535], [65536, 2**32 - 1], [1, 27, 801, 123456]])
+def test_prompt_digest_matches_canonical_cbor(tokens):
+    from vllm.utils.hashing import sha256_cbor
+
+    ids = tokens * (65536 // len(tokens))
+    assert prompt_digest(request(ids)) == sha256_cbor((POOL_PD_PROTOCOL, tuple(ids), None)).hex()
+
+
 def test_digest_includes_prefix_salt_and_lora():
     base = request([1, 2, 3])
     reference = prompt_digest(base)
@@ -763,7 +865,7 @@ def test_pd_layerwise_restores_checkpoint_before_runner_state_copy():
     connector._mamba_state = None
     calls = []
     connector.worker = SimpleNamespace(  # type: ignore[assignment]
-        transfer=SimpleNamespace(layerwise=True, load_layer=lambda name: calls.append(("load", name)))
+        transfer=SimpleNamespace(layerwise=True), load_layer=lambda name: calls.append(("load", name))
     )
     state = SimpleNamespace(do_mamba_copy_for_layer=lambda name: calls.append(("copy", name)))
     assert connector.prepare_mamba_state_copy(state)

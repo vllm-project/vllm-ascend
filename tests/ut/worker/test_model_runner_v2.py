@@ -907,6 +907,34 @@ def test_pp_pooling_dump_finalizes_once_per_step(graph_dump, stub_dp_skip_gate):
         assert debugger.stop.call_count == 2
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_pool_publication_hooks_reach_child_before_reuse_and_output(monkeypatch, nested):
+    runner = _make_dump_runner(Mock(spec=["start", "step"]))
+    runner.pcp_manager = None
+    output = SimpleNamespace()
+    so = SimpleNamespace(kv_connector_metadata=object(), total_num_scheduled_tokens=1)
+    calls = []
+
+    def stop_after_preemptions(metadata):
+        calls.append(("preempt", metadata))
+        raise RuntimeError("stop before forward")
+
+    child = SimpleNamespace(
+        prepare_prefix_block_reuse=lambda step: calls.append(("guard", step)),
+        bind_prefix_output=lambda out: calls.append(("bind", out)),
+    )
+    group = SimpleNamespace(sub_connectors=[SimpleNamespace(), child]) if nested else child
+    group.handle_preemptions = stop_after_preemptions
+    module = "vllm_ascend.worker.v2.model_runner."
+    monkeypatch.setattr(module + "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(module + "get_kv_transfer_group", lambda: group)
+    with pytest.raises(RuntimeError, match="stop before forward"):
+        runner.execute_model(so)
+    with patch.object(GPUModelRunner, "sample_tokens", return_value=output):
+        assert runner.sample_tokens(None) is output
+    assert calls == [("guard", so), ("preempt", so.kv_connector_metadata), ("bind", output)]
+
+
 def test_sample_tokens_closes_dump_cycle_on_last_rank():
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger, started=True)

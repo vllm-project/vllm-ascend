@@ -1,0 +1,10 @@
+pr: 28869
+entries:
+  - category: performance
+    text: >-
+      In disaggregated prefill and decode with LayerwisePoolConnector,
+      producers can group layer saves with `producer_save_layers` and
+      merge contiguous writes with `coalesce_layer_writes` to reduce submissions.
+      With PP=1, `producer_prefix_overlap` lets the tail start while the
+      prefix is still being published. Bulk consumers can enable
+      `poll_pd_receive` to check for completed KV receives between steps.

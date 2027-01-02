@@ -1411,6 +1411,23 @@ For disk config, eviction watermarks, and other UBS IO parameters, see the [DRAM
 - For each process, we recommend `50` GB in standalone mode and `10` GB in embedded mode.
 - To use L2.5 memory caching, increase `ubsio.mem.size_in_gb` within the limit and adjust [ubsio.wcache.evict_water_level](https://gitcode.com/Ascend/memcache/wiki/DRAM%20+%20SSD%20%E5%A4%9A%E7%BA%A7%E6%B1%A0%E5%8C%96%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md#ubsiowcacheevict_water_level).
 
+### Optional MemCache optimizations for LayerwisePoolConnector
+
+On an eager layerwise producer, add these options to the existing
+`kv_connector_extra_config`. Each option works independently.
+
+- `coalesce_layer_writes` merges contiguous ranges within one object, layer
+  owner and registered buffer.
+- `producer_save_layers` groups 1 to 64 layer saves per submission. The default
+  is 1. Try 3 to reduce submissions. Larger groups delay the first copy.
+- `producer_prefix_overlap` lets the same request's tail run while its prefix
+  is being published. It requires PP=1. Each layer waits for its own source
+  reads to finish. The scheduler receives the output after publication.
+
+On a bulk consumer with background receives and `save_decode_cache=false`,
+`poll_pd_receive` lets the V2 runner poll for completed receives between steps.
+All three boolean options default to `false`.
+
 ## Scenario 3: Yuanrong Backend
 
 ### Configuration Examples

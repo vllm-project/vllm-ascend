@@ -58,25 +58,27 @@ class MemcacheStoreLayoutIO:
         # MemCache leases belong to the client/key, not to each local session.
         self._references: dict[str, int] = {}
         self._pending_release: set[str] = set()
-        self._read_bases: tuple[int, ...] = ()
-        self._read_ends: tuple[int, ...] = ()
+        self._coalesce_reads = self._coalesce_writes = False
 
-    def set_coalesced_read_regions(self, regions):
+    def set_coalesced_regions(self, regions, *, reads, writes):
+        self._coalesce_reads, self._coalesce_writes = reads, writes
         spans = sorted((base, base + size) for base, size in regions.items() if base > 0 and size > 0)
-        self._read_bases = tuple(base for base, _ in spans)
-        self._read_ends = tuple(end for _, end in spans)
+        self._region_bases = tuple(base for base, _ in spans)
+        self._region_ends = tuple(end for _, end in spans)
 
-    def _coalesced_read_vectors(self, session, batch):
+    def _coalesced_vectors(self, batch):
         gvas, addresses = [], []
         sizes: list[int] = []
+        previous_session = None
         previous_object = -1
         previous_owner = None
         previous_offset_end = previous_address_end = registered_end = 0
-        for index, _, part in batch:
+        for session, index, _, part in batch:
             address = part.address_at(session.plans[index].block_id)
             end = address + part.size
             if (
-                index == previous_object
+                session is previous_session
+                and index == previous_object
                 and part.owner == previous_owner
                 and part.offset == previous_offset_end
                 and address == previous_address_end
@@ -84,12 +86,12 @@ class MemcacheStoreLayoutIO:
             ):
                 sizes[-1] += part.size
             else:
-                region = bisect_right(self._read_bases, address) - 1
-                registered_end = self._read_ends[region] if region >= 0 else 0
+                region = bisect_right(self._region_bases, address) - 1
+                registered_end = self._region_ends[region] if region >= 0 else 0
                 gvas.append(session.gvas[index] + part.offset)
                 addresses.append(address)
                 sizes.append(part.size)
-            previous_object, previous_owner = index, part.owner
+            previous_session, previous_object, previous_owner = session, index, part.owner
             previous_offset_end, previous_address_end = part.offset + part.size, end
         return gvas, addresses, sizes
 
@@ -230,17 +232,23 @@ class MemcacheStoreLayoutIO:
             entries.extend((session, i, j, part) for i, j, part in self._pending_ranges(session, owners))
         for start in range(0, len(entries), self.max_segments):
             batch = entries[start : start + self.max_segments]
-            result = send(
-                np.fromiter(
-                    (session.gvas[i] + part.offset for session, i, _, part in batch), dtype=np.uint64, count=len(batch)
-                ),
-                np.fromiter(
-                    (part.address_at(session.plans[i].block_id) for session, i, _, part in batch),
-                    dtype=np.uint64,
-                    count=len(batch),
-                ),
-                np.fromiter((part.size for _, _, _, part in batch), dtype=np.int64, count=len(batch)),
-            )
+            if self._coalesce_writes:
+                gvas, addrs, sizes = self._coalesced_vectors(batch)
+                result = send(np.asarray(gvas, np.uint64), np.asarray(addrs, np.uint64), np.asarray(sizes, np.int64))
+            else:
+                result = send(
+                    np.fromiter(
+                        (session.gvas[i] + part.offset for session, i, _, part in batch),
+                        dtype=np.uint64,
+                        count=len(batch),
+                    ),
+                    np.fromiter(
+                        (part.address_at(session.plans[i].block_id) for session, i, _, part in batch),
+                        dtype=np.uint64,
+                        count=len(batch),
+                    ),
+                    np.fromiter((part.size for _, _, _, part in batch), dtype=np.int64, count=len(batch)),
+                )
             if result != 0:
                 raise RuntimeError(f"MemCache copy failed: result={result}")
             for session, i, j, _ in batch:
@@ -250,11 +258,11 @@ class MemcacheStoreLayoutIO:
     def copy(self, session: StoreIOSession, layers: set[str] | frozenset[str] | None = None) -> None:
         completed = session.completed
         selected = self._pending_ranges(session, layers)
-        coalesce = self._read_bases and not session.writing and layers is not None
+        coalesce = self._coalesce_reads and not session.writing and layers is not None
         for start in range(0, len(selected), self.max_segments):
             batch = selected[start : start + self.max_segments]
             if coalesce:
-                vectors = self._coalesced_read_vectors(session, batch)
+                vectors = self._coalesced_vectors((session, i, j, part) for i, j, part in batch)
             else:
                 vectors = (
                     [session.gvas[i] + part.offset for i, _, part in batch],

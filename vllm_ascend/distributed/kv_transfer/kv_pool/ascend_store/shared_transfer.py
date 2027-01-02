@@ -347,11 +347,6 @@ class SharedPoolTransfer:
         extra = worker.vllm_config.kv_transfer_config.kv_connector_extra_config
         self.layerwise = shared_pool_uses_layerwise(worker.vllm_config)
         self.io = MemcacheStoreLayoutIO(worker.m_store, int(extra.get("store_lease_ttl_ms", 600000)))
-        self._coalesce_prefix_reads = (
-            extra.get("coalesce_prefix_reads", False)
-            and self.layerwise
-            and worker.vllm_config.kv_transfer_config.kv_role == "kv_producer"
-        )
         self.layouts = {}
         self.draft_layouts = {}
         self.request_states = {}
@@ -429,8 +424,11 @@ class SharedPoolTransfer:
         worker.m_store.register_buffer(
             [BufferDescriptor(address=address, size_bytes=size) for address, size in self.regions.items()]
         )
-        if self._coalesce_prefix_reads:
-            self.io.set_coalesced_read_regions(self.regions)
+        transfer = worker.vllm_config.kv_transfer_config
+        extra = transfer.kv_connector_extra_config
+        reads, writes = extra.get("coalesce_prefix_reads", False), extra.get("coalesce_layer_writes") is True
+        if self.layerwise and (reads or writes) and transfer.kv_role == "kv_producer":
+            self.io.set_coalesced_regions(self.regions, reads=reads, writes=writes)
         layouts = [layout for _, layout, _ in self.prefix_layouts()] + [
             layout for _, layout in self.request_state_layouts()
         ]
@@ -884,9 +882,13 @@ class SharedPoolTransfer:
 
     def save_layer(self, owner, extra_sessions=()):
         owner = self.resolve_save_owner(owner)
+        self.submit_save(frozenset(self.layer_bundles.get(owner, (owner,))), extra_sessions)
+        return owner
+
+    def submit_save(self, owners, extra_sessions, consumed=None):
         sessions = tuple(session for _, session in self.saves) + tuple(extra_sessions)
         if not sessions:
-            return owner
+            return
         if self._sender is None:
             worker = self.worker
             self._sender = KVCacheStoreLayerSendingThread(
@@ -906,11 +908,8 @@ class SharedPoolTransfer:
         self._sender.raise_if_failed()
         event = torch.npu.Event()
         event.record()
-        self._sender.add_request(
-            StoreLayerTask(event, self.io, sessions, frozenset(self.layer_bundles.get(owner, (owner,))))
-        )
+        self._sender.add_request(StoreLayerTask(event, self.io, sessions, owners, consumed))
         self._sender.raise_if_failed()
-        return owner
 
     def drain_saves(self):
         # KDA and circular pages are live views, not private snapshots. Drain

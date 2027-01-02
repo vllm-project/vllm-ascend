@@ -3,6 +3,7 @@
 """PD completion and compact tails over the common pool executor."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
 
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
@@ -14,11 +15,31 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases,
 
 
 class PoolPDWorker:
-    def __init__(self, pool, *, background_receive=False):
+    def __init__(self, pool, *, background_receive=False, extra_config=None):
         self.pool = pool
         self.transfer = pool.shared_pool
         if self.transfer is None:
             raise ValueError("Pool PD requires the shared Store format")
+        extra = extra_config or {}
+        self.save_layers = extra.get("producer_save_layers", 1)
+        if type(self.save_layers) is not int or not 1 <= self.save_layers <= 64:
+            raise ValueError("producer_save_layers must be an integer in [1, 64]")
+        self.publisher = None
+        if extra.get("producer_prefix_overlap") is True:
+            if pool.vllm_config.parallel_config.pipeline_parallel_size != 1:
+                raise ValueError("producer_prefix_overlap requires pipeline_parallel_size=1")
+            self.publisher = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="prefix-tx", initializer=self.transfer.io.backend.set_device
+            )
+        self.publication: Future[None] | None = None
+        self.prior_meta = None
+        self.continuation = None
+        self.reads: dict[str, Event] = {}
+        self.layers: list[str] = []
+        self.group_size = 1
+        self.prefix_id = None
+        self.protected: set[str] = set()
+        self.tail_owner = None
         self.tails = []
         self.handoff_requests = []
         self.handoff_releases = HandoffReleases(self.transfer.io.backend)
@@ -133,6 +154,20 @@ class PoolPDWorker:
             )
 
     def prepare(self, metadata):
+        if self.publication is not None:
+            # Only the prefix's own write-only tail can run before publication.
+            if (
+                not self.publication.done()
+                and not metadata.pool.requests
+                and not metadata.receives
+                and not metadata.releases
+                and len(metadata.tails) == 1
+                and metadata.tails[0].request_id == self.prefix_id
+            ):
+                self.continuation = metadata
+                return
+            self.join_prefix()
+
         self.handoff_requests = [r for r in metadata.tails if r.handoff_ttl_s]
         if self.tails:
             raise RuntimeError("Previous PD tail saves have not drained")
@@ -153,7 +188,33 @@ class PoolPDWorker:
                 self.transfer.abort_step()
             raise
 
+        self.group_size = 1
+        if self.publisher is None and self.save_layers == 1:
+            return
+        if (
+            metadata.receives
+            or metadata.releases
+            or any(r.load_spec and r.load_spec.can_load for r in metadata.pool.requests)
+        ):
+            return
+        self.group_size = self.save_layers
+        if (
+            self.publisher is None
+            or len(self.transfer.saves) != 1
+            or len(metadata.pool.requests) != 1
+            or len(metadata.tails) > 1
+            or torch.npu.is_current_stream_capturing()
+        ):
+            return
+        request, session = self.transfer.saves[0]
+        tails = {r.request_id for r in metadata.tails}
+        if session.plans and request.req_id not in tails:
+            self.prefix_id = request.req_id
+            self.protected = tails | {request.req_id}
+
     def start_load(self, metadata):
+        if self.continuation is not None:
+            return
         self.transfer.start_load(metadata.pool)
         for request in metadata.releases:
             try:
@@ -179,7 +240,7 @@ class PoolPDWorker:
         if plans:
             addresses, sizes = [], []
             for plan in plans:
-                parts = sorted(plan.ranges, key=lambda part: part.offset)
+                parts = sorted(plan.segments, key=lambda part: part.offset)
                 offset = 0
                 for part in parts:
                     if part.offset != offset or part.size <= 0:
@@ -187,7 +248,8 @@ class PoolPDWorker:
                     offset += part.size
                 if offset != plan.size or not parts:
                     raise ValueError("PD key read does not cover the complete object")
-                addresses.append([part.address for part in parts])
+                block = plan.block_id if plan.range_index is not None else 0
+                addresses.append([part.address_at(block) for part in parts])
                 sizes.append([part.size for part in parts])
             # The SDK owns read protection and completes the native copies before
             # returning. Only then can this consumer drop its handoff references.
@@ -217,10 +279,73 @@ class PoolPDWorker:
             keys = self._plans(request, tail_only=False, writing=False, keys_only=True)
             self.handoff_releases.release(request, keys)
 
+    def load_layer(self, name):
+        if self.publication is None:
+            self.transfer.load_layer(name)
+            return
+        # The publisher still owns the previous step. Only touch the events.
+        self.tail_owner = name
+        for owner in self.transfer.layer_bundles.get(name, (name,)):
+            event = self.reads.get(owner)
+            if event is None:
+                self.publication.result()
+            else:
+                while not event.wait(timeout=0.05):
+                    if self.publication.done():
+                        self.publication.result()
+                        break
+
     def save_layer(self, name):
-        self.transfer.save_layer(name, self.tails)
+        if self.publication is not None:
+            name, self.tail_owner = name or self.tail_owner, None
+            if not name:
+                raise RuntimeError("Unnamed cache save requires a preceding layer execution wait")
+            self.layers.append(name)
+            if not self.publication.done():
+                return
+            self.join_prefix()
+        elif self.group_size == 1 and self.prefix_id is None:
+            self.transfer.save_layer(name, self.tails)
+            return
+        else:
+            self.layers.append(self.transfer.resolve_save_owner(name))
+        if len(self.layers) >= self.group_size:
+            self._flush_layers()
+
+    def _flush_layers(self):
+        for i in range(0, len(self.layers), self.group_size):
+            group = self.layers[i : i + self.group_size]
+            owners = frozenset(key for name in group for key in self.transfer.layer_bundles.get(name, (name,)))
+            consumed = None
+            if self.prefix_id is not None:
+                consumed = Event()
+                self.reads.update(dict.fromkeys(owners, consumed))
+            self.transfer.submit_save(owners, self.tails, consumed)
+        self.layers.clear()
+
+    def join_prefix(self):
+        if self.publication is None:
+            return
+        future, self.publication = self.publication, None
+        self.prefix_id = None
+        self.reads.clear()
+        future.result()
+        if self.continuation is not None:
+            # Allocate tail sessions only after the previous step releases its leases.
+            tail, self.continuation = self.continuation, None
+            self.prepare(tail)
 
     def finish(self):
+        self.join_prefix()
+        self._flush_layers()
+        if self.publisher is not None and self.prefix_id is not None:
+            # Keep earlier checkpoint ACKs flowing across consecutive async steps.
+            self.prior_meta = self.pool.build_connector_worker_meta()
+            self.publication = self.publisher.submit(self._finish_step)
+        else:
+            self._finish_step()
+
+    def _finish_step(self):
         try:
             self.transfer.finish_step()
             if self.tails and not self.transfer.layerwise:
@@ -277,6 +402,10 @@ class PoolPDWorker:
             if self.receiver is not None:
                 self.receiver.shutdown(wait=True, cancel_futures=True)
                 self.receives.clear()
+            self.continuation = None
+            self.join_prefix()
             self.abort()
         finally:
+            if self.publisher is not None:
+                self.publisher.shutdown()
             self.pool.shutdown()

@@ -106,6 +106,9 @@ def test_connector_lifecycle_is_forwarded():
         finish_forward=Mock(),
         finalize_step=Mock(),
         post_forward=Mock(return_value=output),
+        next_poll_time=Mock(return_value=0.5),
+        poll=Mock(),
+        transfer_results_taker=Mock(return_value=output),
         no_forward=Mock(return_value=output),
         set_disabled=Mock(),
         reset_capture_state=Mock(),
@@ -115,6 +118,10 @@ def test_connector_lifecycle_is_forwarded():
     wrapped.finish_forward()
     wrapped.finalize_step()
     assert wrapped.post_forward({"done"}, wait_for_save=False) is output
+    assert wrapped.next_poll_time() == 0.5
+    wrapped.poll()
+    inner.poll.assert_called_once_with()
+    assert wrapped.transfer_results_taker() is output
     tokenless_step = object()
     assert wrapped.no_forward(tokenless_step) is output
     wrapped.set_disabled(True)
