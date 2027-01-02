@@ -196,21 +196,28 @@ def init_ascend_model_parallel(
     _MC2 = init_model_parallel_group(group_ranks, get_world_group().local_rank, backend, group_name="mc2")
 
     # Components with the same local TP size reuse the same group along the DP axis.
+    # Caching by size is intentional: the rank lists depend only on
+    # group_size (not on the component), so knobs with equal sizes share one
+    # GroupCoordinator. group_name only labels the first creation.
     _group_cache = {}
 
     def _create_or_get_group(group_size: int, group_name: str) -> GroupCoordinator:
         if group_size is None:
             return None
         if group_size not in _group_cache:
-            rank_grid = torch.arange(world_size).reshape(global_pp_size, global_dp_size, global_tp_size)
             num_chunks = global_dp_size // group_size
             group_ranks = []
-            for pp_idx in range(global_pp_size):
-                stage_ranks = rank_grid[pp_idx]  # (dp, tp)
-                for chunk in range(num_chunks):
-                    for tp_idx in range(global_tp_size):
-                        group = stage_ranks[chunk * group_size : (chunk + 1) * group_size, tp_idx].tolist()
-                        group_ranks.append(group)
+            # all_ranks has shape (ExternalDP, DP, PP, PCP, TP). Keep every
+            # group inside one pipeline stage / PCP slice / external DP
+            # replica and shard only along DP, matching the MC2 layout above.
+            for ext_idx in range(all_ranks.shape[0]):
+                for pp_idx in range(global_pp_size):
+                    for pcp_idx in range(global_pcp_size):
+                        stage_ranks = all_ranks[ext_idx, :, pp_idx, pcp_idx, :]  # (dp, tp)
+                        for chunk in range(num_chunks):
+                            for tp_idx in range(global_tp_size):
+                                group = stage_ranks[chunk * group_size : (chunk + 1) * group_size, tp_idx].tolist()
+                                group_ranks.append(group)
             pg = init_model_parallel_group(group_ranks, get_world_group().local_rank, backend, group_name=group_name)
             _group_cache[group_size] = pg
 
