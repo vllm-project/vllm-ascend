@@ -1,0 +1,10 @@
+pr: 28826
+entries:
+  - category: performance
+    text: >-
+      vllm-ascend now derives an OpenMP thread budget from the container's
+      cgroup CPU quota and applies it to the loaded PyTorch runtime, reducing
+      thread contention and prefill latency in NPU containers limited by
+      `--cpus` or a Kubernetes CPU limit. OMP_NUM_THREADS is left to vLLM Core
+      so its per-worker CPU budget is preserved; explicit OMP_NUM_THREADS
+      settings are still respected.

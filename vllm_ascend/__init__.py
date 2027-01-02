@@ -19,6 +19,18 @@ import importlib.util
 import sys
 from types import ModuleType
 
+from vllm_ascend.omp_config import (
+    apply_auto_omp_threads_to_torch,
+    auto_configured_omp_threads,
+    configure_omp_threads_from_cgroup,
+)
+
+# Record the cgroup-derived OpenMP thread budget for the current process.
+# OMP_NUM_THREADS is left to vLLM Core, which divides its per-worker budget
+# across all local workers. No-op when no usable quota is found or
+# OMP_NUM_THREADS is already set.
+configure_omp_threads_from_cgroup()
+
 _triton_available = importlib.util.find_spec("triton") is not None
 
 try:
@@ -72,6 +84,15 @@ def _ensure_global_patch():
 def register():
     """Register the NPU platform."""
 
+    apply_auto_omp_threads_to_torch()
+    threads = auto_configured_omp_threads()
+    if threads is not None:
+        from vllm.logger import logger
+
+        logger.info(
+            "cgroup CPU quota derived OpenMP thread budget: %d (OMP_NUM_THREADS is managed by vLLM Core)",
+            threads,
+        )
     return "vllm_ascend.platform.NPUPlatform"
 
 
