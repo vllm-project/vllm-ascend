@@ -124,6 +124,25 @@ def test_310p_rejects_recoverssm_and_preserves_native_mtp(monkeypatch):
     assert config.cache_config.use_kda_recoverssm is False
 
 
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_qwen4_dflash_pull_matches_colocated_recoverssm_layout(role):
+    config = make_config()
+    config.model_config.architecture = "Qwen4MoeForConditionalGeneration"
+    config.model_config.hf_text_config.model_type = "qwen4_moe_text"
+    config.speculative_config.method = "dflash"
+    config.speculative_config.num_speculative_tokens = 7
+    config.parallel_config.tensor_parallel_size = 4
+    shapes = helpers["gdn_mamba_state_shape_from_config"]
+    dtypes = helpers["gdn_mamba_state_dtype_from_config"]
+    local_layout = shapes(config), dtypes(config)
+    assert local_layout[0][-1] == (8, 8, 257)
+    assert local_layout[1][-1] == torch.float32
+
+    config.kv_transfer_config = NS(kv_connector="MooncakePullConnector", kv_role=role)
+    helpers["validate_qwen_gdn_recoverssm"](config)
+    assert (shapes(config), dtypes(config)) == local_layout
+
+
 def test_speculative_methods_share_recoverssm_validation():
     for method in ("mtp", "eagle3", "dspark"):
         config = make_config()

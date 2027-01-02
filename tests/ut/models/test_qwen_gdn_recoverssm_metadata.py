@@ -9,6 +9,7 @@ import torch
 from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadataBuilder
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 
 from vllm_ascend.attention import gdn_recoverssm_metadata as metadata_module
 from vllm_ascend.attention.gdn_attn_builder import (
@@ -167,6 +168,61 @@ def test_commit_uses_gdn_context_and_returns_align_postprocess_metadata():
     assert postprocess.block_table is block_table
     assert postprocess.num_computed_tokens is num_computed_tokens
     assert postprocess.block_size == 64
+
+
+@pytest.mark.parametrize("mode", ["decode", "capture", "second_group_error"])
+def test_gdn_step_consumes_each_group_once_even_on_failure(mode):
+    state = RecoverSSMState()
+    contexts = [Mock(), Mock()]
+    metadata = {}
+    groups = []
+    for page, context in enumerate(contexts, start=1):
+        name = f"gdn.{page}"
+        groups.append([SimpleNamespace(layer_names=[name], metadata_builders=[Mock()])])
+        metadata[name] = AscendGDNRecoverSSMMetadata(
+            num_prefills=0,
+            num_prefill_tokens=0,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=1,
+            num_spec_decode_tokens=8,
+            num_actual_tokens=8,
+            recoverssm_context=context,
+            recoverssm_commit=AscendGDNRecoverSSMCommitMetadata(
+                state_indices=torch.tensor([[page]], dtype=torch.int32),
+                query_start_loc=torch.tensor([0, 8], dtype=torch.int32),
+                request_indices=None,
+                block_table=None,
+                num_computed_tokens=None,
+                block_size=None,
+            ),
+        )
+
+    state.record_step(metadata, groups, for_capture=False)
+    if mode == "capture":
+        state.record_step(metadata, groups, for_capture=True)
+    accepted = torch.tensor([8], dtype=torch.int32)
+
+    def commit():
+        state.commit_step(accepted, torch.tensor([0]), state_indices=None, num_accepted_tokens=accepted)
+
+    if mode == "second_group_error":
+        contexts[1].commit.side_effect = RuntimeError("second group failed")
+        with pytest.raises(RuntimeError, match="second group failed"):
+            commit()
+    else:
+        commit()
+    # A cleanup path must never replay a partially committed step.
+    commit()
+    for page, context in enumerate(contexts, start=1):
+        if mode == "capture":
+            context.commit.assert_not_called()
+        else:
+            context.commit.assert_called_once()
+            counts, pages, offsets = context.commit.call_args.args
+            assert counts is accepted
+            torch.testing.assert_close(pages, torch.tensor([page], dtype=torch.int32))
+            torch.testing.assert_close(offsets, torch.tensor([0, 8], dtype=torch.int32))
 
 
 def test_context_factory_uses_gdn_pages_without_global_kda_patch(monkeypatch):
