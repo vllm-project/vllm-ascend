@@ -78,6 +78,8 @@ def register():
 def register_connector():
     _ensure_global_patch()
 
+    from vllm import envs
+
     from vllm_ascend.distributed.ec_transfer import (
         register_connector as register_ec_connector,
     )
@@ -85,6 +87,10 @@ def register_connector():
         register_connector as register_kv_connector,
     )
     from vllm_ascend.distributed.weight_transfer import register_engine
+
+    if envs.VLLM_MEDIA_CONNECTOR == "ascend_epd_png":
+        # Do not import OpenCV in processes using the default connector.
+        import vllm_ascend.epd_png  # noqa: F401
 
     register_kv_connector()
     register_ec_connector()

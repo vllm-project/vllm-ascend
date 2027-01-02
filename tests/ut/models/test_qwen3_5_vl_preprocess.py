@@ -10,6 +10,7 @@ Covers the review-critical configurations:
   never normalizes twice (images and videos).
 """
 
+from io import BytesIO
 from types import SimpleNamespace
 
 import numpy as np
@@ -20,6 +21,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
 from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer, Qwen3VLMultiModalProcessor
 from vllm.multimodal.processing.processor import apply_token_matches
 
+from vllm_ascend import epd_png
 from vllm_ascend.models import qwen3_5_vl
 from vllm_ascend.models.qwen3_5_vl import (
     _DEVICE_PREPROCESS_DONE,
@@ -77,6 +79,30 @@ def test_raw_preprocess_emits_flat_payload():
     assert float(out["pixel_values"].max()) <= 255.0
     torch.testing.assert_close(out["image_hw"], torch.tensor([[56, 56]]))
     torch.testing.assert_close(out["image_grid_thw"], torch.tensor([[1, 4, 4]]))
+
+
+@pytest.mark.skipif(epd_png.cv2 is None, reason="OpenCV unavailable")
+@pytest.mark.parametrize("mixed", [False, True])
+def test_predecoded_png_keeps_raw_payload_and_grid(mixed):
+    proc = _make_image_processor()
+    image = _pil_image(280, 336)
+    data = BytesIO()
+    image.save(data, format="PNG")
+    prepared = epd_png.EncoderImageIO().load_bytes(data.getvalue()).media
+    extra = [_pil_image(56, 84)] if mixed else []
+    expected = proc(images=[image, *extra], return_tensors="pt", **RAW_KWARGS)
+    actual = proc(images=[prepared, *extra], return_tensors="pt", **RAW_KWARGS)
+    for key in ("pixel_values", "image_grid_thw", "image_hw"):
+        assert torch.equal(actual[key], expected[key])
+    if not mixed:
+        assert actual["pixel_values"].data_ptr() == prepared._ascend_epd_chw.data_ptr()
+
+
+def test_single_input_tensor_keeps_independent_storage():
+    image = torch.zeros((3, 56, 56), dtype=torch.uint8)
+    result = _make_image_processor()(images=[image], return_tensors="pt", **RAW_KWARGS)
+    image.fill_(1)
+    assert not result["pixel_values"].any()
 
 
 def test_do_resize_false_keeps_stock_grid():
