@@ -115,6 +115,7 @@ class AscendStoreCoordinator:
         retention_interval: int | None = None,
         enable_partial_hash_hits: bool = False,
         num_hash_lookahead_tokens: int = 0,
+        probe_replay_checkpoint: bool = False,
     ) -> None:
         assert len(kv_cache_groups) == len(group_block_sizes)
         assert len(kv_cache_groups) == len(group_cache_families)
@@ -136,6 +137,9 @@ class AscendStoreCoordinator:
         self.group_cache_families = group_cache_families
         self.group_effective_block_sizes = list(group_block_sizes)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
+        self._checkpoint_groups = (
+            [g for g in self.cacheable_group_ids if g in self.mamba_group_ids] if probe_replay_checkpoint else []
+        )
         for group_id in self.cacheable_group_ids:
             effective_block_size = self.group_effective_block_sizes[group_id]
             assert effective_block_size % hash_block_size == 0, "block_size must be divisible by hash_block_size"
@@ -333,11 +337,43 @@ class AscendStoreCoordinator:
         exists: set[tuple[int, bytes]] = set()
         block_hashes_to_check = block_hashes[: token_len // self.hash_block_size]
 
-        for group_id in self.cacheable_group_ids:
-            group_block_size = self.group_effective_block_sizes[group_id]
-            group_block_hashes = get_block_hashes(block_hashes_to_check, group_block_size, self.hash_block_size)
-            hits = query_group_hits(group_id, group_block_hashes, lookup_masks[group_id])
+        # With a local prefix the worker skips HBM blocks, so external hits alone cannot prove completeness.
+        checkpoints = self._checkpoint_groups if not hbm_hit_tokens else ()
+
+        def query(group_id: int, mask: Sequence[bool] | None) -> bool:
+            size = self.group_effective_block_sizes[group_id]
+            hashes = get_block_hashes(block_hashes_to_check, size, self.hash_block_size)
+            # The worker also sees hashes beyond token_len. Limit its query to complete blocks.
+            if checkpoints and len(hashes) * size < aligned_len:
+                mask = [True] * len(hashes) if mask is None else mask[: len(hashes)]
+            before = len(exists)
+            hits = query_group_hits(group_id, hashes, mask)
             exists.update((group_id, block_hash_to_bytes(hit)) for hit in hits)
+            return not checkpoints or len(exists) - before == (len(hashes) if mask is None else sum(mask))
+
+        # Only a complete KV prefix can replay the final recurrent checkpoint.
+        complete = True
+        for group_id in self.cacheable_group_ids:
+            if group_id not in checkpoints and not query(group_id, lookup_masks[group_id]):
+                complete = False
+
+        if checkpoints:
+            probed = {}
+            if complete:
+                replay = self.load_mask(block_hashes, self.align_lookup_length(token_len))
+                for group_id in checkpoints:
+                    probed[group_id] = replay[group_id]
+                    if not query(group_id, replay[group_id]):
+                        complete = False
+                        break
+            if not complete:
+                # Search earlier checkpoints without repeating the final probe.
+                for group_id in checkpoints:
+                    mask = lookup_masks[group_id]
+                    if group_id in probed:
+                        seen = probed[group_id]
+                        mask = [not hit and (mask is None or mask[i]) for i, hit in enumerate(seen)]
+                    query(group_id, mask)
 
         if not exists and hbm_hit_tokens <= 0:
             logger.debug("%s: token_len=%d no pooled blocks found", log_context, token_len)
