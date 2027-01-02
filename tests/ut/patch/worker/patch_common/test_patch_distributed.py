@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import sys
 import weakref
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -144,7 +145,7 @@ def _load_patch_distributed_module():
     parallel_state_module: Any = ModuleType("vllm.distributed.parallel_state")
 
     class BaseGroupCoordinator:
-        pass
+        _reap_completed_isends = MagicMock()
 
     def _get_unique_name(group_name: str) -> str:
         unique_name_counter["value"] += 1
@@ -288,6 +289,49 @@ def _calls_with_backend(module_env, backend: str) -> list[dict[str, object]]:
 
 def test_group_coordinator_is_patched(module_env):
     assert module_env.parallel_state_module.GroupCoordinator is module_env.module.GroupCoordinatorPatch
+
+
+def test_pp_drains_consecutive_empty_shards_in_order(module_env):
+    group = _make_group(module_env, group_name="pp")
+    sends = MagicMock()
+    group._pending_isends = deque([([sends.first], []), ([sends.second], [])])
+
+    group._reap_completed_isends()
+    group._reap_completed_isends()
+
+    assert sends.mock_calls == [call.first.wait(), call.second.wait()]
+    assert not group._pending_isends
+
+
+def test_pp_empty_shard_cannot_overtake_pending_tensor_sends(module_env):
+    group = _make_group(module_env, group_name="pp")
+    metadata = MagicMock()
+    ready, pending = MagicMock(), MagicMock()
+    ready.is_completed.return_value = True
+    pending.is_completed.side_effect = [False, True]
+    group._pending_isends = deque([([metadata.first, ready, pending], []), ([metadata.second], [])])
+
+    group._reap_completed_isends()
+    assert not metadata.mock_calls
+    assert len(group._pending_isends) == 2
+
+    group._reap_completed_isends()
+    assert metadata.mock_calls == [call.first.wait(), call.second.wait()]
+    assert not group._pending_isends
+
+
+@pytest.mark.parametrize("group_name", ["tp", "pp"])
+def test_isend_reaping_delegates_non_pp_and_lazy_init(module_env, group_name):
+    group = _make_group(module_env, group_name=group_name)
+    if group_name == "tp":
+        metadata = MagicMock()
+        group._pending_isends = deque([([metadata], [])])
+
+    group._reap_completed_isends()
+
+    module_env.module.GroupCoordinator._reap_completed_isends.assert_called_once_with()
+    if group_name == "tp":
+        metadata.wait.assert_not_called()
 
 
 def test_group_coordinator_preserves_backend_for_inherited_helpers(module_env):

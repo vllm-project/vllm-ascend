@@ -146,6 +146,8 @@ class TestNPUWorkerV2(TestBase):
         worker._static_kernel_runtime_initialized = False
         worker.model_runner = MagicMock()
         worker.vllm_config = MagicMock()
+        worker._pp_transport = None
+        worker.vllm_config.parallel_config.pipeline_parallel_size = 1
         worker.vllm_config.model_config.enable_sleep_mode = False
         worker.vllm_config.weight_transfer_config = None
         worker.worker_sentinel = None
@@ -205,9 +207,23 @@ class TestNPUWorkerV2(TestBase):
         mm_encoder_runner.assert_called_once_with(worker.vllm_config, device)
         self.assertIs(worker.model_runner, runner)
 
+    @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=False)
+    @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
+    def test_load_model_reuses_pp_transport(self, _mock_shared_tp, _mock_has_ec_transfer):
+        worker = self._make_worker_for_lifecycle_test()
+        worker.vllm_config.parallel_config.pipeline_parallel_size = 2
+        with patch("vllm_ascend.worker.worker.create_pp_transport") as factory:
+            worker.load_model()
+            worker.load_model()
+        factory.assert_called_once_with(
+            worker.vllm_config, worker.model_runner.intermediate_tensors, worker.model_runner.pp_handler
+        )
+        self.assertIs(worker._pp_transport, factory.return_value)
+
     @patch("vllm_ascend.worker.worker.get_ec_transfer")
     @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=True)
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
+    @patch("vllm.distributed.parallel_state.get_pp_group", new=lambda: SimpleNamespace(world_size=1))
     def test_load_model_starts_ec_worker_services(
         self,
         _mock_shared_tp,
@@ -231,6 +247,7 @@ class TestNPUWorkerV2(TestBase):
     @patch("vllm_ascend.worker.worker.get_ec_transfer")
     @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=False)
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
+    @patch("vllm.distributed.parallel_state.get_pp_group", new=lambda: SimpleNamespace(world_size=1))
     def test_load_model_skips_ec_worker_services_when_disabled(
         self,
         _mock_shared_tp,
@@ -260,27 +277,23 @@ class TestNPUWorkerV2(TestBase):
         mock_ec_shutdown.assert_called_once_with()
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
-    @patch("vllm_ascend.worker.worker.enable_sp", return_value=False)
     @patch("vllm_ascend.worker.worker.get_pp_group")
-    @patch("vllm_ascend.worker.worker.get_tp_group")
-    def test_execute_model_pp_call_order(
-        self, mock_get_tp_group, mock_get_pp_group, mock_enable_sp, mock_get_ascend_config
-    ):
+    def test_execute_model_pp_call_order(self, mock_get_pp_group, mock_get_ascend_config):
         mock_get_ascend_config.return_value.msmonitor_use_daemon = False
+        group = mock_get_pp_group.return_value
+        group.is_last_rank = False
         worker = self._make_worker_for_lifecycle_test()
+        worker.vllm_config.parallel_config.pipeline_parallel_size = 3
         worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
         worker.profiler = None
         calls = MagicMock()
-        mock_get_pp_group.return_value = calls.pp
-        calls.pp.is_last_rank = False
-        tp = mock_get_tp_group.return_value
-        received = {"input_tensor": "data"}
-        calls.pp.irecv_tensor_dict.return_value = (received, None, None)
-        calls.pp.isend_tensor_dict.return_value = [calls.send_handle]
+        worker._pp_transport = calls.transport
         worker.model_runner.execute_model = calls.forward
         worker.model_runner.pool = calls.pool
         pooled = ModelRunnerOutput(req_ids=[])
         calls.pool.return_value = pooled
+        received = IntermediateTensors({"input_tensor": "data"})
+        calls.transport.recv.return_value = received
         output = IntermediateTensors({"output_tensor": "data"})
 
         for first, tokens, sends, pooling in (
@@ -293,23 +306,19 @@ class TestNPUWorkerV2(TestBase):
         ):
             with self.subTest(first=first, tokens=tokens, sends=sends, pooling=pooling):
                 calls.reset_mock()
-                worker._pp_send_work = [calls.previous]
-                calls.pp.is_first_rank = first
+                group.is_first_rank = first
                 worker.model_runner.is_pooling_model = pooling
                 calls.forward.return_value = output if sends else None
                 scheduler_output = SimpleNamespace(total_num_scheduled_tokens=tokens)
 
                 self.assertIs(worker.execute_model(scheduler_output), pooled if pooling else None)
 
-                expected = [call.previous.wait()]
-                intermediate = None
+                expected = [call.transport.wait_sends()]
                 if tokens and not first:
-                    expected.append(call.pp.irecv_tensor_dict(all_gather_group=tp))
-                    intermediate = calls.forward.call_args.args[1]
-                    self.assertEqual(intermediate.tensors, received)
-                expected.append(call.forward(scheduler_output, intermediate))
+                    expected.append(call.transport.recv(group))
+                expected.append(call.forward(scheduler_output, received if tokens and not first else None))
                 if sends:
-                    expected.append(call.pp.isend_tensor_dict(output.tensors, all_gather_group=tp))
+                    expected.append(call.transport.send(output.tensors, group))
                 if pooling:
                     expected.append(call.pool())
                 self.assertEqual(calls.mock_calls, expected)
@@ -321,8 +330,7 @@ class TestNPUWorkerV2(TestBase):
                     idle_output = ModelRunnerOutput(req_ids=[])
                     calls.forward.return_value = idle_output
                     self.assertIs(worker.execute_model(idle), idle_output)
-                    self.assertEqual(calls.mock_calls, [call.send_handle.wait(), call.forward(idle, None)])
-                    self.assertEqual(worker._pp_send_work, [])
+                    self.assertEqual(calls.mock_calls, [call.transport.wait_sends(), call.forward(idle, None)])
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.get_pp_group")
@@ -341,7 +349,7 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner.is_pooling_model = True
             worker.vllm_config = MagicMock()
             worker.profiler = None
-            worker._pp_send_work = []
+            worker._pp_transport = None
 
             pooling_output = ModelRunnerOutput(req_ids=[])
             worker.model_runner.execute_model.return_value = None
