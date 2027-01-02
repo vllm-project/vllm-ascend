@@ -167,14 +167,24 @@ class TokenRepeatDetector(ConfigBackedDetector):
         if runtime_config is not None:
             self.refresh_from_config()
 
+    def _invalidate_windows(self) -> None:
+        # Keep _consumed_len so check_all splits prior history from new tokens.
+        # Clear _alerted too so requests re-evaluate under the new config.
+        self._states.clear()
+        self._alerted.clear()
+
+    def _rebuild_window(self, req_id: str, token_ids: Iterable[int]) -> None:
+        state = TokenRepeatState()
+        window = self._window
+        ignore = self._ignore_token_ids
+        for tid in _ids_already_ints(token_ids):
+            push_token_repeat(state, int(tid), window=window, ignore=ignore)
+        self._states[req_id] = state
+
     def _apply_detector_values(self, getter: Callable[[str, Any], Any]) -> None:
         new_window = max(1, int(getter("window", self._window)))
-        if new_window != self._window and self._states:
-            # B12 fix: also clear _alerted — a req already alerted under the
-            # old window would never be re-evaluated under the new window.
-            self._states.clear()
-            self._consumed_len.clear()
-            self._alerted.clear()
+        if new_window != self._window:
+            self._invalidate_windows()
         self._window = new_window
         self._repeat_sum_threshold = max(0, int(getter("repeat_sum_threshold", self._repeat_sum_threshold)))
         self._min_tokens = max(0, int(getter("min_tokens", self._min_tokens)))
@@ -184,7 +194,10 @@ class TokenRepeatDetector(ConfigBackedDetector):
         except ValueError as exc:
             logger.error("[runtime_guard: token_repeat] invalid ignore_token_ids: %s; keeping previous", exc)
             return
-        self._ignore_token_ids = frozenset(ignore)
+        new_ignore = frozenset(ignore)
+        if new_ignore != self._ignore_token_ids:
+            self._invalidate_windows()
+        self._ignore_token_ids = new_ignore
 
     def clear_finished(self, req_id: str) -> None:
         self._states.pop(req_id, None)
@@ -192,9 +205,8 @@ class TokenRepeatDetector(ConfigBackedDetector):
         self._alerted.discard(req_id)
 
     def on_disabled(self) -> None:
-        self._states.clear()
+        self._invalidate_windows()
         self._consumed_len.clear()
-        self._alerted.clear()
 
     def check_all(
         self,
@@ -234,19 +246,37 @@ class TokenRepeatDetector(ConfigBackedDetector):
             end = output_ends.get(req_id) if output_ends is not None else None
             if output_ends is not None and (end is None or end <= consumed):
                 continue
-            total, new_ids = io_mgr.cumulative_output_since(req_id, consumed, end)
+            skipped = req_id in self._alerted or bool(skip_req_ids and req_id in skip_req_ids)
+            needs_rebuild = not skipped and consumed > 0 and req_id not in self._states
+            # Rebuild from 0: tail replay miscounts content_tokens_seen under
+            # ignore_token_ids changes (re-arming min_tokens) and drops
+            # prior-window frequencies for repeat_sum; skipped reqs stay O(new).
+            start = 0 if needs_rebuild else consumed
+            total, fetched_ids = io_mgr.cumulative_output_since(req_id, start, end)
             if consumed > total:
                 # Buffer was reset / replaced; restart from current stream.
                 consumed = 0
+                needs_rebuild = False
                 self._states.pop(req_id, None)
-                total, new_ids = io_mgr.cumulative_output_since(req_id, 0, end)
+                if not skipped and start != 0:
+                    total, fetched_ids = io_mgr.cumulative_output_since(req_id, 0, end)
             # Advance cursor even when skipping/alerted so we never re-push.
             self._consumed_len[req_id] = total
 
-            if req_id in self._alerted:
+            if skipped:
                 continue
-            if skip_req_ids and req_id in skip_req_ids:
-                continue
+            if needs_rebuild:
+                history_ids = fetched_ids[:consumed]
+                new_ids = fetched_ids[consumed:]
+                if new_ids:
+                    self._rebuild_window(req_id, history_ids)
+                elif self._consecutive_hits_thresh == 1:
+                    new_ids = history_ids
+                else:
+                    self._rebuild_window(req_id, history_ids)
+                    continue
+            else:
+                new_ids = fetched_ids
             if not new_ids:
                 continue
             alert = self.check_one(
