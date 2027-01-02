@@ -101,6 +101,8 @@ Keep `"protocol": "ascend"` in the Mooncake Store configuration. HIXL can discov
 | A5 (950PR/950DT) with UB-RTP | `ub_rtp:device` | Requires CANN 9.2.0 or later and HDK 25.6.rc1 or later. |
 | A5 (950PR/950DT) with host RoCE | `roce:host` | With CANN 9.3.0 or later, set `"roce_config.hixl_backend": true` alongside `"comm_resource_config.protocol_desc": ["roce:host"]` to generate endpoints automatically. Earlier versions require a manual `endpoint_list` on both sides. |
 
+On A3 using FabricMem over LingQu/HCCS, the minimum kernel/HDK pairing depends on the kernel build — see [Kernel and HDK requirements for the A3 SDMA path](#kernel-and-hdk-requirements-for-the-a3-sdma-path).
+
 For example, to select UBoE explicitly on both ends of the transfer:
 
 ```bash
@@ -752,7 +754,7 @@ Set `ock.mmc.local_service.protocol` in `mmc.conf` (or a custom `mmc-local.conf`
 | A5 with UBoE on Atlas 850(E) or 650(E) | `device_uboe` or `device_urma` | In the MemFabric 1.3 series, use `device_uboe` starting with 1.3.1. For 1.5.0 or later, use `device_urma` and export `MF_DEVICE_URMA_ENABLE_UBOE=1` before starting each LocalService. |
 | Atlas 850(E), Atlas 650(E) or A5 UBX with 1825 RoCE | `device_rdma` | Verify the 1825 RoCE network on each host. See [device RoCE settings](#configure-device-roce-for-memcache). |
 
-For host transports, use `host_rdma` with a CX NIC, `host_tcp` over TCP/IP or `host_shm` for a single host. On Memcache 1.5.0 or later, colon-separated layered protocols such as `device_sdma:device_rdma` can combine intra-node and inter-node transports. Check the [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5) for the exact server model, driver and network requirements.
+For host transports, use `host_rdma` with a CX NIC, `host_tcp` over TCP/IP or `host_shm` for a single host. On Memcache 1.5.0 or later, colon-separated layered protocols such as `device_sdma:device_rdma` can combine intra-node and inter-node transports. On A3 with `device_sdma` (LingQu/HCCS), the minimum kernel/HDK pairing depends on the kernel build — see [Kernel and HDK requirements for the A3 SDMA path](#kernel-and-hdk-requirements-for-the-a3-sdma-path). Check the [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5) for the exact server model, driver and network requirements.
 
 #### Configure device RoCE for Memcache
 
@@ -1737,6 +1739,20 @@ Existing configurations must replace `consumer_is_to_load` with `enable_lookup` 
 | 950PR&950DT Products | >= 25.6 (with Mooncake >= v0.3.11) | >= 9.1.0 | Requires UBoE/UB device and config mounts |
 | 800I/800T A3 | >= 26.0 or >= 25.5 (with Mooncake >= v0.3.11) | >= 9.1.0 | LingQu Computing Network >= 1.5 (required for both Mooncake FabricMem and Memcache `device_sdma`); recommended `ASCEND_ENABLE_USE_FABRIC_MEM=1` |
 | 800I/800T A2 | >= 25.5 recommended | >= 9.1.0 | `HCCL_INTRA_ROCE_ENABLE=1` direct transfer |
+
+#### Kernel and HDK requirements for the A3 SDMA path {: #kernel-and-hdk-requirements-for-the-a3-sdma-path }
+
+The kernel version restriction applies only to the **A3 SDMA path over LingQu/HCCS**
+(Memcache `device_sdma` and Mooncake FabricMem / HIXL). A3 RoCE (`device_rdma`) and
+A2 are not subject to this restriction.
+
+| Kernel | HDK |
+| :--- | :--- |
+| `5.10.0 <= kernel < 6.6.0-114.0.0` | Baseline HDK. With Memcache as the backend, HDK >= 25.5.1; with Mooncake, HDK >= 26.0, or HDK >= 25.5 together with Mooncake >= 0.3.11. |
+| `kernel >= 6.6.0-114.0.0` | HDK >= 26.3.0. |
+
+The Memcache `HDK >= 25.5.1` requirement is the A2/A3 MemFabric baseline (all DRAM
+pooling columns) and is separate from the kernel-dependent HDK floor above.
 
 ### QoS Configuration
 
