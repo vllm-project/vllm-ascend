@@ -67,7 +67,8 @@ def build_dspark_swa_indices_triton(
 
     num_reqs = seq_lens.shape[0]
     block_reqs = triton.next_power_of_2(max(1, num_reqs))
-    block_cols = triton.next_power_of_2(index_width)
+    # Cap BLOCK_COLS so large SWA windows tile across col_block instead of overflowing UB.
+    block_cols = min(triton.next_power_of_2(max(1, index_width)), 4096)
     grid = (num_tokens, triton.cdiv(index_width, block_cols))
     _build_dspark_swa_indices_kernel[grid](
         query_start_loc,
