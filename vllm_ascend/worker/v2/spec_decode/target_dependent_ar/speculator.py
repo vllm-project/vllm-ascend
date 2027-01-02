@@ -85,6 +85,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     model_state: "AscendModelState"
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
+    _accepted_lens_cpu: torch.Tensor | None = None
 
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
@@ -294,6 +295,38 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             source_mask.fill_(True)
             if not self._eplb_dummy_run:
                 source_mask[:num_reqs].fill_(False)
+
+        self._accepted_lens_cpu = self._accepted_prefix_lengths(num_reqs)
+
+    def on_multi_step_decode_end(self, num_reqs: int) -> None:
+        self._accepted_lens_cpu = None
+        super().on_multi_step_decode_end(num_reqs)
+
+    def _accepted_prefix_lengths(self, num_reqs: int) -> torch.Tensor | None:
+        """Match the device's target length minus rejected tokens before advancing draft positions."""
+        batch = getattr(self, "input_batch", None)
+        if (
+            batch is None
+            or self._eplb_dummy_run
+            or not getattr(batch, "num_draft_tokens", 0)
+            or self.attn_architecture not in ("GQA", "MLA")
+            or self.supports_decode_metadata_update
+            or not self.advance_draft_positions
+        ):
+            return None
+        assert isinstance(self.target_input_buffers, AscendInputBuffers)
+        snapshot = self.target_input_buffers.post_update_counts
+        if snapshot is None:
+            return None
+
+        # post_update already accounted for rejections. Gather once in batch order,
+        # leaving the target lengths intact for its graph and the next scheduler step.
+        counts, wait = snapshot
+        indices = torch.from_numpy(batch.idx_mapping_np[:num_reqs])
+        accepted = torch.zeros_like(self.target_input_buffers.seq_lens_cpu)
+        wait()
+        torch.index_select(counts, 0, indices, out=accepted[:num_reqs])
+        return accepted
 
     def propose(
         self,
@@ -875,10 +908,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         return fia_params
 
     def _calc_next_seq_lens_cpu(self, seq_lens_cpu, num_reqs, num_reqs_padded, step):
-        # NOTE(drslark) to achieve fully alignment with vllm, `num_rejected` should be subtracted from `seq_lens`
-        # to avoid extra sync overhead, `v2` is currently aligned with NPU `v1` only
-
-        # follows the logic in `prepare_eagle_decode` and `update_eagle_inputs`
+        if step > 0 and self._accepted_lens_cpu is not None:
+            seq_lens_cpu = self._accepted_lens_cpu
         next_seqs_cpu = torch.clamp(seq_lens_cpu[:num_reqs_padded] + step, max=self.max_model_len)
         next_seqs_cpu[num_reqs:].fill_(0)
         return next_seqs_cpu

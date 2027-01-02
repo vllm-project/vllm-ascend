@@ -1747,7 +1747,7 @@ class NPUModelRunner(GPUModelRunner):
         if self._can_skip_spec_cpu_length_sync():
             return
 
-        # Match this D2H and event with the consumer in _update_seq_lens_cpu.
+        # Publish the same copy for draft decode and the next _update_seq_lens_cpu.
         default_stream = torch.cuda.current_stream()
         assert self.num_computed_tokens_stream is not None
         assert self.num_computed_tokens_cpu is not None
@@ -1758,6 +1758,10 @@ class NPUModelRunner(GPUModelRunner):
                 non_blocking=True,
             )
             self.num_computed_tokens_event.record()
+        self.input_buffers.post_update_counts = (
+            self.num_computed_tokens_cpu,
+            self.num_computed_tokens_event.synchronize,
+        )
 
     def _sync_num_computed_tokens(self):
         """Block until the num_computed_tokens D2H copy has landed.
@@ -1783,6 +1787,8 @@ class NPUModelRunner(GPUModelRunner):
         # PCP already consumes this NumPy counter, so update it in place.
         num_computed_tokens_cpu = self.req_states.num_computed_tokens_np
 
+        # A batch that skips D2H must not reuse another batch's proposal snapshot.
+        self.input_buffers.post_update_counts = None
         # Wait for and consume the snapshot only when its producer runs.
         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
             # Blocks CPU submission until D2H completes; may stall the async pipeline.

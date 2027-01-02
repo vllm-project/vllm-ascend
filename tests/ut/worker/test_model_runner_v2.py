@@ -2616,6 +2616,11 @@ def test_copy_num_computed_tokens_to_cpu_records_event():
     npu_stream.assert_called_once_with(stream)
     stream.wait_stream.assert_called_once_with(default_stream)
     runner.num_computed_tokens_cpu.copy_.assert_called_once()
+    runner.num_computed_tokens_event.record.assert_called_once_with()
+    counts, wait = runner.input_buffers.post_update_counts
+    assert counts is runner.num_computed_tokens_cpu
+    assert wait is runner.num_computed_tokens_event.synchronize
+    runner.num_computed_tokens_event.synchronize.assert_not_called()
 
 
 def _c8_mxfp_runner(layers: dict, num_blocks: int = 2) -> NPUModelRunner:

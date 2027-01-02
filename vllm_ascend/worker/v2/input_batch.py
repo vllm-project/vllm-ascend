@@ -16,7 +16,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
 from typing import TypedDict
 
@@ -82,6 +82,9 @@ class AscendInputBuffers(InputBuffers):
         # seq_len_np and seq_lens_cpu share the same memory.
         # define seq_lens_np for easier calculation with numpy.
         self.seq_lens_np: np.ndarray = self.seq_lens_cpu.numpy()
+
+        # The runner fills this snapshot in request-state order on its D2H stream.
+        self.post_update_counts: tuple[torch.Tensor, Callable[[], None]] | None = None
 
         # Logical (request count, token count), scoped to PIECEWISE dummy execution.
         # None keeps the default layout for other dummy/capture paths.
