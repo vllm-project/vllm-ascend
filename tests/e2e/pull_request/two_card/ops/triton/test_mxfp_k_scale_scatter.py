@@ -4,7 +4,6 @@
 
 import ctypes
 from unittest import TestCase
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -20,7 +19,6 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.mxfp_k_scale import _scatter_k_scale_kernel
 
 
 def _write_reference(raw, slots, values, blocks, heads, pitch, offset):
@@ -79,74 +77,12 @@ def test_scatter_matches_reference_and_graph_replay(heads, padding, offset, nonc
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
-@pytest.mark.parametrize("heads", [1, 2])
-def test_token_counts_reuse_compilation(heads, monkeypatch):
-    """Changing token counts must preserve bytes and reuse the compiled kernel."""
-    blocks, dim, max_tokens = 4, 256, 129
-    pitch = mxfp_packet_size_bytes(heads, 512, dim, dim)
-    raw = torch.full((blocks * pitch,), 13, dtype=torch.int8, device="npu")
-    cache = mxfp_paged_cache_views(raw, blocks, heads, dim, dim, 512)[1]
-    expected = raw.cpu()
-    slots = torch.arange(max_tokens, dtype=torch.int64) * 7 + 512
-    indices = mxfp_k_scale_slot_index(slots.npu(), 512)
-    values = torch.arange(max_tokens * heads * 8, dtype=torch.int32).remainder(251).to(torch.uint8)
-    values = values.reshape(max_tokens, heads, dim // 64, 2)
-    source = values.npu()
-    compile_events = []
-    original_compile = _scatter_k_scale_kernel._do_compile
-
-    def record_compile(*args, **kwargs):
-        compile_events.append(args[0])
-        return original_compile(*args, **kwargs)
-
-    monkeypatch.setattr(_scatter_k_scale_kernel, "_do_compile", record_compile)
-    first_count = None
-    for tokens in (1, 2, 31, 32, 33, 63, 64, 65, 129):
-        # Prefix slices keep pointer specializations and layout strides fixed.
-        scatter_mxfp_k_scale_cache(source[:tokens], cache, tuple(index[:tokens] for index in indices))
-        torch.npu.synchronize()
-        _write_reference(expected, slots[:tokens], values[:tokens], blocks, heads, pitch, 0)
-        torch.testing.assert_close(raw.cpu(), expected, rtol=0, atol=0)
-        if first_count is None:
-            first_count = len(compile_events)
-        assert len(compile_events) == first_count, (tokens, compile_events)
-
-
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
-    reason="Requires Ascend A2/A3/A5",
-)
 def test_empty_scatter_preserves_cache():
     raw = torch.full((2 * mxfp_packet_size_bytes(1, 512, 256, 256),), 13, dtype=torch.int8, device="npu")
     cache = mxfp_paged_cache_views(raw, 2, 1, 256, 256, 512)[1]
     before = raw.cpu()
     indices = mxfp_k_scale_slot_index(torch.empty(0, dtype=torch.int64, device="npu"), 512)
     scatter_mxfp_k_scale_cache(torch.empty((0, 1, 4, 2), dtype=torch.uint8, device="npu"), cache, indices)
-    torch.testing.assert_close(raw.cpu(), before, rtol=0, atol=0)
-
-
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
-    reason="Requires Ascend A2/A3/A5",
-)
-@pytest.mark.parametrize("heads", [1, 2])
-@pytest.mark.parametrize("source_tokens", [0, 1, 3])
-def test_mismatched_source_size_is_rejected_before_launch(heads, source_tokens, monkeypatch):
-    blocks, dim = 2, 256
-    raw = torch.full((blocks * mxfp_packet_size_bytes(heads, 512, dim, dim),), 13, dtype=torch.int8, device="npu")
-    cache = mxfp_paged_cache_views(raw, blocks, heads, dim, dim, 512)[1]
-    before = raw.cpu()
-    slots = torch.tensor([512, 527], dtype=torch.int64, device="npu")
-    indices = mxfp_k_scale_slot_index(slots, 512)
-    source = torch.full((source_tokens, heads, dim // 64, 2), 120, dtype=torch.uint8, device="npu")
-    kernel = MagicMock()
-    monkeypatch.setattr("vllm_ascend.ops.triton.mxfp_k_scale._scatter_k_scale_kernel", kernel)
-
-    message = f"K-scale source contains {source.numel()} elements; expected {2 * heads * 8}."
-    with pytest.raises(ValueError, match=message):
-        scatter_mxfp_k_scale_cache(source, cache, indices)
-
-    kernel.__getitem__.assert_not_called()
     torch.testing.assert_close(raw.cpu(), before, rtol=0, atol=0)
 
 

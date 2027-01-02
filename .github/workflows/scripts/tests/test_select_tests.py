@@ -114,7 +114,8 @@ def _selection_groups(args: list[str]) -> list[dict]:
 
 
 def test_selected_ops_file_also_runs_on_a5_single_card():
-    groups = _selection_groups(["--explicit-e2e-tests", "tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py"])
+    ops_target = "tests/e2e/pull_request/two_card/ops/test_activation.py"
+    groups = _selection_groups(["--explicit-e2e-tests", ops_target])
     by_partition = {group["partition_name"]: group for group in groups}
     assert "a3-2-ops" in by_partition
     assert "a5-1" in by_partition
@@ -122,7 +123,6 @@ def test_selected_ops_file_also_runs_on_a5_single_card():
     assert by_partition["a5-1"]["runner"] == "linux-a5-1"
     assert by_partition["a5-1"]["num_npus"] == 1
     assert by_partition["a5-1"]["npu_type"] == "a5"
-    ops_target = "tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py"
     assert ops_target in by_partition["a3-2-ops"]["tests"].split()
     assert ops_target in by_partition["a5-1"]["tests"].split()
 
@@ -132,7 +132,7 @@ def test_selected_ops_file_also_runs_on_a5_single_card():
     overridden = _selection_groups(
         [
             "--explicit-e2e-tests",
-            "tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py",
+            ops_target,
             "--runner-label-override",
             "linux-a5-4",
         ]

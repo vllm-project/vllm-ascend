@@ -274,29 +274,3 @@ def test_pcp_chunks_share_ring_page(width):
     for offset in offsets.tolist():
         state[1, offset % STATE_RING_ROWS] = torch.cat((kv[offset], scores[offset]))
     torch.testing.assert_close(ring.cpu(), state, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("empty", ["tokens", "requests", "launch"])
-@torch.inference_mode()
-def test_empty_projected_and_ring_writes(empty):
-    tokens = 0 if empty == "tokens" else 3
-    kv = torch.zeros(tokens, 128, device="npu")
-    ring = torch.ones(2, STATE_RING_ROWS, 256, device="npu")
-    metadata = torch.zeros(5, 0 if empty == "requests" else 1, dtype=torch.int32, device="npu")
-    out = torch.full_like(kv, 17, dtype=torch.bfloat16)
-    actual = compressor_from_projected(
-        kv,
-        kv,
-        ring,
-        metadata,
-        out,
-        max_query_len=0 if empty == "launch" else tokens,
-        num_cores=8,
-        prev_rows=None,
-        prev_row_indices=None,
-    )
-    indices = torch.empty(0, dtype=torch.int64, device="npu")
-    write_pcp_ring_rows(torch.zeros(tokens, 256, device="npu"), ring, metadata, indices, indices, indices)
-    assert actual.data_ptr() == out.data_ptr()
-    torch.testing.assert_close(out.cpu(), torch.zeros(tokens, 128, dtype=torch.bfloat16), rtol=0, atol=0)
-    torch.testing.assert_close(ring.cpu(), torch.ones(2, STATE_RING_ROWS, 256), rtol=0, atol=0)

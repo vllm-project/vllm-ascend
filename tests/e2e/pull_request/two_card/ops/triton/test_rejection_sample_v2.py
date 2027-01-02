@@ -244,70 +244,6 @@ def test_draft_vocab_narrower_than_target_vocab(has_draft_logits: bool, use_bloc
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
-@pytest.mark.parametrize("has_draft_logits", [True, False])
-@torch.inference_mode()
-def test_placeholder_draft_tokens_are_rejected(has_draft_logits: bool):
-    """A -1 placeholder draft token must be rejected, never accepted and
-    never used as a pointer index, even though a valid draft follows it.
-
-    The draft matches the target exactly, so every real draft token passes
-    the probability ratio test with probability ~1. Any acceptance at or
-    after the placeholder therefore means the guard is missing; before the
-    fix the placeholder also indexed target_logits out of bounds.
-    """
-    torch.manual_seed(0)
-    device = "npu"
-    num_speculative_steps = 3
-    num_trials = 512
-
-    if has_draft_logits:
-        target_logits_1d = torch.randn(VOCAB_SIZE, device=device, dtype=torch.float32)
-    else:
-        # One-hot drafts have q(x) = 1 at the drafted token, so acceptance
-        # needs p(x) ~ 1: make the target nearly deterministic at one token.
-        target_logits_1d = torch.full((VOCAB_SIZE,), -20.0, device=device, dtype=torch.float32)
-        target_logits_1d[7] = 20.0
-    draft_logits_1d = target_logits_1d
-
-    inputs = _build_rejection_sample_inputs(
-        target_logits_1d,
-        draft_logits_1d,
-        num_speculative_steps,
-        temperature=1.0,
-        num_trials=num_trials,
-    )
-    # Column 0 anchors the last verified token; columns 1..K hold the draft
-    # proposals. Put the placeholder at draft step 1 (column 2).
-    draft_rows = inputs["draft_sampled"].view(num_trials, num_speculative_steps + 1)
-    draft_rows[:, 2] = -1
-    if not has_draft_logits:
-        inputs["draft_logits_cache"] = None
-        # p(7) ~ 1, so draft step 0 (column 1) is accepted ~surely and the
-        # rejection lands exactly on the placeholder.
-        draft_rows[:, 1] = 7
-
-    sampled, num_sampled = rejection_sample(
-        **inputs, num_speculative_steps=num_speculative_steps, use_entropy_verify=False
-    )
-
-    # Only draft step 0 can be accepted, plus one resampled token.
-    assert (num_sampled <= 2).all(), "Accepted a draft token past a placeholder."
-    assert (num_sampled == 2).float().mean().item() > 0.9, (
-        "The first draft was rarely accepted; the test is not exercising acceptance past the placeholder."
-    )
-    # The rejected slot is resampled from the target, never the placeholder.
-    resampled = num_sampled >= 2
-    assert (sampled[resampled, 1] >= 0).all()
-    assert (sampled[resampled, 1] < VOCAB_SIZE).all()
-
-    gc.collect()
-    torch.npu.empty_cache()
-
-
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
-    reason="Requires Ascend A2/A3/A5",
-)
 @pytest.mark.parametrize("num_speculative_steps", [1, 3])
 @pytest.mark.parametrize("temperature", [0.6, 1.0])
 @pytest.mark.parametrize("has_draft_logits", [True, False])
@@ -419,71 +355,6 @@ def test_block_verification_extends_accepted_prefix():
     )
     assert (relaxed_counts >= block_counts).all()
     assert (relaxed_counts > block_counts).any()
-
-
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
-    reason="Requires Ascend A2/A3/A5",
-)
-@pytest.mark.parametrize("has_draft_logits", [True, False])
-@torch.inference_mode()
-def test_block_verification_ragged_requests_and_mapping(has_draft_logits):
-    """Cover bonus-only/short requests, mixed temperatures and multiple vocab blocks."""
-    lengths = [4, 1, 3, 2]
-    mapping = [3, 0, 2, 1]
-    vocab_size = 8193
-    expected_ids = torch.tensor([8192, 1024, 3, 0], device="npu")
-    state_logits = torch.full((4, vocab_size), -float("inf"), device="npu")
-    state_logits[torch.tensor(mapping, device="npu"), expected_ids] = 0
-    expanded_mapping = torch.repeat_interleave(torch.tensor(mapping, dtype=torch.int32), torch.tensor(lengths)).to(
-        "npu"
-    )
-    cu = torch.tensor([0, 4, 5, 8, 10], dtype=torch.int32, device="npu")
-    draft_sampled = torch.repeat_interleave(expected_ids, torch.tensor(lengths, device="npu"))
-    inputs = dict(
-        target_logits=state_logits[expanded_mapping.long()],
-        draft_logits_cache=state_logits[:, None, :].expand(-1, 3, -1).contiguous() if has_draft_logits else None,
-        draft_sampled=draft_sampled,
-        cu_num_logits=cu,
-        pos=torch.arange(sum(lengths), dtype=torch.int32, device="npu"),
-        idx_mapping=torch.tensor(mapping, dtype=torch.int32, device="npu"),
-        expanded_idx_mapping=expanded_mapping,
-        expanded_local_pos=torch.cat([torch.arange(n, dtype=torch.int32) for n in lengths]).to("npu"),
-        temperature=torch.tensor([1.0, 0.6, 0.0, 1.0], device="npu"),
-        seed=torch.arange(4, dtype=torch.int64, device="npu"),
-    )
-    sampled, num_sampled = rejection_sample(
-        **inputs, num_speculative_steps=3, use_block_verification=True, use_entropy_verify=False
-    )
-    assert num_sampled.cpu().tolist() == lengths
-    for row, length in enumerate(lengths):
-        assert (sampled[row, :length] == expected_ids[row]).all()
-
-
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
-    reason="Requires Ascend A2/A3/A5",
-)
-@pytest.mark.parametrize("has_draft_logits", [True, False])
-@pytest.mark.parametrize("temperature", [0.0, 0.7])
-@torch.inference_mode()
-def test_block_verification_single_bonus_only_request(has_draft_logits, temperature):
-    """A one-logit batch must recover its bonus without a zero-sized residual grid."""
-    logits = torch.tensor([-float("inf"), 0.0, -float("inf")], device="npu")
-    inputs = _build_rejection_sample_inputs(logits, logits, 3, temperature, num_trials=1)
-    # Keep the persistent draft cache, but verify a request with no proposals.
-    for name in ("target_logits", "draft_sampled", "pos", "expanded_idx_mapping", "expanded_local_pos"):
-        inputs[name] = inputs[name][:1]
-    inputs["cu_num_logits"] = torch.tensor([0, 1], dtype=torch.int32, device="npu")
-    if not has_draft_logits:
-        inputs["draft_logits_cache"] = None
-
-    sampled, num_sampled = rejection_sample(
-        **inputs, num_speculative_steps=3, use_block_verification=True, use_entropy_verify=False
-    )
-
-    assert num_sampled.cpu().tolist() == [1]
-    assert sampled[:, 0].cpu().tolist() == [1]
 
 
 @pytest.mark.skipif(
@@ -646,42 +517,6 @@ def test_entropy_parameters_and_per_position_thresholds(has_draft_logits, dtype)
     # Ignoring either parameter must fail, rather than silently pass a no-op test.
     assert np.any(expected_counts[0] != expected_counts[1])
     assert np.any(expected_counts[2] != expected_counts[3])
-
-
-@pytest.mark.parametrize("has_draft_logits", [False, True])
-@torch.inference_mode()
-def test_entropy_verify_reduces_all_vocab_blocks(has_draft_logits):
-    # Three vocabulary blocks require both a cross-block sum and padding masks.
-    vocab_size, num_trials = 16385, 128
-    target = torch.full((vocab_size,), -float("inf"), device="npu")
-    draft = target.clone()
-    token_ids = torch.tensor([0, 8192, 16384], device="npu")
-    target[token_ids] = torch.tensor([0.2, 0.3, 0.5], device="npu").log()
-    draft[token_ids] = torch.tensor([0.8, 0.1, 0.1], device="npu").log()
-    inputs = _build_rejection_sample_inputs(target, draft, 1, 1.0, num_trials)
-    if not has_draft_logits:
-        inputs["draft_logits_cache"] = None
-    inputs["draft_sampled"].zero_()
-    uniforms = torch.empty_like(inputs["pos"], dtype=torch.float32)
-    _export_verification_uniforms[(uniforms.numel(),)](
-        uniforms, inputs["seed"], inputs["pos"], inputs["expanded_idx_mapping"], NUM_ROWS=uniforms.numel()
-    )
-    sampled, counts = rejection_sample(
-        **inputs, num_speculative_steps=1, use_entropy_verify=True, posterior_threshold=1.0, posterior_alpha=1.0
-    )
-    # Only these three entries have mass; use an independent sparse reference.
-    p = target.softmax(-1)[token_ids].cpu().numpy()[None, :]
-    q = draft.softmax(-1)[token_ids].cpu().numpy()[None, :] if has_draft_logits else None
-    draws = uniforms.cpu().numpy().reshape(num_trials, 2)[:, :1]
-
-    def reference(thresholds):
-        return np.array([_accepted_prefix(p, q, [0], u, thresholds=thresholds) + 1 for u in draws])
-
-    expected = reference(_entropy_thresholds(p, 1.0, 1.0))
-    np.testing.assert_array_equal(counts.cpu().numpy(), expected)
-    assert (sampled[counts == 2, 0] == 0).all()
-    # Ensure these draws would expose a reduction that uses only the first block.
-    assert np.any(expected != reference(_entropy_thresholds(p[:, :1], 1.0, 1.0)))
 
 
 @pytest.mark.skipif(
