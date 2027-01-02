@@ -387,7 +387,7 @@ def configure_dspark_metadata(spec, provider):
     spec.input_batch = SimpleNamespace(num_reqs=2)
     spec._group_causal = True
     spec.input_buffers = SimpleNamespace(positions=torch.arange(6))
-    spec.attn_vllm_config = SimpleNamespace(parallel_config=object())
+    spec.vllm_config = SimpleNamespace(parallel_config=object())
     spec._prepare_draft_dcp_metadata_inputs = lambda *args: None
 
 

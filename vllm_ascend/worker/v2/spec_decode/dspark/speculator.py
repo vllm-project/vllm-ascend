@@ -188,7 +188,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         """
         if self.attn_architecture != "MLA" or self.use_dcp:
             raise ValueError("P-side DSpark prompt initialization requires MLA without DCP")
-        parallel = self.attn_vllm_config.parallel_config
+        parallel = self.vllm_config.parallel_config
         if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
             raise ValueError("P-side DSpark prompt initialization does not support context parallelism")
         expected_layers = get_eagle3_aux_layers_from_config(self.speculative_config)
@@ -302,7 +302,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 num_tokens,
                 seq_lens_cpu=seq_lens_cpu,
                 attn_state=attn_state,
-                parallel_config=self.attn_vllm_config.parallel_config,
+                parallel_config=self.vllm_config.parallel_config,
                 transform_model_metadata=transform_model_metadata,
             ),
         ):

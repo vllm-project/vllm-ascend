@@ -1278,3 +1278,110 @@ def test_decode_capture_uses_request_rows(num_reqs, num_tokens):
     expected.append(None)
     generate.assert_called_once_with(*expected)
     assert speculator._lmhead_pad_size is None
+
+
+def test_dspark_build_attn_metadata_avoids_attn_vllm_config():
+    """Hot-path _build_attn_metadata must read parallel_config from vllm_config directly."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
+
+    class _NoAttnConfigDSpark(AscendDSparkSpeculator):
+        @property
+        def attn_vllm_config(self):
+            raise AssertionError("attn_vllm_config should not be accessed per step")
+
+    speculator = _NoAttnConfigDSpark.__new__(_NoAttnConfigDSpark)
+    parallel_cfg = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
+    speculator.vllm_config = SimpleNamespace(parallel_config=parallel_cfg)
+    speculator.input_buffers = SimpleNamespace(positions=torch.zeros(4, dtype=torch.int64))
+    speculator.attn_architecture = "MLA"
+    speculator.use_flashmla = True
+    speculator.use_dcp = False
+    speculator.use_a3_mla_sink = False
+    speculator.model_state = None
+    batch_desc = SimpleNamespace(num_reqs=1, num_tokens=4, cg_mode=CUDAGraphMode.FULL)
+    captured: dict[str, object] = {}
+
+    def fake_factory(*args, **kwargs):
+        captured["parallel_config"] = kwargs.get("parallel_config")
+        return nullcontext()
+
+    with (
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.dspark.speculator.build_attn_metadata_wrapper",
+            return_value=nullcontext(),
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.dspark.speculator.build_attn_metadata_factory",
+            side_effect=fake_factory,
+        ),
+        patch.object(DSparkSpeculator, "_build_attn_metadata", return_value=None),
+    ):
+        speculator._build_attn_metadata(
+            num_reqs=1,
+            batch_desc=batch_desc,
+            query_start_loc_np=np.array([0, 4], dtype=np.int32),
+            seq_lens_cpu_upper_bound=torch.tensor([4], dtype=torch.int32),
+            step=0,
+        )
+
+    assert captured["parallel_config"] is parallel_cfg
+
+
+def test_dflash_build_attn_metadata_avoids_attn_vllm_config():
+    """Hot-path DFlash _build_attn_metadata must read parallel_config from vllm_config directly."""
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+
+    from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
+
+    class _NoAttnConfigDFlash(AscendDFlashSpeculator):
+        @property
+        def attn_vllm_config(self):
+            raise AssertionError("attn_vllm_config should not be accessed per step")
+
+    speculator = _NoAttnConfigDFlash.__new__(_NoAttnConfigDFlash)
+    parallel_cfg = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
+    speculator.vllm_config = SimpleNamespace(
+        parallel_config=parallel_cfg,
+        model_config=SimpleNamespace(max_model_len=1024),
+    )
+    speculator.input_buffers = SimpleNamespace(
+        positions=torch.zeros(4, dtype=torch.int64),
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+    )
+    speculator.attn_architecture = "MLA"
+    speculator.use_flashmla = False
+    speculator.use_dcp = False
+    speculator.use_a3_mla_sink = False
+    speculator._windowed_flashmla_builders = []
+    speculator.num_speculative_steps = 4
+    speculator.sample_pos = torch.arange(1, 5, dtype=torch.int32)
+    speculator._prepare_draft_dcp_metadata_inputs = MagicMock(return_value=None)
+    batch_desc = SimpleNamespace(num_reqs=1, num_tokens=4, cg_mode=CUDAGraphMode.FULL)
+    captured: dict[str, object] = {}
+
+    def fake_factory(*args, **kwargs):
+        captured["parallel_config"] = kwargs.get("parallel_config")
+        return nullcontext()
+
+    with (
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.dflash.speculator.build_attn_metadata_wrapper",
+            return_value=nullcontext(),
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.dflash.speculator.build_attn_metadata_factory",
+            side_effect=fake_factory,
+        ),
+        patch.object(DFlashSpeculator, "_build_attn_metadata", return_value=None),
+    ):
+        speculator._build_attn_metadata(
+            num_reqs=1,
+            batch_desc=batch_desc,
+            query_start_loc_np=np.array([0, 4], dtype=np.int32),
+            seq_lens_cpu_upper_bound=torch.tensor([4], dtype=torch.int32),
+            step=0,
+        )
+
+    assert captured["parallel_config"] is parallel_cfg
