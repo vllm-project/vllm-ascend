@@ -28,7 +28,7 @@ import psutil
 import pytest
 import regex as re
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.requests import ClientDisconnect
 
@@ -464,6 +464,138 @@ def test_cancelled_callback_does_not_duplicate_prefill(monkeypatch):
         server = next(iter(state.scheduler.prefillers.values()))
         assert server.active_tokens == server.active_kv_cache == 0
         await state.cleanup_request_batch("parent")
+        assert not state.req_data_dict and not state.metaserver_dispatch_tasks
+        for backend in state.prefillers + state.decoders:
+            await backend.client.aclose()
+
+    asyncio.run(run())
+
+
+def test_failed_callback_does_not_redispatch_prefill(monkeypatch):
+    async def run():
+        state = proxy.ProxyState([("p", 1)], [("d", 1)])
+        monkeypatch.setattr(proxy, "proxy_state", state)
+        monkeypatch.setattr(proxy, "global_args", proxy.argparse.Namespace(max_retries=1, retry_delay=0), raising=False)
+        state.register_request_batch("parent", ["child"], {"prompt": "hi"}, 10, "/completions")
+        posts = []
+
+        def prefill(request):
+            posts.append(request.headers["x-request-id"])
+            return httpx.Response(500, json={})
+
+        await state.prefillers[0].client.aclose()
+        state.prefillers[0].client = httpx.AsyncClient(
+            base_url="http://p.invalid/v1", transport=httpx.MockTransport(prefill)
+        )
+        for _ in range(2):
+            with pytest.raises(HTTPException) as exc_info:
+                await proxy.metaserver(_FakeResponse({"request_id": "child"}))
+            assert exc_info.value.status_code == 502
+        assert posts == ["parent"]
+        server = next(iter(state.scheduler.prefillers.values()))
+        assert server.active_tokens == server.active_kv_cache == 0
+        await state.cleanup_request_batch("parent")
+        assert not state.req_data_dict and not state.metaserver_dispatch_tasks
+        for backend in state.prefillers + state.decoders:
+            await backend.client.aclose()
+
+    asyncio.run(run())
+
+
+def test_sequential_successful_callbacks_dispatch_prefill_once(monkeypatch):
+    async def run():
+        state = proxy.ProxyState([("p", 1)], [("d", 1)])
+        monkeypatch.setattr(proxy, "proxy_state", state)
+        monkeypatch.setattr(proxy, "global_args", proxy.argparse.Namespace(max_retries=1, retry_delay=0), raising=False)
+        state.register_request_batch("parent", ["child"], {"prompt": "hi"}, 10, "/completions")
+        posts = []
+
+        def prefill(request):
+            posts.append(request.headers["x-request-id"])
+            return httpx.Response(200, json={})
+
+        await state.prefillers[0].client.aclose()
+        state.prefillers[0].client = httpx.AsyncClient(
+            base_url="http://p.invalid/v1", transport=httpx.MockTransport(prefill)
+        )
+        for _ in range(2):
+            assert await proxy.metaserver(_FakeResponse({"request_id": "child"})) == {"status": "ok"}
+        assert posts == ["parent"]
+        server = next(iter(state.scheduler.prefillers.values()))
+        assert server.active_tokens == server.active_kv_cache == 0
+        await state.cleanup_request_batch("parent")
+        assert not state.req_data_dict and not state.metaserver_dispatch_tasks
+        for backend in state.prefillers + state.decoders:
+            await backend.client.aclose()
+
+    asyncio.run(run())
+
+
+def test_decoder_retry_uses_fresh_prefill_attempt(monkeypatch):
+    async def run():
+        state = proxy.ProxyState([("p", 1)], [("d", 1)])
+        monkeypatch.setattr(proxy, "proxy_state", state)
+        monkeypatch.setattr(
+            proxy,
+            "global_args",
+            proxy.argparse.Namespace(host="127.0.0.1", port=9000, max_retries=2, retry_delay=0),
+            raising=False,
+        )
+        prefill_posts = []
+
+        def prefill(request):
+            parent_id = request.headers["x-request-id"]
+            body = json.loads(request.content)
+            child_id = body["kv_transfer_params"]["request_id"]
+            prefill_posts.append((parent_id, child_id))
+            # Fail both P attempts for allocation A; let B succeed.
+            return httpx.Response(500 if len(prefill_posts) <= 2 else 200, json={})
+
+        await state.prefillers[0].client.aclose()
+        state.prefillers[0].client = httpx.AsyncClient(
+            base_url="http://p.invalid/v1", transport=httpx.MockTransport(prefill)
+        )
+        decoder_attempts = []
+
+        async def decoder(request):
+            parent_id = request.headers["x-request-id"]
+            decoder_attempts.append(parent_id)
+            child_id = f"cmpl-{parent_id}-0"
+            if len(decoder_attempts) == 1:
+                with pytest.raises(HTTPException) as exc_info:
+                    await proxy.metaserver(_FakeResponse({"request_id": child_id}))
+                assert exc_info.value.status_code == 502
+                return httpx.Response(500, json={})
+            assert await proxy.metaserver(_FakeResponse({"request_id": child_id})) == {"status": "ok"}
+            return httpx.Response(
+                200,
+                json={
+                    "id": "x",
+                    "choices": [{"text": "ok", "finish_reason": "stop", "stop_reason": "stop"}],
+                    "usage": {"completion_tokens": 1},
+                },
+            )
+
+        await state.decoders[0].client.aclose()
+        state.decoders[0].client = httpx.AsyncClient(
+            base_url="http://d.invalid/v1", transport=httpx.MockTransport(decoder)
+        )
+        response = await proxy._handle_completions(
+            "/completions", _FakeResponse({"model": "m", "prompt": "hi", "max_tokens": 2, "stream": False})
+        )
+        result = json.loads(response.body)
+        assert result["choices"][0]["text"] == "ok"
+        assert len(decoder_attempts) == 2
+        first_id, second_id = decoder_attempts
+        assert first_id != second_id
+        assert prefill_posts == [
+            (first_id, f"cmpl-{first_id}-0"),
+            (first_id, f"cmpl-{first_id}-0"),
+            (second_id, f"cmpl-{second_id}-0"),
+        ]
+        with pytest.raises(HTTPException) as exc_info:
+            await proxy.metaserver(_FakeResponse({"request_id": f"cmpl-{first_id}-0"}))
+        assert exc_info.value.status_code == 404
         assert not state.req_data_dict and not state.metaserver_dispatch_tasks
         for backend in state.prefillers + state.decoders:
             await backend.client.aclose()

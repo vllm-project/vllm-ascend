@@ -669,9 +669,14 @@ async def stream_service_response_with_retry(
     request_id: str,
     max_retries: int = 3,
     base_delay: float = 0.2,
+    on_retry: Callable[[], Awaitable[str]] | None = None,
 ):
-    headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
+    current_request_id = request_id
     for attempt in range(1, max_retries + 1):
+        headers = {
+            "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
+            "X-Request-Id": current_request_id,
+        }
         try:
             async with client.stream("POST", endpoint, json=req_data, headers=headers) as response:
                 response.raise_for_status()
@@ -684,6 +689,8 @@ async def stream_service_response_with_retry(
             if attempt < max_retries:
                 logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, e)
                 await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
+                if on_retry is not None:
+                    current_request_id = await on_retry()
             else:
                 logger.error("All %s attempts failed for streaming %s.", max_retries, endpoint)
                 raise e
@@ -696,6 +703,8 @@ async def stream_service_response_with_retry(
                 if attempt < max_retries:
                     logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, e)
                     await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
+                    if on_retry is not None:
+                        current_request_id = await on_retry()
                 else:
                     logger.error("All %s attempts failed for streaming %s.", max_retries, endpoint)
                     raise e
@@ -809,6 +818,31 @@ async def _handle_completions(api: str, request: Request):
             # a frame with choices ever arrived are tracked per decoder attempt.
             received_document = False
             final_document = None
+
+            async def rotate_decoder_attempt() -> str:
+                nonlocal attempt_id, cleanup_request_id
+                previous_attempt_id = attempt_id
+                prefiller = proxy_state.req_to_prefiller.get(previous_attempt_id, "-")
+                await proxy_state.cleanup_request_batch(previous_attempt_id)
+                attempt_id = await proxy_state.next_req_id()
+                cleanup_request_id = attempt_id
+                proxy_state.register_request_batch(
+                    attempt_id,
+                    get_api_request_ids(api, attempt_id, req_data),
+                    req_data,
+                    request_length,
+                    api,
+                )
+                logger.info(
+                    "[PD-RETRY] Decoder attempt failed before response; retrying with a fresh attempt: "
+                    "request_id=%s->%s, prefiller=%s, max_retries=%d",
+                    previous_attempt_id,
+                    attempt_id,
+                    prefiller,
+                    global_args.max_retries,
+                )
+                return attempt_id
+
             try:
                 while retry:
                     retry = False
@@ -825,6 +859,7 @@ async def _handle_completions(api: str, request: Request):
                         request_id=attempt_id,
                         max_retries=global_args.max_retries,
                         base_delay=global_args.retry_delay,
+                        on_retry=rotate_decoder_attempt,
                     )
                     async with aclosing(iter_response_frames(gen)) as frames:
                         async for frame in frames:
@@ -1167,9 +1202,6 @@ async def metaserver(request: Request):
         params_by_request_id[request_id] = kv_transfer_params
         expected_request_ids = proxy_state.metaserver_expected_ids[parent_request_id]
         dispatch_task = proxy_state.metaserver_dispatch_tasks.get(parent_request_id)
-        if dispatch_task is not None and dispatch_task.done():
-            if dispatch_task.cancelled() or dispatch_task.exception() is not None:
-                dispatch_task = None
         if dispatch_task is None and all(
             expected_request_id in params_by_request_id for expected_request_id in expected_request_ids
         ):
@@ -1192,8 +1224,14 @@ async def metaserver(request: Request):
         async with proxy_state.metaserver_lock:
             dispatch_task = proxy_state.metaserver_dispatch_tasks[parent_request_id]
 
+    if dispatch_task is None:
+        raise HTTPException(status_code=502, detail="Prefill dispatch failed")
     try:
         await asyncio.shield(dispatch_task)
+    except asyncio.CancelledError:
+        if dispatch_task.cancelled():
+            raise HTTPException(status_code=502, detail="Prefill dispatch failed") from None
+        raise
     except Exception as error:
         logger.exception("Post metaserver failed for parent request %s", parent_request_id)
         # The exception text stays server-side (logged above); the client gets
