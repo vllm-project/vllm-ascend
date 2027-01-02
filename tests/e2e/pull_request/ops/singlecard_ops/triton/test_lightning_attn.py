@@ -28,11 +28,12 @@ All kernels are exercised through the public APIs:
   - ``lightning_attention_npu`` (full function with d-dimension chunking)
   - ``AscendLightningAttentionKernel.jit_linear_forward_prefix``
 
-The naive reference implementations replicate the exact triton tiling
-algorithm (diagonal blocks -> KV parallel -> KV reduce -> non-diagonal)
-to ensure an apples-to-apples numerical comparison. Low-precision inputs use
-bounded random values and mirror the kernel's output stores to avoid comparing
-against an unrealistically precise PyTorch recurrence.
+The reference implementation evaluates the exact token-by-token causal linear
+attention recurrence in float64 rather than mirroring the tiled Triton kernels,
+so cross-block decay, feature-dimension chunking, and causal masking bugs
+cannot be masked by a circular reference. Low-precision inputs use bounded
+random values to account for the single intermediate output rounding between
+``_fwd_diag_kernel`` and ``_fwd_none_diag_kernel``.
 
 The production BailingMoE path promotes QKV to float32 before calling these
 kernels and commonly uses a float32 Mamba cache. Therefore larger accuracy
@@ -61,29 +62,27 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 # The triton lightning attention algorithm processes the sequence in BLOCK-sized
 # tiles and follows these steps:
-#   1. _fwd_diag_kernel   : causal attention within each diagonal block
-#   2. _fwd_kv_parallel   : per-block KV outer product, decayed to block end
-#   3. _fwd_kv_reduce     : prefix-sum across blocks, updates kv_history
+#   1. _fwd_diag_kernel      : causal attention within each diagonal block
+#   2. _fwd_kv_parallel      : per-block KV outer product, decayed to block end
+#   3. _fwd_kv_reduce        : prefix-sum across blocks, updates kv_history
 #   4. _fwd_none_diag_kernel : non-diagonal attention using prefix KV
 #
-# IMPORTANT: The non-diagonal kernel applies decay as exp(-s * t_in_block).
-# The references below mirror that tiled kernel convention directly rather
-# than using an equivalent-looking recurrence with a different history state.
+# The reference below evaluates the independent exact FP64 recurrence:
+#   S_t = exp(-s) * S_{t-1} + K_t^T V_t,   O_t = Q_t @ S_t
+# so any decay, chunking, or masking bug in the tiled kernels is caught directly.
 
 BLOCK_SIZE = 256
-DIAG_BLOCK_SIZE = 32
-KV_BLOCK_SIZE = 64
-TEST_INPUT_SCALE = 0.02
+TEST_INPUT_SCALE = 0.05
 TEST_DECAY_SCALE = 0.02
 SEMANTIC_INPUT_SCALE = 0.05
-FLOAT32_TOLERANCE = (1e-2, 1e-2)
-LOW_PRECISION_TOLERANCE = (5e-2, 5e-2)
+FLOAT32_TOLERANCE = (1e-3, 1e-3)
+LOW_PRECISION_TOLERANCE = (2e-2, 2e-3)
 
 
 def _round_like_kernel_store(x, dtype):
     """Mirror Triton stores to output dtype, then compare in float32."""
     if dtype == torch.float32:
-        return x
+        return x.float()
     return x.to(dtype).float()
 
 
@@ -95,195 +94,58 @@ def _rand_decay(h, device, scale=TEST_DECAY_SCALE):
     return torch.rand(h, dtype=torch.float32, device=device) * scale
 
 
-def _naive_triton_lightning_attention(q, k, v, s, kv_history, block_size=BLOCK_SIZE):
-    """Step-by-step replication of the triton tiling algorithm for a single
-    d-chunk.
+def _recurrence_lightning_attention_ref(q, k, v, s, kv_history, block_size=BLOCK_SIZE):
+    """Exact token-by-token FP64 recurrence reference for lightning attention.
 
-    This function mirrors the four-kernel pipeline used in
-    ``_attention.apply`` (a.k.a. ``lightning_attention_npu_``):
-      1. Diagonal blocks (within-block causal attention)
-      2. Per-block KV outer product (decayed to block end)
-      3. Prefix-sum reduce across blocks (updates kv_history in place)
-      4. Non-diagonal blocks (cross-block attention with prefix KV)
-
-    Args:
-        q: [b, h, n, d]  queries
-        k: [b, h, n, d]  keys
-        v: [b, h, n, e]  values
-        s: [1, h, 1, 1]  per-head decay rates
-        kv_history: [b, h, d, e]  accumulated KV state from previous steps
+    Evaluates:
+        S_{-1} = kv_history (or zeros)
+        S_t    = exp(-s) * S_{t-1} + K_t^T @ V_t
+        O_t    = Q_t @ S_t
 
     Returns:
-        (o, kv_return) where
-          o:         [b, h, n, e]  attention output
-          kv_return: [b, h, num_blocks + 1, d, e]  block KV plus final state
+        (o, kv_return) where:
+          o:         [b, h, n, e] attention output (cast to float32 after dtype store)
+          kv_return: [b, h, num_blocks + 1, d, e] exclusive per-block prefix states
+                     followed by the final state S_{n-1}
     """
     output_dtype = q.dtype
     b, h, n, d = q.shape
     e_dim = v.shape[-1]
 
-    q = q.float()
-    k = k.float()
-    v = v.float()
-    decay_rate = s.float().reshape(1, h, 1, 1)
+    q_f64 = q.detach().cpu().to(torch.float64)
+    k_f64 = k.detach().cpu().to(torch.float64)
+    v_f64 = v.detach().cpu().to(torch.float64)
+    decay_step = torch.exp(-s.detach().cpu().to(torch.float64).reshape(1, h, 1, 1))
+
+    if kv_history is None:
+        state = torch.zeros(b, h, d, e_dim, dtype=torch.float64)
+    else:
+        state = kv_history.detach().cpu().to(torch.float64).clone()
 
     num_blocks = (n + block_size - 1) // block_size
+    o = torch.zeros(b, h, n, e_dim, dtype=torch.float64)
+    kv_return = torch.empty(b, h, num_blocks + 1, d, e_dim, dtype=torch.float32)
 
-    # ---- Step 1: Diagonal blocks ----
-    # Mirror _fwd_diag_kernel's tiled matmul path. The recurrence is
-    # mathematically equivalent, but fp16/bf16 accumulation order differs.
-    o = torch.zeros(b, h, n, e_dim, dtype=torch.float32, device=q.device)
-    for block_idx in range(num_blocks):
-        blk_start = block_idx * block_size
-        blk_end = min(blk_start + block_size, n)
-        block_len = blk_end - blk_start
-        for q_start in range(0, block_len, DIAG_BLOCK_SIZE):
-            q_end = min(q_start + DIAG_BLOCK_SIZE, block_len)
-            q_block = q[:, :, blk_start + q_start : blk_start + q_end, :]
-            q_pos = torch.arange(q_start, q_end, dtype=torch.float32, device=q.device)
-            q_len = q_end - q_start
-            qkv = torch.zeros(b, h, q_len, e_dim, dtype=torch.float32, device=q.device)
+    for t in range(n):
+        if t % block_size == 0:
+            kv_return[:, :, t // block_size, :, :] = state.float()
+        state = decay_step * state + torch.einsum("bhd,bhe->bhde", k_f64[:, :, t, :], v_f64[:, :, t, :])
+        o[:, :, t, :] = torch.einsum("bhd,bhde->bhe", q_f64[:, :, t, :], state)
 
-            for kv_start in range(0, q_start + DIAG_BLOCK_SIZE, DIAG_BLOCK_SIZE):
-                kv_end = min(kv_start + DIAG_BLOCK_SIZE, block_len)
-                if kv_start >= kv_end:
-                    continue
+    kv_return[:, :, -1, :, :] = state.float()
+    return _round_like_kernel_store(o, output_dtype), kv_return
 
-                k_block = k[:, :, blk_start + kv_start : blk_start + kv_end, :]
-                v_block = v[:, :, blk_start + kv_start : blk_start + kv_end, :]
-                kv_pos = torch.arange(kv_start, kv_end, dtype=torch.float32, device=q.device)
-                kv_len = kv_end - kv_start
-                diff = q_pos[:, None] - kv_pos[None, :]
-                causal_mask = (diff >= 0).reshape(1, 1, q_len, kv_len)
-                decay = torch.exp(-decay_rate * diff.clamp_min(0).reshape(1, 1, q_len, kv_len))
-                decay = decay * causal_mask.to(torch.float32)
 
-                qk = torch.matmul(q_block, k_block.transpose(-1, -2)) * decay
-                qkv = qkv + torch.matmul(qk, v_block)
-
-            o[:, :, blk_start + q_start : blk_start + q_end, :] = _round_like_kernel_store(qkv, output_dtype)
-
-    # ---- Step 2: Per-block KV outer product ----
-    # For each block, accumulate K^T @ V with each row decayed to the end
-    # of that block. The last partial block uses the same left-shifted
-    # CBLOCK layout as _fwd_kv_parallel.
-    kv_block = torch.zeros(b, h, num_blocks, d, e_dim, dtype=torch.float32, device=q.device)
-    for block_idx in range(num_blocks):
-        blk_start = block_idx * block_size
-        blk_end = min(blk_start + block_size, n)
-        block_len = blk_end - blk_start
-        num_kv_blocks = min((block_len + KV_BLOCK_SIZE - 1) // KV_BLOCK_SIZE, block_size // KV_BLOCK_SIZE)
-        left_shift = num_kv_blocks * KV_BLOCK_SIZE - block_len
-        decay_start = (block_size // KV_BLOCK_SIZE - num_kv_blocks) * KV_BLOCK_SIZE
-
-        for kv_block_idx in range(num_kv_blocks):
-            row_offsets = torch.arange(KV_BLOCK_SIZE, device=q.device)
-            source_pos = kv_block_idx * KV_BLOCK_SIZE - left_shift + row_offsets
-            left_bound = (1 - kv_block_idx) * left_shift
-            valid = (row_offsets >= left_bound) & (source_pos >= 0) & (source_pos < block_len)
-            safe_pos = source_pos.clamp(0, max(block_len - 1, 0))
-            k_block = k[:, :, blk_start + safe_pos, :] * valid.reshape(1, 1, KV_BLOCK_SIZE, 1)
-            v_block = v[:, :, blk_start + safe_pos, :] * valid.reshape(1, 1, KV_BLOCK_SIZE, 1)
-            decay_pos = decay_start + kv_block_idx * KV_BLOCK_SIZE + row_offsets
-            k_decay = torch.exp(-decay_rate * (block_size - 1 - decay_pos).float().reshape(1, 1, KV_BLOCK_SIZE, 1))
-            weighted_k = k_block * k_decay
-            kv_block[:, :, block_idx, :, :] = kv_block[:, :, block_idx, :, :] + torch.matmul(
-                weighted_k.transpose(-1, -2),
-                v_block,
-            )
-
-    # ---- Step 3: Prefix-sum reduce across blocks ----
-    # Replicates _fwd_kv_reduce exactly:
-    #   kv_pre starts as the existing kv_history
-    #   For each block i:
-    #     block_decay = exp(-s * block_size)
-    #     store kv_pre into KV[i]
-    #     kv_pre = block_decay * kv_pre + kv_cur
-    kv = kv_block.clone()
-    kv_pre = kv_history.clone().float()
-    for i in range(num_blocks):
-        blk_size = min(n - i * block_size, block_size)
-        block_decay = torch.exp(-decay_rate * blk_size)  # [1, h, 1, 1]
-        kv_cur = kv[:, :, i, :, :].clone()
-        kv[:, :, i, :, :] = kv_pre
-        kv_pre = block_decay * kv_pre + kv_cur
-    kv_history_updated = kv_pre
-
-    # ---- Step 4: Non-diagonal blocks ----
-    # O[t] += Q[t] @ kv[block_idx] * exp(-s * t_local)
-    # Note: the triton kernel uses t_local (NOT t_local + 1),
-    # matching _fwd_none_diag_kernel's q_decay = exp(-s * (off_c*CBLOCK + c)).
-    for block_idx in range(num_blocks):
-        blk_start = block_idx * block_size
-        blk_end = min(blk_start + block_size, n)
-        block_len = blk_end - blk_start
-        for q_start in range(0, block_len, KV_BLOCK_SIZE):
-            q_end = min(q_start + KV_BLOCK_SIZE, block_len)
-            q_len = q_end - q_start
-            q_block = q[:, :, blk_start + q_start : blk_start + q_end, :]
-            q_pos = torch.arange(q_start, q_end, dtype=torch.float32, device=q.device)
-            q_decay = torch.exp(-decay_rate * q_pos.reshape(1, 1, q_len, 1))
-            nondiag = torch.matmul(q_block, kv[:, :, block_idx, :, :]) * q_decay
-            out_slice = o[:, :, blk_start + q_start : blk_start + q_end, :] + nondiag
-            o[:, :, blk_start + q_start : blk_start + q_end, :] = _round_like_kernel_store(out_slice, output_dtype)
-
-    return _round_like_kernel_store(o, output_dtype), torch.cat([kv, kv_history_updated.unsqueeze(2)], dim=2)
+def _naive_triton_lightning_attention(q, k, v, s, kv_history, block_size=BLOCK_SIZE):
+    """Independent recurrence reference for single-chunk ``lightning_attention_npu_``."""
+    return _recurrence_lightning_attention_ref(q, k, v, s, kv_history, block_size=block_size)
 
 
 def _naive_lightning_attention_npu(q, k, v, ed, block_size, kv_history):
-    """Naive reference that replicates ``lightning_attention_npu``.
-
-    Handles the d-dimension chunking in the same way as the real
-    implementation so that the comparison is apples-to-apples.
-    """
-    d = q.shape[-1]
-    e_dim = v.shape[-1]
-
+    """Independent recurrence reference for ``lightning_attention_npu``."""
     if ed.dim() == 1:
         ed = ed.view(1, -1, 1, 1)
-
-    m = 128 if d >= 128 else 64
-    arr = [m * i for i in range(d // m + 1)]
-    if arr[-1] != d:
-        arr.append(d)
-
-    if kv_history is None:
-        kv_history = torch.zeros(
-            (q.shape[0], q.shape[1], d, e_dim),
-            dtype=torch.float32,
-            device=q.device,
-        )
-    else:
-        kv_history = kv_history.clone().contiguous().float()
-
-    output = torch.zeros(
-        q.shape[0],
-        q.shape[1],
-        q.shape[2],
-        e_dim,
-        dtype=torch.float32,
-        device=q.device,
-    )
-
-    kv_state = None
-    for i in range(len(arr) - 1):
-        s_idx = arr[i]
-        e_idx = arr[i + 1]
-        q1 = q[..., s_idx:e_idx]
-        k1 = k[..., s_idx:e_idx]
-        kv_history_chunk = kv_history[:, :, s_idx:e_idx, :]
-        o, kv_state = _naive_triton_lightning_attention(
-            q1,
-            k1,
-            v,
-            ed,
-            kv_history_chunk,
-            block_size=block_size,
-        )
-        output = _round_like_kernel_store(output + o, q.dtype)
-        kv_history[:, :, s_idx:e_idx, :] = kv_state[:, :, -1, :, :]
-
-    return output, kv_state
+    return _recurrence_lightning_attention_ref(q, k, v, ed, kv_history, block_size=block_size)
 
 
 def _naive_jit_linear_forward_prefix(q, k, v, kv_caches, slope_rate, block_size, layer_idx=None):
@@ -957,6 +819,197 @@ def test_lightning_attention_decay_effect():
         rtol=1e-3,
         atol=1e-3,
     )
+
+    gc.collect()
+    torch.npu.empty_cache()
+    torch.npu.reset_peak_memory_stats()
+
+
+# ---------------------------------------------------------------------------
+# Regressions for cross-block decay, feature splitting, and causal non-finite
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+def test_lightning_attention_cross_block_decay_and_chunked_prefill():
+    """Verify exact cross-block decay (vLLM #63446), empty/boundary lengths,
+    and arbitrary-split chunked-prefill invariance.
+
+    Shapes are reused across sub-checks to stay well within the nightly
+    compilation budget.
+    """
+    torch.manual_seed(42)
+    init_device_properties_triton()
+    device = "npu"
+
+    # 1. Exact block-boundary probe: unit key/value at t=255, unit query at t=256,
+    #    slope=1.0 -> weight must be exp(-1), not 1.0 (reuses (1, 4, 257, 64, 64)).
+    q_b = torch.zeros((1, 4, 257, 64), dtype=torch.float32, device=device)
+    k_b = torch.zeros((1, 4, 257, 64), dtype=torch.float32, device=device)
+    v_b = torch.zeros((1, 4, 257, 64), dtype=torch.float32, device=device)
+    k_b[0, 0, 255, 0] = 1.0
+    v_b[0, 0, 255, 0] = 1.0
+    q_b[0, 0, 256, 0] = 1.0
+    s_b = torch.tensor([1.0, 0.5, 0.1, 0.0], dtype=torch.float32, device=device)
+    o_b, _ = lightning_attention_npu(q_b, k_b, v_b, s_b, block_size=256, kv_history=None)
+    expected = torch.tensor(torch.exp(torch.tensor(-1.0)).item(), dtype=torch.float32)
+    torch.testing.assert_close(o_b[0, 0, 256, 0].cpu(), expected, rtol=1e-4, atol=1e-4)
+
+    # 2. Empty sequence (n=0) and boundary lengths (1, 255, 257) against FP64 recurrence.
+    for n in (0, 1, 255, 257):
+        q = _randn((1, 4, n, 64), torch.float32, device, scale=SEMANTIC_INPUT_SCALE)
+        k = _randn((1, 4, n, 64), torch.float32, device, scale=SEMANTIC_INPUT_SCALE)
+        v = _randn((1, 4, n, 64), torch.float32, device, scale=SEMANTIC_INPUT_SCALE)
+        ed = torch.tensor([0.0, 0.01, 0.5, 0.917], dtype=torch.float32, device=device)
+        kv_hist = _randn((1, 4, 64, 64), torch.float32, device, scale=SEMANTIC_INPUT_SCALE)
+
+        o_triton, kv_triton = lightning_attention_npu(q, k, v, ed, block_size=256, kv_history=kv_hist.clone())
+        o_ref, kv_ref = _recurrence_lightning_attention_ref(q, k, v, ed, kv_hist)
+        assert o_triton.shape == (1, 4, n, 64)
+        assert kv_triton.shape == kv_ref.shape
+        torch.testing.assert_close(o_triton.cpu(), o_ref.cpu(), rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(kv_triton.cpu(), kv_ref.cpu(), rtol=1e-3, atol=1e-3)
+
+    # 3. Non-256-aligned chunked-prefill equivalence: 128 + 128 == 256
+    #    (reuses (1, 4, 128, 128, 128) and (1, 4, 256, 128, 128) already compiled above).
+    q = _randn((1, 4, 256, 128), torch.float32, device, scale=SEMANTIC_INPUT_SCALE)
+    k = _randn((1, 4, 256, 128), torch.float32, device, scale=SEMANTIC_INPUT_SCALE)
+    v = _randn((1, 4, 256, 128), torch.float32, device, scale=SEMANTIC_INPUT_SCALE)
+    ed = torch.tensor([0.0, 0.05, 0.3, 0.8], dtype=torch.float32, device=device)
+    kv_init = _randn((1, 4, 128, 128), torch.float32, device, scale=SEMANTIC_INPUT_SCALE)
+
+    o_full, kv_full = lightning_attention_npu(q, k, v, ed, block_size=256, kv_history=kv_init.clone())
+    o_p1, kv_p1 = lightning_attention_npu(
+        q[:, :, :128], k[:, :, :128], v[:, :, :128], ed, block_size=256, kv_history=kv_init.clone()
+    )
+    o_p2, kv_p2 = lightning_attention_npu(
+        q[:, :, 128:], k[:, :, 128:], v[:, :, 128:], ed, block_size=256, kv_history=kv_p1[:, :, -1].clone()
+    )
+    torch.testing.assert_close(torch.cat([o_p1, o_p2], dim=2).cpu(), o_full.cpu(), rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(kv_p2[:, :, -1].cpu(), kv_full[:, :, -1].cpu(), rtol=1e-3, atol=1e-3)
+
+    gc.collect()
+    torch.npu.empty_cache()
+    torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.parametrize("qk_size", [256, 384])
+def test_lightning_attention_feature_split(qk_size):
+    """Verify d > 128 feature chunking slices kv_history per chunk and
+    concatenates returned KV states along the feature axis (vLLM #72895)."""
+    torch.manual_seed(42)
+    init_device_properties_triton()
+    device = "npu"
+
+    b, h, n, e_dim = 1, 4, 257, 64
+    q = _randn((b, h, n, qk_size), torch.float32, device, scale=SEMANTIC_INPUT_SCALE)
+    k = _randn((b, h, n, qk_size), torch.float32, device, scale=SEMANTIC_INPUT_SCALE)
+    v = _randn((b, h, n, e_dim), torch.float32, device, scale=SEMANTIC_INPUT_SCALE)
+    ed = torch.tensor([0.0, 0.01, 0.5, 0.917], dtype=torch.float32, device=device)
+
+    for with_history in (False, True):
+        kv_hist = (
+            _randn((b, h, qk_size, e_dim), torch.float32, device, scale=SEMANTIC_INPUT_SCALE) if with_history else None
+        )
+        o_triton, kv_triton = lightning_attention_npu(
+            q, k, v, ed, block_size=256, kv_history=None if kv_hist is None else kv_hist.clone()
+        )
+        o_ref, kv_ref = _recurrence_lightning_attention_ref(q, k, v, ed, kv_hist)
+
+        assert o_triton.shape == (b, h, n, e_dim)
+        assert kv_triton.shape == (b, h, (n + BLOCK_SIZE - 1) // BLOCK_SIZE + 1, qk_size, e_dim)
+        torch.testing.assert_close(o_triton.cpu(), o_ref.cpu(), rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(kv_triton.cpu(), kv_ref.cpu(), rtol=1e-3, atol=1e-3)
+
+    gc.collect()
+    torch.npu.empty_cache()
+    torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+def test_lightning_attention_causal_future_nonfinite():
+    """Verify future NaN/Inf in K or V under causal masking cannot poison
+    earlier token outputs while preserving exact IEEE-754 semantics for t >= t_bad.
+
+    Reuses (1, 4, 128, 64, 64) and (1, 4, 257, 64, 64) compiled by earlier tests.
+    """
+    init_device_properties_triton()
+    device = "npu"
+
+    b, h, n, d, e_dim = 1, 4, 128, 64, 64
+    q_base = torch.ones((b, h, n, d), dtype=torch.float32, device=device)
+    k_base = torch.ones((b, h, n, d), dtype=torch.float32, device=device)
+    v_base = torch.ones((b, h, n, e_dim), dtype=torch.float32, device=device)
+    ed = torch.zeros((h,), dtype=torch.float32, device=device)
+
+    # 1. Future NaN in K at t=1 must leave t=0 at 64.0 and poison t>=1.
+    k_nan = k_base.clone()
+    k_nan[:, :, 1, :] = float("nan")
+    o_k_nan, _ = lightning_attention_npu(q_base, k_nan, v_base, ed, block_size=256, kv_history=None)
+    torch.testing.assert_close(o_k_nan[0, 0, 0].cpu(), torch.full((e_dim,), 64.0), rtol=1e-5, atol=1e-5)
+    assert torch.isnan(o_k_nan[0, 0, 1:]).all()
+
+    # 2. Future NaN in a single column of V at t=1 must leave t=0 and other columns clean.
+    v_nan = v_base.clone()
+    v_nan[:, :, 1, 0] = float("nan")
+    o_v_nan, _ = lightning_attention_npu(q_base, k_base, v_nan, ed, block_size=256, kv_history=None)
+    torch.testing.assert_close(o_v_nan[0, 0, 0].cpu(), torch.full((e_dim,), 64.0), rtol=1e-5, atol=1e-5)
+    assert torch.isnan(o_v_nan[0, 0, 1:, 0]).all()
+    torch.testing.assert_close(o_v_nan[0, 0, 1, 1:].cpu(), torch.full((e_dim - 1,), 128.0), rtol=1e-5, atol=1e-5)
+
+    # 3. Future +inf in V at t=1 and K at t=1, plus IEEE-754 (+inf)*(+inf)=+inf,
+    #    0*(-inf)=NaN, and (+inf)+(-inf)=NaN.
+    v_inf = v_base.clone()
+    v_inf[:, :, 1, 0] = float("inf")
+    o_v_inf, _ = lightning_attention_npu(q_base, k_base, v_inf, ed, block_size=256, kv_history=None)
+    torch.testing.assert_close(o_v_inf[0, 0, 0].cpu(), torch.full((e_dim,), 64.0), rtol=1e-5, atol=1e-5)
+    assert torch.isposinf(o_v_inf[0, 0, 1:, 0]).all()
+    torch.testing.assert_close(o_v_inf[0, 0, 1, 1:].cpu(), torch.full((e_dim - 1,), 128.0), rtol=1e-5, atol=1e-5)
+
+    k_inf = k_base.clone()
+    k_inf[:, :, 1, :] = float("inf")
+    o_k_inf, _ = lightning_attention_npu(q_base, k_inf, v_base, ed, block_size=256, kv_history=None)
+    torch.testing.assert_close(o_k_inf[0, 0, 0].cpu(), torch.full((e_dim,), 64.0), rtol=1e-5, atol=1e-5)
+    assert torch.isposinf(o_k_inf[0, 0, 1:]).all()
+
+    # (+inf) * (+inf) -> +inf (not NaN); (+inf) + (-inf) -> NaN.
+    o_inf_inf, _ = lightning_attention_npu(q_base, k_inf, v_inf, ed, block_size=256, kv_history=None)
+    torch.testing.assert_close(o_inf_inf[0, 0, 0].cpu(), torch.full((e_dim,), 64.0), rtol=1e-5, atol=1e-5)
+    assert torch.isposinf(o_inf_inf[0, 0, 1, 0])
+
+    v_cancel = v_base.clone()
+    v_cancel[:, :, 1, 0] = float("inf")
+    v_cancel[:, :, 2, 0] = float("-inf")
+    o_cancel, _ = lightning_attention_npu(q_base, k_base, v_cancel, ed, block_size=256, kv_history=None)
+    torch.testing.assert_close(o_cancel[0, 0, 0].cpu(), torch.full((e_dim,), 64.0), rtol=1e-5, atol=1e-5)
+    assert torch.isposinf(o_cancel[0, 0, 1, 0])
+    assert torch.isnan(o_cancel[0, 0, 2, 0])
+
+    q_zero = q_base.clone()
+    q_zero[:, :, 1, :] = 0.0
+    v_ninf = v_base.clone()
+    v_ninf[:, :, 1, 0] = float("-inf")
+    o_zinf, _ = lightning_attention_npu(q_zero, k_base, v_ninf, ed, block_size=256, kv_history=None)
+    torch.testing.assert_close(o_zinf[0, 0, 0, 0].cpu(), torch.tensor(64.0), rtol=1e-5, atol=1e-5)
+    assert torch.isnan(o_zinf[0, 0, 1, 0])
+
+    # 4. Cross-block future NaN at t=256 (block 1) leaves block 0 (t<=255) finite;
+    #    reuses (1, 4, 257, 64, 64).
+    q_cb = torch.ones((1, 4, 257, 64), dtype=torch.float32, device=device)
+    k_cb = torch.ones((1, 4, 257, 64), dtype=torch.float32, device=device)
+    v_cb = torch.ones((1, 4, 257, 64), dtype=torch.float32, device=device)
+    v_cb[:, :, 256, :] = float("nan")
+    o_cb, _ = lightning_attention_npu(q_cb, k_cb, v_cb, ed, block_size=256, kv_history=None)
+    assert torch.isfinite(o_cb[:, :, :256, :]).all()
+    torch.testing.assert_close(o_cb[0, 0, 255].cpu(), torch.full((64,), 256.0 * 64.0), rtol=1e-3, atol=1e-3)
+    assert torch.isnan(o_cb[0, 0, 256]).all()
 
     gc.collect()
     torch.npu.empty_cache()
