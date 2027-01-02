@@ -1,0 +1,9 @@
+pr: 28828
+entries:
+  - category: performance
+    text: >-
+      On Ascend A2 and A3, INT8 QFA automatically skips the extra output
+      copy for contiguous BF16 buffers when FlashInfer supports `out`.
+      Profiling Qwen3.5-397B on A3 (TP4) showed 15 fewer copies per rank
+      per step. Those copies took a combined average of 148 μs per prefill
+      step (256 tokens) and 11 μs per decode step (24 tokens).

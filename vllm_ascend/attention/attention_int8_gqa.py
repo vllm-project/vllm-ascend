@@ -24,6 +24,7 @@ prefill alike.
 """
 
 from dataclasses import replace
+from inspect import Parameter, signature
 from typing import TYPE_CHECKING
 
 import torch
@@ -56,6 +57,17 @@ QFA_INT8_SCALE_LEVEL = 127.0
 QFA_MASK_NO_MASK = 0
 QFA_MASK_CAUSAL = 3
 QFA_INT8_NZ_DIM_FRAG = 32
+
+
+def _supports_qfa_out() -> bool:
+    """Older FlashInfer wheels may only expose the allocating API."""
+    from flashinfer import quant_flash_attn
+
+    try:
+        out = signature(quant_flash_attn).parameters.get("out")
+    except (TypeError, ValueError):
+        return False
+    return out is not None and out.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
 
 
 def _validate_qfa_int8_packet(head_dim: int, block_size: int) -> None:
@@ -132,19 +144,21 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._validate_supported_config()
-        logger.info_once(
-            "A3 QFA INT8 KV cache attention enabled (--kv-cache-dtype "
-            "int8 with the QK_INT8_DYNAMIC_V_INT8 quant_type); one QFA "
-            "call per step for decode and prefill alike. KV written via "
-            "the triton scatter kernels over the packet views."
-        )
         # Build the constants eagerly so their host-to-device copies happen
         # during module setup instead of inside a graph capture window
         # (aclrtMemcpy is rejected in GLOBAL capture). The helpers below keep
         # the lazy device-change fallback.
         device = torch.device("npu", torch.npu.current_device())
-        self._p_scale = torch.tensor([QFA_INT8_SCALE_LEVEL], dtype=torch.float32, device=device)
+        self._p_scale: torch.Tensor | None = None
+        self._capture_safe_constants(device)
         self._ones_v_scale = torch.ones(self.num_kv_heads, dtype=torch.float32, device=device)
+        logger.info_once(
+            "A3 QFA INT8 KV cache attention enabled (--kv-cache-dtype "
+            "int8 with the QK_INT8_DYNAMIC_V_INT8 quant_type); one QFA "
+            "call per step for decode and prefill alike. KV written via "
+            "the triton scatter kernels over the packet views. FlashInfer out support: %s.",
+            self._empty_lse is not None,
+        )
 
     def _validate_supported_config(self) -> None:
         """Reject unsupported combinations up front (review findings).
@@ -166,9 +180,11 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             )
 
     def _capture_safe_constants(self, device):
-        """p_scale, built once per device."""
+        """Build the scale and optional FlashInfer output placeholder once per device."""
         if self._p_scale is None or self._p_scale.device != device:
             self._p_scale = torch.tensor([QFA_INT8_SCALE_LEVEL], dtype=torch.float32, device=device)
+            # FlashInfer requires both outputs, even with return_softmax_lse=False.
+            self._empty_lse = torch.empty(0, dtype=torch.float32, device=device) if _supports_qfa_out() else None
         return self._p_scale
 
     # ------------------------------------------------------------------
@@ -442,6 +458,16 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         with attention_transfer_window():
             options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
             paged_metadata = self._step_paged_metadata(attn_metadata, options)
+            dest = output[:num_tokens]
+            direct_out = (
+                self._empty_lse is not None
+                and dest.dtype == torch.bfloat16
+                and dest.shape == (num_tokens, self.num_heads, self.head_size)
+                and dest.is_contiguous()
+            )
+            if direct_out:
+                # The step options are shared across layers. Keep this layer's buffer local.
+                options = dict(options, out=(dest, self._empty_lse))
             attn_out, _ = flashinfer.quant_flash_attn(
                 q_int8,
                 k_nz,
@@ -457,7 +483,8 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 win_right=-1,
                 **options,
             )
-            output[:num_tokens] = attn_out.view(num_tokens, self.num_heads, self.head_size)
+            if not direct_out:
+                dest.copy_(attn_out.view(num_tokens, self.num_heads, self.head_size))
             return output
 
     def _qfa_block_table(self, attn_metadata, batch_size: int) -> torch.Tensor:
