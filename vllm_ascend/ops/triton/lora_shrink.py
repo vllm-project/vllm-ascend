@@ -7,6 +7,8 @@ from collections.abc import Callable
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.lora import use_batch_invariant_lora
+
 # The default Triton-Ascend launch limits the flattened grid (coreDim)
 # to UINT16_MAX. Do not require TRITON_ALL_BLOCKS_PARALLEL for larger grids.
 _MAX_GRID = 65535
@@ -269,20 +271,43 @@ def _sgmv_vector_kernel(
         tl.store(out_ptr + row * RANK + r, tl.sum(acc, axis=0) * scale)
 
 
+@triton.jit(do_not_specialize=["rows"])
+def _segment_ids_kernel(ids_ptr, lengths_ptr, starts_ptr, out_ptr, rows, BLOCK: tl.constexpr):
+    first, size, slot = _segment(ids_ptr, lengths_ptr, starts_ptr, tl.program_id(0), rows)
+    for block in range(tl.cdiv(size, BLOCK)):
+        local = block * BLOCK + tl.arange(0, BLOCK)
+        tl.store(out_ptr + first + local, slot, mask=(first >= 0) & (local < size))
+
+
+def _token_ids(ids, lengths, starts, rows):
+    # Direct SGMV calls only. Punica already provides live token IDs in BI
+    # mode. Keep padding inactive and reread segment boundaries on replay.
+    token_ids = torch.full((rows,), -1, device=ids.device, dtype=ids.dtype)
+    starts = _segment_starts(lengths, starts)
+    _segment_ids_kernel[(ids.numel(),)](ids, lengths, starts, token_ids, rows, 256)
+    return token_ids
+
+
 def _launch_bgmv(x, a, ids, out, scale):
     rows, hidden = x.shape
     slots, rank = a.size(0), out.size(1)
     block_m = 16 if rows <= 32 else 32 if rows <= 128 or rank == 64 else 64
     blocks = triton.cdiv(rows, block_m)
     # Computing both slots pays off only when many rows can share their weights.
-    use_dot = (rows >= 256 and rank == 8) or (rows >= 32 and rank >= 16)
+    invariant = use_batch_invariant_lora()
+    use_dot = not invariant and ((rows >= 256 and rank == 8) or (rows >= 32 and rank >= 16))
     if use_dot and slots <= 2 and blocks <= _MAX_GRID:
         _bgmv_dot_kernel[(blocks,)](
             x, a, ids, out, scale, rows, x.stride(0), slots, hidden, rank, block_m, max(16, rank), 256
         )
-    elif rows >= 4 and rank >= 8:
-        block_r = 8 if rows >= 16 else 4
-        block_k = min(8192 // block_r, triton.next_power_of_2(hidden))
+    elif rank >= 8 and (invariant or rows >= 4):
+        # All supported ranks here are multiples of eight. Smaller TP shards
+        # always use the single-output vector reduction below.
+        if invariant:
+            block_r, block_k = 8, 1024
+        else:
+            block_r = 8 if rows >= 16 else 4
+            block_k = min(8192 // block_r, triton.next_power_of_2(hidden))
         jobs = rows * (rank // block_r)
         _launch(
             _bgmv_rows_kernel,
@@ -410,8 +435,11 @@ def try_lora_shrink(
             or lengths.shape != ids.shape
             or not lengths.is_contiguous()
             or not 0 < ids.numel() <= _MAX_GRID
-            or (rows <= 4 and ids.numel() * rows * rank > _MAX_GRID)
+            or (rows <= 4 and ids.numel() * rows * rank > _MAX_GRID and not use_batch_invariant_lora())
         ):
             return False
-        _launch_sgmv(x, a, ids, lengths, out, scale, max_len, starts)
+        if use_batch_invariant_lora():
+            _launch_bgmv(x, a, _token_ids(ids, lengths, starts, rows), out, scale)
+        else:
+            _launch_sgmv(x, a, ids, lengths, out, scale, max_len, starts)
     return True

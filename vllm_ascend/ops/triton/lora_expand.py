@@ -6,7 +6,8 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.ops.triton.lora_shrink import _MAX_GRID, _launch, _launch_sgmv, _segment, _segment_starts
+from vllm_ascend.lora import use_batch_invariant_lora
+from vllm_ascend.ops.triton.lora_shrink import _MAX_GRID, _launch, _launch_sgmv, _segment, _segment_starts, _token_ids
 
 
 @triton.jit
@@ -191,7 +192,8 @@ def _bgmv_linear_kernel(
 def _can_run_linear(x, weights_a, weights_b, y, ids, widths):
     rows, hidden = x.shape
     if (
-        not 8 < hidden <= 8192
+        use_batch_invariant_lora()
+        or not 8 < hidden <= 8192
         or sum(widths) > y.size(1)
         or ids.dtype != torch.int64
         or y.size(0) != rows
@@ -326,6 +328,9 @@ def try_lora_expand(
     if not rows or not width:
         return True
 
+    if lengths is not None and use_batch_invariant_lora():
+        ids = _token_ids(ids, lengths, starts, rows)
+        lengths = None
     return _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len, starts)
 
 
@@ -349,7 +354,14 @@ def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len, st
         # A5's unified buffer, including partial tiles of a narrow slice.
         block_m = 32
         blocks = triton.cdiv(rows, block_m) * triton.cdiv(width, 128)
-        if rows >= 64 and slots <= 2 and rank >= 16 and width >= 256 and blocks <= _MAX_GRID:
+        if (
+            rows >= 64
+            and slots <= 2
+            and rank >= 16
+            and width >= 256
+            and blocks <= _MAX_GRID
+            and not use_batch_invariant_lora()
+        ):
             _expand_bgmv_dot_kernel[(blocks,)](
                 z, b, ids, y, rows, stride, offset, b_stride, slots, width, rank, block_m, 128, add_inputs
             )

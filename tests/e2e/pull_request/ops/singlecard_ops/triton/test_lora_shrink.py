@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from unittest.mock import patch
+
 import pytest
 import torch
+from vllm import envs
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -76,3 +79,29 @@ def test_lora_shrink_replay(rows, hidden, rank, slots, segmented, dtype):
         actual = out.cpu()
         torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
         assert torch.equal(actual[mapping < 0], expected[mapping < 0])
+
+
+@pytest.mark.parametrize("rank", [1, 2, 4, 8, 16, 32, 64])
+@patch.object(envs, "VLLM_BATCH_INVARIANT", True)
+def test_lora_shrink_batch_invariance(rank):
+    if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip("The Triton Shrink path targets A3 and A5")
+    # Ranks 1, 2 and 4 also arise when fully sharding rank 8 over TP8, TP4 and TP2.
+    gen = torch.Generator().manual_seed(24523)
+    x = torch.randn(1, 2048, generator=gen).half().npu()
+    a = torch.randn(2, rank, 2048, generator=gen).half().npu()
+    ids = torch.tensor([1, -1, 0, 1], device="npu")
+    single = torch.zeros(1, rank, device="npu")
+    assert try_lora_shrink(x, a, single, ids[:1], 0.5)
+    assert single.cpu().abs().max() > 0
+
+    # Cross both the segmented and the 32-row decode dot thresholds.
+    lengths = torch.tensor([1, 1, 0, 30], device="npu")
+    tokens = torch.ones(32, device="npu", dtype=torch.long)
+    tokens[1] = -1
+    expected = single.cpu().repeat(32, 1)
+    expected[1] = -3
+    for slots, sizes in ((tokens, None), (ids, lengths)):
+        out = torch.full((32, rank), -3.0, device="npu")
+        assert try_lora_shrink(x.repeat(32, 1), a, out, slots, 0.5, sizes, 30)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)

@@ -2,12 +2,17 @@
 
 import gc
 import itertools
+from unittest.mock import patch
 
 import pytest
 import torch
+from vllm import envs
+from vllm.config import LoRAConfig
+from vllm.lora.layers.utils import LoRAMapping
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.lora import triton_ops
 from vllm_ascend.lora.lora_ops import (
     _LORA_TRITON_BLOCK_K,
     _LORA_TRITON_K_SPLIT,
@@ -16,6 +21,8 @@ from vllm_ascend.lora.lora_ops import (
     _lora_expand_sliced_kernel,
     _lora_shrink_splitk_kernel,
 )
+from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
+from vllm_ascend.ops.triton import lora_expand, lora_shrink
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 # TP-local Qwen3.5-27B inference shapes. The single-slice case covers the
@@ -227,10 +234,8 @@ def test_lora_linear_triton_accuracy(
 @torch.inference_mode()
 def test_lora_linear_triton_v2_aclgraph_capture_and_no_lora_skip() -> None:
     from types import SimpleNamespace
-    from unittest.mock import patch
 
     from vllm_ascend.lora import lora_ops
-    from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 
     torch.manual_seed(456)
     token_count = 8
@@ -352,3 +357,60 @@ def test_lora_linear_triton_v2_aclgraph_capture_and_no_lora_skip() -> None:
     del graph, base_graph, wrapper, x, y, y_initial, y_base, first_replay
     gc.collect()
     torch.npu.empty_cache()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3/A5"
+)
+@pytest.mark.parametrize("rank", [1, 8, 16, 32, 64, 320])
+@torch.inference_mode()
+@patch.object(envs, "VLLM_BATCH_INVARIANT", True)
+def test_lora_linear_batch_invariance(rank: int) -> None:
+    # For rank 8 the third draw crosses a BF16 rounding boundary at column 1933 for
+    # fused decode vs. segmented prefill on A3. Keep the two CPU streams independent.
+    weights = torch.Generator().manual_seed(24523)
+    inputs = torch.Generator().manual_seed(24520)
+    for _ in range(3):
+        a = (torch.randn(1, 1, rank, 2048, generator=weights) * 0.05).bfloat16()
+        b = (torch.randn(1, 1, 3072, rank, generator=weights) * 0.05).bfloat16()
+        x = torch.randn(33, 2048, generator=inputs).bfloat16()[0]
+        base = torch.randn(33, 3072, generator=inputs).bfloat16()[0]
+
+    sizes = (4, 5, 33, 257) if rank == 8 else (5, 33, 64)
+    wrapper = PunicaWrapperNPU(max(sizes), 4, "npu", lora_config=LoRAConfig(max_loras=2, max_lora_rank=rank))
+    bank_a = torch.cat((a, a)).npu()
+    bank_b = torch.cat((b, -b)).npu()
+
+    def run(ids: tuple[int, ...]) -> torch.Tensor:
+        rows = len(ids)
+        # One decode row followed by up to three prompt segments. ID 0 maps to slot -1.
+        prompts = ids[:1] + tuple(key for key, _ in itertools.groupby(ids[1:]))
+        mapping = LoRAMapping(ids, prompts, is_prefill=rows > 1)
+        wrapper.update_metadata(mapping, [1, 2], 3, 102400)
+        y = base.repeat(rows, 1).npu()
+        wrapper.add_lora_linear(y, x.repeat(rows, 1).npu(), (bank_a,), (bank_b,), 1.0, (3072,))
+        return y.cpu()
+
+    with (
+        patch.object(lora_shrink, "_launch", wraps=lora_shrink._launch) as shrink,
+        patch.object(lora_expand, "_launch", wraps=lora_expand._launch) as expand,
+        patch.object(triton_ops, "bmm_batch_invariant", wraps=triton_ops.bmm_batch_invariant) as bmm,
+    ):
+        singles = torch.stack((base, run((1,))[0], run((2,))[0]))
+        delta = b[0, 0].float() @ (a[0, 0].float() @ x.float())
+        expected = base.float() + torch.stack((delta, -delta))
+        torch.testing.assert_close(singles[1:].float(), expected, rtol=0.005, atol=1e-5)
+        for rows in sizes:
+            for ids in ((1,) * rows, (1, 2, 0) + (1,) * (rows - 3)):
+                torch.testing.assert_close(run(ids), singles[list(ids)], rtol=0, atol=0)
+
+    # Check both hybrid (rank 1) and full (rank 320) BI fallback, including
+    # direct Punica calls where the global aten::bmm hook is not installed.
+    calls = 2 + 2 * len(sizes)
+    if rank in (1, 320):
+        assert bmm.called and not expand.called
+        assert shrink.call_count == (calls if rank == 1 else 0)
+    else:
+        assert not bmm.called
+        assert [call.args[0] for call in shrink.call_args_list] == [lora_shrink._bgmv_rows_kernel] * calls
+        assert [call.args[0] for call in expand.call_args_list] == [lora_expand._expand_vector_kernel] * calls
