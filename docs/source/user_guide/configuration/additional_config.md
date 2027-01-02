@@ -365,6 +365,11 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | `fuse_norm_quant`  | bool | `True` | Whether to enable fuse_norm_quant pass. |
 | `fuse_qknorm_rope` | bool | `True` | Whether to enable fuse_qknorm_rope pass. If Triton is not in the environment, set it to False. |
 | `fuse_muls_add` | bool | `True` | Whether to enable fuse_muls_add pass.|
+| `prefill_piecewise_preserve_triton_block_batching` | bool | `False` | Preserve the warmed-up Triton block-batching selection during PIECEWISE capture for the selected prefill token counts. |
+| `prefill_piecewise_preserve_block_batching_sizes` | list[int] or null | `null` | Positive token counts from the resolved prefill grid. Use the TP-aligned sizes when sequence parallelism is enabled. An empty list selects no captures. With `null`, select prefill sizes outside the shared grid. |
+
+For short Qwen4 prefill requests, set `prefill_cudagraph_capture_token_sizes` in vLLM's `--compilation-config` to the full list of desired token counts. For example, use `[1, 2, 4, 8, 16, 32, 39]` to include a 39-token request. Set `prefill_piecewise_preserve_triton_block_batching` to `true` in `ascend_compilation_config` to retain the warmed-up kernel selection. The scheduler limit and Core prefill cap still apply. An explicit empty prefill list disables prefill capture.
+
 
 **ascend_warmup_config**
 

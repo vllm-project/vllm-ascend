@@ -41,7 +41,9 @@ class TestACLGraphWrapper(TestBase):
         self.get_ascend_config_patcher = patch("vllm_ascend.compilation.acl_graph.get_ascend_config")
         self.mock_get_ascend_config = self.get_ascend_config_patcher.start()
         self.addCleanup(self.get_ascend_config_patcher.stop)
-        self.mock_get_ascend_config.return_value.ascend_compilation_config.enable_super_kernel = False
+        self.ascend_comp = self.mock_get_ascend_config.return_value.ascend_compilation_config
+        self.ascend_comp.enable_super_kernel = False
+        self.ascend_comp.prefill_piecewise_preserve_triton_block_batching = False
 
         self.exit_stack = contextlib.ExitStack()
         self.addCleanup(self.exit_stack.close)
@@ -79,6 +81,27 @@ class TestACLGraphWrapper(TestBase):
         self.mock_forward_context.additional_kwargs = {}
         self.mock_forward_context.batch_descriptor = self.mock_batch_descriptor
         self.mock_forward_context.cudagraph_runtime_mode = CUDAGraphMode.FULL
+
+    def test_prefill_block_batching_selection(self):
+        config = self.mock_vllm_config.compilation_config
+        cases = (
+            (CUDAGraphMode.PIECEWISE, False, [32, 39], [32], None, set()),
+            (CUDAGraphMode.PIECEWISE, True, [32, 39], [32], None, {39}),
+            (CUDAGraphMode.PIECEWISE, True, None, [32], None, set()),
+            (CUDAGraphMode.PIECEWISE, True, [39], None, None, {39}),
+            (CUDAGraphMode.PIECEWISE, True, [], [32], [39], set()),
+            (CUDAGraphMode.PIECEWISE, True, [32, 39], [32], [], set()),
+            (CUDAGraphMode.PIECEWISE, True, [32, 39], [32], [32, 40], {32}),
+            (CUDAGraphMode.FULL, True, [39], None, [39], set()),
+        )
+        for mode, enabled, prefill, shared, selected, expected in cases:
+            with self.subTest(mode=mode, enabled=enabled, prefill=prefill, shared=shared, selected=selected):
+                self.ascend_comp.prefill_piecewise_preserve_triton_block_batching = enabled
+                self.ascend_comp.prefill_piecewise_preserve_block_batching_sizes = selected
+                config.prefill_cudagraph_capture_token_sizes = prefill
+                config.cudagraph_capture_sizes = shared
+                wrapper = ACLGraphWrapper(self.mock_runnable, self.mock_vllm_config, runtime_mode=mode)
+                self.assertEqual(wrapper.preserve_prefill_block_batching_sizes, expected)
 
     @patch("vllm_ascend.compilation.acl_graph.current_platform")
     @patch("vllm_ascend.compilation.acl_graph.envs")

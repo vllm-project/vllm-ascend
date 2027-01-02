@@ -1762,6 +1762,49 @@ class TestNPUPlatform(TestBase):
                     config._set_cudagraph_sizes()
                     self.assertIn(max_num_seqs, config.compilation_config.cudagraph_capture_sizes)
 
+    def test_setup_compile_backend_respects_core_prefill_grid(self):
+        shared = [1, 2, 4, 8, 16, 32]
+        cases = (
+            ("qwen4_exp", 32, None, None, False, shared),
+            ("qwen4_exp", 128, None, None, False, shared),
+            ("llama", 128, None, None, False, shared),
+            ("qwen4_exp", 128, [], None, False, []),
+            ("qwen4_exp", 128, None, 32, False, [1, 2, 4, 8, 16, 24, 32]),
+            ("qwen4_exp", 32, [32, 39], None, False, [32]),
+            ("qwen4_exp", 128, [32, 39], None, False, [32, 39]),
+            ("qwen4_exp", 128, [32, 39], None, True, [32, 40]),
+        )
+        for model, limit, prefill, cap, sp, expected in cases:
+            with self.subTest(model=model, limit=limit, prefill=prefill, cap=cap, sp=sp):
+                config = self.mock_vllm_config()
+                config.model_config.hf_config.model_type = model
+                config.model_config.enforce_eager = False
+                config.compilation_config = CompilationConfig(
+                    mode=CompilationMode.VLLM_COMPILE,
+                    cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+                    cudagraph_capture_sizes=shared.copy(),
+                    prefill_cudagraph_capture_token_sizes=prefill,
+                    max_prefill_cudagraph_capture_tokens=cap,
+                )
+                config.scheduler_config.max_num_seqs = 32
+                config.scheduler_config.max_num_batched_tokens = limit
+                config.parallel_config.tensor_parallel_size = 2
+                config.uniform_decode_query_len = 1
+                config.performance_mode = "balanced"
+                config.speculative_config = None
+                config.additional_config = {"ascend_compilation_config": {}}
+                config.get_decode_cudagraph_query_lens = lambda q: {q: 32}
+                config.get_draft_decode_cudagraph_request_sizes = lambda: []
+                config._split_cudagraph_capture_sizes = partial(VllmConfig._split_cudagraph_capture_sizes, config)
+                config._set_cudagraph_sizes = partial(VllmConfig._set_cudagraph_sizes, config)
+                config._set_cudagraph_sizes()
+                with patch("vllm_ascend.utils.enable_sp", return_value=sp):
+                    _setup_compile_backend(config, compile_backend="test_backend")
+                compilation = config.compilation_config
+                self.assertEqual(compilation.prefill_cudagraph_capture_token_sizes, expected)
+                self.assertEqual(compilation.max_prefill_cudagraph_capture_tokens, max(expected, default=0))
+                self.assertEqual(compilation.decode_cudagraph_capture_request_sizes, shared)
+
     def test_setup_compile_backend_keeps_split_decode_grid_after_tp_alignment(self):
         cases = (
             (1, 1, [4], [4], 1024),

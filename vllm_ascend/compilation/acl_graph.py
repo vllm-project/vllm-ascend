@@ -21,6 +21,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
 from ..utils import super_kernel_scope, weak_ref_tensors
+from .triton_capture import allow_triton_block_batching_during_capture
 from .updatable_graph import (
     ContextSource,
     SharedSource,
@@ -111,7 +112,18 @@ class ACLGraphWrapper:
         assert self.runtime_mode != CUDAGraphMode.NONE
 
         self.compilation_config = vllm_config.compilation_config
-        self.enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
+        ascend_comp = get_ascend_config().ascend_compilation_config
+        self.enable_super_kernel = ascend_comp.enable_super_kernel
+        self.preserve_prefill_block_batching_sizes: set[int] = set()
+        if (
+            self.runtime_mode == CUDAGraphMode.PIECEWISE
+            and ascend_comp.prefill_piecewise_preserve_triton_block_batching
+        ):
+            prefill_sizes = set(self.compilation_config.prefill_cudagraph_capture_token_sizes or [])
+            selected = ascend_comp.prefill_piecewise_preserve_block_batching_sizes
+            if selected is None:
+                selected = prefill_sizes.difference(self.compilation_config.cudagraph_capture_sizes or [])
+            self.preserve_prefill_block_batching_sizes = prefill_sizes.intersection(selected)
 
         self.first_run_finished = False
         self.is_debugging_mode = envs.VLLM_LOGGING_LEVEL == "DEBUG"
@@ -201,6 +213,8 @@ class ACLGraphWrapper:
                 get_offloader().sync_prev_onload()
                 forward_context.capturing = True
                 try:
+                    if batch_descriptor.num_tokens in self.preserve_prefill_block_batching_sizes:
+                        stack.enter_context(allow_triton_block_batching_during_capture())
                     with torch.npu.graph(aclgraph, pool=self.graph_pool):
                         # `output` is managed by pytorch's aclgraph pool
                         with super_kernel_scope("full_model", self.enable_super_kernel):

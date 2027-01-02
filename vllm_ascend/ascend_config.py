@@ -241,6 +241,15 @@ class AscendCompilationConfig:
     fuse_norm_quant: bool = True
     fuse_qknorm_rope: bool = True
     fuse_muls_add: bool = True
+    prefill_piecewise_preserve_triton_block_batching: bool = False
+    prefill_piecewise_preserve_block_batching_sizes: list[int] | None = None
+
+    @field_validator("prefill_piecewise_preserve_block_batching_sizes")
+    @classmethod
+    def _validate_preserve_sizes(cls, sizes: list[int] | None) -> list[int] | None:
+        if sizes is not None and any(size <= 0 for size in sizes):
+            raise ValueError("prefill_piecewise_preserve_block_batching_sizes must contain positive token counts")
+        return sizes
 
     @model_validator(mode="before")
     @classmethod
@@ -803,7 +812,9 @@ class AscendConfig:
                 "enable_static_kernel": false,
                 "fuse_norm_quant": true,
                 "fuse_qknorm_rope": true,
-                "fuse_muls_add": true
+                "fuse_muls_add": true,
+                "prefill_piecewise_preserve_triton_block_batching": false,
+                "prefill_piecewise_preserve_block_batching_sizes": null
             },
             "ascend_fusion_config": {
                 "fusion_ops_gmmswigluquant": true
