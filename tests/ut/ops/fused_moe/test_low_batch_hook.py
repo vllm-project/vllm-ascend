@@ -9,13 +9,21 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.ops.fused_moe.low_batch_hook import (
     MoELayerGeometry,
     discover_ascend_routed_experts,
     infer_ascend_moe_geometry,
     install_ascend_routed_experts_hook,
 )
-from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
+from vllm_ascend.ops.fused_moe.moe_comm_method import (
+    AllGatherCommImpl,
+    AlltoAllCommImpl,
+    DeepGemmFusedMC2CommImpl,
+    FusedExpertsResult,
+    FusedMC2CommImpl,
+    MC2CommImpl,
+)
 
 
 class _IntQuantType(Enum):
@@ -41,6 +49,12 @@ class _FakeRoutedExperts(torch.nn.Module):
         is_act_and_mul: bool = True,
         meta_weights: bool = False,
         quant_type: object = _IntQuantType.NONE,
+        ep_size: int = 1,
+        dp_size: int = 1,
+        pcp_size: int = 1,
+        ep_rank: int = 0,
+        use_ep: bool = False,
+        num_experts: int | None = None,
     ) -> None:
         super().__init__()
         self.local_num_experts = num_local_experts
@@ -49,7 +63,15 @@ class _FakeRoutedExperts(torch.nn.Module):
         self.top_k = top_k
         self.params_dtype = torch.bfloat16
         self.quant_type = quant_type
-        self.moe_config = SimpleNamespace(ep_rank=0, is_act_and_mul=is_act_and_mul)
+        self.moe_config = SimpleNamespace(
+            ep_rank=ep_rank,
+            ep_size=ep_size,
+            dp_size=dp_size,
+            pcp_size=pcp_size,
+            use_ep=use_ep,
+            num_experts=num_experts if num_experts is not None else num_local_experts * ep_size,
+            is_act_and_mul=is_act_and_mul,
+        )
         self._expert_map = expert_map
         self.router = SimpleNamespace(eplb_state=None, capture_fn=None)
         self._ascend_moe_lora_context = None
@@ -222,6 +244,9 @@ def test_post_routing_dispatch_r3_preservation_and_out_contract():
         (lambda m: setattr(m, "apply_router_weight_on_input", True), {}, (4, 32)),
         (lambda m: setattr(m, "return_with_event", True), {}, (4, 32)),
         (lambda m: setattr(m, "mix_placement", True), {}, (4, 32)),
+        (lambda m: setattr(m, "post_gemm2_hook", lambda *a: None), {}, (4, 32)),
+        (lambda m: setattr(m, "_expert_offload_binding", object()), {}, (4, 32)),
+        (lambda m: setattr(m, "global_redundant_expert_num", 2), {}, (4, 32)),
         (lambda m: None, {"mega_gate": torch.nn.Linear(32, 8)}, (4, 32)),
         (lambda m: None, {"pertoken_scale": torch.ones(4)}, (4, 32)),
         (lambda m: None, {"mc2_mask": torch.ones(4, dtype=torch.int32)}, (4, 32)),
@@ -404,3 +429,178 @@ def test_post_discovery_fractal_nz_and_split_weight_list_fail_closed(monkeypatch
     res = mod.apply_routed_experts(x, torch.ones(2, 2), torch.zeros(2, 2, dtype=torch.int32))
     assert torch.equal(res.routed_out, x * 2.0)
     assert mod.native_calls == 1 and handle.stats.backend_hits == 0
+
+
+def _patch_active_comm_context(monkeypatch, *, comm_method, comm_type, draft_routes=None):
+    """Install a lightweight active forward context exposing ``moe_comm_method`` and ``moe_comm_type``."""
+    import vllm.forward_context as fc_mod
+
+    import vllm_ascend.ascend_forward_context as afc_mod
+
+    fake_extra = SimpleNamespace(
+        moe_comm_method=comm_method,
+        moe_comm_type=comm_type,
+        draft_moe_comm_types=draft_routes,
+    )
+    monkeypatch.setattr(fc_mod, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(afc_mod, "_EXTRA_CTX", fake_extra)
+
+
+@pytest.mark.parametrize(
+    ("comm_cls", "comm_type"),
+    [
+        (AlltoAllCommImpl, MoECommType.ALLTOALL),
+        (MC2CommImpl, MoECommType.MC2),
+        (FusedMC2CommImpl, MoECommType.FUSED_MC2),
+        (DeepGemmFusedMC2CommImpl, MoECommType.FUSED_MC2),
+        (AlltoAllCommImpl, None),
+        (AllGatherCommImpl, MoECommType.ALLTOALL),
+    ],
+)
+def test_non_allgather_comm_methods_fail_closed_even_without_mc2_mask(monkeypatch, comm_cls, comm_type):
+    """AllToAll/MC2/FusedMC2 must fail closed even when mc2_mask=None and pertoken_scale=None."""
+    mod = _FakeRoutedExperts(
+        ep_size=4,
+        ep_rank=1,
+        use_ep=True,
+        expert_map=torch.tensor([-1] * 8 + list(range(8)) + [-1] * 16),
+    )
+    geom = infer_ascend_moe_geometry("layers.0.moe", mod)
+    assert geom is not None and (geom.ep_start, geom.ep_end) == (8, 16)
+    handle = install_ascend_routed_experts_hook(mod, geom, _DummyLowBatchBackend(max_m=8, scale=3.0))
+
+    _patch_active_comm_context(monkeypatch, comm_method=object.__new__(comm_cls), comm_type=comm_type)
+    x = torch.ones(4, 32)
+    res = mod.apply_routed_experts(
+        x,
+        torch.ones(4, 2),
+        torch.zeros(4, 2, dtype=torch.int32),
+        mc2_mask=None,
+        pertoken_scale=None,
+    )
+    assert torch.equal(res.routed_out, x * 2.0)
+    assert mod.native_calls == 1 and handle.stats.backend_hits == 0 and handle.stats.native_fallbacks == 1
+
+
+def test_ep_dp_pcp_comm_coordination_gates_and_allgather_dispatch(monkeypatch):
+    """Multi-rank EP/DP/PCP layers require verified AllGatherCommImpl and reject uncoordinated calls."""
+    import vllm.forward_context as fc_mod
+
+    x = torch.ones(4, 32)
+    w = torch.ones(4, 2)
+    ids = torch.zeros(4, 2, dtype=torch.int32)
+
+    # 1. Without an active forward context, EP>1, DP>1, PCP>1, SP, use_ep, group ws>1,
+    # sharded expert_map, or stale mod.moe_comm_method=AllGatherCommImpl must fail closed.
+    monkeypatch.setattr(fc_mod, "is_forward_context_available", lambda: False)
+    group_dp_mod = _FakeRoutedExperts()
+    group_dp_mod.moe_config.dp_group = SimpleNamespace(world_size=2)
+    group_mc2_mod = _FakeRoutedExperts()
+    group_mc2_mod.moe_config.mc2_group = SimpleNamespace(world_size=2)
+    sp_mod = _FakeRoutedExperts()
+    sp_mod.moe_config.is_sequence_parallel = True
+    stale_mod_comm = _FakeRoutedExperts(ep_size=4, dp_size=2, use_ep=True)
+    stale_mod_comm.moe_comm_method = object.__new__(AllGatherCommImpl)
+    for mod in (
+        _FakeRoutedExperts(ep_size=2, ep_rank=0, use_ep=True),
+        _FakeRoutedExperts(dp_size=2),
+        _FakeRoutedExperts(pcp_size=2),
+        group_dp_mod,
+        group_mc2_mod,
+        sp_mod,
+        stale_mod_comm,
+        _FakeRoutedExperts(expert_map=torch.tensor([-1, -1, 0, 1, 2, 3, 4, 5, 6, 7])),
+        _FakeRoutedExperts(expert_map=torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, -1, -1])),
+    ):
+        geom = infer_ascend_moe_geometry("layers.0.moe", mod)
+        assert geom is not None
+        h = install_ascend_routed_experts_hook(mod, geom, _DummyLowBatchBackend(max_m=8, scale=3.0))
+        res = mod.apply_routed_experts(x, w, ids)
+        assert torch.equal(res.routed_out, x * 2.0)
+        assert mod.native_calls == 1 and h.stats.backend_hits == 0
+
+    # 2. Under verified AllGatherCommImpl (+ MoECommType.ALLGATHER), EP>1 / DP>1 dispatches cleanly
+    # because prepare() already gathered identical global tokens and finalize() reduces across ranks.
+    ep_dp_mod = _FakeRoutedExperts(
+        ep_size=4,
+        dp_size=2,
+        ep_rank=1,
+        use_ep=True,
+        expert_map=torch.tensor([-1] * 8 + list(range(8)) + [-1] * 16),
+    )
+    ep_dp_mod.layer_name = "layers.0.moe"
+    geom_ep = infer_ascend_moe_geometry("layers.0.moe", ep_dp_mod)
+    assert geom_ep is not None
+    h_ep = install_ascend_routed_experts_hook(ep_dp_mod, geom_ep, _DummyLowBatchBackend(max_m=8, scale=3.0))
+
+    allgather_comm = object.__new__(AllGatherCommImpl)
+    _patch_active_comm_context(monkeypatch, comm_method=allgather_comm, comm_type=MoECommType.ALLGATHER)
+    res_ag = ep_dp_mod.apply_routed_experts(x, w, ids)
+    assert torch.equal(res_ag.routed_out, x * 3.0)
+    assert ep_dp_mod.native_calls == 0 and h_ep.stats.backend_hits == 1
+
+    # 3. Active AllGatherCommImpl with comm_type=None or draft_moe_comm_types[layer]=None fails closed on EP>1.
+    _patch_active_comm_context(monkeypatch, comm_method=allgather_comm, comm_type=None)
+    assert torch.equal(ep_dp_mod.apply_routed_experts(x, w, ids).routed_out, x * 2.0)
+    _patch_active_comm_context(
+        monkeypatch,
+        comm_method=allgather_comm,
+        comm_type=MoECommType.ALLGATHER,
+        draft_routes={"layers.0.moe": None},
+    )
+    assert torch.equal(ep_dp_mod.apply_routed_experts(x, w, ids).routed_out, x * 2.0)
+    assert ep_dp_mod.native_calls == 2 and h_ep.stats.backend_hits == 1
+
+    # 4. Per-layer draft_moe_comm_types override fails closed for matching layer_name, explicit layer_name=None,
+    # and mismatched module.layer_name vs handle.geom.layer_name.
+    _patch_active_comm_context(
+        monkeypatch,
+        comm_method=allgather_comm,
+        comm_type=MoECommType.ALLGATHER,
+        draft_routes={"layers.0.moe": MoECommType.ALLTOALL},
+    )
+    assert torch.equal(ep_dp_mod.apply_routed_experts(x, w, ids).routed_out, x * 2.0)
+    ep_dp_mod.layer_name = None
+    assert torch.equal(ep_dp_mod.apply_routed_experts(x, w, ids).routed_out, x * 2.0)
+    ep_dp_mod.layer_name = "layers.0.experts"
+    assert torch.equal(ep_dp_mod.apply_routed_experts(x, w, ids).routed_out, x * 2.0)
+    ep_dp_mod.layer_name = "layers.0.moe"
+    assert ep_dp_mod.native_calls == 5 and h_ep.stats.backend_hits == 1
+
+    # 5. Active forward context with moe_comm_method=None on EP>1 still fails closed even if module.moe_comm_method
+    # holds an AllGatherCommImpl instance.
+    ep_dp_mod.moe_comm_method = allgather_comm
+    _patch_active_comm_context(monkeypatch, comm_method=None, comm_type=MoECommType.ALLGATHER)
+    assert torch.equal(ep_dp_mod.apply_routed_experts(x, w, ids).routed_out, x * 2.0)
+    assert ep_dp_mod.native_calls == 6 and h_ep.stats.backend_hits == 1
+
+    # 6. Single-rank (ep_size=1, dp_size=1, pcp_size=1) fails closed if a non-AllGather comm is active
+    # or topology metadata is corrupted/conflicting, and dispatches cleanly under AllGatherCommImpl or standalone.
+    single_mod = _FakeRoutedExperts(ep_size=1, dp_size=1, pcp_size=1)
+    geom_s = infer_ascend_moe_geometry("layers.1.moe", single_mod)
+    assert geom_s is not None
+    h_s = install_ascend_routed_experts_hook(single_mod, geom_s, _DummyLowBatchBackend(max_m=8, scale=3.0))
+
+    _patch_active_comm_context(
+        monkeypatch,
+        comm_method=object.__new__(AlltoAllCommImpl),
+        comm_type=MoECommType.ALLTOALL,
+    )
+    assert torch.equal(single_mod.apply_routed_experts(x, w, ids).routed_out, x * 2.0)
+    assert single_mod.native_calls == 1 and h_s.stats.backend_hits == 0
+
+    _patch_active_comm_context(monkeypatch, comm_method=allgather_comm, comm_type=MoECommType.ALLGATHER)
+    assert torch.equal(single_mod.apply_routed_experts(x, w, ids).routed_out, x * 3.0)
+    assert h_s.stats.backend_hits == 1
+
+    monkeypatch.setattr(fc_mod, "is_forward_context_available", lambda: False)
+    assert torch.equal(single_mod.apply_routed_experts(x, w, ids).routed_out, x * 3.0)
+    assert h_s.stats.backend_hits == 2
+
+    # Conflicting or corrupted topology metadata (module.ep_size != moe_config.ep_size, or bool ep_size) fails closed.
+    single_mod.ep_size = 4
+    assert torch.equal(single_mod.apply_routed_experts(x, w, ids).routed_out, x * 2.0)
+    single_mod.ep_size = 1
+    single_mod.moe_config.ep_size = True
+    assert torch.equal(single_mod.apply_routed_experts(x, w, ids).routed_out, x * 2.0)
+    assert single_mod.native_calls == 3 and h_s.stats.backend_hits == 2

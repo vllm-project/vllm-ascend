@@ -8,10 +8,13 @@ Attaches an optional ``LowBatchMoEBackend`` strictly downstream of
 - Router Replay (R3) capture in ``router.capture_fn`` remains untouched so
   recorded ``topk_ids`` match native execution bit-for-bit.
 - Bulk decode and prefill calls (``M > backend.max_supported_tokens``) as well
-  as any unsupported runtime mode (LoRA, EPLB, ``mix_placement``,
-  ``return_with_event``, ``apply_router_weight_on_input``, split weight lists,
-  non-ND NPU storage, or extra keyword arguments such as ``mega_gate`` or
-  ``pertoken_scale``) fail closed to the native ``apply_routed_experts`` path.
+  as any unsupported runtime mode (non-AllGather / uncoordinated multi-rank
+  ``EP > 1`` / ``DP > 1`` / ``PCP > 1`` communication such as ``AllToAll``,
+  ``MC2``, or ``FusedMC2``, LoRA, EPLB, ``mix_placement``,
+  ``return_with_event``, ``apply_router_weight_on_input``, ``post_gemm2_hook``,
+  ``global_redundant_expert_num``, split weight lists, non-ND NPU storage, or
+  extra keyword arguments such as ``mega_gate`` or ``pertoken_scale``) fail
+  closed to the native ``apply_routed_experts`` path.
 - Supports deferred weight preparation for ``load_format="dummy"`` / ``meta``
   initialization and staged atomic weight refreshes after online RL weight sync.
 """
@@ -242,6 +245,16 @@ class _StagedLowBatchWeights:
     geom: MoELayerGeometry
 
 
+def _find_expert_map(module: Any) -> Any:
+    """Locate the global-to-local expert map attached to ``module``, if any."""
+    mgr = getattr(module, "expert_map_manager", None)
+    emap = getattr(mgr, "expert_map", None) if mgr is not None else None
+    for attr in ("ascend_expert_map", "expert_map", "_expert_map"):
+        if emap is None:
+            emap = getattr(module, attr, None)
+    return emap
+
+
 def _extract_contiguous_ep_range(module: Any, num_local_experts: int) -> tuple[int, int] | None:
     """Resolve contiguous ``[ep_start, ep_end)`` expert placement, rejecting masks and EPLB remaps."""
     explicit_start = getattr(module, "ep_start", None)
@@ -251,11 +264,7 @@ def _extract_contiguous_ep_range(module: Any, num_local_experts: int) -> tuple[i
             return explicit_start, explicit_end
         return None
 
-    mgr = getattr(module, "expert_map_manager", None)
-    emap = getattr(mgr, "expert_map", None) if mgr is not None else None
-    for attr in ("ascend_expert_map", "expert_map", "_expert_map"):
-        if emap is None:
-            emap = getattr(module, attr, None)
+    emap = _find_expert_map(module)
 
     if emap is not None:
         emap_dtype = str(getattr(emap, "dtype", "")).lower()
@@ -469,6 +478,195 @@ class AscendRoutedExpertsHookHandle:
         self.enabled = False
 
 
+def _read_optional_int_attr(module: Any, moe_cfg: Any, attr: str, *, min_value: int) -> tuple[bool, int | None]:
+    """Read and cross-check an optional strict-int attribute on ``moe_cfg`` and ``module``."""
+    cfg_val = getattr(moe_cfg, attr, None) if moe_cfg is not None else None
+    mod_val = getattr(module, attr, None)
+    if cfg_val is not None and (not _is_strict_int(cfg_val) or cfg_val < min_value):
+        return False, None
+    if mod_val is not None and (not _is_strict_int(mod_val) or mod_val < min_value):
+        return False, None
+    if cfg_val is not None and mod_val is not None and cfg_val != mod_val:
+        return False, None
+    return True, cfg_val if cfg_val is not None else mod_val
+
+
+def _extract_parallel_topology(
+    routed_experts_module: Any,
+    handle: AscendRoutedExpertsHookHandle,
+) -> tuple[bool, bool]:
+    """Inspect EP/DP/PCP/SP topology on host metadata (zero D2H sync).
+
+    Returns ``(valid, is_single_rank_no_ep_dp)``. When ``is_single_rank_no_ep_dp`` is
+    ``False``, low-batch dispatch is permitted only when an active ``AllGatherCommImpl``
+    context with ``MoECommType.ALLGATHER`` is verified (so ``prepare()`` already gathered
+    identical global tokens across ranks and ``finalize()`` performs cross-rank reduction
+    without collectives inside ``apply_routed_experts()``).
+    """
+    moe_cfg = getattr(routed_experts_module, "moe_config", None)
+
+    ok_ep, ep_size = _read_optional_int_attr(routed_experts_module, moe_cfg, "ep_size", min_value=1)
+    ok_dp, dp_size = _read_optional_int_attr(routed_experts_module, moe_cfg, "dp_size", min_value=1)
+    ok_pcp, pcp_size = _read_optional_int_attr(routed_experts_module, moe_cfg, "pcp_size", min_value=1)
+    ok_sp, sp_size = _read_optional_int_attr(routed_experts_module, moe_cfg, "sp_size", min_value=1)
+    ok_epr, ep_rank = _read_optional_int_attr(routed_experts_module, moe_cfg, "ep_rank", min_value=0)
+    ok_dpr, dp_rank = _read_optional_int_attr(routed_experts_module, moe_cfg, "dp_rank", min_value=0)
+    ok_pcpr, pcp_rank = _read_optional_int_attr(routed_experts_module, moe_cfg, "pcp_rank", min_value=0)
+    if not (ok_ep and ok_dp and ok_pcp and ok_sp and ok_epr and ok_dpr and ok_pcpr):
+        return False, False
+
+    multi_rank_group = False
+    if moe_cfg is not None:
+        for grp_attr in ("ep_group", "dp_group", "pcp_group", "mc2_group"):
+            grp = getattr(moe_cfg, grp_attr, None)
+            ws = getattr(grp, "world_size", None) if grp is not None else None
+            if ws is not None:
+                if not _is_strict_int(ws) or ws < 1:
+                    return False, False
+                if ws > 1:
+                    multi_rank_group = True
+
+    use_ep = bool(getattr(moe_cfg, "use_ep", False) if moe_cfg is not None else False) or bool(
+        getattr(routed_experts_module, "use_ep", False)
+    )
+    is_sp = bool(getattr(moe_cfg, "is_sequence_parallel", False) if moe_cfg is not None else False) or bool(
+        getattr(routed_experts_module, "is_sequence_parallel", False)
+    )
+
+    has_sharded_ep = handle.geom.ep_start > 0
+    cfg_global = getattr(moe_cfg, "num_experts", None) if moe_cfg is not None else None
+    mod_global = getattr(routed_experts_module, "global_num_experts", None)
+    if cfg_global is not None and (not _is_strict_int(cfg_global) or cfg_global < handle.geom.num_local_experts):
+        return False, False
+    if mod_global is not None and (not _is_strict_int(mod_global) or mod_global < handle.geom.num_local_experts):
+        return False, False
+    if cfg_global is not None and mod_global is not None and cfg_global != mod_global:
+        return False, False
+    num_global = cfg_global if cfg_global is not None else mod_global
+    if num_global is not None and num_global > handle.geom.num_local_experts:
+        has_sharded_ep = True
+
+    emap = _find_expert_map(routed_experts_module)
+    if emap is not None:
+        if "bool" in str(getattr(emap, "dtype", "")).lower():
+            return False, False
+        emap_shape = getattr(emap, "shape", None)
+        if emap_shape is not None:
+            if len(emap_shape) != 1 or not _is_strict_int(emap_shape[0]):
+                return False, False
+            emap_len = int(emap_shape[0])
+        elif hasattr(emap, "__len__"):
+            emap_len = len(emap)
+        else:
+            return False, False
+        if emap_len < handle.geom.num_local_experts:
+            return False, False
+        if emap_len > handle.geom.num_local_experts:
+            has_sharded_ep = True
+
+    is_single_rank_no_ep_dp = (
+        ep_size in (None, 1)
+        and dp_size in (None, 1)
+        and pcp_size in (None, 1)
+        and sp_size in (None, 1)
+        and ep_rank in (None, 0)
+        and dp_rank in (None, 0)
+        and pcp_rank in (None, 0)
+        and not multi_rank_group
+        and not use_ep
+        and not is_sp
+        and not has_sharded_ep
+    )
+    return True, is_single_rank_no_ep_dp
+
+
+def _is_allgather_comm_method(comm_method: Any) -> bool:
+    try:
+        from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl
+    except Exception:
+        return False
+    return isinstance(comm_method, AllGatherCommImpl)
+
+
+def _is_allgather_comm_type(comm_type: Any) -> bool:
+    try:
+        from vllm_ascend.ascend_forward_context import MoECommType
+    except Exception:
+        return False
+    return comm_type is MoECommType.ALLGATHER
+
+
+def _get_active_moe_comm_state(
+    routed_experts_module: Any,
+    handle: AscendRoutedExpertsHookHandle,
+) -> tuple[bool, bool, Any, Any, Any]:
+    """Return ``(ok, has_active_ctx, ctx_comm, module_comm, comm_type)`` from Ascend forward context."""
+    module_comm = getattr(routed_experts_module, "moe_comm_method", None)
+    try:
+        from vllm.forward_context import is_forward_context_available
+    except ModuleNotFoundError:
+        return True, False, None, module_comm, None
+    except Exception:
+        return False, False, None, None, None
+
+    try:
+        if not is_forward_context_available():
+            return True, False, None, module_comm, None
+        from vllm_ascend.ascend_forward_context import _EXTRA_CTX, get_moe_comm_type_for_layer
+
+        ctx_comm = _EXTRA_CTX.moe_comm_method
+        routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
+        candidates: list[str] = []
+        for cand in (getattr(routed_experts_module, "layer_name", None), handle.geom.layer_name):
+            if isinstance(cand, str) and cand and cand not in candidates:
+                candidates.append(cand)
+        if routes:
+            matched = [routes[name] for name in candidates if name in routes]
+            if matched:
+                if any(m is None for m in matched) or len(set(matched)) > 1:
+                    return False, True, None, None, None
+                comm_type = matched[0]
+            else:
+                comm_type = _EXTRA_CTX.moe_comm_type
+        else:
+            comm_type = get_moe_comm_type_for_layer(_EXTRA_CTX, candidates[0] if candidates else None)
+        return True, True, ctx_comm, module_comm, comm_type
+    except Exception:
+        return False, False, None, None, None
+
+
+def _is_comm_safe_for_low_batch(
+    routed_experts_module: Any,
+    handle: AscendRoutedExpertsHookHandle,
+) -> bool:
+    """Gate low-batch dispatch to single-rank or verified active AllGather paths.
+
+    Non-AllGather communication modes (``AllToAll``, ``MC2``, ``FusedMC2``) execute
+    cross-rank HCCL dispatch/combine collectives inside ``apply_routed_experts()``
+    and do not reduce across EP/DP ranks in ``finalize()``. Bypassing ``orig_apply``
+    based on rank-local ``num_tokens`` under those modes would deadlock HCCL on
+    rank divergence or silently drop remote expert contributions.
+    """
+    topo_valid, is_single_rank_no_ep_dp = _extract_parallel_topology(routed_experts_module, handle)
+    if not topo_valid:
+        return False
+
+    comm_ok, has_active_ctx, ctx_comm, module_comm, comm_type = _get_active_moe_comm_state(
+        routed_experts_module, handle
+    )
+    if not comm_ok:
+        return False
+    if comm_type is not None and not _is_allgather_comm_type(comm_type):
+        return False
+    if module_comm is not None and not _is_allgather_comm_method(module_comm):
+        return False
+    if ctx_comm is not None and not _is_allgather_comm_method(ctx_comm):
+        return False
+    if is_single_rank_no_ep_dp:
+        return True
+    return has_active_ctx and _is_allgather_comm_type(comm_type) and _is_allgather_comm_method(ctx_comm)
+
+
 def _can_dispatch_low_batch(
     routed_experts_module: Any,
     handle: AscendRoutedExpertsHookHandle,
@@ -512,10 +710,16 @@ def _can_dispatch_low_batch(
     if (
         getattr(routed_experts_module, "_ascend_moe_lora_context", None) is not None
         or getattr(router, "eplb_state", None) is not None
+        or getattr(routed_experts_module, "post_gemm2_hook", None) is not None
+        or getattr(routed_experts_module, "_expert_offload_binding", None) is not None
+        or bool(getattr(routed_experts_module, "global_redundant_expert_num", 0))
         or bool(getattr(routed_experts_module, "apply_router_weight_on_input", False))
         or bool(getattr(routed_experts_module, "return_with_event", False))
         or bool(getattr(routed_experts_module, "mix_placement", False))
     ):
+        return False, 0
+
+    if not _is_comm_safe_for_low_batch(routed_experts_module, handle):
         return False, 0
 
     return True, num_tokens
