@@ -201,20 +201,28 @@ class AscendSharedExperts:
             and self.swiglu_limit == 0.0
             and get_current_hardware_profile().supports(HardwareCapability.FUSED_SWIGLU_REQUIRES_POSITIVE_CLAMP)
         ):
-            # Import locally to avoid a cycle. method_adapters loads this module
-            # via ops.fused_moe before defining the base classes used by methods.online.
+            # Import locally: method_adapters imports this module via ops.fused_moe.
+            from vllm_ascend.quantization.method_adapters import AscendLinearMethod
             from vllm_ascend.quantization.methods.online.int8 import AscendInt8PerChannelOnlineLinearMethod
+            from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 
             # Shared linears can use a different recipe from the routed experts.
-            # Use contiguous [gate, up] for online INT8 and leave checkpoint layouts untouched.
-            if all(
-                isinstance(getattr(proj, "quant_method", None), AscendInt8PerChannelOnlineLinearMethod)
-                for proj in (layer.gate_up_proj, layer.down_proj)
-            ):
-                mode = 0 if self.swiglu_alpha == 1.0 and self.swiglu_beta == 0.0 else 1
+            methods = [getattr(proj, "quant_method", None) for proj in (layer.gate_up_proj, layer.down_proj)]
+            online = all(isinstance(method, AscendInt8PerChannelOnlineLinearMethod) for method in methods)
+            # The FP8 scheme subclasses the dynamic INT8 scheme.
+            offline = all(
+                isinstance(method, AscendLinearMethod) and type(method.quant_method) is AscendW8A8DynamicLinearMethod
+                for method in methods
+            )
+            standard = self.swiglu_alpha == 1.0 and self.swiglu_beta == 0.0
+            if offline and not (standard and isinstance(layer.act_fn, SiluAndMul)):
+                # Only SiluAndMul guarantees contiguous [gate, up]. Keep the checkpoint's own activation otherwise.
+                self._a8_int_fused_activation_supported = False
+            elif online or offline:
+                mode = 0 if standard else 1
                 # TODO: Remove the finite bound once all supported aclnn V2 builds accept
                 # zero as "no clipping" in both modes (EZ0026 on Ascend 950).
-                self._online_int8_swiglu = (mode, torch.finfo(torch.float32).max)
+                self._int8_swiglu = (mode, torch.finfo(torch.float32).max)
         self.quant_type = quant_type
         self.lora_context = None
         ascend_config = get_ascend_config()
@@ -1278,7 +1286,7 @@ class AscendSharedExperts:
                 quant_mode="dynamic",
             )
         else:
-            mode, limit = getattr(self, "_online_int8_swiglu", (1, self.swiglu_limit))
+            mode, limit = getattr(self, "_int8_swiglu", (1, self.swiglu_limit))
             quantized_x, swiglu_out_scale = torch.ops._C_ascend.npu_dequant_swiglu_quant(
                 x=submitted_gate_up.gate_up,
                 weight_scale=self.layer.gate_up_proj.weight_scale_fp32,
