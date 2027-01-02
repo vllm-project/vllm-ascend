@@ -1,0 +1,10 @@
+pr: 28757
+entries:
+  - category: config
+    model: Qwen4-35B-A3B
+    hardware: [A3]
+    text: >-
+      The Qwen4-35B-A3B A3 single-node preset now binds the colocated service
+      to `0.0.0.0:18440` instead of `127.0.0.1:18440`, so the endpoint is
+      reachable from other hosts. Check from the serving host via `127.0.0.1`,
+      or use the serving host IP from another machine.
