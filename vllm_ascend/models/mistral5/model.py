@@ -6,6 +6,7 @@ from functools import partial
 
 import torch
 from torch import nn
+from vllm import envs
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
 from vllm.model_executor.models.utils import AutoWeightsLoader, make_layers, maybe_prefix
@@ -13,6 +14,7 @@ from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type
 from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignore[import-not-found]
 from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.utils import vllm_version_is
 
 from .attention import NanoGDP, NanoMQA
@@ -28,7 +30,7 @@ _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
 class NanoMoE(moe.MistralLatentMoE):
     """Use the upstream shortcut and forward with TP-only grouped experts."""
 
-    def __init__(self, config, prefix, *, wide_residual=True):
+    def __init__(self, config, prefix, *, wide_residual=True, reduce_results=True):
         nn.Module.__init__(self)
         if not vllm_version_is("0.36.0"):
             # MistralLatentMoE.forward reads this on main; NanoExperts all-reduces internally.
@@ -67,7 +69,7 @@ class NanoMoE(moe.MistralLatentMoE):
             clamp_scale=config.activation_tanh_clamp_scale,
             quant_config=None,
             prefix=f"{prefix}.shared_experts",
-            reduce_results=True,
+            reduce_results=reduce_results,
         )
 
 
@@ -76,26 +78,43 @@ class NanoBlock(mistral5.Mistral5DecoderLayer):
         nn.Module.__init__(self)
         self.layer_idx = layer_idx
         self.spec = spec
-        self.fuse_wide_ar = False
         self.next_wide_reads = None
         config = vllm_config.model_config.hf_text_config
+        # Only defer the attention and shared FFN reductions. Routed experts
+        # already reduce their output before the replicated up projection.
+        self.fuse_wide_ar = (
+            config.hidden_size == 3072
+            and vllm_config.model_config.enforce_eager
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and not getattr(config, "residual_in_fp32", False)
+            and vllm_config.speculative_config is None
+            and get_tensor_model_parallel_world_size() == 4
+            and not envs.VLLM_BATCH_INVARIANT
+            and is_950()
+        )
+        reduce_results = not self.fuse_wide_ar
         residual_args = (config.num_residual_streams, config.wide_residual_max_forget)
         self.attention_wide_residual = AscendWideResidualConnection(*residual_args)
         self.input_layernorm = mistral5.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         if spec.is_linear_attention:
-            self.self_attn = NanoGDP(vllm_config=vllm_config, prefix=f"{prefix}.self_attn", reduce_results=True)
+            self.self_attn = NanoGDP(
+                vllm_config=vllm_config, prefix=f"{prefix}.self_attn", reduce_results=reduce_results
+            )
         else:
-            self.self_attn = NanoMQA(vllm_config, f"{prefix}.self_attn", sparse, spec.has_indexer)
+            self.self_attn = NanoMQA(
+                vllm_config, f"{prefix}.self_attn", sparse, spec.has_indexer, reduce_results=reduce_results
+            )
         self.mlp = None
         if spec.has_ffn:
             self.ffn_wide_residual = AscendWideResidualConnection(*residual_args)
             self.post_attention_layernorm = mistral5.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             if spec.is_moe:
-                self.mlp = NanoMoE(config, f"{prefix}.mlp")
+                self.mlp = NanoMoE(config, f"{prefix}.mlp", reduce_results=reduce_results)
             else:
                 self.mlp = NanoFFN(
                     hidden_size=config.hidden_size,
                     intermediate_size=config.intermediate_size,
+                    reduce_results=reduce_results,
                     clamp_scale=config.activation_tanh_clamp_scale,
                     quant_config=None,
                     prefix=f"{prefix}.mlp",

@@ -29,6 +29,46 @@ class TestMistral5Nano(unittest.TestCase):
             self.skipTest("requires vLLM's Mistral 5 implementation")
         return import_module(f"vllm_ascend.models.mistral5.{module}")
 
+    def test_sharded_wide_residual_keeps_local_rows_and_gathers_reads(self):
+        wide = self._import_nano("wide_residual")
+        connection = wide.AscendWideResidualConnection(3, 0.1)
+        tp = SimpleNamespace(world_size=4, rank_in_group=2, device_group=object())
+        for rows in (2048, 4096):
+            update = torch.arange(rows).view(-1, 1).float()
+            streams = update.repeat(1, 3)
+            extra = update + 1
+            local = slice(rows // 2, 3 * rows // 4)
+            with (
+                patch.object(wide, "get_tp_group", return_value=tp),
+                patch.object(wide.envs, "VLLM_BATCH_INVARIANT", False),
+                patch.object(wide.dist, "reduce_scatter_tensor") as scatter,
+                patch.object(wide.dist, "all_gather_into_tensor") as gather,
+                patch.object(wide.WideResidualConnection, "write_and_read") as compute,
+            ):
+                scatter.side_effect = lambda out, x, group: out.copy_(x.chunk(4)[2])
+                gather.side_effect = lambda out, x, group: out.copy_(x.repeat(4, 1))
+                compute.return_value = streams[local], ((update[local], None), (extra[local], None))
+                for state in (streams, streams[local]):
+                    result, reads = connection.write_and_read(state, update, extra, (None, None), reduce_update=True)
+                    torch.testing.assert_close(
+                        compute.call_args.args[:3], (streams[local], update[local], extra[local])
+                    )
+                    torch.testing.assert_close(result, streams[local])
+                    for (normed, linear), expected in zip(reads, (update, extra)):
+                        self.assertIs(normed, linear)
+                        torch.testing.assert_close(normed, expected[local].repeat(4, 1))
+                self.assertEqual(scatter.call_count, 2)
+                self.assertEqual(gather.call_count, 4)
+
+    def test_wide_residual_falls_back_before_sharding(self):
+        wide = self._import_nano("wide_residual")
+        connection = wide.AscendWideResidualConnection(3, 0.1)
+        for rows, reduce in ((256, True), (1536, True), (2049, True), (2048, False)):
+            state, update = torch.empty(rows, 3), torch.empty(rows, 1)
+            with patch.object(wide.WideResidualConnection, "write_and_read") as original:
+                connection.write_and_read(state, update, None, (), reduce_update=reduce)
+                original.assert_called_once_with(state, update, None, (), reduce_update=reduce)
+
     def test_indexer_vector_scale_and_rounding(self):
         round_index = self._import_nano("sparse").round_index
         values = torch.tensor([[448.0, 1.0625], [449.0, 0.0]])

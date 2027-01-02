@@ -1,0 +1,8 @@
+pr: 29056
+entries:
+  - category: performance
+    text: >-
+      Mistral 5 Nano on Ascend 950 processes long prompts faster in BF16
+      eager mode with tensor parallel size 4 and speculation disabled.
+      With 4,096-token prefill chunks, median time to first token fell
+      by 6.5% for a single 16K-token prompt on Ascend 950DT.
