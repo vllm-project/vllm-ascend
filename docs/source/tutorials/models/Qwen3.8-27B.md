@@ -1175,6 +1175,34 @@ Use the proxy paired with the actual connector, rather than choosing it by hardw
 
 Do not use a DP RPC port or a Mooncake KV-transfer port as a proxy backend. If requests reach the proxy but return no output, verify the P and D `/health` endpoints from the proxy host, confirm that the configured backend addresses exactly match each service's `--host` and HTTP port, and then run the end-to-end checks in [Section 6](#6-functional-verification).
 
+### 5.4 UBTree speculative decoding {: #ubtree }
+
+For BF16 text generation on Ascend 950DT, pair the target with the
+[UBTree draft](https://huggingface.co/inclusionAI/Qwen3.8-27B-UBTree).
+The draft uses a DFlash backbone and a trained selector. The selector scores
+transitions between candidate tokens, and MegaTree builds and verifies the tree.
+Use Model Runner V2 and an FA3 installation with custom mask support.
+
+```bash
+VLLM_USE_V2_MODEL_RUNNER=1 vllm serve Qwen/Qwen3.8-27B \
+    --served-model-name qwen3.8 --language-model-only --dtype bfloat16 \
+    --tensor-parallel-size 2 --max-model-len 4096 \
+    --no-enable-prefix-caching --no-async-scheduling \
+    --generation-config vllm \
+    --speculative-config '{"method":"dflash","model":"inclusionAI/Qwen3.8-27B-UBTree","num_speculative_tokens":15}' \
+    --additional-config '{"tree_spec_config":{"budget":31}}'
+```
+
+Keep `num_speculative_tokens` at 15. The checkpoint predicts 15 positions after
+the anchor and scores 64 candidates per position. Choose a budget from 15 to 64
+non-root nodes. A budget of 31 lets the target verify up to 32 positions per
+request, including the root. Larger budgets consume more KV and recurrent
+state storage. The best throughput depends on concurrency.
+
+Use standard GDN state storage with ReplaySSM disabled. Start with greedy
+sampling. For sampling restrictions, see
+[MegaTree decoding](../../user_guide/configuration/additional_config.md#experimental-megatree-decoding).
+
 ## 6 Functional Verification {: #6-functional-verification }
 
 After the service is started, the model can be invoked by sending a prompt. Two API interfaces are supported: `completions` and `chat/completions`. Use the `--served-model-name` you configured (`qwen3.8` for `Qwen3.8-27B`).

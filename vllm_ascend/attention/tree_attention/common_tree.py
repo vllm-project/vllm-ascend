@@ -16,6 +16,11 @@ if TYPE_CHECKING:
     from vllm.sampling_params import SamplingParams
 
 
+def is_ubtree_draft(architectures: list[str] | None) -> bool:
+    """DFlash wraps the original checkpoint architecture before worker creation."""
+    return bool({"Qwen3UBTreeModel", "DFlashQwen3UBTreeModel"}.intersection(architectures or ()))
+
+
 def tree_spec_enabled(vllm_config: VllmConfig | None = None) -> bool:
     """Whether a valid ``additional_config.tree_spec_config`` was supplied."""
     return get_tree_spec_config(vllm_config) is not None
@@ -23,7 +28,7 @@ def tree_spec_enabled(vllm_config: VllmConfig | None = None) -> bool:
 
 @config(config=ConfigDict(frozen=True))
 class TreeSpecConfig:
-    """Configure MegaTree's fixed-width DFlash2 candidate lattice."""
+    """Configure the fixed-width candidate lattice shared by DFlash2 and UBTree."""
 
     budget: int | None = Field(default=None, ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
@@ -46,16 +51,24 @@ class TreeSpecConfig:
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
         spec = vllm_config.speculative_config
         draft = spec.draft_model_config if spec is not None else None
-        if (
-            spec is None
-            or spec.method != "dflash"
-            or draft is None
-            or "DFlash2DraftModel" not in (draft.architectures or ())
-        ):
-            raise ValueError("MegaTree requires a DFlash2 draft model")
+        architectures = draft.architectures if draft is not None else None
+        ubtree = is_ubtree_draft(architectures)
+        if spec is None or spec.method != "dflash" or not (ubtree or "DFlash2DraftModel" in (architectures or ())):
+            raise ValueError("MegaTree requires a DFlash2 draft model or a Qwen3UBTreeModel")
         target = vllm_config.model_config
         if "Qwen3_5ForConditionalGeneration" not in target.architectures or target.dtype != torch.bfloat16:
             raise ValueError("MegaTree requires a BF16 Qwen3.x hybrid target")
+        if ubtree:
+            if spec.num_speculative_tokens != 15:
+                raise ValueError("UBTree requires num_speculative_tokens=15")
+            hf = draft.hf_config
+            text = target.hf_text_config
+            if (text.hidden_size, text.num_hidden_layers, text.vocab_size) != (
+                hf.hidden_size,
+                hf.num_target_layers,
+                hf.vocab_size,
+            ):
+                raise ValueError("UBTree requires the matching Qwen3.8-27B target")
         # ``budget`` is the maximum number of nodes in the verification tree,
         # while ``num_speculative_tokens`` controls the draft model's sequential
         # depth.  They are independent knobs.  Keep the depth configurable and

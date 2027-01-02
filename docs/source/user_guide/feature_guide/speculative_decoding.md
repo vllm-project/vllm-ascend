@@ -22,7 +22,7 @@ vLLM Ascend follows upstream vLLM's **speculator-verifier** architecture for spe
 | [`eagle`](#eagle) | A matching EAGLE checkpoint |
 | [`eagle3`](#eagle-3) | A matching EAGLE-3 checkpoint |
 | [`mtp`](#mtp) | Multi-Token Prediction weights built into the target or supplied by a matching assistant checkpoint |
-| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), [DSpine](#dspine), or [XPress](#xpress) checkpoint |
+| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [UBTree](#ubtree), [LiLiCorr](#lilicorr), [DSpine](#dspine), or [XPress](#xpress) checkpoint |
 | [`dspark`](#dspark) | A matching DSpark checkpoint |
 | [`draft_model`](#standalone-draft-model) | A compatible standalone draft LLM with the same vocabulary size |
 | [`extract_hidden_states`](#hidden-state-extraction) | Target hidden states for draft-model training |
@@ -334,6 +334,13 @@ For a target that uses an assistant, such as Gemma 4, set `model` in the
 
 Set `method` to `dflash` and `model` to a checkpoint trained for the target.
 The checkpoint's architecture selects the DFlash variant.
+
+##### UBTree
+
+For Qwen3.8-27B on Ascend 950DT, use the UBTree checkpoint with
+`method="dflash"`, 15 prediction positions and `tree_spec_config` enabled.
+See the [Qwen3.8-27B UBTree recipe](../../tutorials/models/Qwen3.8-27B.md#ubtree)
+for the serving command and budget limits.
 
 ##### DFlash2
 

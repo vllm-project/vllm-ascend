@@ -166,12 +166,17 @@ def build_dflash2_tree(
     successor_codebook,
     tokens,
     parents,
+    *,
+    depth_conditioner=None,
 ):
     """Fill each request's configured budget from its normalized transition rows."""
     corrections = _compute_dflash2_transition_bias(
         candidate_ids, projected_hidden, root_token_ids, predecessor_codebook, successor_codebook
     )
-    scores = corrections.float() + unary_logits.float().unsqueeze(2)
+    if depth_conditioner is None:
+        scores = corrections.float() + unary_logits.float().unsqueeze(2)
+    else:
+        scores = depth_conditioner(unary_logits, corrections)
     # A parent can contribute at most one sibling per available output slot.
     width = min(candidate_ids.shape[-1], tokens.shape[1])
     values, slots = torch.topk(torch.log_softmax(scores, dim=-1), width, dim=-1, sorted=True)

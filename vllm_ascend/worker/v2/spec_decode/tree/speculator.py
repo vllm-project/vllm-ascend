@@ -9,7 +9,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
-from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config, is_ubtree_draft
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 from vllm_ascend.worker.v2.spec_decode.tree.head import MegaTreeHead
 from vllm_ascend.worker.v2.spec_decode.tree_utils.commit import compact_draft_inputs
@@ -22,7 +22,14 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
     draft_tokens: torch.Tensor
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
-        super().__init__(vllm_config, device)
+        spec = vllm_config.speculative_config
+        assert spec is not None
+        if is_ubtree_draft(spec.draft_model_config.architectures):
+            # UBTree has a DFlash backbone and no linear DFlash2 candidate sampler.
+            # The common MegaTree head below handles all candidate selection.
+            AscendDFlashSpeculator.__init__(self, vllm_config, device)
+        else:
+            super().__init__(vllm_config, device)
         if self.use_local_argmax_reduction:
             raise ValueError("MegaTree requires use_local_argmax_reduction=False")
 
