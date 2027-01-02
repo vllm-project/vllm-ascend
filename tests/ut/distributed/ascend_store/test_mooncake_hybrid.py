@@ -444,14 +444,16 @@ class TestMooncakeHybrid(unittest.TestCase):
             tracker.record_get_result(key, ["request"], succeeded=True)
         self.assertEqual(set(tracker.release_terminal({"request"})), {"swa", "compressed"})
 
-    def test_layout_fingerprint_covers_group_membership_and_page_size(self):
-        config = SimpleNamespace(
+    def test_layout_fingerprint_covers_group_membership_page_size_and_dtype(self):
+        config = KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
             kv_cache_groups=[
                 KVCacheGroupSpec(
                     ["model.layers.0.kv"],
                     FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
                 ),
-            ]
+            ],
         )
         original = hybrid_layout_id(config)
         self.assertEqual(original, hybrid_layout_id(config))
@@ -461,11 +463,36 @@ class TestMooncakeHybrid(unittest.TestCase):
         config.kv_cache_groups[0].kv_cache_spec = FullAttentionSpec(
             block_size=16, num_kv_heads=1, head_size=1, dtype="float16"
         )
-        self.assertEqual(original, hybrid_layout_id(config))
+        fp16_layout = hybrid_layout_id(config)
+        self.assertNotEqual(original, fp16_layout)
         config.kv_cache_groups[0].kv_cache_spec = FullAttentionSpec(
             block_size=32, num_kv_heads=1, head_size=1, dtype="float16"
         )
-        self.assertNotEqual(original, hybrid_layout_id(config))
+        self.assertNotEqual(fp16_layout, hybrid_layout_id(config))
+        fp8_spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="float8_e4m3fn")
+        int8_spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="int8")
+        fp8_cfg = KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["model.layers.0.indexer"], fp8_spec)],
+        )
+        int8_cfg = KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["model.layers.0.indexer"], int8_spec)],
+        )
+        fp8_wrapped = KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    ["model.layers.0.indexer"],
+                    UniformTypeKVCacheSpecs.from_specs({"model.layers.0.indexer": fp8_spec}),
+                ),
+            ],
+        )
+        self.assertNotEqual(hybrid_layout_id(fp8_cfg), hybrid_layout_id(int8_cfg))
+        self.assertEqual(hybrid_layout_id(fp8_wrapped), hybrid_layout_id(fp8_cfg))
 
     def test_layout_fingerprint_normalizes_uniform_wrapper(self):
         spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8")

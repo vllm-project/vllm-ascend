@@ -34,6 +34,16 @@ class _MambaSpec:
     dcp_sharded = False
 
 
+@dataclass(frozen=True)
+class _IndexerSpec:
+    dtype: str
+    scale_dim: int = 0
+    scale_dtype: str | None = None
+    cache_sparse_li_c8: bool = False
+    block_size: int = 16
+    dcp_sharded: bool = True
+
+
 @dataclass
 class _NativeKVCacheGroup:
     """Native group metadata retained when a PP stage has no local layers."""
@@ -58,8 +68,10 @@ def _load_production():
         "__name__": __name__,
         "np": np,
         "logger": logging.getLogger(__name__),
+        "Mapping": Mapping,
         "MambaSpec": _MambaSpec,
         "KVCacheGroup": _NativeKVCacheGroup,
+        "KVPPConfig": SimpleNamespace(from_vllm_config=lambda _cfg: SimpleNamespace(size=1)),
         "resolve_dcp_kv_block_size": lambda group, dcp_world_size: (
             group.block_size * (dcp_world_size if group.dcp_sharded else 1)
         ),
@@ -99,9 +111,27 @@ def _load_production():
         and any(isinstance(target, ast.Name) and target.id == "_PCP_DCP_KEY_NAMESPACE" for target in node.targets)
     ]
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
+    tree = ast.parse((_STORE / "backend/layerwise_keys.py").read_text(encoding="utf-8"))
+    constants = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "_SPEC_QUANT_FLAGS" for target in node.targets)
+    ]
+    exec(compile(ast.Module(body=constants, type_ignores=[]), "layerwise_keys_constants", "exec"), namespace)
     load(
         "backend/layerwise_keys.py",
-        {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest", "with_mtp_layer_order_namespace"},
+        {
+            "LayerwiseKeyBuilder",
+            "_is_dtype_value",
+            "_iter_group_specs",
+            "_normalize_dtype_name",
+            "_spec_dtype_signature",
+            "group_dtype_signature",
+            "layerwise_cp_layout_digest",
+            "resolved_kv_cache_dtype_signatures",
+            "with_mtp_layer_order_namespace",
+        },
     )
     load("backend/memcache_backend.py", {"_cp_layout_namespace", "_validate_stacked_pcp_dcp_topology"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
@@ -518,6 +548,48 @@ class TestMemcachePCPDCP(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dcp_rank is required"):
             builder.make_partial_key("model", "r", 0, 1, 20, 0)
         self.assertNotIn("@dcp_rank:", builder.make_full_key(1, "hash", 0, 0, 3))
+
+    def test_cp_layout_namespace_isolates_resolved_indexer_dtypes(self):
+        namespace = self.production["_cp_layout_namespace"]
+        config = self.config(pp=2, tp=2, pcp=2, dcp=4)
+
+        def make_kv(indexer_spec: _IndexerSpec, *, empty_stage_indexer: bool = False):
+            attn_group = _NativeKVCacheGroup(
+                kv_cache_specs={"layers.0.attn": _IndexerSpec(dtype="torch.bfloat16")},
+                block_size=16,
+                dcp_sharded=True,
+            )
+            global_indexer = _NativeKVCacheGroup(
+                kv_cache_specs={"layers.0.indexer": indexer_spec},
+                block_size=16,
+                dcp_sharded=True,
+            )
+            local_indexer = (
+                _NativeKVCacheGroup(kv_cache_specs={}, block_size=16, dcp_sharded=True)
+                if empty_stage_indexer
+                else global_indexer
+            )
+            return SimpleNamespace(
+                kv_cache_groups=[attn_group, local_indexer],
+                global_kv_cache_groups=(attn_group, global_indexer),
+            )
+
+        fp8_spec = _IndexerSpec(dtype="torch.float8_e4m3fn", scale_dim=1, scale_dtype="torch.float32")
+        int8_spec = _IndexerSpec(dtype="torch.int8", scale_dim=1, scale_dtype="torch.float16")
+        c8_fp8_spec = _IndexerSpec(
+            dtype="torch.float8_e4m3fn",
+            scale_dim=1,
+            scale_dtype="torch.float32",
+            cache_sparse_li_c8=True,
+        )
+        kv_fp8 = make_kv(fp8_spec)
+        kv_int8 = make_kv(int8_spec)
+        kv_c8_fp8 = make_kv(c8_fp8_spec)
+        kv_fp8_empty_stage = make_kv(fp8_spec, empty_stage_indexer=True)
+
+        namespaces = [namespace(config, kv, [128, 128]) for kv in (kv_fp8, kv_int8, kv_c8_fp8)]
+        self.assertEqual(len(set(namespaces)), 3)
+        self.assertEqual(namespace(config, kv_fp8_empty_stage, [128, 128]), namespaces[0])
 
 
 if __name__ == "__main__":
