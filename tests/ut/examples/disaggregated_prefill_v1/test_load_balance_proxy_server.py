@@ -71,12 +71,14 @@ def _encode_items(items: list[dict]) -> list[dict]:
 
 
 def _sse(content: str = "hi", stop_reason: str | None = None) -> bytes:
-    obj = {
+    obj: dict[str, object] = {
         "id": "x",
         "choices": [
             {"index": 0, "delta": {"content": content}, "finish_reason": None, "stop_reason": stop_reason},
         ],
     }
+    if stop_reason == "recomputed":
+        obj["usage"] = {"completion_tokens": 1}
     return b"data: " + json.dumps(obj).encode() + b"\n\n"
 
 
@@ -192,6 +194,7 @@ def _create_mock_backend_app():
         chunk_delay: float = 0.0
         mid_stream_error: str = ""
         error_after: int = 0
+        expected_max_tokens: int | None = None
 
     class ScriptQueue:
         def __init__(self):
@@ -241,6 +244,8 @@ def _create_mock_backend_app():
     @app.post("/v1/responses")
     async def handle(req: Request):
         item = queue.pop()
+        if item.expected_max_tokens is not None:
+            assert (await req.json())["max_tokens"] == item.expected_max_tokens
         if item.kind == "json":
             if isinstance(item.body, dict):
                 return JSONResponse(status_code=item.status, content=item.body)
@@ -487,7 +492,7 @@ def test_recompute(proxy_server):
                 "status": 200,
                 "chunks": [_sse("gen", stop_reason="recomputed")],
             },
-            {"kind": "stream", "status": 200, "chunks": [_sse("done"), DONE]},
+            {"kind": "stream", "expected_max_tokens": 19, "chunks": [_sse("done"), DONE]},
         ],
     )
     st, body = _post(proxy_server, _chat_req(stream=True), stream=True)
@@ -584,7 +589,9 @@ def test_usage_cached_tokens(proxy_server):
         MOCK_DECODE_PORT,
         [{"kind": "stream", "status": 200, "chunks": [_sse("hi"), usage_chunk, DONE]}],
     )
-    st, body = _post(proxy_server, _chat_req(stream=True), stream=True)
+    req = _chat_req(stream=True)
+    req["stream_options"] = {"include_usage": True}
+    st, body = _post(proxy_server, req, stream=True)
     assert st == 200
     # The proxy should have added cached_tokens to the usage chunk
     assert b"cached_tokens" in body
@@ -1118,7 +1125,9 @@ def test_nonstream_json_recompute_at_eof(proxy_server):
 def test_usage_rewrite_does_not_duplicate_coalesced_content(proxy_server):
     usage = b'data: {"choices":[],"usage":{"prompt_tokens_details":{}}}\n\n'
     _set_script(MOCK_DECODE_PORT, [{"kind": "stream", "chunks": [_sse("hello") + usage + DONE]}])
-    st, body = _post(proxy_server, _chat_req(stream=True), stream=True)
+    req = _chat_req(stream=True)
+    req["stream_options"] = {"include_usage": True}
+    st, body = _post(proxy_server, req, stream=True)
     assert st == 200
     events = body.split(b"\n\n")
     assert len(events) == 4

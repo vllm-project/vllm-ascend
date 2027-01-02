@@ -1313,7 +1313,20 @@ async def handle_completions_impl(api: str, request: Request):
     args = get_global_args()
     request_released = False
     try:
-        req_data = await request.json()
+        req_body = await request.body()
+        # Recompute mutates nested fields; keep Starlette's cached JSON untouched.
+        req_data = json.loads(req_body)
+        native = api in ("/messages", "/responses")
+        options = None if native else req_data.get("stream_options")
+        if options is None:
+            options = {}
+        elif not isinstance(options, dict):
+            error = {
+                "message": "stream_options must be an object or null.",
+                "type": "invalid_request_error",
+                "param": "stream_options",
+            }
+            return JSONResponse(status_code=400, content={"error": error})
         if api == "/responses":
             # Reject before scheduling: P must finish before D starts, and
             # response history is local to each backend instance.
@@ -1330,14 +1343,15 @@ async def handle_completions_impl(api: str, request: Request):
             req_data["user"] = session_id
         if request_id := request.headers.get("X-Request-Id"):
             req_data["request_id"] = request_id
-        req_body = await request.body()
         request_length = len(req_body)
         instance_info = await assign_instances(api, req_data, request_length, is_initial_request=True)
         stream_flag = bool(req_data.get("stream", False))
-        native = api in ("/messages", "/responses")
         chat_flag = api in ("/chat/completions", "/messages")
-        # Legacy streaming choices count frames, while native APIs report generated tokens.
-        completion_count = "completion_frames" if stream_flag and not native else "completion_tokens"
+        if stream_flag and not native:
+            # We stop reading at recompute, before the decoder's final usage event.
+            include_usage = options.get("include_usage", False)
+            continuous_usage = include_usage and options.get("continuous_usage_stats", False)
+            req_data["stream_options"] = dict(options, include_usage=True, continuous_usage_stats=True)
 
         if "prompt" in req_data and not native:
             origin_prompt = req_data["prompt"]
@@ -1356,9 +1370,11 @@ async def handle_completions_impl(api: str, request: Request):
         else:
             origin_prompt = ""
         token_limit = "max_output_tokens" if api == "/responses" else "max_tokens"
+        if api == "/chat/completions" and req_data.get("max_completion_tokens") is not None:
+            token_limit = "max_completion_tokens"
         origin_max_tokens = req_data.get(token_limit)
-        if api in ("/chat/completions", "/completions"):
-            origin_max_tokens = req_data.get("max_tokens", 16)
+        if not native and origin_max_tokens is None:
+            origin_max_tokens = 16
 
         # Pre-open the decode response BEFORE committing the ASGI 200 head so an
         # initial decode 4xx/5xx/connection failure can be returned with the real
@@ -1437,6 +1453,7 @@ async def handle_completions_impl(api: str, request: Request):
                 yield b""
                 while retry:
                     retry = False
+                    token_count = 0 if stream_flag else None
                     attempt_text = ""
                     attempt_items: list[dict] = []
                     completed_items: dict[int, dict] = {}
@@ -1474,7 +1491,6 @@ async def handle_completions_impl(api: str, request: Request):
                             content = ""
                             stop_reason = None
                             used_tokens: int | None = None
-                            token_credit = 0
                             rewrite = False
 
                             if native and is_sse and index_key in chunk_json:
@@ -1567,19 +1583,29 @@ async def handle_completions_impl(api: str, request: Request):
                                         rewrite = True
 
                             else:
-                                # Preserve Chat/Completions text continuation and token accounting.
                                 choices = chunk_json.get("choices", [])
+                                usage = chunk_json.get("usage") or {}
+                                if stream_flag and usage and not continuous_usage:
+                                    if choices:
+                                        del chunk_json["usage"]
+                                        rewrite = True
+                                    elif (
+                                        not include_usage
+                                        and chunk_json.get("choices") == []
+                                        and "error" not in chunk_json
+                                    ):
+                                        continue
                                 if choices:
                                     choice = choices[0]
                                     delta, message = choice.get("delta") or {}, choice.get("message") or {}
                                     content = delta.get("content") or message.get("content") or choice.get("text") or ""
                                     stop_reason = choice.get("stop_reason")
-                                    completion_tokens += (
-                                        1
-                                        if stream_flag
-                                        else (chunk_json.get("usage") or {}).get("completion_tokens", 0)
-                                    )
-                                    token_credit = retry_count + 1
+                                    # Only a complete sequence of token IDs can substitute for cumulative usage.
+                                    if token_count is not None:
+                                        ids = choice.get("token_ids")
+                                        token_count = token_count + len(ids) if isinstance(ids, list) else None
+                                    if stop_reason == "recomputed" and isinstance(usage, dict):
+                                        used_tokens = usage.get("completion_tokens", token_count)
                                 else:
                                     if not stream_flag:
                                         # Keep metadata and usage without replacing existing choices.
@@ -1598,12 +1624,16 @@ async def handle_completions_impl(api: str, request: Request):
                             if stop_reason == "recomputed":
                                 if structured_output:
                                     raise RecomputeError("Recompute continuation requires text-only output.")
-                                if native and origin_max_tokens is not None:
+                                if origin_max_tokens is not None:
                                     if type(used_tokens) is not int or used_tokens < 0:
+                                        if not native:
+                                            raise RecomputeError("Missing or invalid completion_tokens for recompute.")
                                         raise RecomputeError(
                                             "Recompute requires a valid output_tokens count to update the token budget."
                                         )
                                     completion_tokens += used_tokens
+                                    if not native and completion_tokens >= origin_max_tokens:
+                                        raise RecomputeError("Recompute token budget exhausted.")
                                 retry = True
                                 retry_count += 1
                                 previous_request_id = instance_info.request_id
@@ -1639,7 +1669,7 @@ async def handle_completions_impl(api: str, request: Request):
                                 else:
                                     req_data["prompt"] = origin_prompt + generated_token
                                 if origin_max_tokens is not None:
-                                    req_data[token_limit] = origin_max_tokens - completion_tokens + token_credit
+                                    req_data[token_limit] = origin_max_tokens - completion_tokens
                                 req_data.pop("kv_transfer_params", None)
                                 previous_items.extend(attempt_items)
                                 # Close the abandoned decode before selecting the next P/D.
@@ -1655,13 +1685,12 @@ async def handle_completions_impl(api: str, request: Request):
                                 released_kv = False
                                 logger.info(
                                     "[PD-RECOMPUTE] request goes back to P: request_id=%s->%s, prefiller=%s, "
-                                    "retry_count=%d, generated_chars=%d, %s=%d, %s=%s->%s",
+                                    "retry_count=%d, generated_chars=%d, completion_tokens=%d, %s=%s->%s",
                                     previous_request_id,
                                     instance_info.request_id,
                                     instance_info.prefiller_key,
                                     retry_count,
                                     len(generated_token),
-                                    completion_count,
                                     completion_tokens,
                                     token_limit,
                                     previous_token_limit,
@@ -1738,6 +1767,11 @@ async def handle_completions_impl(api: str, request: Request):
                     # caller surface the upstream status code or a 5xx instead.
                     raise
                 if isinstance(exc, RecomputeError):
+                    if not native:
+                        error = {"message": str(exc), "code": "invalid_recompute_budget", "type": "upstream_error"}
+                        yield encode_response_chunk({"error": error}, True)
+                        yield b"data: [DONE]\n\n"
+                        return
                     # HTTP 200 is committed. Replace the intercepted stop with a native terminal error.
                     event: dict[str, Any]
                     if api == "/messages":
@@ -1789,6 +1823,9 @@ async def handle_completions_impl(api: str, request: Request):
         if not request_released and "instance_info" in locals():
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
+        if isinstance(e, RecomputeError) and not native:
+            error = {"message": str(e), "code": "invalid_recompute_budget", "type": "upstream_error"}
+            return JSONResponse(status_code=502, content={"error": error})
         if isinstance(e, IncompleteNonStreamResponseError):
             # The exception message stays server-side (already printed above);
             # the client gets a static message so no internal detail leaks out.

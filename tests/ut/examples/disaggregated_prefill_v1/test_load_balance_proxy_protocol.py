@@ -454,6 +454,15 @@ def test_backend_transport_retries(stage, failure):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("options", ["invalid", []])
+def test_invalid_stream_options_rejected_before_prefill(exchange, options):
+    payload = {"prompt": "hi", "stream": True, "stream_options": options}
+    response, calls = exchange("/completions", payload, [])
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "stream_options"
+    assert calls == {"prefill": [], "decode": []}
+
+
 @pytest.mark.parametrize("api", ["/chat/completions", "/completions"])
 def test_completions_reassign_after_recompute(exchange, api):
     payload = {"model": "m", "stream": True, "max_tokens": 80}
@@ -469,24 +478,37 @@ def test_completions_reassign_after_recompute(exchange, api):
             result["delta"] = {"content": text}
         else:
             result["text"] = text
-        raw = json.dumps({"choices": [result], "usage": {"completion_tokens": 1}}).encode()
+        raw = json.dumps({"choices": [result], "usage": {"completion_tokens": 2}}).encode()
         bodies.append(b"data: " + raw + b"\n\n")
 
     response, calls = exchange(api, payload, [httpx.Response(200, content=body) for body in bodies])
     assert response.status_code == 200
     assert b"recomputed" not in response.content
     assert b"done" in response.content
+    assert b'"usage"' not in response.content
     assert len(calls["prefill"]) == len(calls["decode"]) == 2
     first, second = [call["body"] for call in calls["decode"]]
     assert first.pop("kv_transfer_params") == {"remote_block_ids": [1]}
     assert second.pop("kv_transfer_params") == {"remote_block_ids": [2]}
-    assert first == payload
+    assert first == {**payload, "stream_options": {"include_usage": True, "continuous_usage_stats": True}}
+    assert all("stream_options" not in call["body"] for call in calls["prefill"])
     if api == "/chat/completions":
-        assert second == {**payload, "messages": [{"role": "user", "content": "hipart"}]}
+        assert second == {**first, "max_tokens": 78, "messages": [{"role": "user", "content": "hipart"}]}
     else:
-        assert second == {**payload, "prompt": "hipart"}
+        assert second == {**first, "max_tokens": 78, "prompt": "hipart"}
     for role in calls.values():
         assert all(call["path"] == "/v1" + api for call in role)
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_completions_reject_exhausted_budget(exchange, streaming):
+    payload = {"model": "m", "prompt": "hi", "stream": streaming, "max_tokens": 2}
+    raw = b'{"choices":[{"text":"part","stop_reason":"recomputed"}],"usage":{"completion_tokens":2}}'
+    body = b"data: " + raw + b"\n\n" if streaming else raw
+    response, calls = exchange("/completions", payload, [httpx.Response(200, content=body)])
+    assert response.status_code == (200 if streaming else 502)
+    assert b"invalid_recompute_budget" in response.content
+    assert len(calls["prefill"]) == len(calls["decode"]) == 1
 
 
 @pytest.mark.parametrize("api", ["/messages", "/responses"])

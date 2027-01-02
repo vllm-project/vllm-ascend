@@ -451,7 +451,10 @@ async def test_local_chat_admission_keeps_only_the_accepted_stream_metadata(monk
         ]
         if echo:
             assert body["echo"] is True
-            assert "stream_options" not in body
+            if local:
+                assert "stream_options" not in body
+            else:
+                assert body["stream_options"] == {"include_usage": True, "continuous_usage_stats": True}
             frames.append({"id": response_id, "choices": [{"index": 0, "delta": {"content": "prefix "}}]})
         if not miss and local_result != "empty_hit":
             frames.append(
@@ -494,7 +497,10 @@ async def test_local_chat_admission_keeps_only_the_accepted_stream_metadata(monk
         output_text = "".join(choice["delta"].get("content", "") for frame in frames for choice in frame["choices"])
         assert output_text == expected_text
         assert frames[0]["prompt_token_ids"] == (None if echo else [7, 9])
-        assert frames[0]["usage"]["prompt_tokens"] == 2
+        if local_result == "miss":
+            assert "usage" not in frames[0]
+        else:
+            assert frames[0]["usage"]["prompt_tokens"] == 2
         assert sum(chunk == b"data: [DONE]\n\n" for chunk in chunks) == 1
         assert seen == ([8200, 8100, 8200] if local_result == "miss" else [8200])
         assert_no_active_requests(scheduler)
@@ -632,12 +638,28 @@ async def test_pd_preserves_user_stop_string(monkeypatch, stop):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream,warm,signal", [(False, False, -1), (True, True, -1), (False, False, "recomputed")])
+async def test_invalid_stream_options_rejected_before_routing(monkeypatch):
+    scheduler = make_dp4_scheduler()
+    request = FakeRequest({"X-Session-ID": "session-1"}, {"prompt": "hi", "stream": True, "stream_options": 1})
+    async with mock_backends(monkeypatch, scheduler) as (_, seen):
+        response = await proxy.handle_completions_impl("/completions", request)
+        assert response.status_code == 400
+        assert json.loads(response.body)["error"]["param"] == "stream_options"
+        assert not seen
+        assert_no_active_requests(scheduler)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stream,warm,signal",
+    [(False, False, -1), (True, True, -1), (False, False, "recomputed"), (True, False, "recomputed")],
+)
 async def test_pd_retries_only_on_legacy_recompute(monkeypatch, stream, warm, signal):
     scheduler = make_dp4_scheduler()
     if warm:
         bind_and_finish_first_turn(scheduler)
     ports = []
+    budgets = []
 
     def backend(request):
         ports.append(request.url.port)
@@ -645,18 +667,21 @@ async def test_pd_retries_only_on_legacy_recompute(monkeypatch, stream, warm, si
             return httpx.Response(
                 200, json={"kv_transfer_params": {"remote_engine_id": "fresh", "remote_block_ids": [1]}}
             )
+        budgets.append(json.loads(request.content)["max_tokens"])
         retry_succeeded = signal == "recomputed" and ports.count(8200) == 2
         choice = {"text": "answer" if retry_succeeded else "", "stop_reason": None if retry_succeeded else signal}
-        result = {"choices": [choice]}
+        result = {"choices": [choice], "usage": {"completion_tokens": 2}}
         return httpx.Response(200, stream=Frames([result])) if stream else httpx.Response(200, json=result)
 
     async with mock_backends(monkeypatch, scheduler, backend=backend):
         response = await proxy.handle_completions_impl(
-            "/completions", FakeRequest({"X-Session-ID": "session-1"}, {"prompt": "follow-up", "stream": stream})
+            "/completions",
+            FakeRequest({"X-Session-ID": "session-1"}, {"prompt": "follow-up", "stream": stream, "max_tokens": 16}),
         )
         chunks = [chunk async for chunk in response.body_iterator]
-        result = json.loads(chunks[-1][6:] if stream else b"".join(chunks))
+        result = json.loads(chunks[0][6:] if stream else b"".join(chunks))
         if signal == "recomputed":
+            assert budgets == [16, 14]
             assert result["choices"][0]["text"] == "answer"
             assert result["proxy_metrics"]["recovery_count"] == 1
             assert ports == [8100, 8200, 8100, 8200]

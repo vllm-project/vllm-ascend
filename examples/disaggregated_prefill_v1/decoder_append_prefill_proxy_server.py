@@ -1666,10 +1666,21 @@ async def handle_completions_impl(api: str, request: Request):
     session_finalized = False
     released_kv = False
     try:
-        req_data = await request.json()
+        req_body = await request.body()
+        # Recompute mutates nested fields; keep Starlette's cached JSON untouched.
+        req_data = json.loads(req_body)
+        options = req_data.get("stream_options")
+        if options is None:
+            options = {}
+        elif not isinstance(options, dict):
+            error = {
+                "message": "stream_options must be an object or null.",
+                "type": "invalid_request_error",
+                "param": "stream_options",
+            }
+            return JSONResponse(status_code=400, content={"error": error})
         if request_id := request.headers.get("X-Request-Id"):
             req_data["request_id"] = request_id
-        req_body = await request.body()
         request_length = len(req_body)
         try:
             route = await plan_request_route(request, req_data)
@@ -1712,6 +1723,15 @@ async def handle_completions_impl(api: str, request: Request):
         streaming_echo = stream_flag and bool(req_data.get("echo", False))
         initial_route = instance_info.route_mode.value
         chat_flag = "messages" in req_data
+        budget_key = (
+            "max_completion_tokens" if chat_flag and req_data.get("max_completion_tokens") is not None else "max_tokens"
+        )
+        # We stop reading at recompute, before the decoder's final usage event.
+        include_usage = options.get("include_usage", False)
+        continuous_usage = include_usage and options.get("continuous_usage_stats", False)
+        pd_options = dict(options, include_usage=True, continuous_usage_stats=True) if stream_flag else None
+        if pd_options and instance_info.route_mode is RouteMode.PD:
+            req_data["stream_options"] = pd_options
 
         if "prompt" in req_data:
             origin_prompt = req_data["prompt"]
@@ -1720,7 +1740,6 @@ async def handle_completions_impl(api: str, request: Request):
             origin_prompt = messages[0].get("content", "")
         else:
             origin_prompt = ""
-        origin_max_tokens = req_data.get("max_tokens", 16)
 
         # Pre-open the decode response BEFORE committing the ASGI 200 head so an
         # initial decode 4xx/5xx/connection failure can be returned with the real
@@ -1798,7 +1817,6 @@ async def handle_completions_impl(api: str, request: Request):
             gen = None
             retry_count = 0
             retry = True
-            completion_tokens = 0
             reported_prefiller_cached_tokens = instance_info.prefiller_cached_tokens
             stream_succeeded = False
             stream_had_error = False
@@ -1810,6 +1828,7 @@ async def handle_completions_impl(api: str, request: Request):
             try:
                 while retry:
                     retry = False
+                    token_count = 0 if stream_flag else None
                     if preopened_gen is not None:
                         # First iteration: consume the decode stream pre-opened by the
                         # caller so initial 4xx/5xx could be returned with the real status.
@@ -1877,6 +1896,12 @@ async def handle_completions_impl(api: str, request: Request):
                             # vLLM can finish an error event with a normal [DONE].
                             stream_had_error = True
                         choices = chunk_json.get("choices", [])
+                        usage = chunk_json.get("usage") or {}
+                        if stream_flag and usage and not continuous_usage and instance_info.route_mode is RouteMode.PD:
+                            if choices:
+                                del chunk_json["usage"]
+                            elif not include_usage and chunk_json.get("choices") == [] and "error" not in chunk_json:
+                                continue
                         if not choices or not stream_flag:
                             update_cached_tokens_in_chunk(chunk_json, reported_prefiller_cached_tokens)
                         if not choices:
@@ -1926,8 +1951,9 @@ async def handle_completions_impl(api: str, request: Request):
                             local_admission_pending = False
                             await gen.aclose()
                             req_data.get("vllm_xargs", {}).pop("require_decoder_cache_hit", None)
+                            if pd_options:
+                                req_data["stream_options"] = pd_options
                             generated_token = ""
-                            completion_tokens = 0
                             retry_count += 1
                             retry = True
                             try:
@@ -1957,13 +1983,23 @@ async def handle_completions_impl(api: str, request: Request):
                                     instance_info.decoder_dp_rank,
                                 )
                             break
-                        usage = chunk_json.get("usage", {})
-                        completion_tokens = (
-                            (completion_tokens + 1)
-                            if stream_flag
-                            else (completion_tokens + usage.get("completion_tokens", 0))
-                        )
+                        # Older decoders may return only token IDs. Never estimate from SSE frames.
+                        if token_count is not None:
+                            ids = choice.get("token_ids")
+                            token_count = token_count + len(ids) if isinstance(ids, list) else None
                         if stop_reason == "recomputed":
+                            # Usage is cumulative within this attempt, including the recompute frame.
+                            completion_tokens = (
+                                usage.get("completion_tokens", token_count) if isinstance(usage, dict) else None
+                            )
+                            previous_max_tokens = req_data.get(budget_key)
+                            if previous_max_tokens is None:
+                                previous_max_tokens = 16
+                            if type(completion_tokens) is not int or not 0 <= completion_tokens < previous_max_tokens:
+                                raise BackendContractError(
+                                    "Missing, invalid or exhausted recompute token budget", "invalid_recompute_budget"
+                                )
+                            req_data[budget_key] = previous_max_tokens - completion_tokens
                             retry = True
                             retry_count += 1
                             if chat_flag:
@@ -1975,7 +2011,6 @@ async def handle_completions_impl(api: str, request: Request):
                                 )
                             else:
                                 req_data["prompt"] = origin_prompt + generated_token
-                            req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
                             tmp_request_length = len(json.dumps(req_data).encode("utf-8"))
                             instance_info = await reassign_instances(
                                 api,

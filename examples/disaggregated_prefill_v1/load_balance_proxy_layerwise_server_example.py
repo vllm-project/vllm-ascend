@@ -761,8 +761,19 @@ async def _handle_completions(api: str, request: Request):
                 cleanup_request_id = None
 
     try:
-        req_data = await request.json()
         req_body = await request.body()
+        # Recompute mutates nested fields; keep Starlette's cached JSON untouched.
+        req_data = json.loads(req_body)
+        options = req_data.get("stream_options")
+        if options is None:
+            options = {}
+        elif not isinstance(options, dict):
+            error = {
+                "message": "stream_options must be an object or null.",
+                "type": "invalid_request_error",
+                "param": "stream_options",
+            }
+            return JSONResponse(status_code=400, content={"error": error})
         request_length = len(req_body)
         request_id: str = await proxy_state.next_req_id()
         cleanup_request_id = request_id
@@ -784,16 +795,16 @@ async def _handle_completions(api: str, request: Request):
         # Record request info for recompute
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
-        # A streaming frame may carry several tokens (--stream-interval > 1),
-        # while the non-streaming count comes from usage.completion_tokens, so
-        # the unit is spelled out in the log field name.
-        completion_count = "completion_frames" if stream_flag else "completion_tokens"
+        budget_key = (
+            "max_completion_tokens" if chat_flag and req_data.get("max_completion_tokens") is not None else "max_tokens"
+        )
+        # We stop reading at recompute, before the decoder's final usage event.
+        include_usage = options.get("include_usage", False)
+        continuous_usage = include_usage and options.get("continuous_usage_stats", False)
+        if stream_flag:
+            req_data["stream_options"] = dict(options, include_usage=True, continuous_usage_stats=True)
         messages = req_data.get("messages")
         origin_prompt = messages[0].get("content") if messages else req_data.get("prompt")
-        # vLLM CompletionRequest uses 16 for both omitted and null max_tokens.
-        origin_max_tokens = req_data.get("max_tokens")
-        if origin_max_tokens is None:
-            origin_max_tokens = 16
 
         async def generate_stream():
             nonlocal cleanup_request_id
@@ -803,7 +814,6 @@ async def _handle_completions(api: str, request: Request):
             next_logprob_offset = 0
             retry_count = 0
             retry = True
-            completion_tokens = 0
             # Non-streaming replies are assembled into one document instead of
             # one JSON object per frame, so the accumulated document and whether
             # a frame with choices ever arrived are tracked per decoder attempt.
@@ -812,6 +822,7 @@ async def _handle_completions(api: str, request: Request):
             try:
                 while retry:
                     retry = False
+                    token_count = 0 if stream_flag else None
                     # Each decoder attempt emits a self-contained stream, so the
                     # partially merged non-streaming document must be reset at
                     # every attempt boundary.
@@ -842,6 +853,14 @@ async def _handle_completions(api: str, request: Request):
                                 changed = True
                             usage = chunk_json.get("usage") or {}
                             choices = chunk_json.get("choices", [])
+                            if stream_flag and usage and not continuous_usage:
+                                if choices:
+                                    del chunk_json["usage"]
+                                    changed = True
+                                elif (
+                                    not include_usage and chunk_json.get("choices") == [] and "error" not in chunk_json
+                                ):
+                                    continue
                             if not choices:
                                 if not stream_flag:
                                     # Non-streaming: merge usage and other
@@ -878,11 +897,10 @@ async def _handle_completions(api: str, request: Request):
                                         changed = True
 
                             stop_reason = choice.get("stop_reason")
-                            completion_tokens = (
-                                (completion_tokens + 1)
-                                if stream_flag
-                                else (completion_tokens + usage.get("completion_tokens", 0))
-                            )
+                            # Older decoders may return only token IDs. Never estimate from SSE frames.
+                            if token_count is not None:
+                                ids = choice.get("token_ids")
+                                token_count = token_count + len(ids) if isinstance(ids, list) else None
                             if stop_reason == "recomputed":
                                 if not chat_flag and not isinstance(origin_prompt, str):
                                     raise RecomputeUnsupportedError(
@@ -908,9 +926,23 @@ async def _handle_completions(api: str, request: Request):
                                     raise RecomputeUnsupportedError(
                                         "Cannot replay a recomputed multi-choice or batched completion"
                                     )
+                                # Usage is cumulative within this attempt, including the recompute frame.
+                                completion_tokens = (
+                                    usage.get("completion_tokens", token_count) if isinstance(usage, dict) else None
+                                )
+                                previous_max_tokens = req_data.get(budget_key)
+                                if previous_max_tokens is None:
+                                    previous_max_tokens = 16
+                                if (
+                                    type(completion_tokens) is not int
+                                    or not 0 <= completion_tokens < previous_max_tokens
+                                ):
+                                    raise RecomputeUnsupportedError(
+                                        "Missing, invalid or exhausted recompute token budget"
+                                    )
+                                req_data[budget_key] = previous_max_tokens - completion_tokens
                                 retry = True
                                 retry_count += 1
-                                previous_max_tokens = req_data.get("max_tokens", origin_max_tokens)
                                 if chat_flag:
                                     messages[0]["content"] = (
                                         origin_prompt
@@ -920,18 +952,17 @@ async def _handle_completions(api: str, request: Request):
                                     )
                                 else:
                                     req_data["prompt"] = origin_prompt + generated_token
-                                req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
                                 logger.info(
                                     "[PD-RECOMPUTE] request goes back to P: request_id=%s, prefiller=%s, "
-                                    "retry_count=%d, generated_chars=%d, %s=%d, max_tokens=%s->%s",
+                                    "retry_count=%d, generated_chars=%d, attempt_tokens=%d, %s=%s->%s",
                                     request_id,
                                     proxy_state.req_to_prefiller.get(attempt_id, "-"),
                                     retry_count,
                                     len(generated_token),
-                                    completion_count,
                                     completion_tokens,
+                                    budget_key,
                                     previous_max_tokens,
-                                    req_data["max_tokens"],
+                                    req_data[budget_key],
                                 )
                                 # Isolate callbacks and completed P dispatch tasks by attempt.
                                 # A late callback from a retired attempt must never start the next one.
@@ -988,13 +1019,11 @@ async def _handle_completions(api: str, request: Request):
                 logger.error(
                     "Error during streaming from decoder %s: %s the aborted request %s "
                     "will be routing to the target prefiller when new request is ready to dispatch to it "
-                    "(retry_count=%d, %s=%d, recomputed=%s)",
+                    "(retry_count=%d, recomputed=%s)",
                     decoder.url,
                     e,
                     request_id,
                     retry_count,
-                    completion_count,
-                    completion_tokens,
                     retry_count > 0,
                 )
                 if not stream_flag:
