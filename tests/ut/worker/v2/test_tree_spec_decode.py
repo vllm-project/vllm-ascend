@@ -273,6 +273,7 @@ def test_custom_max_depth_and_duplicate_cand_ids():
             m_budget=4,
         )
 
+
 def test_planner_skips_over_depth_candidates_and_reallocates():
     # Request 0 has a 6-node chain (cand_id=6 is at depth 6 >= max_depth=6).
     # Request 1 has a depth-1 branch that should receive the remaining budget.
