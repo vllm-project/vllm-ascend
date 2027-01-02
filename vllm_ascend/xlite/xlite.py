@@ -266,13 +266,19 @@ class XliteModelBase(ABC):
             torch.Tensor: The precomputed RoPE frequency cache tensor ready for use in xlite attention computations.
 
         Notes:
-            :meth:`_build_model_config` should be called prior to this method.
+            :meth:`_build_model_config` should be called prior to this method. The cache is sliced to
+            ``max_model_len`` positions: rotary modules sized by an inflated original context (e.g. 1M-position
+            tables on a 32k serve) would otherwise pin their full width in HBM while positions never exceed
+            ``max_model_len - 1``.
         """
         if not self.rotary_embed:
             return torch.empty(2, dtype=torch.float32, device=self.device)
         cossin_cache: torch.Tensor | None = getattr(self.rotary_embed, "cossin_cache", None)
         if not isinstance(cossin_cache, torch.Tensor):
             cossin_cache = self.rotary_embed._compute_cos_sin_cache()
+        max_positions = self.vllm_config.model_config.max_model_len
+        if cossin_cache.shape[0] > max_positions:
+            cossin_cache = cossin_cache[:max_positions]
         return cossin_cache.to(dtype=torch.float32, device=self.device)
 
     def _xlite_eplb_refresh(self, layer_idx: int | Literal[""] | None = None) -> None:
