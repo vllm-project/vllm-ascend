@@ -54,7 +54,7 @@ The owner control endpoint and BM store endpoint must use distinct ports and
 both must be reachable by consumers. Use a concrete address rather than a
 wildcard as the advertised endpoint.
 `--max-consumers 64` reserves room for the owner plus 64 worker processes,
-enough for three DP4/TP4 prefills and one DP8/TP2 decoder. In addition, two Engram layers in one worker share a process-wide BM session while using separate BM objects.
+enough for three DP4/TP4 prefills and one DP8/TP2 decoder. In addition, all Engram layers in one worker share a process-wide BM session and map the owner's single packed BM object.
 Another subsystem in that process must not initialize the BM singleton with a
 different store; MemFabric TransferEngine has a separate API.
 
@@ -79,6 +79,22 @@ mapping; a one-time `gva_to_va(..., LOCAL_DEVICE)` resolution supplies the NPU
 pointer table. Runtime lookup is still a direct load plus dequantization into
 selected BF16 HBM rows, with no BM copy/staging call or per-request GVA query.
 Different TP layouts can share the same physical backing. Although the backing is shared, request scheduling, token IDs, and KV state remain independent. Note that dummy loading and sleep mode are not supported.
+
+## Upgrading a single-owner deployment
+
+An owner publishes all Engram tensors as one packed BM object. Older builds
+published one BM object per tensor, and a consumer cannot attach to an owner
+that uses the other layout. Upgrade the processes in this order:
+
+1. Stop request admission and drain every consumer attached to the old owner.
+2. Stop the old owner.
+3. Start the upgraded owner with the same checkpoint and wait for `POOL_READY`.
+4. Start the upgraded consumers.
+
+Mixed old and new single-owner processes fail during attach in both directions.
+Sharded multi-owner deployments already used the packed layout; keep the same
+order of draining consumers and restarting all owner shards with a new
+generation.
 
 ## Shutdown, recovery, and fallback
 
@@ -106,10 +122,12 @@ they are not endpoint-bootstrap measurements.
 
 CPU protocol and storage tests use fake BM allocation and real control sockets.
 They cover publication bounds, zero-consumer allocation requests, metadata-only
-views, live-view release rejection and retry after a failed leave. Real 910C
-component tests exercised a persistent owner, two layers/four BM objects,
-two per-layer clients sharing one BM session, native gather/dequantization,
-graph replay and continued reads after one layer's client detached.
+views, live-view release rejection and retry after a failed leave. Earlier 910C
+component tests exercised a persistent owner with two layers and four per-tensor
+BM objects, two per-layer clients sharing one BM session, native gather/dequantization,
+graph replay and continued reads after one layer's client detached. Current owners
+publish every tensor as one packed BM object per owner, and consumers map that
+object with `ShardedPoolClient`, including for a single owner.
 The tested deployment used a repaired 1.2.0 wheel with a single canonical
 native library set; native ELF code was unchanged. This packaging repair is
 not shipped by this PR, and deployment needs a correctly packaged MemFabric.
@@ -117,8 +135,9 @@ not shipped by this PR, and deployment needs a correctly packaged MemFabric.
 A full-model GVA comparison ran on four 910C devices in one physical supernode,
 with CANN 9.2, torch-npu 2.10 and 64 NPUs: three DP4/TP4 prefills and one
 DP8/TP2 decoder. Both native host offload and GVA completed 1440/1440 requests
-without errors. One owner held two checkpoint tables/four BM HOST objects;
-64 workers attached 128 layer views with zero local table capacity.
+without errors. In the earlier per-tensor layout, one owner held two checkpoint
+tables/four BM HOST objects and 64 workers attached 128 layer views with zero
+local table capacity.
 Table backing fell from approximately 824 GiB to 208 GiB; consumers had no
 large POSIX table replicas. This is table storage, not total memory or HBM.
 

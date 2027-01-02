@@ -324,8 +324,8 @@ class SharedPoolOwner:
 
     def add_packed(self, specs):
         """Allocate one rank contribution containing all logical tensors."""
-        if self.manifest["state"] != "loading" or self.buffers or self.shard_count < 2:
-            raise ValueError("Packed Engram requires an empty sharded owner")
+        if self.manifest["state"] != "loading" or self.buffers:
+            raise ValueError("Packed Engram requires an empty owner")
         metadata, rank_bytes, space_bytes = packed_layout(specs, self.shard_index, self.shard_count)
         for meta in metadata.values():
             meta["object_id"] = 0
@@ -475,8 +475,10 @@ class ShardedPoolSlice:
 
 class ShardedPoolClient:
     def __init__(self, endpoints, identity, *, device, timeout_seconds=None):
-        if len(endpoints) < 2:
-            raise ValueError("sharded Engram requires at least two owners")
+        if isinstance(endpoints, str):
+            endpoints = [endpoints]
+        if not endpoints:
+            raise ValueError("sharded Engram requires at least one owner")
         self.closed = False
         self._closing = False
         self.clients, self.views = [], []
