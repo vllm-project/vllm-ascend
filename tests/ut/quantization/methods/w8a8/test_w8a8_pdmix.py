@@ -11,6 +11,26 @@ class TestAscendW8A8PDMixLinearScheme(TestBase):
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_pdmix.AscendW8A8LinearMethod")
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_pdmix.AscendW8A8DynamicLinearMethod")
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_pdmix.get_current_vllm_config")
+    def test_supports_shared_expert_a8_int_fusion(self, mock_vllm_config, mock_dynamic_cls, _mock_static_cls):
+        mock_vllm_config.return_value = create_mock_vllm_config(kv_transfer_config=None)
+        scheme = AscendW8A8PDMixLinearMethod()
+        supports_fusion = mock_dynamic_cls.return_value.supports_shared_expert_a8_int_fusion
+        layer = torch.nn.Module()
+        layer.is_kv_consumer = True
+        self.assertFalse(scheme.supports_shared_expert_a8_int_fusion(layer))
+        supports_fusion.assert_not_called()
+
+        layer.is_kv_consumer = False
+        for supported in (True, False):
+            with self.subTest(supported=supported):
+                supports_fusion.reset_mock()
+                supports_fusion.return_value = supported
+                self.assertIs(scheme.supports_shared_expert_a8_int_fusion(layer), supported)
+                supports_fusion.assert_called_once_with(layer)
+
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_pdmix.AscendW8A8LinearMethod")
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_pdmix.AscendW8A8DynamicLinearMethod")
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_pdmix.get_current_vllm_config")
     def test_get_weight_delegates_to_static(self, mock_vllm_config, mock_dynamic_cls, mock_static_cls):
         mock_vllm_config.return_value = create_mock_vllm_config(kv_transfer_config=None)
         mock_dynamic_instance = MagicMock()

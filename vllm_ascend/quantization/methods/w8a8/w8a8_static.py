@@ -29,7 +29,7 @@ from vllm_ascend.utils import (
     maybe_trans_nz,
 )
 
-from ..base import AscendLinearScheme, PreparedLinearInput, WeightSwitchGatherSpec, WeightSwitchRepeatSpec
+from ..base import AscendLinearScheme, PreparedLinearInput, QuantType, WeightSwitchGatherSpec, WeightSwitchRepeatSpec
 from ..registry import register_scheme
 
 
@@ -40,6 +40,8 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
     This scheme uses static per-tensor quantization for activations
     and per-channel quantization for weights.
     """
+
+    quant_type: QuantType = QuantType.W8A8
 
     def __init__(self) -> None:
         self.quant_method = get_current_vllm_config().quant_config.get_name()
