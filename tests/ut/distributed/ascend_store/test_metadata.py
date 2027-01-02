@@ -16,6 +16,7 @@
 #
 
 import unittest
+import warnings
 from copy import copy
 from dataclasses import replace
 from types import SimpleNamespace
@@ -203,6 +204,27 @@ class TestCacheLayoutHelpers(unittest.TestCase):
 
     def test_infer_cache_transfer_granularity(self):
         self.assertEqual(infer_cache_transfer_granularity([16, 32], 32, [0, 1]), 32)
+
+
+@pytest.mark.parametrize(
+    "mask",
+    [
+        [np.bool_(False), np.bool_(True), np.bool_(False), np.bool_(True), np.bool_(False)],
+        np.array([0, 1, 0, 1, 0], dtype=np.int32),
+        np.array([0, 1, 0, 1, 0], dtype=np.int64),
+    ],
+    ids=["numpy-bool-list", "int32", "int64"],
+)
+def test_normalized_mask_preserves_block_offsets(mask):
+    with (
+        patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata.get_current_hardware_profile",
+            return_value=SimpleNamespace(normalize_layerwise_bool_masks=True),
+        ),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("error", DeprecationWarning)
+        assert masked_block_runs(mask, 1, 4) == [(1, 2), (3, 4)]
 
 
 class TestMaskedBlockRuns(unittest.TestCase):

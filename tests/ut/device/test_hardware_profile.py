@@ -373,6 +373,19 @@ def test_current_hardware_profile_uses_device_config() -> None:
     assert get_current_hardware_profile() is expected_profile
 
 
+@pytest.mark.parametrize(
+    ("device_type", "expected"),
+    [
+        (AscendDeviceType.A2, True),
+        (AscendDeviceType.A3, True),
+        (AscendDeviceType.A5, False),
+        (AscendDeviceType._310P, False),
+    ],
+)
+def test_normalize_layerwise_bool_masks(device_type: AscendDeviceType, expected: bool) -> None:
+    assert get_hardware_profile(device_type).normalize_layerwise_bool_masks is expected
+
+
 def test_current_hardware_profile_is_dynamo_safe(monkeypatch: pytest.MonkeyPatch) -> None:
     # CPU UTs expose a mocked NPU backend that is not importable as
     # ``torch.npu``. Keep accelerator stream discovery out of this test so it
