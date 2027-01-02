@@ -167,6 +167,7 @@ Single-node deployment completes both Prefill and Decode within the same node, s
 Before starting the service:
 
 - Replace the model path, parallel sizes and service port with values from the target environment.
+- In v0.34.0, when scaling to multi-instance data parallelism (`--data-parallel-size > 1`) with MTP speculative decoding enabled, set `export VLLM_DISABLE_COMPILE_CACHE=1` before launching `vllm serve` to avoid draft compilation-cache collisions across independent DP replicas at startup (only cold-start or restart compilation time is affected; steady-state performance and accuracy are unchanged).
 
 === "950DT Products"
 
@@ -1314,6 +1315,18 @@ The following optimizations are enabled by default and require no additional con
 ## 10 FAQ
 
 For common environment, installation, and general parameter issues, refer to the [Public FAQs](../../faqs.md).
+
+### Startup Fails with a Cross-Device Tensor Mismatch When `--data-parallel-size > 1` and MTP Are Enabled
+
+When serving `Qwen3.8-27B` with `--data-parallel-size > 1` and MTP speculative decoding (`mtp` or `qwen3_5_mtp`) in v0.34.0, independent DP replicas can resolve to the same draft compilation-cache directory (`rank_*_0/eagle_head`) and fail during draft profiling at startup with a cross-device tensor mismatch error (for example, between `npu:0` and another DP replica's NPU).
+
+Set `export VLLM_DISABLE_COMPILE_CACHE=1` before launching `vllm serve`:
+
+```bash
+export VLLM_DISABLE_COMPILE_CACHE=1
+```
+
+This disables disk compilation-cache reuse across restarts so each DP replica compiles in memory on its own assigned devices, without affecting steady-state throughput, latency, memory usage, or accuracy.
 
 ### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 

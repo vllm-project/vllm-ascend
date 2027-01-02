@@ -1,0 +1,10 @@
+pr: 29339
+entries:
+  - category: documentation
+    text: >-
+      Documented a v0.34.0 known issue and workaround for serving non-MoE
+      (dense) models with --data-parallel-size > 1 and draft-model speculative
+      decoding (such as mtp, qwen3_5_mtp, or eagle3), where independent DP
+      replicas can collide on the draft compilation-cache directory at startup;
+      export VLLM_DISABLE_COMPILE_CACHE=1 before vllm serve to avoid the
+      collision without affecting steady-state performance or accuracy.
