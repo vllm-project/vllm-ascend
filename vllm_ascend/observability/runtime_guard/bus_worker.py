@@ -24,7 +24,13 @@ thread lets the inference thread overlap the collective with forward:
   forward:    BusWorker due-broadcast / optional bcasts
   end-of-wave: wait → apply config / stash deferred dump → D2H
 
-Only this thread touches the ProcessGroup for the merged bus (queue depth 1).
+Exception: when the source rank has nothing due, ``submit`` runs the
+due-broadcast on the calling thread and stores the result in the same slot.
+The source only packs and sends three floats. Handing that to the worker
+makes every receiver wait until the source's worker thread reacquires the
+GIL, which can take milliseconds when other Python threads are busy.
+
+At most one merged-bus collective is in flight per process (queue depth 1).
 ActionQueue stays separate (disk IO must not stall collectives).
 """
 
@@ -84,7 +90,8 @@ class _Slot:
 
 class DueBitsBusWorker:
     """Daemon thread: merged-bus due-broadcast (+ due bcasts).
-    Main thread never calls collectives."""
+
+    Only an idle source-rank wave runs on the submitting thread."""
 
     def __init__(self, *, name: str = "runtime-guard-bus") -> None:
         self._name = name
@@ -128,7 +135,11 @@ class DueBitsBusWorker:
             logger.info("[runtime_guard] bus worker stopped name=%s", self._name)
 
     def submit(self, request: MergedBusRequest) -> None:
-        """Enqueue one merged-bus wave. Raises if a prior wave is still inflight."""
+        """Enqueue one merged-bus wave. Raises if a prior wave is still inflight.
+
+        An idle source-rank wave completes before ``submit`` returns. Either
+        way the outcome, errors included, is collected by ``wait_result``.
+        """
         with self._lock:
             if not self._started or self._stopping:
                 raise RuntimeError("DueBitsBusWorker is not started")
@@ -136,7 +147,17 @@ class DueBitsBusWorker:
                 raise RuntimeError("DueBitsBusWorker queue depth is 1; drain the previous wave before submit")
             slot = _Slot(request=request)
             self._inflight = slot
+        if request.is_first_rank and not request.config_due_local and not request.dump_due_local:
+            self._complete(slot)
+            return
         self._queue.put(slot)
+
+    def _complete(self, slot: _Slot) -> None:
+        try:
+            slot.result = self._run_merged_bus(slot.request)
+        except Exception as exc:
+            slot.result = MergedBusResult(error=exc)
+        slot.done.set()
 
     def poll_ready(self) -> bool:
         """True when the inflight wave has a result (or nothing inflight)."""
@@ -169,14 +190,7 @@ class DueBitsBusWorker:
                 if item is _STOP:
                     return
                 assert isinstance(item, _Slot)
-                item.result = self._run_merged_bus(item.request)
-                item.done.set()
-            except Exception as exc:
-                if isinstance(item, _Slot):
-                    item.result = MergedBusResult(error=exc)
-                    item.done.set()
-                else:
-                    raise
+                self._complete(item)
             finally:
                 self._queue.task_done()
 

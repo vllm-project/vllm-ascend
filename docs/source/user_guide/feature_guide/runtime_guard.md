@@ -174,7 +174,7 @@ Default `on_trigger` is `["report"]`. Per-detector overrides:
 ## Performance
 
 - **No additional-config / defaults**: bind-only path; intended to be noise-free.
-- **Hot-reload only** (`runtime_config_hot_reload=true`, all detectors off, dump off): on last-PP TP, the TP0 due-broadcast runs on the bus worker so the inference thread can overlap it with forward (C2); end-of-wave rate-limits a warning if the collective was not hidden. Other processes poll the config file.
+- **Hot-reload only** (`runtime_config_hot_reload=true`, all detectors off, dump off): on last-PP TP, TP0 sends the idle due-broadcast directly from the inference thread and the other ranks receive it on the bus worker, overlapping the wait with forward (C2); end-of-wave rate-limits a warning if the collective was not hidden. Other processes poll the config file.
 - **Detectors on**: cost depends on enabled checks (light: `token_repeat`; heavier: `logits_finite` — default async gate overlaps sample; `item_sync: true` pays sync `.item()` each step).
 - **dump_kv on hit**: detector arms queue for the **next** wave-head dump lane, then D2H at that wave's `end_of_wave` (after bus drain / prepare). Manual dump D2H's locally at end-of-wave (no dump-job bcast). Idle/broadcast steps submit a cheap due-vector broadcast at wave-head; per-lane `broadcast_object` runs only when that lane is due. Finish-wave hits set `request_finished_at_dump` on the artifacts.
 

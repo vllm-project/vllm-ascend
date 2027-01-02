@@ -194,8 +194,9 @@ class RuntimeGuardBusMixin:
         """Submit 1 due-broadcast([config_due, dump_due]) + due bcasts on
         ``DueBitsBusWorker``.
 
-        Always asynchronous: returns ``False`` immediately; apply/stash happens in
-        :meth:`_drain_merged_bus` at end-of-wave (overlaps forward).
+        Returns ``False``; apply/stash happens in :meth:`_drain_merged_bus` at
+        end-of-wave. Receivers overlap the collective with forward, while an
+        idle source wave runs inline (see :mod:`bus_worker`).
         """
         config_due_local, dump_due_local, dump_jobs, can_dump, is_first = (
             RuntimeGuardBusMixin._prepare_merged_bus_locals(self, sync_group)
