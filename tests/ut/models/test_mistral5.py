@@ -14,11 +14,11 @@ from vllm_ascend.models.mistral5.config import Mistral5NanoConfig
 from vllm_ascend.models.mistral5.gdp_metadata import NanoGDPMetadataBuilder
 from vllm_ascend.models.mistral5.ops import (
     batch_causal_conv,
+    clamped_relu2,
     combine_tokens,
     copy_expert_shard,
     dequantize_expert_shard,
     route_tokens,
-    routed_clamped_relu2,
     write_decode_states,
 )
 
@@ -524,7 +524,13 @@ class TestMistral5Nano(unittest.TestCase):
         expected = x * (scores * gains[ids]).sum(1, keepdim=True)
         torch.testing.assert_close(combine_tokens(result, order, scores), expected)
 
+    def test_dense_clamped_relu2_rounds_after_squaring(self):
+        x = torch.linspace(-20, 20, 128).bfloat16()
+        for limit in (8.0, 16.0):
+            expected = (limit * torch.tanh(x.float() / limit)).relu().square().bfloat16()
+            torch.testing.assert_close(clamped_relu2(x, limit, routed=False), expected, rtol=0, atol=0)
+
     def test_routed_experts_round_before_squaring(self):
         x = torch.linspace(-20, 20, 128).bfloat16()
         expected = (16.0 * torch.tanh(x.float() / 16.0)).bfloat16().relu().square()
-        torch.testing.assert_close(routed_clamped_relu2(x, 16.0), expected, rtol=0, atol=0)
+        torch.testing.assert_close(clamped_relu2(x, 16.0, routed=True), expected, rtol=0, atol=0)
