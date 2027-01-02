@@ -152,6 +152,31 @@ def init_agmm_v3_context(k: int, min_rows: int) -> int | None:
     return max_rows
 
 
+def supports_agmm_with_input(world_size: int) -> bool:
+    """Check availability and the group-size limits of the AI CPU collective."""
+    return (
+        2 <= world_size <= 64
+        and (world_size & (world_size - 1)) == 0
+        and callable(getattr(torch_npu, "npu_all_gather_quant_mm", None))
+    )
+
+
+def all_gather_matmul_with_input(
+    x: torch.Tensor, weight: torch.Tensor, group: GroupCoordinator
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (gathered @ weight, gathered) for a BF16 shard and a [K, N] weight.
+
+    The caller selects a compatible layout before entering this collective.
+    Resolve the live communicator on every call so group replacement is safe.
+    """
+    backend = group.device_group._get_backend(x.device)
+    hcom = backend.get_hccl_comm_name(group.rank_in_group)
+    output, gathered, _ = torch_npu.npu_all_gather_quant_mm(
+        x.contiguous(), weight, hcom, group.world_size, gather_output=True, comm_mode="ai_cpu"
+    )
+    return output, gathered
+
+
 def all_gather_matmul(
     x: torch.Tensor,
     weight: torch.Tensor,
