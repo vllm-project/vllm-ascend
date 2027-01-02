@@ -40,6 +40,7 @@ def _gather_paged_field(
 ):
     i = tl.program_id(0) * rows + tl.arange(0, rows)
     j = tl.arange(0, cols)
+    has_rows = True
     if positions is None:
         # The contiguous range path keeps its one page-table load per program.
         page = tl.load(table + tl.program_id(0)).to(tl.int64)
@@ -56,20 +57,25 @@ def _gather_paged_field(
                 other=0,
             )
         if clamp_negative:
+            has_rows = tl.max(tl.where(i < count, pos, -1), 0) >= 0
             pos = tl.maximum(pos, 0).to(tl.int64)
         page = tl.load(
             table + request * table_stride + (pos // page_size) * table_column_stride,
-            mask=i < count,
+            mask=(i < count) & has_rows,
             other=0,
         )
         slot = page.to(tl.int64) * page_size + pos % page_size
     mask = (i[:, None] < count) & (j[None, :] < width)
-    values = tl.load(
-        cache + slot[:, None] * cache_row_stride + (first + j[None, :]) * cache_column_stride,
-        mask=mask,
-        other=0,
-    )
-    tl.store(out + i[:, None] * width + j[None, :], values, mask=mask)
+    output = out + i[:, None] * width + j[None, :]
+    if has_rows:
+        values = tl.load(
+            cache + slot[:, None] * cache_row_stride + (first + j[None, :]) * cache_column_stride,
+            mask=mask,
+            other=0,
+        )
+        tl.store(output, values, mask=mask)
+    else:
+        tl.store(output, 0, mask=mask)
 
 
 def _gather_fields(
@@ -177,7 +183,7 @@ def copy_paged_cache_lanes(cache, table, rows, first_byte, row_bytes):
 
 
 def gather_packed_c8_rows(cache, table, block_size, positions):
-    """Copy raw C8 fields, retaining strides and the original padding clamp."""
+    """Copy valid C8 rows. Negative positions are padding and must be masked by the caller."""
     output = torch.empty((*positions.shape, C8_ROW_BYTES), device=cache.device, dtype=cache.dtype)
-    _gather_fields(cache, table, positions, output, block_size, 0, 64, clamp_negative=True, flat_positions=False)
+    _gather_fields(cache, table, positions, output, block_size, 0, 32, clamp_negative=True, flat_positions=False)
     return output

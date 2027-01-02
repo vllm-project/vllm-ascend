@@ -13,11 +13,11 @@ with RL frameworks.
 
 RL workloads commonly need the following capabilities:
 
-- release NPU memory while a colocated trainer is running;
-- update model weights without restarting the rollout engine;
-- pause generation while weights are being updated;
+- release NPU memory while a colocated trainer is running.
+- update model weights without restarting the rollout engine.
+- pause generation while weights are being updated.
 - return token log probabilities and, for supported MoE workflows, expert
-  routing decisions;
+  routing decisions.
 - accept and return token IDs without redundant tokenization; and
 - produce reproducible results across different batch compositions.
 
@@ -153,11 +153,11 @@ because it serializes IPC handles. Only enable it in a trusted environment.
 
 The control flow is:
 
-1. initialize the transfer engine;
-2. pause generation;
-3. start the weight update;
-4. transfer one or more groups of weights;
-5. finish the weight update;
+1. initialize the transfer engine.
+2. pause generation.
+3. start the weight update.
+4. transfer one or more groups of weights.
+5. finish the weight update.
 6. resume generation.
 
 The repository contains runnable examples for weight transfer:
@@ -175,9 +175,9 @@ Use layerwise reload with fused MC2 or MegaMoE.
 
 Use the vLLM main revision in `.github/vllm-main-verified.commit` and set
 `VLLM_RELOAD_MODE=direct` before starting the rollout server to reload
-unquantized BF16 Qwen weights in place. The default is `layerwise`. Direct
-reload preserves the weight addresses used by captured decode graphs, so
-the server can replay those graphs after a successful update.
+unquantized BF16 Qwen weights in place. Direct reload preserves the weight
+addresses used by captured decode graphs, so the server can replay those
+graphs after a successful update.
 
 ```bash
 VLLM_RELOAD_MODE=direct \
@@ -219,6 +219,35 @@ For packed IPC on shared NPUs, size the trainer's `packed_buffer_size_bytes`
 to fit the largest checkpoint tensor. Leave additional NPU memory for the
 trainer to stage an input tensor. If memory is tight, use unpacked IPC or move
 the trainer to a separate NPU and use HCCL.
+
+#### Reuse a load plan with dense HCCL
+
+Start the rollout server with the direct reload settings above. On the trainer,
+set `use_load_plan=True` in the `HCCLTrainerInitInfo` passed to
+`WeightTransferTrainerFactory.trainer_init()`. The flag defaults to `False`.
+For example, in `examples/rl/rlhf_http_hccl.py`, use the following init info.
+
+```python
+HCCLTrainerInitInfo(
+    rank=0,
+    master_address=get_ip(),
+    master_port=get_open_port(),
+    world_size=world_size,
+    packed=True,
+    packed_buffer_size_bytes=packed_buffer_size_bytes,
+    use_load_plan=True,
+)
+```
+
+Rank 0 broadcasts the full checkpoint in both packed and unpacked modes. The
+trainer sends tensor names, dtypes and shapes at initialization. Each worker
+traces the target model's loader during the first update, so allow extra time
+for that request. Reuse the same engine for later updates. The worker copies
+weights directly to the planned destinations and calls the regular loader for
+weights that vLLM cannot plan. Draft updates always use the regular loader.
+
+Use direct reload without EPLB or online quantization. Reinitialize the engine
+if the checkpoint names, dtypes or shapes change.
 
 #### Sparse HCCL
 
@@ -269,10 +298,10 @@ Replace the method and draft checkpoint with a compatible `mtp`, `eagle3`,
 
 The control flow is:
 
-1. initialize the HCCL transfer engine;
+1. initialize the HCCL transfer engine.
 2. pause generation;
-3. start the draft weight update;
-4. transfer the draft weights;
+3. start the draft weight update.
+4. transfer the draft weights.
 5. finish the weight update;
 6. resume generation only after success.
 

@@ -58,8 +58,7 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
-from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
+from vllm_ascend.ops.rotary_embedding import apply_indexer_rope, get_cos_and_sin_mla
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.utils import (
@@ -248,8 +247,6 @@ class AscendSFAIndexerMetadata:
 class AscendSFAIndexerCache(DeepseekV32IndexerCache):
     """Cache owner whose storage spec is supplied by its indexer backend."""
 
-    align_kv_cache_with_mamba = False
-
     def __init__(self, source: nn.Module, spec: AscendSFAIndexerCacheSpec, backend_cls: type[AttentionBackend]) -> None:
         nn.Module.__init__(self)
         self.prefix = source.prefix
@@ -311,10 +308,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     @classmethod
     def uses_contiguous_cache_components(cls, spec: KVCacheSpec | None = None) -> bool:
-        # Keep K and scale as contiguous component planes within each layer slice so
-        # A3/A5 indexer ops and all symmetric/asymmetric PD connectors share one layout.
-        del spec
-        return True
+        return getattr(spec, "contiguous_cache_components", True)
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None because
     # AscendHiSparseIndexerBackend inherits from this class for HiSparse (BLHNC)
@@ -412,7 +406,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
 
         vllm_config = get_current_vllm_config()
-        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
+        self.enable_sparse_li_c8, self.enable_sparse_li_c4 = self._resolve_cache_quantization(vllm_config)
         if self.enable_sparse_li_c8:
             self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
                 vllm_config.attention_config.indexer_kv_dtype,
@@ -423,7 +417,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             elif self.c8_k_cache_dtype == torch.int8:
                 self.c8_k_scale_cache_dtype = torch.float16
 
-        self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(self.k_cache.prefix)
         if self.enable_sparse_li_c4:
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
@@ -447,7 +440,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._use_fused_cache_store = (
-            type(self) is AscendSFAIndexerBackend
+            self.supports_fused_cache_store()
             and self.pcp_size == 1  # Keep PCP cache gathering and slot remapping on the existing path.
             and self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.int8  # INT8 config uses FP16 scales; C8 may also be FP8.
@@ -486,9 +479,17 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._q_stream: torch.npu.Stream | None = None
         self._fused_k_cache: Callable[..., None] | None = None
 
+    @classmethod
+    def supports_fused_cache_store(cls) -> bool:
+        return cls is AscendSFAIndexerBackend
+
     @property
     def enable_sparse_li_quant(self) -> bool:
         return self.enable_sparse_li_c8 or self.enable_sparse_li_c4
+
+    def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
+        config = get_ascend_config()
+        return config.is_sparse_li_c8_layer(self.k_cache.prefix), config.is_sparse_li_c4_layer(self.k_cache.prefix)
 
     def _build_cache_spec(self, source: AttentionSpec, vllm_config: VllmConfig) -> AscendSFAIndexerCacheSpec:
         """Describe the data/scale format selected once in backend initialization."""
@@ -767,25 +768,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         k_li = self.k_norm(k_li).unsqueeze(1)
         k_li = k_li.view(-1, 1, self.head_dim)
 
-        if self.qk_rope_head_dim and HAS_TRITON:
-            cos = cos.view(-1, self.qk_rope_head_dim)
-            sin = sin.view(-1, self.qk_rope_head_dim)
-            k_li = rope_forward_triton_siso(
-                k_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
-            )
-        elif self.qk_rope_head_dim:
-            k_li_pe, k_li_nope = torch.split(
-                k_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
-            )
-
-            cos = cos.view(-1, 1, 1, self.qk_rope_head_dim)
-            sin = sin.view(-1, 1, 1, self.qk_rope_head_dim)
-
-            k_li_pe = k_li_pe.unsqueeze(2)
-            k_li_pe = torch_npu.npu_rotary_mul(k_li_pe, cos, sin)
-            k_li_pe = k_li_pe.squeeze(2)
-
-            k_li = torch.cat([k_li_pe, k_li_nope], dim=-1)  # [b*s,128]
+        k_li = self.apply_indexer_rope(k_li, cos, sin)
 
         return k_li, indexer_weights
 
@@ -852,6 +835,15 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             indexer_metadata.num_decode_tokens, self._is_pcp_decode_sharded
         )
         local_rows = tensors[0].shape[0]
+        # PCP+DCP decode can carry rank-local slots. Match the replicated
+        # prefix used by _build_cache_scatter_indices before calling the
+        # main gather helper, which only accepts rank-expanded mappings.
+        if slot_mapping.shape[0] <= local_rows and num_replicated_tokens:
+            return (
+                k_li[:num_replicated_tokens],
+                k_li_scale[:num_replicated_tokens] if k_li_scale is not None else None,
+                slot_mapping[:num_replicated_tokens],
+            )
         # Without a replicated decode prefix (pure prefill or sharded PCP batches),
         # gather all local rows asynchronously and let forward() overlap Q compute.
         if num_replicated_tokens == 0 and local_rows > 0 and slot_mapping.shape[0] > local_rows:
@@ -903,6 +895,66 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if k_li_scale is not None:
             k_li_scale = gathered_tensors[1]
         return k_li, k_li_scale, slot_mapping
+
+    def project_query(
+        self,
+        q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> torch.Tensor:
+        """Project and rotate the indexer query.
+
+        Model-specific indexers may override this hook when their query does
+        not originate from MLA's q-LoRA latent.  Mistral Large 4, for
+        example, projects a LayerNorm of the raw hidden states and applies
+        scalable-softmax before RoPE.
+        """
+        if isinstance(q_c, tuple):
+            q_c_tensor, q_c_scale = q_c
+            q_c_tensor = q_c_tensor.view(-1, q_c_tensor.shape[-1])
+            quant_matmul_kwargs = dict(
+                bias=None,
+                output_dtype=hidden_states.dtype,
+            )
+            if q_c_tensor.dtype == torch.float8_e4m3fn:
+                if q_c_scale.dim() == 2:
+                    q_c_scale = q_c_scale.view(q_c_scale.shape[0], -1, 2)
+                quant_matmul_kwargs.update(
+                    scale_dtype=torch_npu.float8_e8m0fnu,
+                    pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+                    group_sizes=[1, 1, getattr(self.wq_b.quant_method.quant_method, "group_size", 32)],
+                )
+            elif q_c_scale.dim() > 1 and q_c_scale.shape[-1] == 1:
+                q_c_scale = q_c_scale.squeeze(dim=-1)
+            q_li = torch_npu.npu_quant_matmul(
+                q_c_tensor,
+                self.wq_b.weight,
+                self.wq_b.weight_scale,
+                pertoken_scale=q_c_scale,
+                **quant_matmul_kwargs,
+            )
+        else:
+            q_li, _ = self.wq_b(q_c)
+        q_li = q_li.view(-1, self.n_head, self.head_dim)
+        return self.apply_indexer_rope(q_li, cos, sin)
+
+    def _project_query_and_weights(
+        self,
+        q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Prepare query and scoring weights for the same Top-K call."""
+        return self.project_query(q_c, hidden_states, cos, sin), weights
+
+    def apply_indexer_rope(self, states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """Apply the same rotation and output layout to indexer queries and keys."""
+        if self.qk_rope_head_dim == 0:
+            return states
+        return apply_indexer_rope(states, cos, sin, self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style)
 
     def _get_local_qli_inputs(
         self, indexer_metadata: AscendSFAIndexerMetadata
@@ -966,72 +1018,27 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             cache[key] = cached
         return cached[1:]
 
-    def _project_q(
-        self,
-        hidden_states: torch.Tensor,
-        q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-    ) -> torch.Tensor:
-        """Project and rotate Q without reading the K cache."""
-        if isinstance(q_c, tuple):
-            q_c_tensor, q_c_scale = q_c
-            q_c_tensor = q_c_tensor.view(-1, q_c_tensor.shape[-1])
-            quant_matmul_kwargs = dict(
-                bias=None,
-                output_dtype=hidden_states.dtype,
-            )
-            if q_c_tensor.dtype == torch.float8_e4m3fn:
-                if q_c_scale.dim() == 2:
-                    q_c_scale = q_c_scale.view(q_c_scale.shape[0], -1, 2)
-                quant_matmul_kwargs.update(
-                    scale_dtype=torch_npu.float8_e8m0fnu,
-                    pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
-                    group_sizes=[1, 1, getattr(self.wq_b.quant_method.quant_method, "group_size", 32)],
-                )
-            elif q_c_scale.dim() > 1 and q_c_scale.shape[-1] == 1:
-                q_c_scale = q_c_scale.squeeze(dim=-1)
-            q_li = torch_npu.npu_quant_matmul(
-                q_c_tensor,
-                self.wq_b.weight,
-                self.wq_b.weight_scale,
-                pertoken_scale=q_c_scale,
-                **quant_matmul_kwargs,
-            )
-        else:
-            q_li, _ = self.wq_b(q_c)
-        q_li = q_li.view(-1, self.n_head, self.head_dim)
-        if self.qk_rope_head_dim and HAS_TRITON:
-            q_li = rope_forward_triton_siso(
-                q_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
-            )
-        elif self.qk_rope_head_dim:
-            q_li_pe, q_li_nope = torch.split(
-                q_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
-            )
-
-            q_li_pe = q_li_pe.unsqueeze(2)
-            q_li_pe = torch_npu.npu_rotary_mul(q_li_pe, cos, sin)
-            q_li_pe = q_li_pe.squeeze(2)
-            q_li = torch.cat([q_li_pe, q_li_nope], dim=-1)
-
-        return q_li
-
     def _forward_q(
         self,
         hidden_states: torch.Tensor,
         q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         cos: torch.Tensor,
         sin: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Size | None]:
-        q_li = self._project_q(hidden_states, q_c, cos, sin)
+        weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Size | None, torch.Tensor]:
+        # The scoring weights go through this call and come back out so a
+        # backend can fuse them into the query projection; the base
+        # implementation hands them straight back. The Q/K overlap path keeps
+        # calling project_query directly: its query is Hadamard-transformed and
+        # quantized differently, so a fused projection has nothing to join.
+        q_li, weights = self._project_query_and_weights(q_c, hidden_states, cos, sin, weights)
         q_li_scale = None
         q_li_shape_ori = None
         if self.enable_sparse_li_quant:
             q_li_shape_ori = q_li.shape
             q_li, q_li_scale = self._quantize_li_tensor(q_li)
 
-        return q_li, q_li_scale, q_li_shape_ori
+        return q_li, q_li_scale, q_li_shape_ori, weights
 
     def _forward_qk(
         self,
@@ -1049,7 +1056,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         kw, _ = self.wk_weights_proj(k_hidden_states)
         q_stream.wait_stream(main_stream)
         with torch_npu.npu.stream(q_stream):
-            q_li = self._project_q(hidden_states, q_c, cos, sin)
+            q_li = self.project_query(q_c, hidden_states, cos, sin)
             q_shape = q_li.shape
             q_hadamard = q_li @ self.q_hadamard
             for value in q_c if isinstance(q_c, tuple) else (q_c,):
@@ -1125,7 +1132,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         cos = indexer_metadata.cos
         sin = indexer_metadata.sin
         q_stream, fuse_cache, fuse_store = self._select_execution_paths(k_hidden_states, indexer_metadata, compute_topk)
-        q_result = None
+        q_result: tuple[torch.Tensor, torch.Tensor | None, torch.Size | None] | None = None
         if q_stream is not None:
             q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(
                 hidden_states, q_c, k_hidden_states, cos, sin, fuse_cache
@@ -1155,7 +1162,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                         weights = kw[:, self.head_dim :]
                         need_weights = False
                     assert self.wq_b is not None
-                    q_result = self._forward_q(hidden_states, q_c, cos, sin)
+                    q_li, q_li_scale, q_li_shape_ori, weights = self._forward_q(hidden_states, q_c, cos, sin, weights)
+                    q_result = q_li, q_li_scale, q_li_shape_ori
             finally:
                 k_li, k_li_scale, slot_mapping = cache_inputs()
         else:
@@ -1210,8 +1218,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 weights = kw[:, self.head_dim :]
 
             if q_result is None:
-                q_result = self._forward_q(hidden_states, q_c, cos, sin)
-            q_li, q_li_scale, q_li_shape_ori = q_result
+                q_li, q_li_scale, q_li_shape_ori, weights = self._forward_q(hidden_states, q_c, cos, sin, weights)
+            else:
+                q_li, q_li_scale, q_li_shape_ori = q_result
 
         # Q/weight projections do not read the gathered cache. Join the
         # collectives only before top-k consumes it, allowing these projections
@@ -1230,6 +1239,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
             if not self.enable_sparse_li_c8 or self.enable_sparse_li_c4:
                 raise NotImplementedError("Sharded Kimi indexer requires the native C8 QLI path.")
+            assert q_li_shape_ori is not None
             cu_seqlens_q, seqused_k, qli_metadata = self._get_local_qli_inputs(indexer_metadata)
             pack_visible_lengths = indexer_metadata.local_visible_lengths
             if pack_visible_lengths is not None and (
@@ -1386,6 +1396,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
 
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
+        self._track_fp8_decode_tokens = (
+            self.pcp_size == 1
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+            and getattr(kv_cache_spec, "cache_sparse_li_c8", False)
+            and kv_cache_spec.dtype == torch.float8_e4m3fn
+        )
         self._group_metadata_buffers: dict[
             object,
             tuple[torch.Tensor, torch.Tensor, torch.Tensor],
@@ -1869,7 +1885,11 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         qli_dcp_args = None
         kv_gather_block_ids = None
         pcp_context = common_attn_metadata.pcp_context if pcp_partitioned else None
-        if self.use_sharded_dcp and pcp_context is not None and bool(pcp_context.global_batch.is_prefilling_np.any()):
+        if (
+            self.use_sharded_dcp
+            and pcp_context is not None
+            and has_requests_to_run_as_prefill(pcp_context.global_batch)
+        ):
             group_idx = common_attn_metadata.pcp_cache_group_idx
             if group_idx is None:
                 raise RuntimeError("PCP+DCP indexer metadata requires the PCP cache-group index.")
@@ -1953,6 +1973,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                     and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
                 ),
             )
+        elif self._track_fp8_decode_tokens and common_attn_metadata.max_query_len <= self.decode_threshold:
+            # Match the single-node SFA backend's classification of short extends.
+            num_decode_tokens = common_attn_metadata.num_actual_tokens
 
         metadata = AscendSFAIndexerMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
@@ -2010,26 +2033,41 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
 
     def _build(self, common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs):
         metadata = super()._build(common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs)
-        strides = {getattr(layer, "hisparse_block_stride", 1) for layer in self._cache_layers}
-        if len(strides) != 1:
-            raise RuntimeError("HiSparse indexers sharing metadata must have the same physical block stride")
-        stride = strides.pop()
-        if stride == 1:
+        layouts = {
+            (
+                getattr(layer, "hisparse_manager_block_size", self.kernel_block_size),
+                getattr(layer, "hisparse_block_stride", 1),
+            )
+            for layer in self._cache_layers
+        }
+        if len(layouts) != 1:
+            raise RuntimeError("HiSparse indexers sharing metadata must have the same page layout")
+        manager_size, stride = layouts.pop()
+        pages_per_manager = manager_size // self.kernel_block_size
+        if stride == pages_per_manager:
             return metadata
+        rows, columns = metadata.block_table.shape
         if buffer_key not in self._physical_metadata_buffers:
+            max_rows, max_columns = self._table_capacity
+            table_shape = (max_rows, _round_up(max_columns, pages_per_manager))
             self._physical_metadata_buffers[buffer_key] = (
-                torch.empty(self._table_capacity, dtype=metadata.block_table.dtype, device=self.device),
+                torch.empty(table_shape, dtype=metadata.block_table.dtype, device=self.device),
                 torch.empty(self._slot_capacity, dtype=metadata.slot_mapping.dtype, device=self.device),
             )
         table_buffer, slot_buffer = self._physical_metadata_buffers[buffer_key]
-        rows, columns = metadata.block_table.shape
         table = table_buffer[:rows, :columns]
         slots = slot_buffer[: metadata.slot_mapping.numel()]
-        torch.mul(metadata.block_table, stride, out=table)
+        if pages_per_manager == 1:
+            torch.mul(metadata.block_table, stride, out=table)
+        else:
+            # Core expands each manager page into consecutive logical kernel pages.
+            logical_table = metadata.block_table
+            torch.div(logical_table, pages_per_manager, rounding_mode="floor", out=table)
+            table.mul_(stride).add_(logical_table.remainder(pages_per_manager))
         logical = metadata.slot_mapping
         nonnegative = logical.clamp_min(0)
-        physical = (nonnegative // self.kernel_block_size) * (self.kernel_block_size * stride)
-        physical += nonnegative % self.kernel_block_size
+        physical = (nonnegative // manager_size) * (self.kernel_block_size * stride)
+        physical += nonnegative % manager_size
         slots.copy_(torch.where(logical >= 0, physical, -1))
         metadata.block_table = table
         metadata.slot_mapping = slots

@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
     MultiModuleMTPSpeculator,
 )
@@ -70,62 +69,6 @@ def test_init_cudagraph_manager_uses_target_query_shapes(mode, expected_mode, qu
     assert speculator.attn_backend is mock_backend.return_value
 
 
-def test_build_draft_attn_metadatas_rebuilds_from_current_batch():
-    """The replay hook rebuilds the draft metadata from the cached batch
-    (DFlash/DSpark pattern) instead of reusing a cached one."""
-    query_start_loc_np = np.array([0, 4, 8, 12, 16], dtype=np.int32)
-    seq_lens_cpu_upper_bound = torch.arange(8, dtype=torch.int32)
-    input_batch = SimpleNamespace(
-        num_reqs=3,
-        query_start_loc_np=query_start_loc_np,
-        seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-    )
-    speculator = _make_speculator(
-        input_batch=input_batch,
-        draft_attn_layer_names={"model.layers.45", "model.layers.46"},
-    )
-    built_metadata = {
-        "model.layers.45": "m45",
-        "model.layers.46": "m46",
-        "model.layers.0": "target-only",
-    }
-
-    with (
-        patch.object(
-            AscendMultiModuleMTPSpeculator,
-            "_build_attn_metadata",
-            return_value=built_metadata,
-        ) as mock_build,
-        patch.object(speculator_module, "build_attn_metadata_wrapper", return_value=nullcontext()) as mock_wrapper,
-    ):
-        result = speculator.build_draft_attn_metadatas(
-            num_reqs_padded=4, num_tokens_padded=16, is_draft_model_prefill=False
-        )
-
-    assert result == [{"model.layers.45": "m45", "model.layers.46": "m46"}]
-    kwargs = mock_build.call_args.kwargs
-    assert kwargs["num_reqs"] == 3
-    assert kwargs["step"] == 0
-    assert kwargs["query_start_loc_np"] is query_start_loc_np
-    assert kwargs["seq_lens_cpu_upper_bound"] is seq_lens_cpu_upper_bound
-    batch_desc = kwargs["batch_desc"]
-    assert isinstance(batch_desc, BatchExecutionDescriptor)
-    assert batch_desc.cg_mode == CUDAGraphMode.FULL
-    assert batch_desc.num_tokens == 16
-    assert batch_desc.num_reqs == 4
-    mock_wrapper.assert_called_once()
-    # The propose-built metadata is no longer cached on the instance.
-    assert not hasattr(speculator, "_draft_attn_metadata")
-
-
-def test_build_draft_attn_metadatas_requires_input_batch():
-    """Replay without a cached batch fails loudly instead of building garbage."""
-    speculator = _make_speculator(input_batch=None, draft_attn_layer_names=set())
-
-    with pytest.raises(AssertionError):
-        speculator.build_draft_attn_metadatas(num_reqs_padded=4, num_tokens_padded=16, is_draft_model_prefill=False)
-
-
 @pytest.mark.parametrize(
     "any_prefilling,expected_state",
     [
@@ -145,19 +88,21 @@ def test_build_attn_metadata_selects_state_by_prefill(any_prefilling, expected_s
         input_buffers=SimpleNamespace(positions=positions),
         vllm_config=SimpleNamespace(parallel_config=object()),
     )
-    batch_desc = SimpleNamespace(num_tokens=16)
+    speculator.draft_attn_layer_names = {"layer"}
+    batch_desc = SimpleNamespace(num_tokens=16, cg_mode=CUDAGraphMode.FULL)
     query_start_loc_np = np.array([0, 4, 8], dtype=np.int32)
     seq_lens_cpu_upper_bound = torch.arange(8, dtype=torch.int32)
 
     with (
         patch.object(speculator_module, "build_attn_metadata_factory", return_value=nullcontext()) as mock_factory,
         patch.object(
-            MultiModuleMTPSpeculator, "_build_attn_metadata", return_value={"layer": "metadata"}
+            MultiModuleMTPSpeculator, "_build_attn_metadata", return_value={"layer": object(), "target": object()}
         ) as mock_parent,
     ):
         result = speculator._build_attn_metadata(2, batch_desc, query_start_loc_np, seq_lens_cpu_upper_bound, 0)
 
     assert result is mock_parent.return_value
+    assert speculator.draft_graph_replay_metadata == {"layer": result["layer"]}
     # The Ascend factory receives the prefill flags, the exact per-request
     # CPU lengths and the selected attention state.
     factory_args, factory_kwargs = mock_factory.call_args
@@ -170,3 +115,17 @@ def test_build_attn_metadata_selects_state_by_prefill(any_prefilling, expected_s
     mock_parent.assert_called_once_with(
         2, batch_desc, query_start_loc_np, seq_lens_cpu_upper_bound, 0, True, None, None
     )
+
+
+def test_propose_clears_stale_metadata_before_parent():
+    """A new proposal clears the previous batch's cache before delegation."""
+    speculator = _make_speculator(draft_graph_replay_metadata={"previous": object()})
+    batch, result = object(), object()
+
+    def parent_propose(input_batch):
+        assert speculator.input_batch is input_batch is batch
+        assert speculator.draft_graph_replay_metadata is None
+        return result
+
+    with patch.object(MultiModuleMTPSpeculator, "propose", side_effect=parent_propose):
+        assert speculator.propose(batch) is result

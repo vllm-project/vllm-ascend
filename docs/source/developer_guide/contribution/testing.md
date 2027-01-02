@@ -28,7 +28,10 @@ You cannot run an E2E test without an NPU. When you have no hardware, run the un
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/config/test_ascend_config.py
     ```
 
-    When no NPU is present, `tests/ut/conftest.py` installs mocks for `torch_npu` and `triton.runtime`, so the same tests run on CPU.
+    When no NPU is present, `tests/ut/conftest.py` installs mocks for device APIs. If a test fails on CPU, check where it fails:
+
+    - **During collection**: Check the vLLM revision and install `requirements-dev.txt` from your checkout. If you started from a nightly image, [check the image and test dependencies](./setup.md#check-a-nightly-image-before-running-unit-tests).
+    - **During execution**: Rerun the failing test with its pytest node ID and the same `TORCH_DEVICE_BACKEND_AUTOLOAD=0` setting. If the traceback shows a call to a real NPU API, mock that call in the test. Keep hardware validation in [E2E tests](#end-to-end-tests).
 
 === "With NPUs"
 
@@ -87,15 +90,15 @@ The PR E2E tests are the files under `tests/e2e/pull_request/`. Run them with `p
 
 For an offline inference example, see [`test_qwen3_0_6B_basic.py`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py).
 
-The nightly operator tests under `tests/e2e/nightly/single_node/ops/` run the same way:
+PR CI does not schedule the operator tests under `tests/e2e/pull_request/ops/`. Run them manually on the required hardware.
 
 ```bash
 cd /vllm-workspace/vllm-ascend/
 # Single-card operator tests.
-VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/
+VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/ops/singlecard_ops/
 
 # Multi-card operator tests on A3.
-VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/nightly/single_node/ops/multicard_ops_a3/
+VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/ops/multicard_ops_a3/
 ```
 
 A nightly model test is driven by a YAML case file. Set the two variables and run the shared entry point:
@@ -110,14 +113,13 @@ To run a nightly multi-node model test locally, follow [Multi-node CI tests](./m
 
 ### Add a test to the PR suite
 
-Place the file in the directory for its hardware and name it `test_*.py`. CI picks it up from the test tree, and no routing metadata needs to change.
+Place the file in the directory for its hardware and name it `test_*.py`. Update the applicable CI metadata in the same pull request.
 
-Then register it in the CI metadata, in the same pull request:
-
-- **Every new file under `tests/e2e/pull_request/`** needs one line under `estimated_times:` in `.github/workflows/configs/estimated_times.yaml`. The value is the run time in seconds. A rough estimate is enough: CI divides the tests of each runner into balanced groups by this value, and a daily workflow replaces it with the measured time. A PR E2E test file without an entry fails the configuration check in the `select-tests` job.
-- **A test that runs only on A5 (Ascend 950)** needs two entries in `.github/workflows/configs/test_config.yaml`. The directory defaults route `one_card` to A2 and `two_card` and `four_card` to A3, so without these entries the test is scheduled on the wrong hardware:
-    - A `runner_mapping` rule for the file with `default: a5-4`, with a comment that says why the test needs A5.
-    - The file path appended to `curated_tests.a5`, so that it is part of the A5 suite.
+- **Time estimates.** For each new test file under `tests/e2e/pull_request/` outside the two directories below, add its run time in seconds under `estimated_times:` in `.github/workflows/configs/estimated_times.yaml`. The `select-tests` job fails if a required estimate is missing. A rough estimate is enough. CI uses it to balance groups on each runner, and a daily workflow replaces it with the measured time.
+    - `tests/e2e/pull_request/ops/` requires no per-file estimates. PR CI does not schedule these tests. Run them manually on the required hardware.
+    - `tests/e2e/pull_request/two_card/ops/` requires no per-file estimates. PR CI runs the selected tests on both A3 and A5, keeping them together in each runner partition.
+- **A test that PR CI runs only on A5 (Ascend 950)** needs one entry in `.github/workflows/configs/test_config.yaml`. The directory defaults route `one_card` to A2 and `two_card` and `four_card` to A3, so without this entry the test is scheduled on the wrong hardware:
+    - Set `default` in `runner_mapping` to the [A5 partition](./ci.md#which-runner-a-test-runs-on) matching the test’s card count. Include a comment explaining why the test needs A5.
 - Do not add entries for files under `tests/ut/`. They run on CPU and are not divided by time.
 - Leave the entries of other test files alone. The daily workflow owns their measured values.
 

@@ -259,7 +259,11 @@ class SingleNodeMemcacheManager(SingleNodeKVPoolManager):
             )
         self._write_text_atomic(self.meta_config_path, format_memcache_config(meta_config))
         self._write_text_atomic(self.local_config_path, format_memcache_config(local_config))
-        self.server_envs = {"MMC_LOCAL_CONFIG_PATH": str(self.local_config_path)}
+        self.server_envs = {
+            "MMC_LOCAL_CONFIG_PATH": str(self.local_config_path),
+            # Workers read ock.mmc.storage.prefetch.enabled from the meta config too.
+            "MMC_META_CONFIG_PATH": str(self.meta_config_path),
+        }
 
     def _start_service(self) -> None:
         self._start_process(

@@ -124,6 +124,17 @@ def test_hybrid_config_preserves_noncontiguous_page_sizes():
     assert config.cache_config.mamba_block_size == 4096
 
 
+def test_hybrid_config_rejects_nonzero_retention_interval():
+    # vLLM #72081 rejects a non-zero prefix_cache_retention_interval for
+    # hybrid Mamba models; neither lane special-cases it, so the upstream
+    # validation must surface here too.
+    config = _config(prefix_caching=True)
+    config.cache_config.prefix_cache_retention_interval = 6144
+
+    with pytest.raises(ValueError, match="must be 0 or None"):
+        _run(config)
+
+
 @pytest.mark.parametrize("cache_dtype", ["fp8", "int8", "auto"])
 @pytest.mark.parametrize("block_size", [None, 128, 2048])
 @pytest.mark.parametrize("use_mla", [True, False])

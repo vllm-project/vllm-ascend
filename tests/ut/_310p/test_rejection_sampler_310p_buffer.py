@@ -50,6 +50,11 @@ def sampler_310v2():
         return RejectionSampler310V2(mock_sampler, spec, device=torch.device("cpu"))
 
 
+def test_rejects_early_exit_placeholder_counts(sampler_310v2):
+    with pytest.raises(NotImplementedError, match="draft_early_exit"):
+        sampler_310v2(torch.empty(1, 4), MagicMock(), num_drafts=torch.tensor([0]))
+
+
 def test_host_buffers_keep_max_num_reqs_capacity(sampler_310v2):
     assert sampler_310v2.sampled_tokens_cpu.shape[0] == 32
     assert sampler_310v2.num_sampled_cpu.shape[0] == 32

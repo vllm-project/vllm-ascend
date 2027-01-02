@@ -3,17 +3,23 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from numbers import Integral
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
-from vllm.config import ParallelConfig
+from vllm.config import ParallelConfig, VllmConfig
+from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import set_assigned_physical_gpu_ids
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
 
+if TYPE_CHECKING:
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
+
 # QoS range supported by the pooled KV store backends. A larger value
 # means a higher transfer priority.
+QOS_DEFAULT = 4
 QOS_VALUE_MIN = 0
 QOS_VALUE_MAX = 7
 QOS_WARNING_THRESHOLD = 4
@@ -50,8 +56,13 @@ def query_block_hits(backend: Backend, keys_by_block: list[list[str]], max_trans
     for start in range(0, len(all_keys), batch_size):
         batch = all_keys[start : start + batch_size]
         batch_readable = backend.batch_is_readable(batch)
-        if len(batch_readable) != len(batch) or any(type(state) is not bool for state in batch_readable):
-            raise RuntimeError("Layerwise readability probe returned invalid results")
+        if (
+            batch_readable is None
+            or len(batch_readable) != len(batch)
+            or any(type(state) is not bool for state in batch_readable)
+        ):
+            logger.error("Invalid layerwise readability results for %d keys, treating as misses", len(batch))
+            return [False] * len(keys_by_block)
         readable.extend(batch_readable)
 
     block_hits = []
@@ -73,12 +84,15 @@ def require_aligned_batch_results(
 ) -> list[int]:
     """Return integer results after validating one result per input key."""
     try:
-        raw_values = list(results) if results is not None else []
+        values = list(results) if results is not None else []
     except (TypeError, ValueError) as exc:
         raise BatchResultShapeError(f"{operation} returned non-integer batch results") from exc
-    if any(isinstance(value, bool) or not isinstance(value, Integral) for value in raw_values):
-        raise BatchResultShapeError(f"{operation} returned non-integer batch results")
-    values = [int(value) for value in raw_values]
+    # Native backends return Python ints for each block on every layer. Keep the
+    # snapshot above, but avoid ABC checks and conversion for these exact ints.
+    if not all(type(value) is int for value in values):
+        if any(isinstance(value, bool) or not isinstance(value, Integral) for value in values):
+            raise BatchResultShapeError(f"{operation} returned non-integer batch results")
+        values = [int(value) for value in values]
     if len(values) != len(keys):
         raise BatchResultShapeError(f"{operation} returned {len(values)} results for {len(keys)} keys")
     return values
@@ -103,6 +117,7 @@ class Backend(ABC):
     # Whether the connector must filter existing keys before calling put().
     requires_exists_before_put: bool = True
     strict_get_results: bool = False
+    hisparse_validation_worker_only: bool = False
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:
@@ -134,12 +149,12 @@ class Backend(ABC):
     def bind_layerwise_keys(
         cls,
         *,
-        vllm_config: Any,
-        kv_cache_config: Any,
+        vllm_config: VllmConfig,
+        kv_cache_config: KVCacheConfig,
         model_name: str,
         use_hybrid: bool,
         grouped_block_size: list[int],
-    ) -> Any:
+    ) -> LayerwiseKeyBuilder:
         raise NotImplementedError(f"{cls.__name__} does not support layerwise keys")
 
     @classmethod
@@ -222,6 +237,7 @@ class Backend(ABC):
         all_sizes: list[list[int]],
         all_dst_offsets: list[list[int]],
     ) -> list[int]:
+        """Treat size and offset rows as read-only because keys may share them."""
         raise NotImplementedError(f"{type(self).__name__} does not support batch_copy_put")
 
     def batch_commit(self, keys: list[str]) -> list[int]:
@@ -240,6 +256,7 @@ class Backend(ABC):
         all_sizes: list[list[int]],
         all_src_offsets: list[list[int]],
     ) -> list[int]:
+        """Treat size and offset rows as read-only because keys may share them."""
         raise NotImplementedError(f"{type(self).__name__} does not support batch_copy_get")
 
     def batch_get_end(self, keys: list[str]) -> int:

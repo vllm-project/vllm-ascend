@@ -1,4 +1,10 @@
 pr: 19698
 entries:
   - category: feature
-    text: Enabled EVS video token pruning for Qwen3.5 on Ascend through video_pruning_rate.
+    model: Qwen3.5
+    text: >-
+      Qwen3.5 video input now supports EVS visual token pruning. Enable it by
+      setting `video_pruning_rate` (CLI: `--video-pruning-rate`), for example
+      `0.75` to target pruning about 75% of visual tokens. Pruning is lossy:
+      output quality and latency depend on the video content and the chosen
+      rate, and the vision encoder still processes the input frames.

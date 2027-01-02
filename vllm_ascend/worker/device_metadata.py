@@ -261,12 +261,16 @@ class TargetDeviceMetadata:
             self._tasks = ()
             raise
 
-    def finish(self):
+    def wait_for_pending_metadata(self) -> None:
+        """Join submitted producers without releasing the current forward's events."""
         if self.executor.submission_in_flight:
-            # Capture the join too, including any producer without a consumer
-            # in a dummy path. Never globally synchronize the device/host.
             for task in self._tasks:
                 self.executor.wait(task.stage, task.group_id)
+
+    def finish(self):
+        if self.executor.submission_in_flight:
+            # Join any producer without a consumer in a dummy path.
+            self.wait_for_pending_metadata()
             self.executor.release()
         self._tasks = ()
 

@@ -355,19 +355,23 @@ def test_wire_registration_advertises_compact_buffers_only_for_selected_layers()
         writer, view = fp8_wire.WireWriter.prepare(worker, capacity, caches)
     assert caches["middle"] is native
     assert view["outer"] is caches["outer"] and view["indexer"] is caches["indexer"]
-    assert [t.data_ptr() for t in view["middle"]] == [storage[0].data_ptr(), storage[1].data_ptr()]
+    key, value = view["middle"]
+    assert key.shape == value.shape == (capacity, 128, 1, 80)
+    assert key.data_ptr() == storage.data_ptr()
+    assert value.data_ptr() == key.data_ptr() + key[0].nbytes
+    assert key.stride(0) == value.stride(0) == 2 * key[0].nbytes
 
     metadata = SimpleNamespace(
         layer_names=["outer", "middle"],
         group_indices=[0, 0],
         block_size_scales=[[1, 1], [0, 0]],
         block_lens=[[16384, 16384], [10240, 10240]],
-        block_strides=[[16384, 16384], [10240, 10240]],
+        block_strides=[[16384, 16384], [key.stride(0), value.stride(0)]],
     )
     writer.finalize_layout(metadata)
     assert metadata.group_indices == [0, 1]
     assert metadata.block_size_scales == [[1, 1], [1, 1]]
-    metadata.block_strides[1] = [16384, 16384]
+    metadata.block_strides[1] = [10240, 10240]  # Reject the old planar stride.
     with pytest.raises(ValueError, match="incompatible transfer page"):
         writer.finalize_layout(metadata)
 
@@ -395,7 +399,7 @@ def make_layer():
     norm = SimpleNamespace(variance_epsilon=1e-6, weight=torch.zeros(128))
     return SimpleNamespace(
         main_kv_cache_format="native",
-        _wire_prefill=False,
+        _tile_qk=False,
         use_dspark=False,
         kv_cache_torch_dtype=torch.bfloat16,
         indexer=SimpleNamespace(impl=SimpleNamespace(use_mxfp4=False)),
@@ -531,12 +535,16 @@ def test_fused_op_routes_to_layer_and_fake_has_no_side_effects():
     assert torch.all(output == 1)
 
 
-@pytest.mark.parametrize("use_dspark", [False, True])
-def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
+@pytest.mark.parametrize(
+    "use_dspark,prefills,decodes,tiled",
+    [(False, 0, 3, False), (True, 0, 3, False), (False, 1, 0, True), (False, 1, 1, False)],
+)
+def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark, prefills, decodes, tiled):
     layer = make_layer()
+    layer._tile_qk = True
     layer.use_dspark = use_dspark
     layer.layer_name = "main"
-    layer.num_heads, layer.num_kv_heads, layer.num_idx_heads = 8, 1, 1
+    layer.num_heads, layer.num_kv_heads, layer.num_idx_heads = 16, 1, 1
     layer.kv_cache = torch.empty(2, 4, 16, 1, 128)
     index_cache = torch.empty(4, 16, 128)
     order = []
@@ -554,11 +562,13 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
     main_slots, index_slots = torch.tensor([3, -1, 8]), torch.tensor([7, 2, -1])
     context = SimpleNamespace(
         attn_metadata={
-            "main": SimpleNamespace(slot_mapping=main_slots, num_actual_tokens=3, num_prefills=0),
+            "main": SimpleNamespace(
+                slot_mapping=main_slots, num_actual_tokens=3, num_prefills=prefills, num_decodes=decodes
+            ),
             "index": SimpleNamespace(slot_mapping=index_slots),
         }
     )
-    q, iq = torch.empty(4, 1024), torch.empty(4, 128)
+    q, iq = torch.empty(4, 2048), torch.empty(4, 128)
 
     def run_kernel(*args, **kwargs):
         order.append("insert")
@@ -578,12 +588,14 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
             side_effect=lambda name, cache: order.append("save"),
         ),
     ):
-        MiniMaxM3SparseAttention._run_fused_sparse_attention(layer, torch.empty(4, 1536), torch.arange(4), q)
+        MiniMaxM3SparseAttention._run_fused_sparse_attention(layer, torch.empty(4, 2560), torch.arange(4), q)
     assert order == ["wait", "insert", "index", "attention", "save"]
     assert kernel.call_args.args[10] is main_slots
     assert kernel.call_args.args[11] is index_slots
     assert kernel.call_args.args[12] == 3
     assert kernel.call_args.kwargs["query_fp8"] is False
+    assert kernel.call_args.kwargs["tile_prefill"] is tiled
+    assert kernel.call_args.kwargs["tile_decode"] is (prefills == 0 and decodes > 0)
     layer._insert_kv.assert_not_called()
 
 
@@ -634,32 +646,32 @@ def test_fused_query_precision_follows_actual_cache_and_consumer(cache_dtype, nu
 
 
 @pytest.mark.parametrize(
-    "wire,tokens,actual,fused",
+    "kv_heads,index_heads,prefill,tokens,actual,index_actual,fused",
     [
-        (True, 4095, 4095, False),
-        (True, 4096, 4096, True),
-        (True, 8193, 8193, True),
-        (False, 4096, 4096, False),
-        (True, 4096, 4095, False),
+        (1, 1, True, 4095, 4095, 4095, True),  # below the old prefill threshold
+        (1, 1, True, 4096, 4095, 4095, True),  # padded prefill
+        (4, 4, True, 128, 128, 128, True),  # BF16 query for non-Union attention
+        (2, 4, False, 64, 61, 61, True),  # replicated index queries
+        (4, 4, False, 88, 88, 87, False),  # different valid ranges require separate insertion
     ],
 )
-def test_mxfp4_prefill_dispatch(wire, tokens, actual, fused):
+def test_mxfp4_index_dispatch(kv_heads, index_heads, prefill, tokens, actual, index_actual, fused):
     layer = make_layer()
-    layer._wire_prefill = wire
     layer.layer_name = "main"
-    layer.num_heads, layer.num_kv_heads, layer.num_idx_heads = 16, 1, 1
+    layer.num_heads, layer.num_kv_heads, layer.num_idx_heads = 16 * kv_heads, kv_heads, index_heads
     pages = (tokens + 127) // 128
-    layer.kv_cache = (torch.empty(pages, 128, 1, 128, dtype=torch.float8_e4m3fn),) * 2
+    layer.kv_cache = (torch.empty(pages, 128, kv_heads, 128, dtype=torch.float8_e4m3fn),) * 2
     layer.rotary_emb.cos_sin_cache = torch.empty(tokens, 64)
     layer.indexer = Mock(return_value="topk")
     layer.indexer.impl = SimpleNamespace(use_mxfp4=True)
     pair = torch.empty(pages, 128, 64, dtype=torch.uint8), torch.empty(pages, 128, 2, 2, dtype=torch.uint8)
     layer.indexer.index_cache = SimpleNamespace(prefix="index", kv_cache=pair)
-    layer.impl = SimpleNamespace(forward=Mock(), use_union_attention=True)
+    layer.impl = SimpleNamespace(forward=Mock(), use_union_attention=kv_heads == 1)
     slots = torch.arange(tokens)
-    meta = SimpleNamespace(slot_mapping=slots, num_actual_tokens=actual, num_prefills=1)
-    context = SimpleNamespace(attn_metadata={"main": meta, "index": meta})
-    iq = torch.empty(tokens, 64 if fused else 128, dtype=torch.uint8 if fused else torch.bfloat16)
+    meta = SimpleNamespace(slot_mapping=slots, num_actual_tokens=actual, num_prefills=int(prefill))
+    index_meta = SimpleNamespace(slot_mapping=slots, num_actual_tokens=index_actual)
+    context = SimpleNamespace(attn_metadata={"main": meta, "index": index_meta})
+    iq = torch.empty(tokens, index_heads * (64 if fused else 128), dtype=torch.uint8 if fused else torch.bfloat16)
     kernel = Mock(return_value=(torch.empty(1), iq))
     inserts_at_save = []
     with (
@@ -680,9 +692,11 @@ def test_mxfp4_prefill_dispatch(wire, tokens, actual, fused):
         native.assert_not_called()
         assert kernel.call_args.args[9] is pair[0] and kernel.call_args.kwargs["index_key_out"] is None
         data, query_scale = layer.indexer.call_args.args[1]
-        assert data.data_ptr() == iq.data_ptr() and data.shape == (tokens, 1, 64)
-        assert query_scale is scales[0] and scales[1].data_ptr() == pair[1].data_ptr()
+        assert data.data_ptr() == iq.data_ptr() and data.shape == (actual, index_heads, 64)
+        assert query_scale.shape == (actual, index_heads, 4) and query_scale.data_ptr() == scales[0].data_ptr()
+        assert scales[1].data_ptr() == pair[1].data_ptr()
+        assert kernel.call_args.kwargs["query_fp8"] == (not prefill or kv_heads == 1)
     else:
         assert scales is None
         native.assert_called_once()
-        assert native.call_args.args[-1].numel() == actual
+        assert native.call_args.args[-1].numel() == index_actual

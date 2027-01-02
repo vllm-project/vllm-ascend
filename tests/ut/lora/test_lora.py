@@ -21,6 +21,7 @@ from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRACon
 from vllm_ascend.lora.fused_moe import (
     AscendFusedMoE3DWithLoRA,
     AscendFusedMoEWithLoRA,
+    AscendMoELoRAContext,
     _assert_ascend_moe_lora_supported,
     _recover_moe_lora_routing_all2all,
     _recover_moe_lora_routing_allgather,
@@ -46,7 +47,7 @@ def _make_base_layer(*, num_local_experts=256, is_act_and_mul=True, shared_exper
             intermediate_size_per_partition=256,
             experts_per_token=8,
             moe_parallel_config=SimpleNamespace(
-                tp_size=8, tp_rank=3, ep_rank=0, use_ep=use_ep, all2all_backend="flashinfer_all2allv"
+                tp_size=8, tp_rank=3, ep_rank=0, dp_size=1, use_ep=use_ep, all2all_backend="flashinfer_all2allv"
             ),
             is_act_and_mul=is_act_and_mul,
         ),
@@ -70,6 +71,16 @@ def test_ascend_fused_moe_lora_initializes_skipped_upstream_fields() -> None:
     assert wrapper.enable_moe_shared_loras is False
     assert wrapper._shared_experts is shared_experts
     assert wrapper.n_slices == 256 * 3
+
+    wrapper.fully_sharded = False
+    wrapper.max_loras = 1
+    wrapper.w13_lora_a_stacked = wrapper.w13_lora_b_stacked = ()
+    wrapper.w2_lora_a_stacked = wrapper.w2_lora_b_stacked = ()
+    wrapper.adapter_enabled = torch.zeros(2, dtype=torch.int)
+    wrapper.punica_wrapper = Mock(spec=PunicaWrapperBase)
+    context = wrapper._build_lora_context()
+    assert context.aux_stream is None
+    assert context.events is None
 
 
 def test_ascend_fused_moe_lora_omits_shared_experts_attr_when_absent() -> None:
@@ -108,13 +119,17 @@ def test_build_lora_context_propagates_ep_flag() -> None:
         patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
         patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
     ):
-        wrapper = AscendFusedMoEWithLoRA(_make_base_layer(use_ep=True))
+        layer = _make_base_layer(use_ep=True)
+        layer.moe_config.moe_parallel_config.ep_rank = 3
+        layer.moe_config.moe_parallel_config.dp_size = 2
+        wrapper = AscendFusedMoEWithLoRA(layer)
     context = MoELoRAContext(**{field.name: Mock() for field in fields(MoELoRAContext) if field.init})
     with patch.object(FusedMoEWithLoRA, "_build_lora_context", return_value=context):
         out = wrapper._build_lora_context()
     assert isinstance(out, MoELoRAContext)
     assert all(getattr(out, field.name) is getattr(context, field.name) for field in fields(MoELoRAContext))
     assert out.use_ep is True
+    assert (out.ep_rank, out.dp_size) == (3, 2)
 
 
 @pytest.mark.parametrize("wrapper_cls", [AscendFusedMoEWithLoRA, AscendFusedMoE3DWithLoRA])
@@ -226,6 +241,69 @@ def test_allgather_routing_preserves_multi_adapter_and_base_mapping() -> None:
 
     assert torch.equal(expert_ids, torch.tensor([0, 0, 1, 1, 1, 1]))
     assert torch.equal(lora_slots, torch.tensor([0, -1, 0, -1, 1, 1]))
+
+
+def test_allgather_ep_replay_masks_stale_slots() -> None:
+    wrapper = SimpleNamespace(token_lora_indices=torch.tensor([1, 0]))
+    ctx = SimpleNamespace(use_ep=True, top_k=1, ep_rank=1, local_num_experts=2, dp_size=1, punica_wrapper=wrapper)
+    padding = torch.tensor([False, False])
+    rows = torch.tensor([1, 0])
+    experts = torch.tensor([[3], [2]])
+    with (
+        patch("vllm_ascend.lora.fused_moe.is_forward_context_available", return_value=True),
+        patch("vllm_ascend.lora.fused_moe.get_forward_context", return_value=SimpleNamespace(is_padding=padding)),
+    ):
+        local, slots = _recover_moe_lora_routing_allgather(ctx, rows, experts)
+        assert local.tolist() == [0, 1]
+        assert slots.tolist() == [0, 1]
+        # The shorter batch reuses the captured buffer with slot 0 still in its tail.
+        padding[1] = True
+        _, slots = _recover_moe_lora_routing_allgather(ctx, rows, experts)
+        assert slots.tolist() == [-1, 1]
+        assert wrapper.token_lora_indices.tolist() == [1, 0]
+
+
+def test_allgather_ep_lora_skips_all_remote_routes() -> None:
+    context = SimpleNamespace(
+        use_ep=True,
+        top_k=2,
+        ep_rank=1,
+        local_num_experts=2,
+        dp_size=1,
+        punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([1, 0])),
+    )
+    experts, slots = _recover_moe_lora_routing_allgather(
+        context, torch.tensor([-1, -1, 0, 1]), torch.tensor([[0, 1], [1, 4]])
+    )
+    assert experts.tolist() == [0] * 4
+    assert slots.tolist() == [-1] * 4
+
+
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_allgather_ep_rank_local_routing(dp_size: int) -> None:
+    ctx = AscendMoELoRAContext(
+        **{field.name: Mock() for field in fields(MoELoRAContext) if field.init},
+        use_ep=True,
+        ep_rank=1,
+        dp_size=dp_size,
+    )
+    ctx.top_k = 2
+    ctx.local_num_experts = 2
+    ctx.punica_wrapper = Mock(
+        spec_set=PunicaWrapperNPU, token_lora_indices=torch.tensor([1, 0] if dp_size == 1 else [1])
+    )
+    rows = torch.tensor([1, -1, 0, -1])
+    routes = torch.tensor([[3, 0], [2, 1]], dtype=torch.int32)
+    if dp_size > 1:
+        # Local slots alone cannot identify the adapter for a token from another DP rank.
+        with pytest.raises(ValueError, match="cross-DP"):
+            _recover_moe_lora_routing_allgather(ctx, rows, routes)
+        return
+
+    experts, slots = _recover_moe_lora_routing_allgather(ctx, rows, routes)
+    assert experts.tolist() == [0, 1, 0, 0]
+    assert slots.tolist() == [0, 1, -1, -1]
+    assert routes.tolist() == [[3, 0], [2, 1]]
 
 
 def test_all2all_routing_uses_local_experts_and_exchanged_adapters() -> None:
@@ -387,15 +465,20 @@ def test_assert_warns_once_for_shared_experts() -> None:
 )
 def test_decode_metadata_refreshes_no_lora(index_mapping, expected_no_lora) -> None:
     wrapper = object.__new__(PunicaWrapperNPU)
+    wrapper._use_torch_ops = False
+    wrapper._token_lora_indices = torch.tensor([0, 1, 1, 1])
+    wrapper.indices_len = [len(index_mapping), None, None, None]
     mapping = SimpleNamespace(index_mapping=index_mapping)
     wrapper._single_lora_mask = None
     with patch.object(PunicaWrapperBase, "update_metadata"):
         wrapper.update_metadata(mapping, [], 2, 100)
     assert wrapper.no_lora is expected_no_lora
+    torch.testing.assert_close(wrapper._token_lora_indices, torch.tensor([0, 1, -1, -1]))
 
 
 def test_single_lora_mask_follows_token_mapping() -> None:
     wrapper = object.__new__(PunicaWrapperNPU)
+    wrapper._use_torch_ops = False
     wrapper._token_lora_indices = torch.tensor([0, -1, 0, -1])
     wrapper._single_lora_mask = torch.empty(4, 1, dtype=torch.bfloat16)
     wrapper.indices_len = [4, 0, 0, 0]
@@ -611,25 +694,40 @@ def test_lora_deferred_imports_usable_after_standalone_import_and_ops_init() -> 
             is True
         )
 
+        from dataclasses import replace
+
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+        from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
+        from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+        from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
+        from vllm_ascend.ops.fused_moe.moe_mlp import _unified_apply_activation
+        from vllm_ascend.quantization.quant_type import QuantType
 
         gate_up = torch.randn(2, 6)
+        act_base = MoEMlpComputeInput(
+            hidden_states=torch.randn(2, 4, dtype=torch.bfloat16),
+            group_list=torch.tensor([1, 1], dtype=torch.int64),
+            group_list_type=1,
+            dynamic_scale=None,
+            topk_scales=None,
+            weights=MoEWeights(w1=None, w2=None),
+            quant=MoEQuantParams(quant_type=QuantType.W8A8),
+            fusion=True,
+            activation=MoEActivation.SWIGLUOAI,
+        )
         with patch("vllm_ascend.ops.activation.AscendSwigluOAIAndMul.swiglu_oai_forward", return_value="oai") as oai:
-            assert lora_quant_moe._apply_moe_activation(gate_up, MoEActivation.SWIGLUOAI, 0.0, 1.0, 0.0) == "oai"
+            assert _unified_apply_activation(act_base, gate_up, None) == "oai"
             oai.assert_called_once_with(gate_up)
+        act_step = replace(act_base, activation=MoEActivation.SWIGLUSTEP)
         with patch(
             "vllm_ascend.ops.activation.AscendSwigluStepAndMul.swiglustep_forward",
             return_value="step",
         ) as step:
-            assert lora_quant_moe._apply_moe_activation(gate_up, MoEActivation.SWIGLUSTEP, 0.0, 1.0, 0.0) == "step"
+            assert _unified_apply_activation(act_step, gate_up, None) == "step"
             step.assert_called_once()
 
         from vllm_ascend.ascend_forward_context import MoECommType
         from vllm_ascend.device.device_op import DeviceOperator
-        from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
-        from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
-        from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
-        from vllm_ascend.quantization.quant_type import QuantType
 
         mlp_input = MoEMlpComputeInput(
             hidden_states=torch.randn(2, 4, dtype=torch.bfloat16),
@@ -667,7 +765,7 @@ def test_lora_deferred_imports_usable_after_standalone_import_and_ops_init() -> 
                 create=True,
             ),
             patch(
-                "vllm_ascend.lora.quant_moe._apply_moe_activation",
+                "vllm_ascend.ops.fused_moe.moe_mlp._unified_apply_activation",
                 return_value=torch.randn(2, 3, dtype=torch.bfloat16),
             ),
             patch.object(DeviceOperator, "npu_grouped_matmul_gmm2", return_value=down_out) as mock_gmm2,

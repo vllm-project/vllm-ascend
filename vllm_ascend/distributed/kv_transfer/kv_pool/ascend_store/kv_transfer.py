@@ -339,13 +339,14 @@ class KVTransferThread(threading.Thread):
         direction: int,
         *,
         uses_scheduler_lease: bool = False,
+        copy_flag: int = 0,
     ) -> int:
         if len(gvas) == 0:
             return 0
 
         assert self.m_store.store is not None
         batch_copy = self.m_store.store.batch_copy
-        if uses_scheduler_lease and direction == 1:
+        if (uses_scheduler_lease or copy_flag) and direction == 1:
             res = batch_copy(gvas, addrs, sizes, direction, _MEMCACHE_GET_DATA_FOR_LAYER_WISE)
         else:
             res = batch_copy(gvas, addrs, sizes, direction)
@@ -365,9 +366,14 @@ class KVTransferThread(threading.Thread):
         if not (len(all_buffers) == len(all_sizes) == len(all_offsets) == len(keys)):
             raise ValueError("Layerwise range metadata must contain one buffer/size/offset row per key")
         has_zero_size = False
+        previous_sizes = None
         for buffers, sizes, offsets in zip(all_buffers, all_sizes, all_offsets, strict=True):
             if not (len(buffers) == len(sizes) == len(offsets)):
                 raise ValueError("Layerwise range rows must align buffers, sizes, and offsets")
+            # Shared layouts need one size scan, but still check every row's shape.
+            if sizes is previous_sizes:
+                continue
+            previous_sizes = sizes
             if sizes:
                 smallest = min(sizes)
                 if smallest < 0:
@@ -1474,10 +1480,14 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 if ret is None or len(ret) != len(key_list) or any(r != 0 for r in ret):
                     self._finish_failed_receives([req_meta])
                     return
-            elif ret is None or any(r != 0 for r in ret):
-                missing_block_ids = record_failed_blocks(block_id_list, ret if ret is not None else [1] * len(key_list))
-                with self._invalid_block_ids_lock:
-                    self._invalid_block_ids.update(missing_block_ids)
+            else:
+                if ret is not None and len(ret) != len(key_list):
+                    logger.error("KV GET count mismatch req=%s expected=%d actual=%d", req_id, len(key_list), len(ret))
+                if ret is None or any(r != 0 for r in ret):
+                    codes = ret if ret is not None else [1] * len(key_list)
+                    missing_block_ids = record_failed_blocks(block_id_list, codes)
+                    with self._invalid_block_ids_lock:
+                        self._invalid_block_ids.update(missing_block_ids)
             logger.debug(
                 "KV pool async recv backend get returned request=%s token_len=%d groups=%s keys=%d",
                 req_id,
@@ -1486,6 +1496,9 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 len(key_list),
             )
             self.set_finished_request(req_id)
+        except BatchResultShapeError as exc:
+            logger.error("Invalid KV GET results for request %s: %s", req_meta.req_id, exc)
+            self._finish_failed_receives([req_meta])
         finally:
             self.request_queue.task_done()
 
