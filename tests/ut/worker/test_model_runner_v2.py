@@ -1,4 +1,5 @@
 import ast
+from collections import deque
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -822,6 +823,113 @@ def test_execute_model_skips_dump_when_no_tokens_scheduled(stub_dp_skip_gate):
 
     debugger.start.assert_not_called()
     debugger.step.assert_not_called()
+
+
+@pytest.mark.parametrize("depth", [3, 4, 8])
+def test_aiv_sample_sender_matches_deferred_receive_steps(depth, monkeypatch, stub_dp_skip_gate):
+    from vllm.distributed import parallel_state
+
+    from vllm_ascend.worker.v2.pp_transport import AivSampleSender
+
+    if not hasattr(parallel_state, "get_pp_broadcast_group"):
+        pytest.skip("Upstream has no per-group deferred receives")
+    from vllm.distributed.pp_transport import NcclBroadcast
+
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AIV")
+    group = SimpleNamespace(device_group=Mock())
+    monkeypatch.setattr(parallel_state, "get_pp_broadcast_group", lambda: group)
+    runner = _make_runner()
+    runner.use_pp = runner.is_last_pp_rank = True
+    runner.req_states = SimpleNamespace(req_id_to_index={"r": 0})
+    channel = Mock(spec=NcclBroadcast)
+    handler = runner.pp_handler = SimpleNamespace(
+        broadcasts={"sampled": channel, "drafts": Mock(spec=NcclBroadcast)}, broadcast_stream=Mock(), queue=deque()
+    )
+    runner._sample_tx = AivSampleSender.install(handler, depth)
+    first, tokens, drafts, last = {"tokens": 0}, {"tokens": 1}, {"drafts": 2}, {"tokens": 3}
+    step = SimpleNamespace(total_num_scheduled_tokens=1, num_scheduled_tokens={"r": 1})
+    gap = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+
+    with (
+        patch.object(GPUModelRunner, "execute_model", return_value=None),
+        patch("torch.npu.stream", return_value=nullcontext()),
+    ):
+        runner.execute_model(step)
+        handler.broadcasts["sampled"].send(first)
+        channel.send.assert_called_once_with(first)
+        runner.execute_model(step)
+        handler.broadcasts["sampled"].send(tokens)
+        handler.broadcasts["drafts"].send(drafts)
+        runner.execute_model(gap, dummy_run=True)
+        runner.execute_model(gap, is_profile=True)
+        for _ in range(depth - 2):
+            runner.execute_model(gap)
+        channel.send.assert_called_once_with(first)
+        runner.execute_model(step)
+        assert channel.send.call_args_list == [call(first), call(tokens), call(drafts)]
+        handler.broadcasts["sampled"].send(last)
+        runner.req_states.req_id_to_index.clear()
+        runner.execute_model(gap)
+        assert channel.send.call_args_list == [call(first), call(tokens), call(drafts), call(last)]
+        group.device_group = Mock()
+        runner.execute_model(step)
+        handler.broadcasts["sampled"].send(first)
+        assert channel.send.call_args_list[-1] == call(first)
+
+
+@pytest.mark.parametrize("depth,mode", [(2, "AIV"), (4, "AICPU"), (4, "AIV_ONLY")])
+def test_aiv_sender_preserves_other_broadcasts(depth, mode, monkeypatch):
+    from vllm_ascend.worker.v2.pp_transport import AivSampleSender
+
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", mode)
+    channel = Mock()
+    handler = SimpleNamespace(broadcasts={"sampled": channel})
+    assert AivSampleSender.install(handler, depth) is None
+    assert handler.broadcasts["sampled"] is channel
+
+
+@pytest.mark.parametrize("depth", [2, 3, 4, 8])
+def test_pp_cleanup_posts_deferred_tail_in_order(depth, stub_dp_skip_gate):
+    from vllm.v1.worker.gpu import pp_utils
+
+    if not hasattr(pp_utils.PPHandler, "_post_recvs"):
+        pytest.skip("Upstream does not defer receives")
+    runner = _make_runner()
+    runner.use_pp = True
+    handler = runner.pp_handler = pp_utils.PPHandler.__new__(pp_utils.PPHandler)
+    deferred = [Mock(spec=pp_utils.DeferredRecv) for _ in range(depth - 1)]
+    handler.queue = deque([None, *deferred])
+    posted = [Mock(spec=pp_utils.PendingRecv) for _ in deferred]
+    handler._post_recv = Mock(side_effect=posted)
+    runner.req_states = SimpleNamespace(req_id_to_index={"last": 0})
+    cleanup = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+
+    def finish(*args, **kwargs):
+        handler.get_prev_sampled_outputs(has_forward=False)
+        runner.req_states.req_id_to_index.clear()
+
+    with patch.object(GPUModelRunner, "execute_model", side_effect=finish):
+        runner.execute_model(cleanup)
+
+    assert handler._post_recv.call_args_list == [call(slot) for slot in deferred]
+    assert list(handler.queue) == [*posted, None]
+
+
+@pytest.mark.parametrize(
+    "tokens,active,dummy,profile",
+    [(4, False, False, False), (0, True, False, False), (0, False, True, False), (0, False, False, True)],
+)
+def test_pp_keeps_deferred_receives_outside_drain(tokens, active, dummy, profile, stub_dp_skip_gate):
+    runner = _make_runner()
+    runner.use_pp = True
+    runner.pp_handler = Mock(queue=[None] * 4)
+    runner.req_states = SimpleNamespace(req_id_to_index={"running": 0} if active else {})
+    step = SimpleNamespace(total_num_scheduled_tokens=tokens, num_scheduled_tokens={"r": tokens} if tokens else {})
+
+    with patch.object(GPUModelRunner, "execute_model", return_value=None):
+        runner.execute_model(step, dummy_run=dummy, is_profile=profile)
+
+    runner.pp_handler._post_recvs.assert_not_called()
 
 
 def test_execute_model_skips_eager_dump_for_dummy_run(stub_dp_skip_gate):

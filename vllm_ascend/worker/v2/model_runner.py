@@ -149,7 +149,7 @@ from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPDecodeBalanceManager, AscendPCPManager
-from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
+from vllm_ascend.worker.v2.pp_transport import AivSampleSender, resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
 from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs
 from vllm_ascend.worker.v2.utils import (
@@ -199,6 +199,8 @@ def _kimi_k31_uses_device_lengths(runner: "NPUModelRunner") -> bool:
 
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
+
+    _sample_tx: AivSampleSender | None = None
 
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
@@ -259,6 +261,8 @@ class NPUModelRunner(GPUModelRunner):
                 for broadcast in broadcasts.values():
                     broadcast.group = broadcast_group  # type: ignore[attr-defined]
                 torch.distributed.destroy_process_group(old_broadcast_group)
+        if self.use_pp and self.is_last_pp_rank:
+            self._sample_tx = AivSampleSender.install(self.pp_handler, parallel_config.pipeline_parallel_size)
         # These FIA models need post-rejection host counts on every PP stage.
         # TODO: Remove this extra PP sync when FIA and its metadata builders
         # use device lengths instead of exact CPU lengths.
@@ -908,6 +912,8 @@ class NPUModelRunner(GPUModelRunner):
         # v0.36.0's execute_model has no `num_dummy_reqs` parameter.
         if not vllm_version_is("0.36.0"):
             profile_kwargs["num_dummy_reqs"] = num_dummy_reqs
+        if self._sample_tx is not None and not dummy_run and not is_profile:
+            self._sample_tx.advance()
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
@@ -942,6 +948,15 @@ class NPUModelRunner(GPUModelRunner):
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
         if not dummy_run and not is_profile:
+            if not scheduler_output.total_num_scheduled_tokens and self.use_pp and not self.req_states.req_id_to_index:
+                if self._sample_tx is not None:
+                    self._sample_tx.drain()
+                # Warmup cleanup and the final idle step may have no successor to
+                # post the remaining receives before the last rank synchronizes.
+                # TODO: Remove once upstream PPHandler drains deferred receives.
+                handler = self.pp_handler
+                if hasattr(handler, "_post_recvs") and len(handler.queue) > 2:
+                    handler._post_recvs(len(handler.queue))
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
         if dummy_run and lmhead_tp_enable() and not is_profile and self.is_last_pp_rank:
