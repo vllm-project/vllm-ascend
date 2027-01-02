@@ -980,14 +980,15 @@ class NPUWorker(GPUWorker):
     def _reserve_hisparse_alignment_budget(self, available_memory: int) -> int:
         """Reserve slab alignment headroom when HiSparse uses AscendStore."""
         if self.vllm_config.attention_config.hisparse_config is not None:
-            # The combined worker allocates one shared slab with alignment
-            # headroom after Core plans the number of blocks.
+            # The combined worker allocates one shared slab with room for the
+            # rounding padding and the worst-case base offset after Core plans
+            # the number of blocks.
             from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
                 uses_hisparse_store_views,
             )
 
             if uses_hisparse_store_views(self.vllm_config.kv_transfer_config):
-                return max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
+                return max(0, available_memory - 2 * (DEVICE_BUFFER_ALIGNMENT - 1))
         return available_memory
 
     def log_memory_stats(self) -> None:

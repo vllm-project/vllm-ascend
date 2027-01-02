@@ -283,9 +283,8 @@ def _validate_hisparse_config(vllm_config: VllmConfig, ascend_config: AscendConf
         or getattr(getattr(vllm_config, "scheduler_config", None), "disable_hybrid_kv_cache_manager", False)
     ):
         raise ValueError("Pooled HiSparse requires A3 INT8 or 950DT FP8 NoPE, KPool 4, and hybrid KV management.")
-    transfer = getattr(vllm_config, "kv_transfer_config", None)
-    if transfer is not None and transfer.has_connector("AscendStoreConnector"):
-        raise ValueError("Pooled HiSparse does not support AscendStore.")
+    # AscendStore backend support is validated by AscendStoreConnector, which
+    # accepts MemCache and Mooncake HIXL and rejects unsupported pool backends.
 
 
 def _validate_finegrained_tp_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:

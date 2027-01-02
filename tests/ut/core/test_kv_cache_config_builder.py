@@ -404,8 +404,7 @@ def test_pooled_hisparse_cann_cap_worker_sync_and_validation(monkeypatch):
             _validate_hisparse_config(config, ascend_cfg)
     config.attention_config.indexer_kv_dtype = "fp8"
     config.kv_transfer_config = SimpleNamespace(has_connector=lambda name: name == "AscendStoreConnector")
-    with pytest.raises(ValueError, match="AscendStore"):
-        _validate_hisparse_config(config, ascend_cfg)
+    _validate_hisparse_config(config, ascend_cfg)
 
 
 def test_hybrid_hisparse_keeps_different_physical_page_sizes_separate():

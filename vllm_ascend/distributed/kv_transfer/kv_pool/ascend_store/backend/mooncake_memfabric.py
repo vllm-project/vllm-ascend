@@ -10,14 +10,14 @@ from vllm.logger import logger
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import require_aligned_batch_results
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
-    DEVICE_BUFFER_ALIGNMENT,
+    REGISTRATION_ALIGNMENT,
     BufferDescriptor,
     MemoryLocation,
 )
 
 
 class MooncakeMemFabricBackend(MooncakeBackend):
-    direct_registration_alignment = DEVICE_BUFFER_ALIGNMENT
+    direct_registration_alignment = REGISTRATION_ALIGNMENT
     layerwise_data_plane = None
 
     @classmethod
@@ -29,7 +29,9 @@ class MooncakeMemFabricBackend(MooncakeBackend):
         )
 
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
-        # Store setup sets the engine role that selects MF_STORE_PROTOCOL.
+        # Keep the QoS injection and validation of the parent backend, then
+        # select the Store-owned TENT engine that routes the registration.
+        super()._configure_transfer_engine(extra_config)
         self._use_store_independent_te = True
         self._use_fabric_mem = False
         self._buffers: list[BufferDescriptor] = []
@@ -103,7 +105,8 @@ class MooncakeMemFabricBackend(MooncakeBackend):
             else:
                 raw = store.batch_get_into_multi_buffers(keys, addrs, sizes)
             values = require_aligned_batch_results("MemFabric Store transfer", keys, raw)
-            if any(value < 0 or (put and value != 0) for value in values):
+            # Mooncake reports successful puts as non-negative byte counts.
+            if any(value < 0 for value in values):
                 raise RuntimeError(f"Unconfirmed MemFabric transfer results: {values}")
         except Exception:
             # Raising would let the worker recycle these addresses while DMA may

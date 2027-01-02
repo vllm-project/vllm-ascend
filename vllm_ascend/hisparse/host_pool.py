@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.logger import logger
+from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 
 if TYPE_CHECKING:
@@ -170,6 +171,20 @@ class UrmaPool:
     urma_resources: Any = None
 
 
+def _is_uva_available() -> bool:
+    # Newer vLLM Ascend revisions expose UVA availability from the worker patch
+    # module instead of the platform class. Read the class rather than the
+    # instance so vLLM's platform proxy does not warn about a missing attribute.
+    # TODO: Remove the platform-class lookup once all supported revisions use
+    # vllm_ascend.patch.worker.patch_uva.is_uva_available().
+    check = getattr(type(current_platform), "is_uva_available", None)
+    if check is not None:
+        return bool(check())
+    from vllm_ascend.patch.worker.patch_uva import is_uva_available
+
+    return is_uva_available()
+
+
 class MappedHostTensor:
     """Retain mapped CPU storage until explicit close.
 
@@ -192,11 +207,23 @@ class MappedHostTensor:
         self._urma_pool: UrmaPool | None = None
         self._memfabric_cleanup: ExitStack | None = None
         self._lib: ctypes.CDLL | None = None
+        self._device_view: torch.Tensor | None = None
         if memfabric_device_ptr is not None:
             # MemFabric provides AIV host-memory mapping on older HDK releases such as 25.5.1.
             # Reuse the device address from the MemFabric arena's existing mapping.
             # The arena releases the mapping during cleanup.
             self.device_ptr = memfabric_device_ptr
+            return
+        if tensor.is_pinned() and _is_uva_available():
+            # pinned_mem_register:True makes torch_npu the registration owner.
+            # Reuse its mapped view instead of registering the range again;
+            # a second aclrtHostRegister fails with 507910 on affected drivers.
+            self._device_view = current_platform.get_accelerator_view_from_cpu_tensor(tensor)
+            if self._device_view is None:
+                raise RuntimeError("NPU UVA returned a null device view for HiSparse")
+            self.device_ptr = self._device_view.data_ptr()
+            if not self.device_ptr:
+                raise RuntimeError("NPU UVA returned a null device pointer for HiSparse")
             return
         # Native ACL AIV host-memory mapping requires HDK 26.1 or later.
         # Check support, then register the pinned host range. close() unregisters it.
@@ -253,6 +280,7 @@ class MappedHostTensor:
             status = self._lib.aclrtHostUnregister(self.host_address)
             if status:
                 raise RuntimeError(f"aclrtHostUnregister for HiSparse failed: {status}")
+        self._device_view = None
         self.closed = True
         self._urma_pool = None
 
@@ -323,20 +351,39 @@ def allocate_urma_host(size: int) -> MappedHostTensor:
         return mapping
 
 
-def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabric: bool = False) -> torch.Tensor:
-    """Allocate page-locked, aligned storage for both DMA and AIV access."""
+def allocate_mapped_host(
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    *,
+    memfabric: bool = False,
+    registration_alignment: int = 1,
+) -> torch.Tensor:
+    """Allocate page-locked, aligned storage for both DMA and AIV access.
+
+    ``registration_alignment`` reserves a 2 MiB-aligned registration envelope
+    for callers that register the Host Source directly. The returned tensor
+    keeps its logical size while the owning storage includes the alignment
+    tail needed by the Store. Leaving it at the default preserves the existing
+    page-aligned allocation path.
+    """
     count = math.prod(shape)
     nbytes = count * torch.empty((), dtype=dtype).element_size()
     if nbytes <= 0:
         raise ValueError("HiSparse host allocation must be nonempty")
-    allocated_bytes = triton.cdiv(nbytes, mmap.PAGESIZE) * mmap.PAGESIZE
+    if registration_alignment <= 0 or registration_alignment & (registration_alignment - 1):
+        raise ValueError("Host registration alignment must be a positive power of two")
+    alignment = max(mmap.PAGESIZE, registration_alignment)
+    allocated_bytes = triton.cdiv(nbytes, alignment) * alignment
     if memfabric:
         from memfabric_hybrid import offload
         from vllm.utils.network_utils import get_open_port
 
         config = offload.OffloadConfig()
         config.device_id = torch.npu.current_device()
-        config.reserve_size = triton.cdiv(allocated_bytes, 1024**3) * 1024**3
+        # The arena allocates hugepages. Request an extra envelope only when
+        # the caller needs a larger registration alignment than one page.
+        arena_bytes = allocated_bytes + (alignment - 1 if alignment > mmap.PAGESIZE else 0)
+        config.reserve_size = triton.cdiv(arena_bytes, 1024**3) * 1024**3
         config.alloc_size = config.reserve_size
         config.world_size = 1
         config.rank_id = 0
@@ -356,40 +403,64 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
             if status:
                 raise RuntimeError(f"Failed to initialize the MemFabric HiSparse Host pool: {status}")
             cleanup.callback(arena.uninitialize)
-            raw = arena.empty([allocated_bytes], dtype=torch.uint8, pin_memory=True)
+            raw = arena.empty([arena_bytes], dtype=torch.uint8, pin_memory=True)
             if raw.data_ptr() % mmap.PAGESIZE:
                 raise RuntimeError("MemFabric HiSparse Host allocation is not page aligned")
+            if raw.numel() < arena_bytes:
+                raise RuntimeError("MemFabric returned a short HiSparse Host allocation")
+            offset = (-raw.data_ptr()) % alignment
+            registered = raw[offset : offset + allocated_bytes]
             device_ptr = arena.get_dva(raw.data_ptr())
             if not device_ptr:
                 raise RuntimeError("MemFabric did not provide a HiSparse device address")
-            mapping = MappedHostTensor(raw, memfabric_device_ptr=device_ptr)
+            # The host registration range starts at the aligned view, so its
+            # device mapping starts at the corresponding offset in the arena.
+            mapping = MappedHostTensor(registered, memfabric_device_ptr=device_ptr + offset)
             mapping._memfabric_cleanup = cleanup.pop_all()
     else:
         # Align a view of PTA's pinned allocation without creating a second pool.
-        owner = torch.empty(allocated_bytes + mmap.PAGESIZE - 1, dtype=torch.uint8, pin_memory=True)
-        offset = (-owner.data_ptr()) % mmap.PAGESIZE
-        raw = owner[offset : offset + allocated_bytes]
-        mapping = MappedHostTensor(raw)
-    tensor = raw[:nbytes].view(dtype).view(shape)
+        owner = torch.empty(allocated_bytes + alignment - 1, dtype=torch.uint8, pin_memory=True)
+        offset = (-owner.data_ptr()) % alignment
+        registered = owner[offset : offset + allocated_bytes]
+        mapping = MappedHostTensor(registered)
+    tensor = registered[:nbytes].view(dtype).view(shape)
     # Both aliases retain the pinned allocation. Runtime owns the registration
     # through this base tensor until its explicit, drained shutdown.
     tensor._hisparse_registration = mapping
     return tensor
 
 
-def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
+def _connector_children(transfer: KVTransferConfig | None) -> tuple[dict[str, Any], ...]:
     if transfer is None:
-        return False
-    extra = transfer.kv_connector_extra_config or {}
-    if transfer.kv_connector == "MultiConnector":
-        connectors = extra.get("connectors", [])
-    else:
-        connectors = [{"kv_connector": transfer.kv_connector, "kv_connector_extra_config": extra}]
+        return ()
+    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+    if getattr(transfer, "kv_connector", None) == "MultiConnector":
+        return tuple(extra.get("connectors", ()))
+    return (
+        {
+            "kv_connector": getattr(transfer, "kv_connector", None),
+            "kv_connector_extra_config": extra,
+        },
+    )
+
+
+def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
     return any(
         connector.get("kv_connector") == "HiSparseConnector"
         and (connector.get("kv_connector_extra_config") or {}).get("transfer_backend") == "memfabric"
-        for connector in connectors
+        for connector in _connector_children(transfer)
     )
+
+
+def uses_direct_store_registration(transfer: KVTransferConfig | None) -> bool:
+    """Return whether AscendStore uses the Store-owned direct MemFabric backend."""
+    for connector in _connector_children(transfer):
+        if connector.get("kv_connector") != "AscendStoreConnector":
+            continue
+        extra = connector.get("kv_connector_extra_config") or {}
+        if str(extra.get("backend", "mooncake")).strip().lower() == "mooncake_memfabric":
+            return True
+    return False
 
 
 def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
@@ -482,7 +553,23 @@ def install() -> None:
         if isinstance(backend, AscendHiSparseBackend):
             config = get_current_vllm_config_or_none() or ascend_config._INIT_VLLM_CONFIG
             transfer = config.kv_transfer_config if config is not None else None
-            payload = allocate_mapped_host((size,), torch.int8, memfabric=_uses_memfabric(transfer))
+            memfabric = _uses_memfabric(transfer)
+            if uses_direct_store_registration(transfer):
+                # The Store registers the Host Source directly and requires a
+                # complete registration envelope. Import lazily because this
+                # helper is also reached from the HiSparse-only path.
+                from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
+                    REGISTRATION_ALIGNMENT,
+                )
+
+                payload = allocate_mapped_host(
+                    (size,),
+                    torch.int8,
+                    memfabric=memfabric,
+                    registration_alignment=REGISTRATION_ALIGNMENT,
+                )
+            else:
+                payload = allocate_mapped_host((size,), torch.int8, memfabric=memfabric)
             registration = payload._hisparse_registration
             registered = registration.tensor.view(torch.int8)
             registered._hisparse_registration = registration

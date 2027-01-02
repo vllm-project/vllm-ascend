@@ -116,6 +116,8 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     page = 128 * 128 * torch.bfloat16.itemsize
     stride = 3 * page
     size = 2 * stride
+    # The reservation must cover the registration envelope plus the worst-case base offset.
+    reserved = -(-size // alignment) * alignment + alignment - 1
     source = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     indexer = AscendSFAIndexerCacheSpec(
         block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, cache_role=SparseCacheRole.INDEXER
@@ -155,7 +157,7 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     )
     runner.ascend_config.sparse_kv_offload_config.enabled = False
     host = torch.empty(3 * page, dtype=torch.int8)
-    backing = torch.empty(size + alignment - 1, dtype=torch.int8)
+    backing = torch.empty(reserved, dtype=torch.int8)
     host_pool = SimpleNamespace(allocate=MagicMock(return_value=host), registered=host)
     allocate = MagicMock(return_value=backing)
 
@@ -164,7 +166,7 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     ):
         assert core_config is runner.kv_cache_config
         assert core_config is not config and core_config.kv_cache_tensors is not tensors
-        assert [tensor.size for tensor in core_config.kv_cache_tensors] == [3 * page, size + alignment - 1]
+        assert [tensor.size for tensor in core_config.kv_cache_tensors] == [3 * page, reserved]
         return binding.init_hisparse_kv_cache(
             core_config, device, kernel_block_sizes, vllm_config, forward_context, block_tables, allocate=allocate
         )
@@ -203,7 +205,7 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     ):
         NPUModelRunner.initialize_kv_cache(runner, config)
 
-    allocate.assert_called_once_with(size + alignment - 1)
+    allocate.assert_called_once_with(reserved)
     bind.assert_called_once()
     host_pool.allocate.assert_called_once_with(3 * page)
     assert config.kv_cache_tensors is tensors

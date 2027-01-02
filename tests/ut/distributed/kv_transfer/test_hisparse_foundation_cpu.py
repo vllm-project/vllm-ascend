@@ -64,6 +64,10 @@ from vllm_ascend.ops.triton import sfa_indexer_store
 from vllm_ascend.utils import vllm_version_is
 
 
+def _fake_platform(**attrs):
+    return type("_FakePlatform", (), {name: staticmethod(value) for name, value in attrs.items()})()
+
+
 @pytest.fixture(params=[False, True], ids=["standalone", "profiled"])
 def prepare_workspaces(request):
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
@@ -476,6 +480,138 @@ def test_private_host_allocator_selects_explicit_memfabric(
     torch.testing.assert_close(registered[:17], torch.full((17,), 7, dtype=torch.int8))
 
 
+@pytest.mark.parametrize("direct", [True, False])
+def test_direct_store_registration_detection(direct):
+    store = NS(
+        kv_connector="AscendStoreConnector",
+        kv_connector_extra_config={"backend": "mooncake_memfabric" if direct else "memcache"},
+    )
+    transfer = NS(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "HiSparseConnector", "kv_connector_extra_config": {"host_pool_gib": 1}},
+                vars(store),
+            ]
+        },
+    )
+    assert host_pool.uses_direct_store_registration(transfer) is direct
+
+
+def test_private_host_allocator_passes_direct_registration_alignment(monkeypatch):
+    from vllm import config
+    from vllm.v1.hisparse import backend as core_backend
+    from vllm.v1.hisparse import runtime
+
+    from vllm_ascend import ascend_config
+
+    transfer = NS(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "HiSparseConnector", "kv_connector_extra_config": {"host_pool_gib": 1}},
+                {
+                    "kv_connector": "AscendStoreConnector",
+                    "kv_connector_extra_config": {"backend": "mooncake_memfabric"},
+                },
+            ]
+        },
+    )
+    vllm_config = NS(kv_transfer_config=transfer)
+    monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: vllm_config)
+    monkeypatch.setattr(ascend_config, "_INIT_VLLM_CONFIG", vllm_config)
+    monkeypatch.setattr(core_backend, "get_hisparse_backend", AscendHiSparseBackend)
+    monkeypatch.setattr(runtime, "allocate_pinned_host_pool", runtime.allocate_pinned_host_pool)
+    alignment = 2 * 1024 * 1024
+    calls = []
+    allocation = torch.empty(32, dtype=torch.int8)
+    registration = NS(tensor=allocation)
+    allocation._hisparse_registration = registration
+
+    def allocate_mapped_host(shape, dtype, *, memfabric=False, registration_alignment=1):
+        calls.append((shape, dtype, memfabric, registration_alignment))
+        return allocation
+
+    monkeypatch.setattr(host_pool, "allocate_mapped_host", allocate_mapped_host)
+    host_pool.install()
+    payload, registered = runtime.allocate_pinned_host_pool(17)
+    assert calls == [((17,), torch.int8, False, alignment)]
+    assert payload.numel() == 17
+    assert registered._hisparse_registration is registration
+
+
+def test_private_host_allocation_reserves_direct_registration_envelope(monkeypatch):
+    alignment = 2 * 1024 * 1024
+    size = 5 * 32768
+    real_empty = torch.empty
+
+    class Mapping:
+        def __init__(self, tensor, memfabric_device_ptr=None):
+            self.tensor = tensor
+            self.host_address = tensor.data_ptr()
+            self.nbytes = tensor.numel()
+            self.device_ptr = memfabric_device_ptr
+
+    def fake_empty(shape, *args, **kwargs):
+        if shape == ():
+            return real_empty((), dtype=kwargs.get("dtype"))
+        assert isinstance(shape, int)
+        owner = real_empty(shape + 4096, dtype=kwargs.get("dtype"))
+        return owner[123 : 123 + shape]
+
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    monkeypatch.setattr(host_pool, "MappedHostTensor", Mapping)
+
+    host = host_pool.allocate_mapped_host((size,), torch.int8, registration_alignment=alignment)
+    assert host.numel() == size
+    assert host.data_ptr() % alignment == 0
+    owner = host.untyped_storage()
+    envelope_end = (host.data_ptr() + host.numel() + alignment - 1) // alignment * alignment
+    assert envelope_end <= owner.data_ptr() + owner.nbytes()
+    assert host._hisparse_registration.tensor.numel() % alignment == 0
+
+
+def test_memfabric_host_allocation_reserves_direct_registration_envelope(monkeypatch):
+    from vllm.utils import network_utils
+
+    alignment = 2 * 1024 * 1024
+    size = 5 * 32768
+    device_address = 4096
+    raws = []
+    backing = torch.empty(size + 5 * alignment, dtype=torch.uint8)
+    page_offset = -backing.data_ptr() % mmap.PAGESIZE
+    base = backing[page_offset:]
+    if base.data_ptr() % alignment == 0:
+        base = base[mmap.PAGESIZE :]
+
+    def empty(size_arg, **kwargs):
+        raw = base[: size_arg[0]]
+        raws.append(raw)
+        return raw
+
+    arena = NS(
+        initialize=lambda config: 0,
+        empty=empty,
+        get_dva=lambda addr: device_address,
+        uninitialize=lambda: None,
+    )
+    offload = NS(OffloadConfig=NS, Scene=NS(LOCAL=0, SHARED=1), Offload=lambda: arena, OFFLOAD_FLAG_HOST_SHM=1)
+    monkeypatch.setitem(sys.modules, "memfabric_hybrid", NS(offload=offload))
+    monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 0), raising=False)
+    monkeypatch.setattr(network_utils, "get_open_port", lambda: 12345)
+
+    host = host_pool.allocate_mapped_host((size,), torch.int8, memfabric=True, registration_alignment=alignment)
+    (raw,) = raws
+    offset = -raw.data_ptr() % alignment
+    mapping = host._hisparse_registration
+    assert host.data_ptr() % alignment == 0
+    assert mapping.host_address == raw.data_ptr() + offset
+    assert mapping.device_ptr == device_address + offset
+    assert mapping.address_of(host[16:]) == device_address + offset + 16
+    assert mapping.tensor.numel() % alignment == 0
+    mapping.close()
+
+
 @pytest.mark.parametrize("device_address", [0, 4096])
 @pytest.mark.parametrize("legacy", [False, True])
 def test_memfabric_host_pool_releases_arena(monkeypatch, device_address, legacy):
@@ -544,6 +680,125 @@ def test_mapped_addresses_retain_offsets_and_reject_expired_or_external_views():
     mapping.closed = True
     with pytest.raises(ValueError, match="live mapped"):
         mapping.address_of(backing)
+
+
+def test_mapped_host_tensor_reuses_pinned_uva_view(monkeypatch):
+    backing = torch.arange(128, dtype=torch.uint8)
+    mapped = NS(data_ptr=lambda: 8192)
+    seen = []
+
+    def accelerator_view(tensor):
+        seen.append(tensor)
+        return mapped
+
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        host_pool,
+        "current_platform",
+        _fake_platform(is_uva_available=lambda: True, get_accelerator_view_from_cpu_tensor=accelerator_view),
+    )
+    monkeypatch.setattr(
+        host_pool.ctypes,
+        "CDLL",
+        lambda name: pytest.fail("UVA mapping must not register the pinned range again"),
+    )
+
+    mapping = host_pool.MappedHostTensor(backing)
+    assert seen == [backing]
+    assert mapping.device_ptr == 8192
+    assert mapping.address_of(backing[17:43]) == 8209
+    mapping.close()
+    assert mapping.closed
+    assert mapping._device_view is None
+
+
+def test_mapped_host_tensor_uses_worker_uva_helper_when_platform_moves_it(monkeypatch):
+    backing = torch.arange(128, dtype=torch.uint8)
+    mapped = NS(data_ptr=lambda: 8192)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        host_pool,
+        "current_platform",
+        _fake_platform(get_accelerator_view_from_cpu_tensor=lambda tensor: mapped),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.patch.worker.patch_uva",
+        NS(is_uva_available=lambda: True),
+    )
+    monkeypatch.setattr(
+        host_pool.ctypes,
+        "CDLL",
+        lambda name: pytest.fail("UVA mapping must not register the pinned range again"),
+    )
+
+    mapping = host_pool.MappedHostTensor(backing)
+    assert mapping.device_ptr == 8192
+    mapping.close()
+
+
+def test_mapped_host_tensor_keeps_acl_registration_without_uva(monkeypatch):
+    backing = torch.arange(128, dtype=torch.uint8)
+    registered, unregistered = [], []
+
+    def capabilities(device, flag, capacity):
+        capacity._obj.value = 1
+        return 0
+
+    def register(address, size, flags, mapped):
+        registered.append((address, size, flags))
+        mapped._obj.value = 1 << 20
+        return 0
+
+    def unregister(address):
+        unregistered.append(address)
+        return 0
+
+    lib = NS(
+        aclrtHostMemMapCapabilities=capabilities,
+        aclrtHostRegister=register,
+        aclrtHostUnregister=unregister,
+    )
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(host_pool, "current_platform", _fake_platform(is_uva_available=lambda: False))
+    monkeypatch.setattr(host_pool.ctypes, "CDLL", lambda name: lib)
+
+    mapping = host_pool.MappedHostTensor(backing)
+    assert registered == [(backing.data_ptr(), 128, host_pool._ACL_HOST_REGISTER_MAPPED)]
+    assert mapping.device_ptr == 1 << 20
+    mapping.close()
+    assert unregistered == [backing.data_ptr()]
+    assert mapping.closed
+
+
+def test_mapped_host_tensor_rejects_missing_uva_view(monkeypatch):
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        host_pool,
+        "current_platform",
+        _fake_platform(is_uva_available=lambda: True, get_accelerator_view_from_cpu_tensor=lambda tensor: None),
+    )
+    with pytest.raises(RuntimeError, match="null device view"):
+        host_pool.MappedHostTensor(torch.arange(128, dtype=torch.uint8))
+
+
+def test_mapped_host_tensor_rejects_null_uva_pointer(monkeypatch):
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        host_pool,
+        "current_platform",
+        _fake_platform(
+            is_uva_available=lambda: True,
+            get_accelerator_view_from_cpu_tensor=lambda tensor: NS(data_ptr=lambda: 0),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="null device pointer"):
+        host_pool.MappedHostTensor(torch.arange(128, dtype=torch.uint8))
 
 
 @pytest.mark.parametrize("max_rows,hot_rows,union_rows", [(1, 16, 8), (9, 48, 24), (37, 128, 72)])

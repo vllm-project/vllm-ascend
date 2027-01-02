@@ -1,0 +1,7 @@
+pr: 29168
+entries:
+  - category: feature
+    text: >-
+      GLM-5.3-Flash HiSparse can now reuse full KV blocks across requests through
+      AscendStore with MemCache or Mooncake Store over HIXL. On vLLM builds that
+      require UVA, start vLLM with PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True.

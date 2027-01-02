@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.model_executor.model_loader.utils import get_draft_load_config
+from vllm.utils.math_utils import round_up
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor
@@ -149,10 +150,13 @@ def build_pool_key_namespace(
 
 
 def aligned_hisparse_allocation_config(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
-    """Reserve alignment padding once for the device slab shared by all device descriptors.
+    """Reserve alignment padding for every device descriptor's backing allocation.
 
-    Core uses their common size for one allocation. Only the device descriptors need
-    replacing, so the allocation config can share the original groups and Host descriptors.
+    Core sizes all device descriptors together. Independent cache families may
+    still own separate allocations of that common size, so each descriptor
+    carries the reservation needed to keep a 2 MiB registration tail. Only the
+    device descriptors need replacing, so the allocation config can share the
+    original groups and Host descriptors.
     """
     original_tensors = kv_cache_config.kv_cache_tensors
     device_sizes = {
@@ -169,7 +173,10 @@ def aligned_hisparse_allocation_config(kv_cache_config: KVCacheConfig) -> KVCach
         if t.host_resident
         else AlignedKVCacheTensor(
             **{f.name: getattr(t, f.name) for f in fields(KVCacheTensor) if f.init and f.name != "size"},
-            size=size + DEVICE_BUFFER_ALIGNMENT - 1,
+            # Reserve the registration envelope plus the worst-case base offset:
+            # the allocator may hand back a slab whose base is not 2 MiB aligned,
+            # so the aligned window must still be able to cover round_up(size).
+            size=round_up(size, DEVICE_BUFFER_ALIGNMENT) + DEVICE_BUFFER_ALIGNMENT - 1,
             logical_size=size,
             alignment=DEVICE_BUFFER_ALIGNMENT,
         )
