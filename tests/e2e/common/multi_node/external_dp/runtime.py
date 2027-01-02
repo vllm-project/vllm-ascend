@@ -748,14 +748,20 @@ def build_dist_envs(cur_ip: str, master_ip: str) -> dict[str, str]:
     }
 
 
+def disaggregated_http_ranks(ranks: list[RankInfo]) -> tuple[list[RankInfo], list[RankInfo]]:
+    """Return non-headless HTTP-serving prefiller and decoder ranks."""
+    prefiller_ranks = [r for r in ranks if r.role == "prefiller" and not r.is_headless]
+    decoder_ranks = [r for r in ranks if r.role == "decoder" and not r.is_headless]
+    if not prefiller_ranks or not decoder_ranks:
+        raise ValueError("disaggregated_prefill requires non-headless prefiller and decoder ranks")
+    return prefiller_ranks, decoder_ranks
+
+
 def build_proxy_server_cmd(config: ExternalDPConfig, ranks: list[RankInfo]) -> list[str]:
     routing = config.routing
 
     if routing.type == ROUTING_DISAGGREGATED_PREFILL:
-        prefiller_ranks = [r for r in ranks if r.role == "prefiller" and not r.is_headless]
-        decoder_ranks = [r for r in ranks if r.role == "decoder"]
-        if not prefiller_ranks or not decoder_ranks:
-            raise ValueError("disaggregated_prefill proxy requires prefiller and decoder ranks")
+        prefiller_ranks, decoder_ranks = disaggregated_http_ranks(ranks)
         listen_args = ["--host", routing.proxy_host, "--port", str(routing.proxy_port)]
         if routing.backend == PROXY_BACKEND_MOTOR:
             return [
@@ -768,7 +774,7 @@ def build_proxy_server_cmd(config: ExternalDPConfig, ranks: list[RankInfo]) -> l
                 "--prefill",
                 _motor_instance_endpoints(prefiller_ranks),
                 "--decode",
-                _motor_instance_endpoints([rank for rank in decoder_ranks if not rank.is_headless]),
+                _motor_instance_endpoints(decoder_ranks),
             ]
         cmd = [sys.executable, routing.proxy_script, *listen_args]
         cmd.extend(["--prefiller-hosts", *[rank.host for rank in prefiller_ranks]])
