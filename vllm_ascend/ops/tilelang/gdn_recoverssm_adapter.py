@@ -152,16 +152,19 @@ def register_gdn_warmup(
     )
     # Only the operator knows which storage offsets allow Chunked Verify.
     # Keep layer-specific gate dtypes and page pitches in the warmup inputs.
-    layouts = dict.fromkeys(
-        (
-            layer.A_log.dtype,
-            layer.dt_bias.dtype,
-            tuple(cache.checkpoint.stride()),
-            cache.checkpoint.storage_offset(),
-            tuple(cache.replay.stride()),
-        )
-        for layer, cache in zip(gdn_layers, caches)
-    )
+    layouts: dict[tuple[Any, ...], None] = {}
+    for layer, cache in zip(gdn_layers, caches):
+        if cache.replay is None:
+            raise ValueError("TileLang GDN RecoverSSM requires a replay cache view")
+        layouts[
+            (
+                layer.A_log.dtype,
+                layer.dt_bias.dtype,
+                tuple(cache.checkpoint.stride()),
+                cache.checkpoint.storage_offset(),
+                tuple(cache.replay.stride()),
+            )
+        ] = None
     for a_log_dtype, dt_bias_dtype, checkpoint_stride, offset, replay_stride in layouts:
         kernels.register_warmup(
             a_log_dtype=a_log_dtype,

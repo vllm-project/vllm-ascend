@@ -1,0 +1,10 @@
+pr: 29694
+entries:
+  - category: feature
+    text: >-
+      Added Ascend C Fused Mode B ReplaySSM support for Qwen Gated DeltaNet
+      (GDN) speculative decoding on A2 and A3 behind `--use-replayssm` and
+      `--additional-config '{"replayssm_config":{"fused_modeb":true}}'`
+      with prefix caching disabled. It fuses previous-step state commit with
+      verification to reduce recurrent state memory footprint and HBM traffic.
+    hardware: [A2, A3]

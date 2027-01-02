@@ -435,3 +435,42 @@ def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
     assert draft_cfg.cache_config is not cache
     assert not draft_cfg.cache_config.use_replayssm and not draft_cfg.cache_config.use_kda_recoverssm
     assert target_cfg.cache_config is cache and cache.use_replayssm and cache.use_kda_recoverssm
+
+
+def test_gdn_fused_replayssm_options_and_validation():
+    config = make_config()
+
+    # Disabled by default when replayssm_config is absent.
+    assert helpers["get_gdn_fused_replayssm_options"](config) == {"max_compact_slots": None, "fused_modeb": False}
+    assert helpers["uses_gdn_fused_replayssm"](config) is False
+
+    config.additional_config = {"replayssm_config": {"fused_modeb": True, "max_compact_slots": 96}}
+    assert helpers["get_gdn_fused_replayssm_options"](config) == {"max_compact_slots": 96, "fused_modeb": True}
+    assert helpers["uses_gdn_fused_replayssm"](config) is True
+    helpers["validate_qwen_gdn_recoverssm"](config)
+
+    # Prefix caching disables fused_modeb and falls back to RecoverSSM.
+    config.cache_config.enable_prefix_caching = True
+    assert helpers["uses_gdn_fused_replayssm"](config) is False
+    config.cache_config.enable_prefix_caching = False
+
+    # Rejects window > 32, head dim > 512, and PD KV transfer when fused_modeb is enabled.
+    config.speculative_config.num_speculative_tokens = 32
+    with pytest.raises(ValueError, match="num_speculative_tokens"):
+        helpers["validate_qwen_gdn_recoverssm"](config)
+    config.speculative_config.num_speculative_tokens = 4
+
+    config.kv_transfer_config = NS(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
+    with pytest.raises(ValueError, match="PD KV transfer"):
+        helpers["validate_qwen_gdn_recoverssm"](config)
+    config.kv_transfer_config = None
+
+    # String "false" must not evaluate truthy.
+    config.additional_config = {"replayssm_config": {"fused_modeb": "false"}}
+    assert helpers["get_gdn_fused_replayssm_options"](config) == {"max_compact_slots": None, "fused_modeb": False}
+    assert helpers["uses_gdn_fused_replayssm"](config) is False
+
+    # Typed dataclass/object form is also accepted.
+    config.additional_config = {"replayssm_config": NS(fused_modeb=True, max_compact_slots=32)}
+    assert helpers["get_gdn_fused_replayssm_options"](config) == {"max_compact_slots": 32, "fused_modeb": True}
+    assert helpers["uses_gdn_fused_replayssm"](config) is True

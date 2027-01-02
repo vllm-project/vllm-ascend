@@ -6,7 +6,7 @@ Keep this module free of worker/operator imports: platform validation runs
 before NPU workers and their custom operators are initialized.
 """
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -56,10 +56,44 @@ def is_gdn_model(config: "VllmConfig") -> bool:
     )
 
 
+def _parse_bool_option(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def get_gdn_fused_replayssm_options(vllm_config: "VllmConfig | None") -> dict[str, Any]:
+    """Read optional Fused Mode B ReplaySSM settings without worker imports."""
+    additional = getattr(vllm_config, "additional_config", None) if vllm_config is not None else None
+    replay_cfg = additional.get("replayssm_config", {}) if isinstance(additional, dict) else {}
+    if isinstance(replay_cfg, dict):
+        raw_max_compact_slots = replay_cfg.get("max_compact_slots", None)
+        raw_fused_modeb = replay_cfg.get("fused_modeb", False)
+    else:
+        raw_max_compact_slots = getattr(replay_cfg, "max_compact_slots", None)
+        raw_fused_modeb = getattr(replay_cfg, "fused_modeb", False)
+    max_compact_slots = int(raw_max_compact_slots) if raw_max_compact_slots is not None else None
+    fused_modeb = _parse_bool_option(raw_fused_modeb)
+    return {
+        "max_compact_slots": max_compact_slots,
+        "fused_modeb": fused_modeb,
+    }
+
+
 def _uses_gdn_recoverssm(vllm_config: "VllmConfig") -> bool:
     spec = vllm_config.speculative_config
     num_spec = spec.num_speculative_tokens if spec is not None else 0
     return vllm_config.cache_config.use_replayssm and is_gdn_model(vllm_config) and (num_spec or 0) > 0
+
+
+def uses_gdn_fused_replayssm(vllm_config: "VllmConfig | None") -> bool:
+    """Return whether Qwen GDN speculative decoding should use Fused Mode B ReplaySSM."""
+    if vllm_config is None or not _uses_gdn_recoverssm(vllm_config):
+        return False
+    cache = getattr(vllm_config, "cache_config", None)
+    if cache is None or getattr(cache, "enable_prefix_caching", False):
+        return False
+    return bool(get_gdn_fused_replayssm_options(vllm_config).get("fused_modeb", False))
 
 
 _GDN_PD_CONNECTORS = frozenset({"MooncakeConnectorV2", "MooncakePullConnector"})
@@ -137,6 +171,13 @@ def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:
         raise ValueError("Qwen GDN RecoverSSM TP size must divide key and value heads")
     if hf.linear_num_key_heads < 1 or hf.linear_num_value_heads % hf.linear_num_key_heads:
         raise ValueError("Qwen GDN RecoverSSM requires integral GQA")
+    if uses_gdn_fused_replayssm(config):
+        if spec.num_speculative_tokens + 1 > 32:
+            raise ValueError("Qwen GDN Fused ReplaySSM requires num_speculative_tokens + 1 <= 32")
+        if hf.linear_key_head_dim > 512 or hf.linear_value_head_dim > 512:
+            raise ValueError("Qwen GDN Fused ReplaySSM requires key/value head dims <= 512")
+        if transfer is not None:
+            raise ValueError("Qwen GDN Fused ReplaySSM does not support PD KV transfer connectors")
 
 
 def gdn_mamba_state_dtype_from_config(vllm_config: "VllmConfig") -> tuple[torch.dtype, ...]:
@@ -148,7 +189,11 @@ def gdn_mamba_state_dtype_from_config(vllm_config: "VllmConfig") -> tuple[torch.
         vllm_config.cache_config.mamba_cache_dtype,
         vllm_config.cache_config.mamba_ssm_cache_dtype,
     )
-    return (*dtypes, torch.float32) if _uses_gdn_recoverssm(vllm_config) else dtypes
+    return (
+        (*dtypes, torch.float32)
+        if (_uses_gdn_recoverssm(vllm_config) and not uses_gdn_fused_replayssm(vllm_config))
+        else dtypes
+    )
 
 
 def gdn_mamba_state_shape_from_config(vllm_config: "VllmConfig") -> tuple[tuple[int, ...], ...]:
@@ -168,7 +213,7 @@ def gdn_mamba_state_shape_from_config(vllm_config: "VllmConfig") -> tuple[tuple[
         hf.linear_conv_kernel_dim,
         num_spec,
     )
-    if _uses_gdn_recoverssm(vllm_config):
+    if _uses_gdn_recoverssm(vllm_config) and not uses_gdn_fused_replayssm(vllm_config):
         shapes = (
             *shapes,
             (hf.linear_num_value_heads // tp_size, num_spec + 1, hf.linear_value_head_dim + hf.linear_key_head_dim + 1),

@@ -489,6 +489,18 @@ class RejectionSamplerConfig:
 
 
 @config
+class ReplaySSMConfig:
+    """Configuration Object for ``additional_config["replayssm_config"]``.
+
+    Controls Fused Mode B ReplaySSM for Qwen GDN speculative decoding
+    (``--use-replayssm``).
+    """
+
+    fused_modeb: bool = False
+    max_compact_slots: int | None = Field(default=None, ge=1)
+
+
+@config
 class RlConfig:
     """Unified defaults for reinforcement-learning workloads.
 
@@ -827,6 +839,10 @@ class AscendConfig:
                 "enable_training_consistency": false,
                 "enable_batch_invariant": false
             },
+            "replayssm_config": {
+                "fused_modeb": false,
+                "max_compact_slots": null
+            },
             "quantized_all_reduce_config": {
                 "enable": false,
                 "min_numel": null
@@ -986,6 +1002,7 @@ class AscendConfig:
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
+    replayssm_config: ReplaySSMConfig = dataclasses.field(default_factory=ReplaySSMConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
     tree_spec_config: TreeSpecConfig | None = None
 

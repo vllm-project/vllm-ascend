@@ -9,8 +9,12 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
+from vllm_ascend.attention.gdn_fused_replayssm_state import gdn_fused_replayssm_record_commit
+from vllm_ascend.models.qwen_gdn_recoverssm import uses_gdn_fused_replayssm
 from vllm_ascend.ops.tilelang import gdn_recoverssm_adapter as gdn_ops
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import validate_gdn_state_replay
+from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
+from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import CommitDescriptors
@@ -35,7 +39,7 @@ class GDNRecoverSSMLayerCache:
     checkpoint: torch.Tensor
     checkpoint_base_addr: int
     checkpoint_block_stride: int
-    replay: torch.Tensor
+    replay: torch.Tensor | None
     replay_base_addr: int
     replay_block_stride: int
     num_key_heads: int
@@ -43,14 +47,25 @@ class GDNRecoverSSMLayerCache:
 
     def matches(self, layer: Any) -> bool:
         # Compare the original view before the optional convolution transpose.
+        if self.replay is None:
+            if len(layer.kv_cache) != 2:
+                return False
+            conv, checkpoint = layer.kv_cache
+            return conv is self.source_conv and checkpoint is self.checkpoint
+        if len(layer.kv_cache) != GDN_PAGE_COUNT:
+            return False
         conv, checkpoint, replay = layer.kv_cache
         return conv is self.source_conv and checkpoint is self.checkpoint and replay is self.replay
 
     @classmethod
     def from_layer(cls, layer: Any) -> "GDNRecoverSSMLayerCache":
-        if len(layer.kv_cache) != GDN_PAGE_COUNT:
+        if getattr(layer, "use_gdn_fused_replayssm", False) and len(layer.kv_cache) == 2:
+            conv, checkpoint = layer.kv_cache
+            replay = None
+        elif len(layer.kv_cache) == GDN_PAGE_COUNT:
+            conv, checkpoint, replay = layer.kv_cache
+        else:
             raise ValueError("GDN RecoverSSM requires conv, checkpoint and replay views")
-        conv, checkpoint, replay = layer.kv_cache
         if not is_conv_state_dim_first():
             conv = conv.transpose(-1, -2)
         return cls(
@@ -64,16 +79,16 @@ class GDNRecoverSSMLayerCache:
             checkpoint_base_addr=checkpoint.data_ptr(),
             checkpoint_block_stride=checkpoint.stride(0),
             replay=replay,
-            replay_base_addr=replay.data_ptr(),
-            replay_block_stride=replay.stride(0),
+            replay_base_addr=replay.data_ptr() if replay is not None else 0,
+            replay_block_stride=replay.stride(0) if replay is not None else 0,
             num_key_heads=layer.num_k_heads // layer.tp_size,
         )
 
-    def state_pages(self) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.checkpoint, self.replay
+    def state_pages(self) -> tuple[torch.Tensor, ...]:
+        return (self.checkpoint,) if self.replay is None else (self.checkpoint, self.replay)
 
-    def all_pages(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return self.conv, *self.state_pages()
+    def all_pages(self) -> tuple[torch.Tensor, ...]:
+        return (self.conv, *self.state_pages())
 
 
 def _create_state_commit_cache_address_stride_table(
@@ -188,7 +203,20 @@ def _validate_layer_caches(
     if not blocks:
         raise ValueError("GDN RecoverSSM requires at least the null page")
     for cache in layer_caches:
-        validate_gdn_state_replay(cache.checkpoint, cache.replay, num_value_heads, value_dim, key_dim, spec_query_len)
+        if cache.replay is not None:
+            validate_gdn_state_replay(
+                cache.checkpoint,
+                cache.replay,
+                num_value_heads,
+                value_dim,
+                key_dim,
+                spec_query_len,
+            )
+        else:
+            if cache.checkpoint.ndim != 4 or cache.checkpoint.shape[1:] != (num_value_heads, value_dim, key_dim):
+                raise ValueError("GDN Fused ReplaySSM checkpoint has incompatible shape")
+            if cache.checkpoint.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError("GDN Fused ReplaySSM checkpoint must be BF16 or FP32")
         if cache.num_key_heads != reference.num_key_heads:
             raise ValueError("GDN RecoverSSM layers must share key head geometry")
     num_key_heads = reference.num_key_heads
@@ -248,6 +276,10 @@ class GDNRecoverSSMCommitContext:
     _state_commit_cache_address_stride_table: torch.Tensor = field(repr=False)
     # Prepared tensor views only. The operator resolves kernels at execution.
     commit_layout: "CommitDescriptors | None" = field(init=False, repr=False, default=None)
+    # Fused Mode B defers SSM state commit to the next step's verify kernel and
+    # updates only the shared per-request (prev_acc, prev_bank) metadata here.
+    use_fused_replayssm: bool = False
+    _fused_layers: tuple[Any, ...] = field(default=(), repr=False)
 
     @classmethod
     def create(
@@ -263,6 +295,7 @@ class GDNRecoverSSMCommitContext:
         layer_caches = tuple(GDNRecoverSSMLayerCache.from_layer(layer) for layer in layers)
         history_len = _validate_layer_caches(layer_caches, spec_query_len)
         device = layer_caches[0].checkpoint.device
+        use_fused = bool(getattr(layers[0], "use_gdn_fused_replayssm", False))
         context = cls(
             layer_caches=layer_caches,
             commit_plan=GDNRecoverSSMCommitPlan.allocate(max_num_reqs, device),
@@ -271,8 +304,11 @@ class GDNRecoverSSMCommitContext:
             conv_shared_dim_stride=_get_shared_conv_dim_stride(layer_caches),
             _conv_cache_address_stride_table=_create_conv_cache_address_stride_table(layer_caches),
             _state_commit_cache_address_stride_table=_create_state_commit_cache_address_stride_table(layer_caches),
+            use_fused_replayssm=use_fused,
+            _fused_layers=tuple(layers) if use_fused else (),
         )
-        context.commit_layout = gdn_ops.prepare_gdn_commit(context, getattr(layers[0], "vllm_config", None))
+        if not use_fused:
+            context.commit_layout = gdn_ops.prepare_gdn_commit(context, getattr(layers[0], "vllm_config", None))
         return context
 
     def commit(
@@ -331,6 +367,53 @@ class GDNRecoverSSMCommitContext:
         if not batch:
             return
 
+        if self.use_fused_replayssm:
+            if block_table is not None:
+                raise ValueError("GDN Fused ReplaySSM does not support align/prefix-caching mode")
+            plan = self.commit_plan
+            prepare_commit_plan(
+                num_accepted_tokens,
+                state_indices,
+                query_start_loc,
+                plan.commit_lens,
+                plan.state_commit_lens,
+                plan.boundary_commit_lens,
+                plan.final_state_indices,
+                plan.boundary_state_indices,
+                plan.boundary_recovery_lens,
+                spec_query_len=self.spec_query_len,
+                null_block_id=gdn_ops.NULL_BLOCK_ID,
+                request_indices=request_indices,
+                block_table=None,
+                num_computed_tokens=None,
+                mamba_block_size=None,
+            )
+            if commit_conv:
+                compact_conv_state(
+                    self.layer_caches[0].conv,
+                    self._conv_cache_address_stride_table[0],
+                    self._conv_cache_address_stride_table[1],
+                    self._conv_cache_address_stride_table[2],
+                    self._conv_cache_address_stride_table[3],
+                    state_indices,
+                    plan.commit_lens,
+                    plan.final_state_indices,
+                    plan.boundary_state_indices,
+                    plan.boundary_recovery_lens,
+                    conv_history_len=self.conv_history_len,
+                    align_mode=False,
+                    dim_stride=self.conv_shared_dim_stride,
+                    null_block_id=gdn_ops.NULL_BLOCK_ID,
+                )
+            gdn_fused_replayssm_record_commit(
+                self._fused_layers,
+                tuple(c.checkpoint for c in self.layer_caches),
+                state_indices,
+                plan.commit_lens,
+                spec_query_len=self.spec_query_len,
+            )
+            return
+
         gdn_ops.gdn_recoverssm_commit(
             self,
             num_accepted_tokens,
@@ -346,7 +429,7 @@ class GDNRecoverSSMCommitContext:
 
 def prepare_gdn_recoverssm(vllm_config: Any, kv_cache_config: Any) -> None:
     """Bind the final GDN cache views while the worker warmup registry is active."""
-    if not gdn_ops.uses_tilelang_gdn_recovery(vllm_config):
+    if uses_gdn_fused_replayssm(vllm_config) or not gdn_ops.uses_tilelang_gdn_recovery(vllm_config):
         return
     forward_ctx = vllm_config.compilation_config.static_forward_context
     window = int(vllm_config.speculative_config.num_speculative_tokens) + 1
