@@ -1261,3 +1261,57 @@ def test_static_weight_loading_patches_filter_mapping_and_loader():
         loader_utils.initialize_model = saved_utils_init
         base_loader.initialize_model = saved_base_init
         ACTIVE_STATIC_CONTROLLER.reset(ctrl_token)
+
+
+def test_patch_copy_rows_rebinds_upstream_modules_and_routes_npu_views():
+    from vllm.distributed.eplb import eplb_state as upstream_eplb_state
+    from vllm.distributed.eplb import rebalance_execute as upstream_rebalance_execute
+
+    saved_rebalance_copy = getattr(upstream_rebalance_execute, "copy_rows", None)
+    saved_state_copy = getattr(upstream_eplb_state, "copy_rows", None)
+    has_state_copy = hasattr(upstream_eplb_state, "copy_rows")
+    original_calls: list[tuple] = []
+
+    def _fake_upstream_copy_rows(dst, dst_rows, src, src_rows):
+        original_calls.append((dst, dst_rows, src, src_rows))
+
+    try:
+        upstream_rebalance_execute.copy_rows = _fake_upstream_copy_rows
+        upstream_eplb_state.copy_rows = _fake_upstream_copy_rows
+
+        patch_eplb._patch_copy_rows()
+        patched = upstream_rebalance_execute.copy_rows
+        assert patched is not _fake_upstream_copy_rows
+        assert upstream_eplb_state.copy_rows is patched
+
+        # Calling _patch_copy_rows again must remain idempotent.
+        patch_eplb._patch_copy_rows()
+        assert upstream_rebalance_execute.copy_rows is patched
+
+        # CPU tensors pass directly through to the upstream implementation.
+        cpu_dst = [torch.zeros(2, 8)]
+        cpu_src = [torch.ones(2, 8)]
+        with patch.object(patch_eplb, "npu_copy_rows") as mock_npu_copy:
+            patched(cpu_dst, [0], cpu_src, [1])
+            mock_npu_copy.assert_not_called()
+        assert len(original_calls) == 1
+
+        # NPU views dispatch to npu_copy_rows with the upstream copy_rows as fallback.
+        npu_view = MagicMock(name="npu_weight_view")
+        with (
+            patch.object(patch_eplb, "is_npu_view", return_value=True),
+            patch.object(patch_eplb, "npu_copy_rows") as mock_npu_copy,
+        ):
+            patched([npu_view], [0, 1], [npu_view], [1, 0])
+            mock_npu_copy.assert_called_once_with(
+                [npu_view],
+                [0, 1],
+                [npu_view],
+                [1, 0],
+                fallback=_fake_upstream_copy_rows,
+            )
+    finally:
+        if saved_rebalance_copy is not None:
+            upstream_rebalance_execute.copy_rows = saved_rebalance_copy
+        if has_state_copy:
+            upstream_eplb_state.copy_rows = saved_state_copy

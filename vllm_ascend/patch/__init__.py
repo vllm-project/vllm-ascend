@@ -206,23 +206,42 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.current_platform`
 #   2. `vllm.distributed.eplb.eplb_state._move_to_workspace`
+#   3. `vllm.distributed.eplb.rebalance_execute.copy_rows` (and its
+#      `vllm.distributed.eplb.eplb_state.copy_rows` from-import binding)
 #    Why:
 #       Upstream EPLB owns the Model Runner V2 control plane, but its platform
 #       capability check excludes NPU. Its async workspace move also has no
 #       downstream callback after a per-layer map commit.
+#       Upstream `copy_rows` only accelerates CUDA tensors and falls back to a
+#       nested Python loop of per-tensor, per-row `d[i].copy_(s[j])` calls on
+#       NPU, incurring per-row submission overhead, low effective bandwidth on
+#       FRACTAL_NZ weights, and exposure to the stacked-NZ slot-0 overwrite
+#       issue in `torch_npu`.
 #    How:
 #       Expose EPLB capability only inside vllm.config.parallel and refresh the
 #       Ascend lookup after an async layer commit. Router behavior and load
 #       scope are owned by downstream instances rather than patched upstream
 #       classes; upstream torch.distributed communication runs over HCCL.
+#       On NPU, `copy_rows` validates per-view physical contiguity (supporting
+#       stacked ND, tile-aligned FRACTAL_NZ, and `EplbExpertTensorList`) and
+#       dispatches qualifying 8-byte aligned row pairs to a single Ascend
+#       Triton AIV chunked uint64 copy launch (falling back to SDMA
+#       `swap_blocks_batch` on 310P / non-Triton environments, and to upstream
+#       format-aware `copy_` for strided, padded-NZ, parameterized-NZ, or
+#       cross-format views).
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/49700
+#       The Ascend fused copy path handles per-expert tensor lists and NPU
+#       internal storage formats (FRACTAL_NZ) that upstream's CUDA-only kernel
+#       does not model.
 #    Related RFC:
 #       https://github.com/vllm-project/vllm/issues/49702
 #    Future Plan:
 #       Remove this patch once the upstream `EplbPlatformBackend` interface is
 #       available in the supported vLLM version. Retain only the NPU backend,
 #       operator, communicator, load normalization, and weight views.
+#       Move `copy_rows` behind the platform backend hook once upstream exposes
+#       a device-agnostic batch row-copy extension point.
 #
 # ** 7. File: platform/patch_fused_moe.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
