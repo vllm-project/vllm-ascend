@@ -38,16 +38,19 @@ from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalL
 
 
 @pytest.mark.parametrize(
-    ("deepgemm", "mode", "is_draft", "replicas"),
+    ("deepgemm", "mode", "is_draft", "configured", "enabled", "n_group", "expected_groups"),
     [
-        (False, "static", True, 16),
-        (False, "dynamic", True, 16),
-        (True, "static", True, 16),
-        (True, "dynamic", True, 0),
-        (True, "dynamic", False, 16),
+        (False, "static", True, 16, True, None, 1),
+        (False, "dynamic", True, 16, True, 8, 8),
+        (False, "dynamic", True, 0, True, 0, 1),
+        (True, "static", True, 16, True, 8, 8),
+        (True, "dynamic", True, 16, False, None, 1),
+        (True, "dynamic", False, 16, True, 8, 8),
     ],
 )
-def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_draft, replicas):
+def test_v41_draft_keeps_static_eplb_placement(
+    monkeypatch, deepgemm, mode, is_draft, configured, enabled, n_group, expected_groups
+):
     from vllm_ascend.distributed.eplb.placement import slice_static_role_rows
 
     module = deepseek_v41_module
@@ -62,6 +65,7 @@ def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_d
     monkeypatch.setattr(module, "FusedMoEFactory", make_experts)
     config = SimpleNamespace(
         n_routed_experts=384,
+        n_group=n_group,
         n_shared_experts=None,
         num_hash_layers=0,
         hidden_size=16,
@@ -72,27 +76,35 @@ def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_d
     parallel = SimpleNamespace(
         use_sequence_parallel_moe=False,
         enable_eplb=True,
-        eplb_config=SimpleNamespace(num_redundant_experts=16),
+        eplb_config=SimpleNamespace(num_redundant_experts=configured),
     )
 
     layer = module.DeepseekV41MoE(config, parallel, prefix="mtp.0.mlp", is_draft_layer=is_draft)
 
-    assert layer.enable_eplb is bool(replicas)
+    replicas = configured if enabled else 0
+    assert layer.enable_eplb is enabled
     assert layer.n_physical_experts == 384 + replicas
-    assert make_experts.call_args.kwargs["enable_eplb"] is bool(replicas)
+    assert make_experts.call_args.kwargs["enable_eplb"] is enabled
     assert make_experts.call_args.kwargs["num_redundant_experts"] == replicas
-    if mode == "static":
+    if is_draft:
+        from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
+
+        draft = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
+        torch.nn.Module.__init__(draft)
+        draft.config = config
+        draft.model = SimpleNamespace(layers={"40": SimpleNamespace(mlp=layer)})
+        draft.set_moe_parameters()
+        assert draft.num_moe_layers == 1
+        assert draft.num_expert_groups == expected_groups
+        assert get_mixture_of_experts_model(draft) is draft
+        assert draft.num_redundant_experts == replicas
+    if mode == "static" and is_draft:
         row = list(range(384)) + list(range(16))
         snapshot = {
             "ep_size": 16,
             "draft": {"num_logical_experts": 384, "num_redundant_experts": 16, "physical_to_logical_map": [row]},
         }
-        moe_model = SimpleNamespace(
-            moe_layers=[layer],
-            num_logical_experts=layer.n_logical_experts,
-            num_redundant_experts=layer.n_redundant_experts,
-        )
-        assert slice_static_role_rows(snapshot, "draft", moe_model, group) == [row]
+        assert slice_static_role_rows(snapshot, "draft", draft, group) == [row]
 
 
 def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch):
@@ -623,6 +635,75 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
 
     assert linear.call_args.kwargs["quant_config"] is quant_config
     assert linear.call_args.kwargs["prefix"] == "mtp.0.main_proj"
+
+
+@pytest.mark.parametrize(
+    ("logical", "replicas", "rank", "expected"),
+    [
+        (4, 0, 1, [2, 3]),
+        (4, 2, 0, [0, 1, 2]),
+        (4, 2, 1, [2, 3, 0]),
+        (2, 6, 1, [1, 0, 1, 0]),  # Loader stress case. Static and STAIR reject rank-local duplicates.
+    ],
+)
+def test_draft_loads_all_local_expert_shards(monkeypatch, logical, replicas, rank, expected):
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+    from vllm_ascend.patch.platform import patch_eplb
+
+    patch_eplb._patch_initial_expert_layout()
+    draft = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.model = DeepseekV41DSparkModel.__new__(DeepseekV41DSparkModel)
+    torch.nn.Module.__init__(draft.model)
+    draft.model.config = draft.config = SimpleNamespace(
+        n_routed_experts=logical, num_hidden_layers=3, num_attention_heads=1
+    )
+    draft.model.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(backend=None))
+    draft.model.num_dspark_layers = 1
+
+    # The Ascend mapping discovers EP size from the model's RoutedExperts.
+    layer = torch.nn.Module()
+    moe = deepseek_v41_module.DeepseekV41MoE
+    layer.mlp = moe.__new__(moe)
+    torch.nn.Module.__init__(layer.mlp)
+    layer.mlp.n_redundant_experts = replicas
+    layer.mlp.experts = torch.nn.Module()
+    routed = RoutedExperts.__new__(RoutedExperts)
+    torch.nn.Module.__init__(routed)
+    routed.moe_config = SimpleNamespace(ep_size=2)
+    routed.shared_expert_online_loader = None
+    layer.mlp.experts.routed_experts = routed
+    draft.model.layers = torch.nn.ModuleDict({"3": layer})
+    slots = len(expected)
+
+    def load_local(param, value, name, *, shard_id, expert_id, return_success):
+        slot = expert_id - rank * slots
+        if not 0 <= slot < slots:
+            return False
+        param[slot, int(shard_id == "w3")].copy_(value)
+        return True
+
+    for name, width in (("w13_weight", 2), ("w2_weight", 1), ("w13_weight_scale", 2), ("w2_weight_scale", 1)):
+        param = torch.nn.Parameter(torch.full((slots, width), -1.0), requires_grad=False)
+        param.weight_loader = load_local
+        routed.register_parameter(name, param)
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_rank", lambda: 0)
+
+    weights = []
+    for expert in range(logical):
+        for shard in (1, 2, 3):
+            key = f"mtp.0.ffn.experts.{expert}.w{shard}"
+            value = torch.tensor(10.0 * expert + shard)
+            weights.extend([(f"{key}.weight", value), (f"{key}.scale", value + 100)])
+
+    assert draft.load_weights(weights) == set(dict(draft.named_parameters()))
+    base = torch.tensor(expected)[:, None] * 10.0
+    torch.testing.assert_close(routed.w13_weight, base + torch.tensor([1, 3]))
+    torch.testing.assert_close(routed.w2_weight, base + 2)
+    torch.testing.assert_close(routed.w13_weight_scale, base + torch.tensor([101, 103]))
+    torch.testing.assert_close(routed.w2_weight_scale, base + 102)
 
 
 @pytest.mark.parametrize("native_flashmla", [True, False])

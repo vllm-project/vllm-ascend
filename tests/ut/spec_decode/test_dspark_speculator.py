@@ -8,11 +8,13 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.config.utils import hash_config_cached
 from vllm.model_executor.model_loader.utils import get_model_cls
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as dspark_module
+from vllm_ascend.distributed.eplb.tensor_ops import make_allgather_mask
 from vllm_ascend.models import register_model
 from vllm_ascend.models.quarot_utils import process_weight
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
@@ -84,6 +86,93 @@ def test_draft_without_hook_preserves_target_capture(monkeypatch):
     assert _spec(_vllm_config(quarot=True), config).load_draft_model(target, set()) is draft
     assert target.model.dspark_aux_capture_materialized is False
     assert vars(config) == {"architectures": ["DSparkDraftModel"]}
+
+
+@pytest.mark.parametrize(
+    "case", ["affected", "other-draft", "a5", "w8a8", "mc2-off", "draft-off", "layer-off", "static", "kv-only", "list"]
+)
+def test_dspark_draft_migration_warning(monkeypatch, case):
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.ops.fused_moe import mega_moe_context
+    from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+    from vllm_ascend.quantization.quant_type import QuantType
+
+    arch = "DSparkDraftModel" if case == "other-draft" else "DeepseekV41DSparkModel"
+    spec = _spec(_vllm_config(quarot=False), SimpleNamespace(architectures=[arch]))
+    spec.context_kv_only = case == "kv-only"
+    spec.vllm_config.speculative_config.draft_enable_eplb = case != "draft-off"
+    profile = get_hardware_profile(AscendDeviceType.A5 if case == "a5" else AscendDeviceType.A3)
+    config = SimpleNamespace(
+        enable_fused_mc2=int(case != "mc2-off"),
+        eplb_config=SimpleNamespace(mode="static" if case == "static" else "dynamic"),
+    )
+    routed = MagicMock(spec=AscendRoutedExperts)
+    routed.quant_type = QuantType.W8A8 if case == "w8a8" else QuantType.W4A8
+    target = SimpleNamespace(modules=lambda: [routed])
+    weight = torch.empty(2, 16, 16, dtype=torch.bfloat16)
+    experts = SimpleNamespace(w13_weight_list=list(weight)) if case == "list" else SimpleNamespace(w13_weight=weight)
+    layer = SimpleNamespace(enable_eplb=case != "layer-off", experts=SimpleNamespace(routed_experts=experts))
+    draft = SimpleNamespace(moe_mlp_layers=[layer])
+    warnings: list[str] = []
+    monkeypatch.setattr(DSparkSpeculator, "load_draft_model", lambda *_: draft)
+    monkeypatch.setattr(mega_moe_context, "try_share_dspark_mega_moe_buffer", lambda *a, **kw: False)
+    monkeypatch.setattr(dspark_module, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(dspark_module, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(dspark_module.logger, "warning_once", warnings.append)
+    assert spec.load_draft_model(target, set()) is draft
+    if case == "affected":
+        assert len(warnings) == 1 and "enable_fused_mc2 to 0" in warnings[0]
+        assert "https://github.com/vllm-project/vllm-ascend/pull/27565" in warnings[0]
+        assert "keep enable_fused_mc2=1" in warnings[0]
+        assert config.enable_fused_mc2 == 1
+    else:
+        assert not warnings
+
+
+def test_dspark_allgather_ignores_dummy_queries_and_restores_real_rows(monkeypatch):
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.pcp_manager = None
+    spec.model_state = SimpleNamespace(force_draft=False)
+    config = SimpleNamespace(compute_hash=lambda: "draft", compile_factors=lambda: {"identity": "draft"})
+    spec.speculative_config = SimpleNamespace(draft_model_config=config)
+    padding = torch.tensor([False, True, False, False, True, True])
+    spec.input_buffers = SimpleNamespace(is_padding=padding.clone())
+    layer = SimpleNamespace(eplb_state=SimpleNamespace(allgather_source_is_padding=None))
+    state = SimpleNamespace(
+        allgather_record_tensor=torch.tensor(-1),
+        model_states={hash_config_cached(config): SimpleNamespace(model=SimpleNamespace(moe_layers=[layer]))},
+        prepare_forward=MagicMock(),
+    )
+    spec.set_eplb_state(state)
+    captured_mask = layer.eplb_state.allgather_source_is_padding
+
+    def query_forward(self, *args, **kwargs):
+        # Idle ranks can enter the same query graph with a positive token count.
+        self._prepare_eplb_forward(query_tokens)
+        mask = captured_mask if captured_mask is not None else self.input_buffers.is_padding
+        return make_allgather_mask(6, torch.tensor(query_tokens), torch.tensor(True), is_padding=mask)
+
+    monkeypatch.setattr(DSparkSpeculator, "propose", query_forward)
+    for dummy, query_tokens, expected in (
+        (False, 4, [True, False, True, True, False, False]),
+        (True, 4, [False] * 6),
+        (False, 2, [True, False, False, False, False, False]),
+    ):
+        valid = spec.propose(*([None] * 11), dummy_run=dummy)
+        assert valid.tolist() == expected
+        assert layer.eplb_state.allgather_source_is_padding is captured_mask
+        assert torch.equal(spec.input_buffers.is_padding, padding)
+        state.prepare_forward.assert_called_with(config, query_tokens)
+
+
+def test_dspark_without_allgather_keeps_upstream_eplb():
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.speculative_config = SimpleNamespace(draft_model_config=object())
+    state = SimpleNamespace(allgather_record_tensor=None, prepare_forward=MagicMock())
+    spec.set_eplb_state(state)
+    spec._prepare_eplb_forward(4)
+    state.prepare_forward.assert_called_once_with(spec.speculative_config.draft_model_config, 4)
 
 
 def test_process_weight_preserves_the_unrotated_projection():

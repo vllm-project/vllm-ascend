@@ -426,13 +426,17 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         return logits_processor(lm_head, self.norm(hidden_states))
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+        # The draft layers can use a different replica count from the target.
+        num_redundant_experts = next(
+            (moe.n_redundant_experts for moe in self.modules() if isinstance(moe, DeepseekV41MoE)), 0
+        )
         return fused_moe_make_expert_params_mapping(
             self,
             ckpt_gate_proj_name="gate_proj",
             ckpt_down_proj_name="down_proj",
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.n_routed_experts,
-            num_redundant_experts=0,
+            num_redundant_experts=num_redundant_experts,
         )
 
 
@@ -483,7 +487,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
 
     def set_moe_parameters(self) -> None:
         self.expert_weights: typing.MutableSequence[typing.Sequence[torch.Tensor]] = []
-        self.num_expert_groups = getattr(self.config, "n_group", 1)
+        self.num_expert_groups = getattr(self.config, "n_group", None) or 1
         self.moe_layers: list[nn.Module] = []
         self.moe_mlp_layers: list[DeepseekV41MoE] = []
         example_moe = None
@@ -497,6 +501,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
                 self.moe_mlp_layers.append(layer.mlp)
                 self.moe_layers.append(layer.mlp.experts)
 
+        self.num_moe_layers = len(self.moe_layers)
         self.extract_moe_parameters(example_moe)
 
     def forward(
@@ -645,8 +650,8 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
                         return_success=True,
                     )
                     if success:
+                        # One checkpoint shard can populate multiple slots on this rank.
                         loaded_params.add(name_mapped)
-                        break
                 continue
 
             # Stacked rules only apply to decoder-layer weights. Head-stack

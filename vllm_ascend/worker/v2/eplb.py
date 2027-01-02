@@ -235,6 +235,11 @@ class AscendEPLBController(EPLBController):
             )
             if not draft_parallel_config.enable_eplb:
                 return False
+            # A backend can opt the entire draft out of dynamic placement
+            # (e.g. DeepGEMM MegaMoE) even when target EPLB is enabled.
+            layers = getattr(getattr(speculator, "model", None), "moe_mlp_layers", ())
+            if layers and all(getattr(layer, "enable_eplb", None) is False for layer in layers):
+                return False
         return super().maybe_register_speculator(speculator, speculative_config, load_dummy_weights)
 
     def prepare_forward(

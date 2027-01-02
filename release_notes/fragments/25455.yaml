@@ -1,0 +1,23 @@
+pr: 25455
+entries:
+  - category: bugfix
+    text: >-
+      Fixed startup and rebalancing failures with dynamic EPLB on DeepSeek
+      V4.1 Flash when the DSpark draft has fewer experts than the target.
+      DSpark now loads the configured redundant expert weights at startup.
+      On A3 with a W4A8 target and dynamic draft EPLB, set `enable_fused_mc2`
+      to 0 in `--additional-config` to avoid lower draft token acceptance after
+      expert migration unless your build includes the fix from #27565.
+  - category: bugfix
+    text: >-
+      On A5 with AllGather, DSpark draft EPLB now excludes dummy queries from
+      idle data-parallel ranks when balancing expert load.
+  - category: breaking
+    text: >-
+      DeepSeek V4.1 Flash with DSpark previously accepted target-only static
+      EPLB snapshots, but startup now fails with the default `draft_enable_eplb=true`
+      if the `draft` section is missing. To keep draft EPLB enabled, export a
+      snapshot with both `target` and `draft` during dynamic EPLB calibration.
+      To reuse a target-only snapshot, set `draft_enable_eplb=false` in
+      `--speculative-config` and omit `draft_num_redundant_experts` from
+      `--eplb-config`.

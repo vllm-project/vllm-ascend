@@ -9,9 +9,11 @@ import pytest
 import torch
 from vllm.distributed.eplb import eplb_state as upstream_eplb_state
 
+from vllm_ascend.ascend_config import StairConfig
 from vllm_ascend.distributed.eplb import eplb_state as state_module
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 
 
 def _custom_policy():
@@ -144,7 +146,8 @@ def test_initialize_load_stats_adds_empty_commit_anchors():
     )
 
 
-def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch):
+@pytest.mark.parametrize("draft_width", [None, 2, 128], ids=["target-only", "same-width", "mixed-width"])
+def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch, draft_width):
     cpu_group = object()
     device_group = object()
     monkeypatch.setattr(
@@ -152,7 +155,14 @@ def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch):
         "get_eplb_group",
         lambda: SimpleNamespace(cpu_group=cpu_group, device_group=device_group),
     )
-    all_reduce = MagicMock()
+
+    def reduce_load(tensor, *, group):
+        if group is cpu_group:
+            tensor.add_(1)  # The peer recorded all three steps, including our missing middle slot.
+        else:
+            tensor.mul_(2)  # Simulate a peer with the same per-bin totals.
+
+    all_reduce = MagicMock(side_effect=reduce_load)
     monkeypatch.setattr(state_module, "all_reduce", all_reduce)
     model_state = _model_state(
         model=SimpleNamespace(num_logical_experts=2),
@@ -160,8 +170,17 @@ def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch):
         expert_load_window=torch.tensor([[[2, 3, 5]], [[7, 11, 13]], [[17, 19, 23]]]),
     )
     state = AscendEplbState.__new__(AscendEplbState)
-    state.policy = _custom_policy()
+    state.policy = StairEplbPolicy(StairConfig(load_window_bins=2))
     state.model_states = {"model": model_state}
+    if draft_width is not None:
+        # The draft has a replica of expert 0 and an unused slot with nonzero load.
+        draft_mapping = torch.tensor([*range(draft_width), 0, -1])
+        draft_load = torch.arange(3 * 3 * (draft_width + 2)).reshape(3, 3, -1)
+        state.model_states["draft"] = _model_state(
+            model=SimpleNamespace(num_logical_experts=draft_width),
+            physical_to_logical_map=draft_mapping.expand(3, -1),
+            expert_load_window=draft_load,
+        )
     state.expert_load_window_size = 3
     state._local_load_collection_mask = torch.tensor([1, 0, 1])
     state._physical_load_sample_slots = torch.tensor([0, -1, 2])
@@ -173,12 +192,36 @@ def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch):
     assert result is not None
     torch.testing.assert_close(
         result["model"].values,
-        torch.tensor([[[3, 7]], [[19, 40]]]),
+        torch.tensor([[[6, 14]], [[38, 80]]]),
     )
+    np.testing.assert_array_equal(result["model"].sample_counts, [1, 2])
+    if draft_width is not None:
+        expected = 2 * draft_load[[0, 2], :, :draft_width]
+        expected[..., 0] += 2 * draft_load[[0, 2], :, -2]
+        torch.testing.assert_close(result["draft"].values, expected)
+        np.testing.assert_array_equal(result["draft"].sample_counts, [1, 2])
     assert [call.kwargs["group"] for call in all_reduce.call_args_list] == [
         cpu_group,
         device_group,
     ]
+
+
+def test_sync_load_pass_reduces_mixed_widths_without_changing_local_loads(monkeypatch):
+    device_group = object()
+    monkeypatch.setattr(state_module, "get_ep_group", lambda: SimpleNamespace(device_group=device_group))
+    all_reduce = MagicMock(side_effect=lambda tensor, *, group: tensor.mul_(2))
+    monkeypatch.setattr(state_module, "all_reduce", all_reduce)
+    state = AscendEplbState.__new__(AscendEplbState)
+    target = torch.tensor([[1, 2, 3]])
+    draft = torch.tensor([[4, 5], [6, 7]])
+    original = [target.clone(), draft.clone()]
+    state.model_states = {"model": _model_state(expert_load_pass=target), "draft": _model_state(expert_load_pass=draft)}
+
+    loads = state._sync_load_pass()
+
+    torch.testing.assert_close(loads, [2 * load for load in original])
+    torch.testing.assert_close([target, draft], original)
+    assert [call.kwargs["group"] for call in all_reduce.call_args_list] == [device_group]
 
 
 def test_maps_aggregated_physical_stats_to_logical():
