@@ -742,8 +742,10 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_offload.config import OffloadAccessMode
 
     offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
+    offloading_scheduler.access_mode = OffloadAccessMode.READWRITE
     recorded_block_ids: set[int] = set()
     # vLLM #68860 renamed the write set on the verified vLLM main pin.
     offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids

@@ -8,6 +8,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     SupportsHMA,
 )
 from vllm.logger import logger
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyServer
@@ -128,8 +129,10 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished_all_groups(self, request, block_ids):
         return self._get_scheduler().request_finished(request, block_ids)
 
-    def bind_gpu_block_pool(self, block_pool):
-        self._get_scheduler().pool.bind_gpu_block_pool(block_pool)
+    def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
+        # TODO(#28316): Use super() once vLLM drops the legacy pool callback.
+        self._kv_cache_manager = kv_cache_manager
+        self._get_scheduler().pool.bind_kv_cache_manager(kv_cache_manager)
 
     def update_connector_output(self, output):
         self._get_scheduler().update_connector_output(output)

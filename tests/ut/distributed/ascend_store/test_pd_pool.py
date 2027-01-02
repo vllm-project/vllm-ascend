@@ -9,6 +9,7 @@ import pytest
 import torch
 from vllm.v1.request import RequestStatus
 
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_save_manager
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import lookup_key
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -121,17 +122,22 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
 
     scheduler.cache_coordinator = None
     scheduler._in_flight_save_blocks = InFlightSaveBlockTracker(8)
-    blocks = [SimpleNamespace(ref_cnt=1) for _ in range(3)]
+    refs = {1: 1, 2: 1}
 
-    def touch(items):
-        for block in items:
-            block.ref_cnt += 1
+    def touch(block_ids):
+        for block_id in block_ids:
+            refs[block_id] += 1
 
-    def free(items):
-        for block in items:
-            block.ref_cnt -= 1
+    def free(block_ids):
+        for block_id in block_ids:
+            refs[block_id] -= 1
 
-    scheduler._block_pool = SimpleNamespace(blocks=blocks, touch=touch, free_blocks=free)
+    connector = object.__new__(LayerwisePoolConnector)
+    connector.scheduler = PoolPDScheduler(scheduler)
+    manager = make_save_manager(0)
+    manager.touch_block_ids.side_effect = touch
+    manager.free_block_ids.side_effect = free
+    connector.bind_kv_cache_manager(manager)
     meta = ReqMeta(
         req_id="checkpoint",
         token_len_chunk=0,
@@ -140,14 +146,11 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
         boundary_puts=[BoundaryPut(0, 1, 16)],
     )
     scheduler.retain_blocks_for_save(meta)
-    assert blocks[1].ref_cnt == 2
-    assert blocks[2].ref_cnt == 1  # speculative scratch must stay exclusive
-    connector = object.__new__(LayerwisePoolConnector)
-    connector.scheduler = PoolPDScheduler(scheduler)
+    assert refs == {1: 2, 2: 1}  # speculative scratch must stay exclusive
     assert connector.has_pending_push_work()
     # Simulate request finish/cancellation releasing its own allocation while
     # the save still owns one reference. Only the eighth ACK may release it.
-    free([blocks[1]])
+    free([1])
     for rank in range(8):
         worker = object.__new__(KVPoolWorker)
         worker.shared_pool = SimpleNamespace(completed_events={meta.event_id: 1})  # type: ignore[assignment]
@@ -157,7 +160,7 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
         connector.update_connector_output(
             SimpleNamespace(finished_recving=None, failed_recving=None, kv_connector_worker_meta=ack)
         )
-        assert blocks[1].ref_cnt == (0 if rank == 7 else 1)
+        assert refs == {1: 0 if rank == 7 else 1, 2: 1}
     assert not connector.has_pending_push_work()
     assert not scheduler._in_flight_save_blocks.has_tracked_blocks()
 
