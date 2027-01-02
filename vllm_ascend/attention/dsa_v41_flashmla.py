@@ -9,10 +9,12 @@ import torch
 import torch_npu
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.triton_utils import triton
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.context_parallel.dsa_v41_cp import AscendDSAV41PCPMetadata, V41PCPCacheImpl
 from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41Impl,
     dsv4_dsa_overlap_stream,
@@ -161,19 +163,58 @@ def _prefill_workspace_config(vllm_config, config):
 
 def validate_flashmla_config(vllm_config, config):
     parallel = vllm_config.parallel_config
+    pcp = parallel.prefill_context_parallel_size
+    if type(pcp) is not int or pcp < 1:
+        raise ValueError(f"FlashMLA requires a positive integer PCP size, got {pcp!r}")
     if (
         not uses_a5_packed_cache()
         or vllm_config.cache_config.block_size != 128
         or parallel.tensor_parallel_size != 1
         or parallel.pipeline_parallel_size != 1
-        or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
         or parallel.use_sequence_parallel_moe
         or get_ascend_config().finegrained_tp_config.oproj_tensor_parallel_size > 1
         or (config.num_attention_heads, config.head_dim, config.qk_rope_head_dim) != (64, 512, 64)
     ):
-        raise ValueError("DeepSeek V4.1 FlashMLA requires Ascend 950, block size 128, and TP=PP=PCP=DCP=1 without SP")
+        raise ValueError(
+            "DeepSeek V4.1 FlashMLA requires Ascend 950, block size 128, TP=PP=DCP=1 without SP or fine-grained "
+            "output projection TP, and 64 heads with head_dim=512 and qk_rope_head_dim=64"
+        )
+    if pcp > 1:
+        # AscendConfig defaults to sharding. The replicated projector overrides
+        # that default locally. Use the validated bool for explicit settings.
+        if get_ascend_config().enable_pcp_o_proj_weight_sharding:
+            if "enable_pcp_o_proj_weight_sharding" in (vllm_config.additional_config or {}):
+                raise ValueError("FlashMLA PCP requires enable_pcp_o_proj_weight_sharding=false")
+            logger.info_once("FlashMLA PCP disables O-projection weight sharding to keep all Wo groups on each rank.")
+        if vllm_config.kv_transfer_config is not None:
+            raise ValueError("FlashMLA PCP does not support KV transfer")
+        spec = vllm_config.speculative_config
+        # TODO: Extend the speculative contract once other draft widths have
+        # target and draft graph replay coverage with replicated PCP decode.
+        if spec is not None and (not spec.use_dspark() or spec.num_speculative_tokens != 5):
+            raise ValueError("FlashMLA PCP supports only DSpark with 5 speculative tokens")
+        # Prefill needs host-side segment geometry. Replicated decode can
+        # replay the ordinary graph using the original persistent buffers.
+        if vllm_config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
+            raise ValueError("FlashMLA PCP requires NONE or FULL_DECODE_ONLY graph mode")
     return _prefill_workspace_config(vllm_config, config)
+
+
+def _prefill_ranges(swa, window_size: int, ratio: int) -> list[PrefillRequestRange]:
+    # Each DualChunkSwap segment has its own local request row and causal
+    # endpoint, even when two rows refer to the same physical block table.
+    requests = swa.num_actual_reqs or swa.num_reqs
+    boundaries = swa.query_start_loc_cpu[: requests + 1].tolist()
+    seq_lens = swa.seq_lens_cpu[:requests].tolist()
+    request_ranges = []
+    for req, end in enumerate(seq_lens):
+        start, stop = boundaries[req : req + 2]
+        first = max(0, end - (stop - start) - window_size + 1)
+        long_rows = end // ratio if ratio else 0
+        if start < stop:
+            request_ranges.append(PrefillRequestRange(req, start, stop, first, end, long_rows))
+    return request_ranges
 
 
 def _prefill_groups(request_ranges: list[PrefillRequestRange], kv_row_budget: int):
@@ -221,6 +262,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             hidden_states.shape[0] > 0
             and hidden_states.dtype == torch.bfloat16
             and hasattr(attn, "packed_qkv_weight")
+            and not isinstance(local_metadata.swa, AscendDSAV41PCPMetadata)
             and self._pure_decode(local_metadata.swa)
         ):
             return project_decode_qkv(
@@ -412,6 +454,9 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                     self._write_swa_cache(attn, swa, kv)
             else:
                 q = qr = None
+                if isinstance(local_metadata.swa, AscendDSAV41PCPMetadata):
+                    # Peers still need this rank in the SWA collective before C2.
+                    self._write_swa_cache(attn, local_metadata.swa, hidden_states.new_empty((0, attn.head_dim)))
         prepared_indexer = None
         if q is not None:
             prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
@@ -638,9 +683,6 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
 
     def _prefill(self, attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output):
         swa = metadata.swa
-        requests = swa.num_actual_reqs or swa.num_reqs
-        boundaries = swa.query_start_loc_cpu[: requests + 1].tolist()
-        seq_lens = swa.seq_lens_cpu[:requests].tolist()
         swa_indices, swa_lengths = _resolve_window_indices(q, metadata, attn.window_size)
         swa_indices = swa_indices.reshape(swa_indices.shape[0], -1)
         swa_lengths = swa_lengths.reshape(-1) if swa_lengths is not None else None
@@ -648,14 +690,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         long_lengths = lengths.reshape(-1) if long_cache is not None and lengths is not None else None
         long_table = metadata.attention.block_table if long_cache is not None else None
         ratio = metadata.attention.compress_ratio if long_table is not None else 0
-        request_ranges = []
-        for req, end in enumerate(seq_lens):
-            start, stop = boundaries[req : req + 2]
-            first = max(0, end - (stop - start) - attn.window_size + 1)
-            long_rows = end // ratio if ratio else 0
-            if start < stop:
-                request_ranges.append(PrefillRequestRange(req, start, stop, first, end, long_rows))
-
+        request_ranges = _prefill_ranges(swa, attn.window_size, ratio)
         budget = attn.flashmla_prefill_workspace
         groups = _prefill_groups(request_ranges, budget.kv_rows)
         if not groups:
@@ -816,3 +851,27 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             output.zero_()
         maybe_save_kv_layer_to_connector(attn.v41_layer_name, swa_cache)
         return output
+
+
+class AscendDSAV41FlashMLAPCPImpl(V41PCPCacheImpl, AscendDSAV41FlashMLAImpl):
+    """Keep native pre-RoPE queries and packed writers around the shared PCP exchange."""
+
+    def _project_local_c2(self, compressor, hidden_states):
+        # Use the same BF16 GEMM contract as unpartitioned FlashMLA.
+        if self._can_project_c2(compressor, hidden_states):
+            return compressor.project_c2(hidden_states)
+        return super()._project_local_c2(compressor, hidden_states)
+
+    def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
+        # Pure decode runs on every rank with identical inputs and local writes.
+        # In mixed steps even decode-only ranks must publish projected rows.
+        global_metadata = (
+            self._global_layer_metadata(metadata_by_prefix)
+            if isinstance(metadata.swa, AscendDSAV41PCPMetadata)
+            else metadata
+        )
+        return self._preprocess(attn, hidden_states, metadata, global_metadata)
+
+    def _write_compressed_caches(self, attn, latent, source_cos, source_sin, metadata, dense_indexer=None):
+        # The restored latent feeds both Indexer K and the native long KV writer.
+        self._write_flashmla_compressed_caches(attn, latent, source_cos, source_sin, metadata)

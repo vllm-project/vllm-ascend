@@ -9,11 +9,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import AttentionConfig, CUDAGraphMode
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.workspace import WorkspaceManager
 
 from vllm_ascend import utils
+from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.attention import dsa_v41, dsa_v41_flashmla
-from vllm_ascend.attention.context_parallel import dsa_v41_cp
+from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
 from vllm_ascend.models.deepseek_v41 import cache_config, input_projections, model
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
@@ -205,6 +207,10 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
         ("auto", None, 2, 1, "kv_both", dsa_v41_cp.AscendDSAV41PCPImpl, 544, 320),
         ("auto", None, 2, 1, None, dsa_v41_cp.AscendDSAV41PCPImpl, 544, 320),
         ("auto", "FLASHMLA_MEGA_ATTN_DSV41", 1, 1, None, dsa_v41_flashmla.AscendDSAV41FlashMLAImpl, 528, 288),
+        ("auto", "FLASHMLA_MEGA_ATTN_DSV41", 2, 1, None, dsa_v41_flashmla.AscendDSAV41FlashMLAPCPImpl, 528, 288),
+        ("auto", "FLASHMLA_MEGA_ATTN_DSV41", 3, 1, None, dsa_v41_flashmla.AscendDSAV41FlashMLAPCPImpl, 528, 288),
+        ("auto", "FLASHMLA_MEGA_ATTN_DSV41", 4, 1, None, dsa_v41_flashmla.AscendDSAV41FlashMLAPCPImpl, 528, 288),
+        ("auto", "FLASHMLA_MEGA_ATTN_DSV41", 8, 1, None, dsa_v41_flashmla.AscendDSAV41FlashMLAPCPImpl, 528, 288),
         ("bfloat16", None, 4, 1, None, dsa_v41_cp.AscendDSAV41PCPImpl, 1024, 1024),
         ("int8_swa_bf16", None, 4, 1, None, dsa_v41_cp.AscendDSAV41PCPImpl, 1024, 544),
     ],
@@ -244,7 +250,8 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
         else None,
         speculative_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
-        compilation_config=SimpleNamespace(static_forward_context={}),
+        compilation_config=SimpleNamespace(static_forward_context={}, cudagraph_mode=CUDAGraphMode.NONE),
+        additional_config={},
         parallel_config=SimpleNamespace(
             tensor_parallel_size=dcp,
             pipeline_parallel_size=1,
@@ -279,6 +286,7 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
     )
     ascend_config = SimpleNamespace(
         finegrained_tp_config=SimpleNamespace(oproj_tensor_parallel_size=1),
+        enable_pcp_o_proj_weight_sharding=True,
         multistream_dsv4_dsa_overlap=False,
     )
     monkeypatch.setattr(model, "get_ascend_config", lambda: ascend_config)
@@ -608,6 +616,128 @@ def test_flashmla_decode_consumes_prebuilt_swa_rows(monkeypatch, flashmla_decode
     monkeypatch.setattr(dsa_v41_flashmla, "build_swa_rows", unexpected_mapping)
     impl._call_fused = fused
     assert impl._decode(SimpleNamespace(), q, torch.tensor([1, -1]), metadata, cache, None, None, None) == (q, None)
+
+
+@pytest.fixture
+def flashmla_pcp_config(monkeypatch):
+    parallel = SimpleNamespace(
+        prefill_context_parallel_size=8,
+        pcp_shard_decode_requests=True,
+        decode_context_parallel_size=1,
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        use_sequence_parallel_moe=False,
+    )
+    config = SimpleNamespace(
+        parallel_config=parallel,
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        additional_config={
+            "multistream_engram_overlap": False,
+            "multistream_overlap_shared_expert": False,
+            "combine_quant_mode": 4,
+        },
+        attention_config=SimpleNamespace(
+            backend=AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41, sparse_mla_prefill_workspace_factor=None
+        ),
+        model_config=SimpleNamespace(max_model_len=1048576),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
+        cache_config=SimpleNamespace(block_size=128),
+        kv_transfer_config=None,
+        speculative_config=None,
+    )
+    model_config = SimpleNamespace(
+        num_attention_heads=64,
+        head_dim=512,
+        qk_rope_head_dim=64,
+        sliding_window=128,
+        compress_ratios=(0, 1, 2),
+        num_hidden_layers=3,
+        index_topk=512,
+    )
+    monkeypatch.setattr(dsa_v41_flashmla, "uses_a5_packed_cache", lambda: True)
+    return config, model_config
+
+
+@pytest.mark.parametrize("setting", [None, False, True, "false", "true"])
+def test_flashmla_pcp_o_proj_policy(monkeypatch, flashmla_pcp_config, setting):
+    config, model_config = flashmla_pcp_config
+    key = "enable_pcp_o_proj_weight_sharding"
+    if setting is not None:
+        config.additional_config[key] = setting
+    ascend = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), **config.additional_config)
+    monkeypatch.setattr(dsa_v41_flashmla, "get_ascend_config", lambda: ascend)
+    log = Mock()
+    monkeypatch.setattr(dsa_v41_flashmla, "logger", log)
+    if setting in (True, "true"):
+        with pytest.raises(ValueError, match="weight_sharding=false"):
+            dsa_v41_flashmla.validate_flashmla_config(config, model_config)
+        return
+    dsa_v41_flashmla.validate_flashmla_config(config, model_config)
+    assert ascend.enable_pcp_o_proj_weight_sharding is (setting is None)
+    assert log.info_once.call_count == int(setting is None)
+
+    def init_base(impl):
+        impl.multistream_dsv4_dsa_overlap = False
+        impl.n_local_heads, impl.head_dim, impl.n_local_groups = 64, 512, 8
+        impl.wo_a, impl.wo_b = Mock(), Mock()
+        impl.vllm_config = config
+
+    # Exercise the actual projector selection while isolating device weights.
+    monkeypatch.setattr(dsa_cp.dsa_v1.AscendDSAImpl, "__init__", init_base)
+    monkeypatch.setattr(dsa_cp, "enable_pcp_o_proj_weight_sharding", lambda: ascend.enable_pcp_o_proj_weight_sharding)
+    projection = Mock()
+    monkeypatch.setattr(dsa_cp, "ParallelOProjection", projection)
+    for name in ("WeightSwitchConfig", "get_pcp_group", "get_tp_group"):
+        monkeypatch.setattr(dsa_cp, name, Mock())
+    projector = dsa_cp.AscendDSAPCPImpl()
+    assert not projector.enable_pcp_o_proj_weight_sharding
+    projection.return_value.prepare_weight_load.assert_not_called()
+    # A different backend must still respect the shared default.
+    config.attention_config.backend = None
+    assert dsa_cp.AscendDSAPCPImpl().enable_pcp_o_proj_weight_sharding is ascend.enable_pcp_o_proj_weight_sharding
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("prefill_context_parallel_size", 0, "positive integer PCP"),
+        ("prefill_context_parallel_size", -1, "positive integer PCP"),
+        ("prefill_context_parallel_size", 2.5, "positive integer PCP"),
+        ("decode_context_parallel_size", 2, "DCP=1"),
+        ("tensor_parallel_size", 2, "TP=PP"),
+        ("pipeline_parallel_size", 2, "TP=PP"),
+        ("use_sequence_parallel_moe", True, "without SP"),
+        ("block_size", 64, "block size 128"),
+        ("oproj_tensor_parallel_size", 2, "TP=PP"),
+        ("kv_transfer_config", object(), "KV transfer"),
+        ("speculative_config", SimpleNamespace(use_dspark=lambda: False), "DSpark"),
+        ("speculative_config", SimpleNamespace(use_dspark=lambda: True, num_speculative_tokens=2), "DSpark"),
+        ("cudagraph_mode", CUDAGraphMode.FULL, "FULL_DECODE_ONLY"),
+    ],
+)
+def test_flashmla_pcp_rejects_incompatible_modes(monkeypatch, flashmla_pcp_config, field, value, message):
+    config, model_config = flashmla_pcp_config
+    tp_config = SimpleNamespace(oproj_tensor_parallel_size=1)
+    ascend = SimpleNamespace(finegrained_tp_config=tp_config, enable_pcp_o_proj_weight_sharding=False)
+    monkeypatch.setattr(dsa_v41_flashmla, "get_ascend_config", lambda: ascend)
+    owners = (config, config.parallel_config, config.cache_config, config.compilation_config, tp_config)
+    setattr(next(owner for owner in owners if hasattr(owner, field)), field, value)
+    with pytest.raises(ValueError, match=message):
+        dsa_v41_flashmla.validate_flashmla_config(config, model_config)
+
+
+def test_flashmla_pcp_head_and_tail_have_distinct_causal_windows():
+    # Rank zero owns [0,128) and [384,512) of the same request. The two
+    # block-table rows alias the same pages but have different right edges.
+    swa = SimpleNamespace(
+        num_actual_reqs=2,
+        num_reqs=2,
+        query_start_loc_cpu=torch.tensor([0, 128, 256]),
+        seq_lens_cpu=torch.tensor([128, 512]),
+    )
+    ranges = dsa_v41_flashmla._prefill_ranges(swa, 128, 2)
+    assert ranges == [(0, 0, 128, 0, 128, 64), (1, 128, 256, 257, 512, 256)]
+    assert dsa_v41_flashmla._prefill_groups(ranges, 511) == [([ranges[0]], 192), ([ranges[1]], 511)]
 
 
 def test_flashmla_prefill_workspace_covers_longest_request():

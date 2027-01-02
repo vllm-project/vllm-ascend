@@ -6,10 +6,11 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import torch
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend import utils
 from vllm_ascend.attention import dsa_v41
-from vllm_ascend.models.deepseek_v41 import indexer
+from vllm_ascend.models.deepseek_v41 import indexer, model
 from vllm_ascend.ops.triton import paged_mqa_rows
 
 
@@ -120,7 +121,10 @@ class TestV41MQAChunks(TestCase):
     def test_c1_sparse_consumers_can_reuse_one_plan_after_dense_split(self):
         self._check_c1_chunks(split_consumers=False)
 
-    def _check_c1_chunks(self, *, split_consumers):
+    def test_pcp_replay_rebuilds_c1_rows_once_for_compacted_candidates(self):
+        self._check_c1_chunks(split_consumers=False, compact=True)
+
+    def _check_c1_chunks(self, *, split_consumers, compact=False):
         positions = torch.arange(17)
         query = torch.zeros(17, 32, 64, dtype=torch.uint8)
         scale = torch.zeros(17, 32, 4, dtype=torch.uint8)
@@ -128,7 +132,7 @@ class TestV41MQAChunks(TestCase):
         metadata = SimpleNamespace(
             storage_block_size=64, block_table=torch.zeros(1, 1), cache_seq_lens=torch.tensor([17])
         )
-        shared = SimpleNamespace(
+        shared = model.DeepseekV41SharedAttentionState(
             candidates=torch.empty(17, 1, 256 if split_consumers else 8, dtype=torch.int32),
             topk_indices=torch.empty(17, 8, dtype=torch.int32),
             topk_lengths=None,
@@ -139,7 +143,7 @@ class TestV41MQAChunks(TestCase):
             return torch.zeros(q.shape[0], 512), pos.int() + 1, None, None
 
         def build_rows(pos, *args, row_offset):
-            self.assertEqual(pos[0].item(), row_offset)
+            torch.testing.assert_close(pos, positions[row_offset : row_offset + len(pos)])
             return pos.int() + 1, None, None
 
         def select_blocks(scores, visible, blocks, block_size):
@@ -171,27 +175,55 @@ class TestV41MQAChunks(TestCase):
             ),
             patch.object(indexer, "_MQA_PREFILL_LOGITS_BYTES", 32768),
         ):
-            for produce in (True, False, False):
-                indexer.select_c1_mqa(
+
+            def select(produce):
+                n = len(positions)
+                return indexer.select_c1_mqa(
                     (view, view),
                     "source",
                     0,
                     produce,
                     8,
-                    query,
-                    scale,
-                    torch.ones(17, 32),
+                    query[:n],
+                    scale[:n],
+                    torch.ones(n, 32),
                     positions,
                     None,
                     metadata,
                     2048,
                     shared,
                 )
-                self.assertEqual(shared.flashmla_c1_plan[1] is None, produce or split_consumers)
+
+            select(True)
+            self.assertIsNone(shared.flashmla_c1_plan[1])
+            if compact:
+                # Reproduce the handoff from the full layer 20 batch to
+                # noncontiguous retained rows and a new replay page table.
+                positions = positions[[1, 8, 12, 16]]
+                metadata.block_table = metadata.block_table.clone()
+                shared.candidates[:4].copy_(shared.candidates[positions])
+                with self.assertRaisesRegex(RuntimeError, "page table"):
+                    select(False)
+                shared.compact_c1_candidates(len(positions))
+                with (
+                    patch.object(indexer, "audited_page_view", return_value=view.clone()),
+                    self.assertRaisesRegex(RuntimeError, "original index K"),
+                ):
+                    select(False)
+            for _ in range(2):
+                select(False)
+                self.assertEqual(shared.flashmla_c1_plan[1] is None, split_consumers)
+            if compact:
+                shared.compact_c1_candidates(0)
+                self.assertIsNone(shared.flashmla_c1_plan)
+                saved = positions
+                positions = positions[:0]
+                self.assertEqual(select(False).shape, (0, 8))
+                positions = saved
         self.assertEqual(dense.call_count, 3)
         self.assertEqual(build.call_count, 6 if split_consumers else 1)
         self.assertEqual(sparse_select.call_count, 6 if split_consumers else 2)
-        self.assertEqual(shared.topk_indices[:, 0].tolist(), list(range(1, 18)))
+        self.assertEqual(shared.topk_indices[: len(positions), 0].tolist(), (positions + 1).tolist())
 
 
 class TestV41MQADecode(TestCase):
@@ -246,7 +278,10 @@ class TestV41MQADecode(TestCase):
             with self.subTest(prefill_tokens=prefill_tokens, decode_tokens=decode_tokens):
                 self._check_mqa_selection(prefill_tokens, decode_tokens)
 
-    def _check_mqa_selection(self, prefill_tokens, decode_tokens):
+    def test_pcp_decode_only_peer_ignores_local_write_mask_in_mixed_step(self):
+        self._check_mqa_selection(0, 6, global_writes=True)
+
+    def _check_mqa_selection(self, prefill_tokens, decode_tokens, global_writes=False):
         prefix = "model.layers.0.self_attn.indexer.k_cache"
         positions = torch.cat((torch.arange(7, 7 + decode_tokens), torch.arange(prefill_tokens)))
         tokens = positions.numel()
@@ -257,7 +292,8 @@ class TestV41MQADecode(TestCase):
             num_actual_reqs=int(decode_tokens > 0) + int(prefill_tokens > 0),
             num_decodes=int(decode_tokens > 0),
             num_prefills=int(prefill_tokens > 0),
-            flat_slot_mapping=positions,
+            global_metadata=object() if global_writes else None,
+            flat_slot_mapping=torch.full_like(positions, -1) if global_writes else positions,
             flashmla_mqa_plans=None,
             causal=True,
             num_actual_tokens=tokens,
@@ -302,11 +338,11 @@ class TestV41MQADecode(TestCase):
                 if ratio == 1:
                     c1.assert_called_once()
                     self.assertIs(c1.call_args.args[-1], shared)
-                    self.assertIs(c1.call_args.args[9], None if prefill_tokens else positions)
+                    self.assertIs(c1.call_args.args[9], None if prefill_tokens or global_writes else positions)
                     c2.assert_not_called()
                 else:
                     c2.assert_called_once()
-                    self.assertIs(c2.call_args.args[5], None if prefill_tokens else positions)
+                    self.assertIs(c2.call_args.args[5], None if prefill_tokens or global_writes else positions)
                     passed_output = c2.call_args.args[-2]
                     self.assertEqual(passed_output.shape, output.shape)
                     self.assertEqual(passed_output.data_ptr(), output.data_ptr())
@@ -340,7 +376,7 @@ class TestV41MQADecode(TestCase):
             packed.return_value = False
             self.assertFalse(impl._can_use_mqa(prepared, metadata))
 
-    def test_graph_registers_indexer_task_once_without_context_parallelism(self):
+    def test_graph_registers_indexer_task_once_for_supported_decode_layouts(self):
         builder = dsa_v41.AscendDSAV41IndexerMetadataBuilder.__new__(dsa_v41.AscendDSAV41IndexerMetadataBuilder)
         text = dict(
             compress_ratios=[2],
@@ -376,13 +412,21 @@ class TestV41MQADecode(TestCase):
                 storage_block_size=64,
             ),
         }
-        for in_graph, pcp, dcp, should_register in (
-            (True, 1, 1, True),
-            (False, 1, 1, False),
-            (True, 2, 1, False),
-            (True, 1, 2, False),
+        native = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+        for in_graph, pcp, dcp, backend, should_register in (
+            (True, 1, 1, None, True),
+            (False, 1, 1, None, False),
+            (True, 2, 1, None, False),
+            (True, 1, 2, None, False),
+            (True, 2, 1, native, True),
+            (True, 2, 2, native, False),
+            (True, 3, 1, native, True),
+            (True, 4, 1, native, True),
+            (True, 8, 1, native, True),
+            (True, 8, 1, None, False),
         ):
-            with self.subTest(in_graph=in_graph, pcp=pcp, dcp=dcp):
+            with self.subTest(in_graph=in_graph, pcp=pcp, dcp=dcp, backend=backend):
+                builder.vllm_config.attention_config = SimpleNamespace(backend=backend)
                 builder._device_metadata_in_graph = in_graph
                 parallel.prefill_context_parallel_size, parallel.decode_context_parallel_size = pcp, dcp
                 prepared_ids: set[int] = set()

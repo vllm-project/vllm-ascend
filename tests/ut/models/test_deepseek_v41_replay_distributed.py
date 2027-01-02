@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Exercise replay coordination with real DP/PCP collectives on four CPUs."""
+"""Exercise replay coordination with real multi-process DP/PCP collectives on CPU."""
 
 from dataclasses import dataclass
 from datetime import timedelta
@@ -39,16 +39,158 @@ class ReplayBatch:
 
 
 class PCPGroup:
-    world_size = PCP_SIZE
-
     def __init__(self, group, rank):
+        self.world_size = dist.get_world_size(group)
         self.group = group
         self.rank_in_group = rank
 
     def all_gather(self, tensor, dim=0):
-        outputs = [torch.empty_like(tensor) for _ in range(PCP_SIZE)]
+        outputs = [torch.empty_like(tensor) for _ in range(self.world_size)]
         dist.all_gather(outputs, tensor, group=self.group)
         return torch.cat(outputs, dim=dim)
+
+
+def _patch_replay_kernels(patch, state):
+    def gather(inputs, **kwargs):
+        # Only replace the device kernel. Decisions, counts, ownership
+        # restoration and collectives run through the production code.
+        offsets = inputs.batch.query_start_loc_np
+        dropped = np.diff(state.dropped_before.np[: offsets.size])
+        rows = np.concatenate([np.arange(start + drop, end) for start, end, drop in zip(offsets, offsets[1:], dropped)])
+        state.rows[: rows.size] = torch.from_numpy(rows)
+
+    patch.setattr(state, "_gather", gather)
+    patch.setattr(state, "_build_metadata", lambda *args: {})
+
+
+def _replay_batch(decode, prompt, cached, segments, width):
+    phases = np.array(([False] if decode else []) + [True])
+    offsets = [0, decode]
+    ids = 1000 + 3 * torch.arange(decode + prompt)
+    positions = torch.cat((torch.arange(10, 10 + decode), torch.arange(cached, cached + prompt)))
+    computed = np.array(([10] if decode else []) + [cached])
+    reqs, starts, sizes = map(np.asarray, zip(*segments))
+    boundaries = np.insert(sizes.cumsum(dtype=np.int32), 0, 0)
+    rows = torch.cat([torch.arange(offsets[i] + start, offsets[i] + start + size) for i, start, size in segments])
+    return ReplayBatch(
+        num_reqs=len(segments),
+        num_tokens=rows.numel(),
+        num_tokens_after_padding=width,
+        num_scheduled_tokens=sizes,
+        num_computed_tokens_np=computed[reqs] + starts,
+        query_start_loc_np=boundaries,
+        query_start_loc=torch.from_numpy(boundaries),
+        input_ids=ids[rows],
+        positions=positions[rows],
+        seq_lens_np=computed[reqs] + starts + sizes,
+        is_prefilling_np=phases[reqs],
+        idx_mapping_np=reqs,
+        max_query_len=int(sizes.max()),
+    ), rows
+
+
+def _mixed_replay_worker(rank, world, init_method):
+    import_module("tests.ut.conftest")
+
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
+    from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
+    from vllm_ascend.utils import vllm_version_is
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
+
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=world, timeout=timedelta(seconds=60))
+    try:
+        pcp = PCPGroup(dist.group.WORLD, rank)
+        device = torch.device("cpu")
+        manager = AscendPCPManager(world, rank, device, shard_decode_requests=True)
+        config = SimpleNamespace(
+            attention_config=SimpleNamespace(backend=AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41),
+            scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=128),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1,
+                prefill_context_parallel_size=world,
+                decode_context_parallel_size=1,
+                data_parallel_size=1,
+            ),
+        )
+        manager.set_runner_state(config, SimpleNamespace(), SimpleNamespace())
+        assert not manager.shard_decode_requests
+        layers = AscendDecoderReplayLayers(WINDOW, lambda *states: states, [])
+        state = replay_mod.DecoderReplayState(config, layers, device)
+        state.slots = torch.empty(1, 128, dtype=torch.int64)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(replay_mod, "get_pcp_group", lambda: pcp)
+            patch.setattr(replay_mod, "get_mrv2_in_profile_run", lambda: False)
+            _patch_replay_kernels(patch, state)
+            # A span below 2N keeps ceil(length / 2N) unchanged when the last
+            # chunk is omitted. The tail then moves to rank one. Use a prefix
+            # hit for that case so PCP2 compacts even at the shard width.
+            for decode, tail_owner in ((6, 0), (6, 1), (0, 0)):
+                prompt = min(5, 2 * world - 1) * (2 * world - tail_owner)
+                cached = 128 if tail_owner else 0
+                lengths = np.array(([decode] if decode else []) + [prompt], dtype=np.int32)
+                phases = np.array(([False] if decode else []) + [True])
+                total = decode + prompt
+                global_batch, _ = _replay_batch(
+                    decode, prompt, cached, [(i, 0, size) for i, size in enumerate(lengths)], total
+                )
+                width = manager.get_num_tokens_for_dispatch(lengths, phases)
+                chunks = (
+                    manager._iter_rank_chunks(rank, lengths, phases)
+                    if vllm_version_is("0.36.0")
+                    else manager._partition_queries(lengths, phases)[rank]
+                )
+                batch, local_rows = _replay_batch(decode, prompt, cached, list(chunks), width)
+                slots = (torch.arange(total) + 500).view(1, -1)
+                context = AscendPCPAttentionContext(
+                    global_batch=global_batch,
+                    global_block_tables=(),
+                    global_slot_mappings=slots,
+                    hidden_restore_idx=torch.empty(0, dtype=torch.int64),
+                    local_token_indices=local_rows,
+                    local_num_tokens=width,
+                )
+                inputs = replay_mod.DecoderReplayInputs(
+                    batch,
+                    (),
+                    torch.empty(1, width * world, dtype=torch.int64),
+                    [],
+                    torch.zeros(batch.num_reqs, dtype=torch.int32),
+                    context,
+                )
+                state.prepare(inputs, CUDAGraphMode.NONE)
+                compact = state.replay_pcp_context
+                assert compact is not None and layers.rows is not None
+                assert layers.num_actual_rows == decode + (WINDOW if rank == tail_owner else 0)
+                stride = decode + WINDOW
+                assert compact.local_num_tokens == stride
+                # Independent reference in request order. The replicated prefix
+                # must come from rank zero even when the prompt's tail does not.
+                ids = global_batch.input_ids
+                expected_ids = torch.cat((ids[:decode], ids[-WINDOW:]))
+                expected_indices = torch.cat(
+                    (torch.arange(decode), tail_owner * stride + decode + torch.arange(WINDOW))
+                )
+                torch.testing.assert_close(compact.hidden_restore_idx, expected_indices)
+                torch.testing.assert_close(compact.global_batch.input_ids, expected_ids)
+                torch.testing.assert_close(
+                    compact.global_slot_mappings, torch.cat((slots[:, :decode], slots[:, -WINDOW:]), dim=1)
+                )
+                hidden = torch.full((stride,), -1, dtype=torch.int64)
+                hidden[: layers.num_actual_rows] = batch.input_ids[layers.rows] + 100000 * rank
+                restored = pcp.all_gather(hidden)[compact.hidden_restore_idx]
+                expected_ids[-WINDOW:] += 100000 * tail_owner
+                torch.testing.assert_close(restored, expected_ids)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="The replay test requires Gloo collectives")
+@pytest.mark.parametrize("world", [2, 3, 4, 8])
+def test_mixed_replay_restores_one_canonical_decode_copy(tmp_path, world):
+    mp.spawn(_mixed_replay_worker, args=(world, (tmp_path / "mixed").as_uri()), nprocs=world)
 
 
 def _distributed_replay_worker(rank, init_method):
@@ -92,18 +234,7 @@ def _distributed_replay_worker(rank, init_method):
             state = replay_mod.DecoderReplayState(config, layers, torch.device("cpu"))
             state.slots = torch.empty(1, 16, dtype=torch.int64)
 
-            def gather(inputs, **kwargs):
-                # Only replace the device kernel. Decisions, counts, ownership
-                # restoration and collectives run through the production code.
-                offsets = inputs.batch.query_start_loc_np
-                dropped = np.diff(state.dropped_before.np[: offsets.size])
-                rows = np.concatenate(
-                    [np.arange(start + drop, end) for start, end, drop in zip(offsets, offsets[1:], dropped)]
-                )
-                state.rows[: rows.size] = torch.from_numpy(rows)
-
-            patch.setattr(state, "_gather", gather)
-            patch.setattr(state, "_build_metadata", lambda *args: {})
+            _patch_replay_kernels(patch, state)
             for scenario in ("both-trim", "decode-peer", "idle-peer", "no-trim", "capped-uneven-prefix"):
                 compact = scenario != "no-trim" and (dp_rank == 0 or scenario == "both-trim")
                 idle = dp_rank == 1 and scenario == "idle-peer"

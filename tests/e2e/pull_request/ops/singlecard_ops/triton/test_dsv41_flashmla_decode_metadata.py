@@ -58,6 +58,15 @@ def test_flashmla_decode_rows_match_physical_pages_and_pad(page_size):
     torch.testing.assert_close(rows[3], npu([1024, 1024, 1024, 0, 0]))
     torch.testing.assert_close(write_slots, npu([135, 136, 260, -1, -1]))
 
+    # In mixed PCP steps a replicated decode can be masked out of the
+    # local write mapping. Its query still reads the same physical pages.
+    metadata.flat_slot_mapping = None
+    metadata.num_actual_tokens = 3
+    reads = allocate_swa_rows(positions, logical.shape[1], positions.numel())
+    build_swa_rows(metadata, logical, lengths, positions, 1024, reads)
+    for actual, reference in zip(reads, rows):
+        torch.testing.assert_close(actual, reference)
+
     metadata.flashmla_row_owner = torch.empty_like(positions, dtype=torch.int32)
     build_row_owner(metadata.query_start_loc, metadata.flashmla_row_owner)
     torch.testing.assert_close(metadata.flashmla_row_owner, npu([0, 0, 1, 2, -1]))

@@ -209,6 +209,11 @@ class AscendDSAV41Metadata(AttentionMetadata):
     causal: bool | torch.Tensor = True
     ori_sparse_indices: torch.Tensor | None = None
     flashmla_mqa_plans: dict | None = None
+    # PCP wraps the local dataclass after building the backend's read views.
+    flashmla_decode_rows: tuple[torch.Tensor, ...] | None = None
+    flashmla_write_slots: torch.Tensor | None = None
+    flashmla_long_topk: int = 0
+    flashmla_row_owner: torch.Tensor | None = None
     ori_topk_length: torch.Tensor | None = None
     ori_mask_mode: int = 4
     ori_win_left: int = 0
@@ -806,10 +811,11 @@ class AscendDSAV41Impl:
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
         if self._can_use_mqa(prepared_indexer, metadata):
-            # Eager prefill and mixed batches use per-query causal bounds,
-            # since live queries can lack retained SWA slots. Decode-only
-            # batches still use slots to mask graph padding.
-            slots = None if metadata.swa.num_prefills else metadata.swa.flat_slot_mapping
+            # Even a decode-only peer in a mixed PCP step uses global
+            # writes. Bound its live queries by position and segment end,
+            # reserving the slot mask for replicated decode graph padding.
+            swa = metadata.swa
+            slots = None if swa.num_prefills or swa.global_metadata is not None else swa.flat_slot_mapping
             plans = metadata.swa.flashmla_mqa_plans
             plan = plans.get(self.index_k_source_prefix) if plans else None
             if plan is not None:

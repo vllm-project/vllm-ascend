@@ -35,6 +35,7 @@ def _append_segments(segments, page_table, page_rows, first, end, dest):
     "ratio,long_page_rows,query_lengths,seq_lens,first_req,last_req",
     [
         pytest.param(0, 128, [1], [1], 0, 1, id="single-token"),
+        pytest.param(2, 64, [128, 128], [128, 512], 0, 2, id="pcp-head-tail"),
         pytest.param(0, 128, [1, 2, 3], [127, 128, 129], 0, 3, id="window-boundary"),
         pytest.param(1, 128, [2, 127, 0, 129, 1], [3, 257, 0, 513, 1024], 1, 4, id="subgroup-empty-request"),
         pytest.param(2, 64, [1, 131, 0, 79, 514], [31, 131072, 77, 131079, 4097], 1, 5, id="multi-page-tile"),

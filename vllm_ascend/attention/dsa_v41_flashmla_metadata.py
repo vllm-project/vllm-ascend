@@ -6,6 +6,7 @@ from math import prod
 
 import torch
 
+from vllm_ascend.attention.context_parallel.dsa_v41_cp import AscendDSAV41PCPMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41AttentionMetadataBuilder,
     AscendDSAV41IndexerMetadataBuilder,
@@ -18,6 +19,7 @@ from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
     DeepseekV41SWABackend,
 )
+from vllm_ascend.attention.utils import is_pcp_enabled
 from vllm_ascend.models.deepseek_v41.cache_config import FLASHMLA_LONG_BYTES
 from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup, can_batch
 from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
@@ -44,7 +46,6 @@ class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
             or not self._supports_device_ops
             or (req.causal and req.num_prefills and not full_graph)
             or req.ori_sparse_indices is None
-            or req.flat_slot_mapping is None
             or req.positions is None
             or not req.num_input_tokens
             or not req.num_reqs
@@ -79,11 +80,11 @@ class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
             if width not in self._flashmla_swa_rows:
                 self._flashmla_swa_rows[width] = allocate_swa_rows(req.positions, width, self._max_tokens)
             buffers = self._flashmla_swa_rows[width]
-            batch_swa = swa_groups is not None and can_batch(req, self)
+            batch_swa = req.flat_slot_mapping is not None and swa_groups is not None and can_batch(req, self)
             views = self._flashmla_swa_replay_views.get((*buffers, self._flashmla_write_slots), req.num_input_tokens)
-            rows, write_slots = views[:-1], views[-1]
+            rows, write_slots = views[:-1], views[-1] if req.flat_slot_mapping is not None else None
             if batch_swa:
-                assert swa_groups is not None
+                assert swa_groups is not None and write_slots is not None
                 swa_groups.append((self, req, rows, write_slots))
             else:
                 if packed_slot_groups:
@@ -118,7 +119,7 @@ class FlashMLASWAMetadataBuilder(_FlashMLASWAMetadata, _FlashMLAQueryMetadata, A
         )
         req.flashmla_decode_rows = req.flashmla_write_slots = None
         req.flashmla_long_topk = 0
-        if self._build_query_metadata and build_query and update_cache:
+        if self._build_query_metadata and build_query:
             self._build_flashmla_decode_rows(
                 req,
                 full_graph=kwargs.get("full_graph_mode", False),
@@ -133,7 +134,8 @@ class FlashMLALongMetadataBuilder(_FlashMLAQueryMetadata, AscendDSAV41AttentionM
         req = super().build_req_metadata(common, num_actual_reqs, **kwargs)
         req.flashmla_row_owner = None
         if (
-            req.cache_kind == "long_kv"
+            self._build_query_metadata
+            and req.cache_kind == "long_kv"
             and self._supports_device_ops
             and self._uses_a5_packed_cache
             and self.kv_cache_spec.head_size == FLASHMLA_LONG_BYTES
@@ -179,22 +181,33 @@ class FlashMLADraftMetadataBuilder(_FlashMLASWAMetadata):
         return req
 
 
+class FlashMLAPCPSWAMetadataBuilder(AscendDSAV41PCPMetadataBuilder, FlashMLASWAMetadataBuilder):
+    _global_metadata_builder_cls = FlashMLASWAMetadataBuilder
+
+
+class FlashMLAPCPLongMetadataBuilder(AscendDSAV41PCPMetadataBuilder, FlashMLALongMetadataBuilder):
+    _global_metadata_builder_cls = FlashMLALongMetadataBuilder
+
+
 class FlashMLASWABackend(DeepseekV41SWABackend):
     @staticmethod
     def get_builder_cls():
-        return FlashMLASWAMetadataBuilder
+        return FlashMLAPCPSWAMetadataBuilder if is_pcp_enabled() else FlashMLASWAMetadataBuilder
 
 
 class FlashMLALongBackend(DeepseekV41AttentionBackend):
     @staticmethod
     def get_builder_cls():
-        return FlashMLALongMetadataBuilder
+        return FlashMLAPCPLongMetadataBuilder if is_pcp_enabled() else FlashMLALongMetadataBuilder
 
 
 class FlashMLADraftBackend(DeepseekV41CacheBackend):
     @staticmethod
     def get_builder_cls():
-        return FlashMLADraftMetadataBuilder
+        # Target warmup also builds the draft cache groups with up to two
+        # local segments per request. Only the tagged DSpark pass consumes
+        # the replicated, noncausal draft query block.
+        return FlashMLAPCPSWAMetadataBuilder if is_pcp_enabled() else FlashMLADraftMetadataBuilder
 
 
 class FlashMLALongCacheLayer(DeepseekV41CacheLayer):

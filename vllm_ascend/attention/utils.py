@@ -21,6 +21,7 @@ from vllm.model_executor.layers.attention.mla_attention import MLAAttention, MLA
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import MLAAttentionImpl
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -470,6 +471,17 @@ def is_replicated_draft_model_tag() -> bool:
     from vllm.compilation import backends
 
     return backends.model_tag in ("dflash_head", "dspark_head")
+
+
+def requires_replicated_pcp_decode(vllm_config: VllmConfig) -> bool:
+    # TODO: Remove this override once upstream lets the attention backend
+    # select decode ownership. Native packed decode writes every local row.
+    attention = getattr(vllm_config, "attention_config", None)
+    return (
+        getattr(attention, "backend", None) is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+        and vllm_config.parallel_config.prefill_context_parallel_size > 1
+        and vllm_config.parallel_config.decode_context_parallel_size == 1
+    )
 
 
 def is_pcp_enabled(vllm_config: VllmConfig | None = None) -> bool:

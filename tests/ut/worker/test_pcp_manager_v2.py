@@ -28,6 +28,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode, ParallelConfig
 from vllm.config.utils import replace
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu import cudagraph_utils, dp_utils
@@ -410,6 +411,29 @@ class TestPCPConfiguration(TestCase):
                     manager.get_num_tokens_for_dispatch(np.full(3, width), np.zeros(3, dtype=bool)),
                     (2 if dcp == 1 else 3) * width,
                 )
+
+    def test_native_flashmla_replicates_decode_before_dispatch(self):
+        config = _make_pcp_config(CUDAGraphMode.NONE)
+        config.attention_config = SimpleNamespace(backend=AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41)
+        for world in (2, 3, 4, 8):
+            config.parallel_config = ParallelConfig(prefill_context_parallel_size=world)
+            for rank in range(world):
+                with self.subTest(world=world, rank=rank):
+                    manager = _make_factory_pcp_manager(config, rank)
+                    manager.set_runner_state(config, KVCacheConfig(0, [], []), manager.input_buffers)
+                    lengths = np.array([6, 2 * world])
+                    phases = np.array([False, True])
+                    self.assertEqual(manager.get_num_tokens_for_dispatch(lengths, phases), 8)
+                    self.assertEqual(manager.get_num_tokens_for_dispatch(lengths[:1], phases[:1]), 6)
+                    chunks = (
+                        manager._iter_rank_chunks(rank, lengths, phases)
+                        if vllm_version_is("0.36.0")
+                        else manager._partition_queries(lengths, phases)[rank]
+                    )
+                    self.assertEqual(
+                        [(req, start, size) for req, start, size in chunks],
+                        [(0, 0, 6), (1, rank, 1), (1, 2 * world - 1 - rank, 1)],
+                    )
 
     def test_factory_rejects_unsupported_configurations(self):
         for option, message in (
