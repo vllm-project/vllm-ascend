@@ -1,0 +1,8 @@
+pr: 29730
+entries:
+  - category: performance
+    text: >-
+      Sharded-indexer attention with DCP metadata no longer recompiles the
+      local-lengths Triton kernel when the scheduled request count crosses a
+      power of two, so the first step at 64, 128, 256 or more requests no
+      longer stalls on a new compilation. Outputs are unchanged.
