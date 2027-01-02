@@ -8,6 +8,7 @@
 #include "moe/hc_post_pre_norm/op_kernel/hc_post_pre_norm_config.h"
 #include "utils.h"
 #include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
+#include "attention/fused_current_gated_delta_rule_replayssm/fused_current_gated_delta_rule_replayssm_torch_adpt.h"
 #include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
 #include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
 #include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_meta.h"
@@ -1822,6 +1823,14 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_add_rms_norm_bias", &vllm_ascend::meta::npu_add_rms_norm_bias_meta);
     ops.impl("npu_rms_norm_cast", &vllm_ascend::meta::npu_rms_norm_cast_meta);
     ops.impl("fast_concat_qkv_beta", &vllm_ascend::fastConcatQkvBetaMeta);
+    ops.impl(
+        "npu_fused_current_gated_delta_rule_replayssm",
+        &vllm_ascend::npu_fused_current_gated_delta_rule_replayssm_meta
+    );
+    ops.impl(
+        "npu_fused_current_gated_delta_rule_replayssm_out",
+        &vllm_ascend::npu_fused_current_gated_delta_rule_replayssm_out_meta
+    );
     ops.impl("fused_transpose_gated_rmsnorm", &vllm_ascend::fusedTransposeGatedRmsnormMeta);
     ops.impl("fused_transpose_gated_rmsnorm.out", &vllm_ascend::fusedTransposeGatedRmsnormOutMeta);
     ops.impl("mega_post_sfa_gate", &vllm_ascend::megaPostSfaGateMeta);

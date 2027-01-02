@@ -57,6 +57,7 @@
 #include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_torch_adpt.h"
 #include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule_v310/recurrent_gated_delta_rule_310_torch_adpt.h"
+#include "attention/fused_current_gated_delta_rule_replayssm/fused_current_gated_delta_rule_replayssm_torch_adpt.h"
 #include "attention/hisparse_resolve_residency/hisparse_resolve_residency_torch_adpt.h"
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant/grouped_matmul_situ_quant_torch_adpt.h"
@@ -3430,6 +3431,36 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 
     ops.def("fast_concat_qkv_beta(Tensor qkv, Tensor beta) -> Tensor");
     ops.impl("fast_concat_qkv_beta", torch::kPrivateUse1, &vllm_ascend::fastConcatQkvBeta);
+    ops.def(
+        "npu_fused_current_gated_delta_rule_replayssm("
+        "Tensor query, Tensor key, Tensor value, Tensor beta, "
+        "Tensor(a!) state_ref, Tensor(b!) d_window_ref, Tensor(c!) k_window_ref, Tensor(d!) decay_window_ref, "
+        "Tensor actual_seq_lengths, Tensor ssm_state_indices, Tensor buf_state_indices, "
+        "Tensor prev_accepted_tokens, Tensor prev_bank, *, "
+        "Tensor? g=None, Tensor? gk=None, Tensor? a=None, Tensor? A_log=None, Tensor? dt_bias=None, "
+        "float scale_value=1.0, bool use_qk_l2norm_in_kernel=False, bool use_gate_in_kernel=False, "
+        "bool use_beta_sigmoid_in_kernel=False) -> Tensor"
+    );
+    ops.impl(
+        "npu_fused_current_gated_delta_rule_replayssm",
+        torch::kPrivateUse1,
+        &vllm_ascend::npu_fused_current_gated_delta_rule_replayssm
+    );
+    ops.def(
+        "npu_fused_current_gated_delta_rule_replayssm_out("
+        "Tensor query, Tensor key, Tensor value, Tensor beta, "
+        "Tensor(a!) state_ref, Tensor(b!) d_window_ref, Tensor(c!) k_window_ref, Tensor(d!) decay_window_ref, "
+        "Tensor actual_seq_lengths, Tensor ssm_state_indices, Tensor buf_state_indices, "
+        "Tensor prev_accepted_tokens, Tensor prev_bank, Tensor(e!) out, *, "
+        "Tensor? g=None, Tensor? gk=None, Tensor? a=None, Tensor? A_log=None, Tensor? dt_bias=None, "
+        "float scale_value=1.0, bool use_qk_l2norm_in_kernel=False, bool use_gate_in_kernel=False, "
+        "bool use_beta_sigmoid_in_kernel=False) -> Tensor(e!)"
+    );
+    ops.impl(
+        "npu_fused_current_gated_delta_rule_replayssm_out",
+        torch::kPrivateUse1,
+        &vllm_ascend::npu_fused_current_gated_delta_rule_replayssm_out
+    );
     ops.def("fused_transpose_gated_rmsnorm(Tensor x, Tensor received_gate, Tensor weight, "
             "int num_actual_tokens, float eps, bool is_silu=False) -> Tensor");
     ops.def("fused_transpose_gated_rmsnorm.out(Tensor(a) x, Tensor received_gate, Tensor weight, "
