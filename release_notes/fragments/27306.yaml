@@ -1,0 +1,8 @@
+pr: 27306
+entries:
+  - category: feature
+    hardware: [A5]
+    text: >-
+      Compatible models can use packed MXFP4 routed expert weights with BF16 activations.
+      Set `--additional-config '{"enable_mxfp4_expert_gmm":true}'` to reduce weight
+      memory.

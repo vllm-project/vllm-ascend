@@ -12,7 +12,7 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.models.mistral.mistral5.nvidia import mtp  # type: ignore[import-not-found]
 
 from .attention import NanoMQA
-from .model import NanoMoE, load_nano_weights
+from .model import NanoMoE, load_nano_weights, use_packed_mxfp4_experts
 
 
 class NanoMTPBlock(mtp.Mistral5MTPDecoderLayer):
@@ -48,6 +48,7 @@ class AscendMistral5NanoMTP(mtp.Mistral5MTP):
 
     def __init__(self, *, vllm_config, prefix=""):
         nn.Module.__init__(self)
+        self.packed_mxfp4 = use_packed_mxfp4_experts()
         draft = copy(vllm_config)
         draft.model_config = vllm_config.speculative_config.draft_model_config
         self.config = config = draft.model_config.hf_text_config
@@ -66,6 +67,7 @@ class AscendMistral5NanoMTP(mtp.Mistral5MTP):
         self.logits_processor = LogitsProcessor(
             config.vocab_size, soft_cap=getattr(config, "softmax_tanh_gating", None)
         )
+        self._packed_experts_ready = False
         self.num_moe_layers = 1
         self.num_routed_experts = config.n_routed_experts
 
