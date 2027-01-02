@@ -1,0 +1,7 @@
+pr: 28902
+entries:
+  - category: performance
+    text: >-
+      Qwen3 DFlash skips key normalization and rotary embedding for layers without a
+      cache update. It reserves space for normalized keys only for the layers being
+      updated.

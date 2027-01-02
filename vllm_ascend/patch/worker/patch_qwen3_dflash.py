@@ -53,18 +53,20 @@ def precompute_and_store_context_kv(
 
     all_k, all_v = self._project_context_kv(context_states, num_ctx, L, nkv, hd)
 
-    # --- Per-layer RMSNorm K (3D: [num_ctx, nkv, hd] per layer) ---
-    all_k_normed = torch.empty_like(all_k)
-    for i in range(L):
-        k_norm_layer = self.layers[i].self_attn.k_norm
-        all_k_normed[i] = k_norm_layer(all_k[i])
+    # A missing mapping for one layer means its cache is not being updated.
+    # Preserve the full preparation on a mapping-free warmup call.
+    layer_mappings = context_slot_mapping if isinstance(context_slot_mapping, (list, tuple)) else None
+    active = [i for i in range(L) if layer_mappings is None or layer_mappings[i] is not None]
+    if not active:
+        return
 
-    # --- Fused RoPE across all layers ---
-    # View as [L * num_ctx, kv] so RoPE sees one big batch (no copy).
-    # Ascend RoPE can return a new tensor (e.g. the non-Triton path).
-    # Consume its result rather than relying on an in-place update.
-    all_k_flat = all_k_normed.view(L * num_ctx, kv)
-    positions_repeated = context_positions.repeat(L)
+    # Keep one layer's norm result live at a time. Match the projection
+    # dtype and the layer-major order expected by the fused RoPE call.
+    normalized = all_k.new_empty((len(active), num_ctx, nkv, hd))
+    for packed_idx, i in enumerate(active):
+        normalized[packed_idx] = self.layers[i].self_attn.k_norm(all_k[i])
+    all_k_flat = normalized.view(len(active) * num_ctx, kv)
+    positions_repeated = context_positions.repeat(len(active))
     all_k_flat, _ = self.layers[0].self_attn.rotary_emb(positions_repeated, all_k_flat, None)
 
     if context_slot_mapping is None:
@@ -74,18 +76,14 @@ def precompute_and_store_context_kv(
     if v_scale is not None:
         all_v.mul_(v_scale)
 
-    # --- Per-layer cache insert ---
-    all_k_final = all_k_flat.view(L, num_ctx, nkv, hd)
-    per_layer = isinstance(context_slot_mapping, (list, tuple))
-    for i in range(L):
-        slot_mapping = context_slot_mapping[i] if per_layer else context_slot_mapping
-        if slot_mapping is None:
-            continue
+    all_k_final = all_k_flat.view(len(active), num_ctx, nkv, hd)
+    for packed_idx, i in enumerate(active):
+        slot_mapping = layer_mappings[i] if layer_mappings is not None else context_slot_mapping
         attn = self._attn_layers[i]
         kv_cache = attn.kv_cache
         attn.impl.do_kv_cache_update(
             attn,
-            all_k_final[i],
+            all_k_final[packed_idx],
             all_v[i],
             kv_cache,
             slot_mapping,

@@ -21,6 +21,58 @@ from vllm_ascend.models.kimi_k3 import kimi_k3
 from vllm_ascend.ops import mla
 
 
+@pytest.mark.parametrize("active", [(0, 1, 2), (0, 2), (1,), ()])
+def test_dflash_packed_context_preserves_layer_slots(active):
+    from vllm_ascend.patch.worker.patch_qwen3_dflash import precompute_and_store_context_kv
+
+    written = {}
+    normalized = []
+    keys = torch.arange(12, dtype=torch.bfloat16).reshape(3, 2, 1, 2)
+    values = keys + 32
+    positions = torch.tensor([2, 7])
+    slots = [torch.tensor([i, i + 3]) if i in active else None for i in range(3)]
+
+    def normalize(i, k):
+        normalized.append(i)
+        # A norm may accumulate in FP32. The packed keys must keep the projection dtype.
+        return k.float() + i
+
+    def write(attn, k, v, cache, mapping):
+        written[cache] = (k, v, mapping)
+
+    def rotate(pos, k, v):
+        assert k.dtype == keys.dtype
+        assert k.shape == (len(active) * len(positions), 2)
+        return k + pos[:, None], v
+
+    model = SimpleNamespace(
+        _num_attn_layers=3,
+        _kv_size=2,
+        _num_kv_heads=1,
+        _head_dim=2,
+        _project_context_kv=lambda *args: (keys, values.clone()),
+        _attn_layers=[SimpleNamespace(kv_cache=i, impl=SimpleNamespace(do_kv_cache_update=write)) for i in range(3)],
+        layers=[
+            SimpleNamespace(
+                self_attn=SimpleNamespace(
+                    k_norm=lambda k, i=i: normalize(i, k),
+                    rotary_emb=rotate,
+                    v_scale=2,
+                )
+            )
+            for i in range(3)
+        ],
+    )
+    precompute_and_store_context_kv(model, torch.zeros(2, 2), positions, slots)
+    assert normalized == list(active)
+    assert list(written) == list(active)
+    for i in active:
+        k, v, mapping = written[i]
+        assert torch.equal(k, keys[i] + i + positions[:, None, None])
+        assert torch.equal(v, values[i] * 2)
+        assert mapping is slots[i]
+
+
 def test_dflash_context_kv_keeps_per_layer_k_norm():
     from vllm_ascend.patch.worker import patch_qwen3_dflash  # noqa: F401
 
