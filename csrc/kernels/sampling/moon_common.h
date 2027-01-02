@@ -20,7 +20,14 @@ constexpr float maskValue = -__builtin_inff();
 constexpr int groupCount = stepSize / groupSize;
 constexpr int chunk = 4096;
 constexpr int tiles = (scanWidth + chunk - 1) / chunk;
+#ifdef VLLM_ASCEND_MOON_A5
+// Empirical 950PR profile.
+constexpr int prefixLimit = 5120;
+constexpr int reduceStep = 31616;
+#else
+constexpr int prefixLimit = 4096;
 constexpr int reduceStep = 24416;
+#endif
 constexpr int ubBytes = 196352;
 constexpr float pad = -1.e30f;
 
@@ -125,7 +132,7 @@ __aicore__ inline int survivors(LocalTensor<float> ranked, LocalTensor<float> w,
     const int n = m + h;
     const float base = ranked.GetValue(2*pairs-2);
     const float shift = -ranked.GetValue(0);
-    const int length = n <= 4096 ? n : scanWidth;
+    const int length = n <= prefixLimit ? n : scanWidth;
     const int first = (length - n) / reduceStep * reduceStep;
     float sum = 0.f;
     int last = 0;
@@ -150,7 +157,7 @@ __aicore__ inline int survivors(LocalTensor<float> ranked, LocalTensor<float> w,
     Muls(w, w, 1.f / sum, last);
     PipeBarrier<PIPE_ALL>();
     const float t = 1.f - p;
-    if (n <= 4096) {
+    if (n <= prefixLimit) {
         float s = 0.f;
         for (int j = 0; j < n-1; ++j) {
             s += w.GetValue(j);

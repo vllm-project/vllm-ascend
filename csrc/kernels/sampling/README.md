@@ -2,7 +2,7 @@
 
 Moon filters 248,320 FP32 logits per row. It preserves the input and returns a fresh tensor with masked positions set to negative infinity. Top-K includes every score tied at the cutoff. When Top-P splits a tie, the highest eligible token IDs survive. Explicit P=1 still runs the FP32 prefix calculation. Omitting P skips it.
 
-## Automatic V2 route on Ascend 910B3 and 910_9382
+## Automatic V2 route on Ascend 910B3, 910_9382 and 950PR_9579
 
 The registered filter receives device tensors, not the active request slots.
 Tensor shapes cannot tell us whether every K fits Small or Wide. The V2
@@ -13,11 +13,11 @@ Recheck slot ordering and parameter publication if MRV2 changes how it
 expands rows or reuses slots. A copied context cannot reuse the decision
 on another thread or after the sampler returns.
 
-For a single 910B3 or 910_9382 running FULL_DECODE_ONLY, the worker enables a separate device operator when the model vocabulary has 248,320 entries. It excludes speculative decoding, grammar masks, batch-invariant mode, additional ranks (including data parallel replicas), compilation, TorchScript and FX tracing, and active stream capture. Request slots must publish matching host and device metadata. The runner checks the active host indices on the owner thread. A mixed batch with a disabled K or a K outside 1 to 128 uses the stock filter. Standalone Top-P, custom fill values and unsupported layouts also keep the stock path.
+For a single 910B3, 910_9382 or 950PR_9579 running FULL_DECODE_ONLY, the worker enables a separate device operator when the model vocabulary has 248,320 entries. It excludes speculative decoding, grammar masks, batch-invariant mode, additional ranks (including data parallel replicas), compilation, TorchScript and FX tracing, and active stream capture. Request slots must publish matching host and device metadata. The runner checks the active host indices on the owner thread. A mixed batch with a disabled K or a K outside 1 to 128 uses the stock filter. Standalone Top-P, custom fill values and unsupported layouts also keep the stock path.
 
 The operator handles 1 to 128 contiguous FP32 rows with finite maxima, no NaNs or positive infinities, and 32-byte aligned inputs. It uses int32 K and optional FP32 P. For batches with K up to 31, it re-reads the original row on the NPU when the 32nd score equals the Kth score. With K alone it keeps all boundary ties. With P it counts the tied entries and reconstructs the prefix before selecting IDs. All launches use the caller stream. No device status is copied to the host for dispatch.
 
-The normalization order targets CANN 9.2.2 on these two chips. An explicit P=1 can drop scores whose probabilities underflow to zero. When ties leave more than 4,096 candidates, recovery uses CANN's finite `-1e30` padding in the first partial reduction block. For extreme scores near or below that value, padding can contribute to normalization, unlike an exact softmax over unpadded candidates. Test other runtime versions against CANN before extending support. The timing tables below describe the earlier standalone and eager paths.
+The normalization order was checked with CANN 9.2.2 on A2/A3 and 9.3.0.P250 on 950PR_9579. An explicit P=1 can drop scores whose probabilities underflow to zero. When ties leave more than 4,096 candidates on A2/A3 or 5,120 on 950PR_9579, recovery uses CANN's finite `-1e30` padding in the first partial reduction block. For extreme scores near or below that value, padding can contribute to normalization, unlike an exact softmax over unpadded candidates. Test other runtime versions against CANN before extending support. The timing tables below describe the earlier standalone and eager paths.
 
 ### Why 32 candidates suffice for K up to 31
 
@@ -44,7 +44,7 @@ This rank argument alone does not establish FP32 Top-P parity.
 
 ### Measuring the installed operator
 
-Run the following on an idle 910B3 or 910_9382 with the installed wheel and its native dependencies.
+Run the following on an idle 910B3, 910_9382 or 950PR_9579 with the installed wheel and its native dependencies.
 
 ```bash
 TASK_QUEUE_ENABLE=1 python benchmarks/benchmark_moon.py

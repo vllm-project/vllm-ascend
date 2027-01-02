@@ -1,9 +1,9 @@
-# Moon sampling on Ascend A2 and A3
+# Moon sampling on Ascend A2, A3 and A5
 
 ## Feature Introduction
 
 Moon filters FP32 logits before the V2 sampler draws a token. On a single
-Ascend 910B3 (A2) or 910_9382 (A3), the worker can select Moon automatically
+Ascend 910B3 (A2), 910_9382 (A3) or 950PR_9579 (A5), the worker can select Moon automatically
 for Top-K requests up to K=128, including requests that also set Top-P.
 The device handles ties without waiting for a host decision. This feature is
 available in development builds containing the Moon custom operators.
@@ -30,6 +30,11 @@ Use one worker on one NPU with colocated prefill and decode, a vocabulary of exa
 | A2 (910B3) | Qwen3.5-2B |
 | A3 (910_9382) | Qwen3.5-0.8B |
 
+On A5, the V2 route was verified separately with Qwen3.5-2B using the
+CANN build from `Dockerfile.a5` at revision `ddb3453`.
+Build the wheel with `SOC_VERSION=ascend950pr_9579`.
+Other 950 variants, including 950DT, use the standard filter.
+
 The A2 distribution wheel targets `ascend910b1` at build time. The
 worker checks the actual chip at startup. Only a 910B3 can use this
 route with an A2 wheel. A 910B1, other unvalidated chips and builds
@@ -41,7 +46,7 @@ The filter accepts 1–128 rows of FP32 logits, one int32 K per row and optional
 
 **Numerical behavior.** Moon targets the FP32 behavior of CANN's `torch_npu.npu_top_k_top_p`, which can differ from exact arithmetic. For example, with K=2 and scores 0 and −200, the smaller probability underflows to zero. Passing an explicit P=1 tensor to the filter still runs the cumulative probability calculation and can remove the second token. Passing no P tensor skips that calculation and keeps both.
 
-If cutoff ties leave more than 4,096 candidates, the Top-P calculation uses CANN's finite padding value (`-1e30`). For extreme logits near or below that value, padding can affect normalization and the number of tokens retained. A softmax over only the real candidates can therefore give a different result.
+If cutoff ties leave more than 4,096 candidates on A2/A3 or 5,120 on 950PR_9579, the Top-P calculation uses CANN's finite padding value (`-1e30`). For extreme logits near or below that value, padding can affect normalization and the number of tokens retained. A softmax over only the real candidates can therefore give a different result.
 
 ## Feature Usage
 

@@ -11,7 +11,7 @@ import numpy as np
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 
-from vllm_ascend.worker.v2.sample.moon_dispatch import MoonRoute, supports_moon_config, try_moon_filter
+from vllm_ascend.worker.v2.sample.moon_dispatch import MoonRoute, select_k_limit, supports_moon_config, try_moon_filter
 
 
 class TestMoonConfig(TestCase):
@@ -96,6 +96,25 @@ class TestMoonDispatch(TestCase):
             self.assertIs(try_moon_filter(x, k, None), x)
             raise RuntimeError("interrupted")
         self.assertIsNone(try_moon_filter(x, k, p))
+
+    def test_single_request_rereads_selected_slot(self):
+        mapping = np.array([1], dtype=np.int32)
+        for k, p, expected in (
+            (31, 1, 31),
+            (32, 0.95, 128),
+            (128, 1, 128),
+            (129, 1, None),
+            (0, 1, None),
+            (20, 0, None),
+            (20, 1.1, None),
+            (20, np.nan, None),
+        ):
+            with self.subTest(k=k, p=p):
+                self.states.top_k.np[1], self.states.top_p.np[1] = k, p
+                self.assertEqual(select_k_limit(self.states, mapping), expected)
+        self.assertIsNone(select_k_limit(self.states, np.array([-1])))
+        self.states.top_p.np = self.states.top_p.np[:2]
+        self.assertIsNone(select_k_limit(self.states, np.array([2])))
 
     def test_device_route_uses_current_request_slots(self):
         x, k, p = self.x, self.k, self.p

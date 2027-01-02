@@ -425,6 +425,7 @@ class HardwareProfile:
         return (self._device_type, chip) in (
             (AscendDeviceType.A2, "910B3"),
             (AscendDeviceType.A3, "910_9382"),
+            (AscendDeviceType.A5, "950PR_9579"),
         )
 
     def supports_weight_format(self, weight_format: WeightFormat) -> bool:

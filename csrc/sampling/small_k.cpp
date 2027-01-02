@@ -7,8 +7,10 @@
 #include "acl/acl.h"
 #include "acl/acl_rt.h"
 
+#ifndef VLLM_ASCEND_MOON_A5
 extern "C" int launch_moon_filter(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t, void*,
                                   uint32_t);
+#endif
 
 #ifdef VLLM_ASCEND_MOON_DEVICE
 extern "C" int launch_moon_wide_device(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t, void*,
@@ -89,8 +91,11 @@ Result try_moon(const at::Tensor& logits, const at::Tensor& k, const std::option
 }
 
 TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
+#ifndef VLLM_ASCEND_MOON_A5
   ops.def("_try_moon(Tensor logits, Tensor k, Tensor? p) -> (Tensor, Tensor)");
   ops.impl("_try_moon", c10::DispatchKey::PrivateUse1, &try_moon<launch_moon_filter>);
+  ops.impl("_try_moon", c10::DispatchKey::Meta, &moon_meta<kRowWords>);
+#endif
 #ifdef VLLM_ASCEND_MOON_DEVICE
   ops.def("_moon_device(Tensor logits, Tensor k, Tensor? p) -> (Tensor, Tensor)");
   ops.impl("_moon_device", c10::DispatchKey::PrivateUse1, &try_moon<launch_moon_device>);
@@ -99,5 +104,4 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
   ops.impl("_moon_wide", c10::DispatchKey::PrivateUse1, &try_moon<launch_moon_wide_device, kWideRowWords>);
   ops.impl("_moon_wide", c10::DispatchKey::Meta, &moon_meta<kWideRowWords>);
 #endif
-  ops.impl("_try_moon", c10::DispatchKey::Meta, &moon_meta<kRowWords>);
 }

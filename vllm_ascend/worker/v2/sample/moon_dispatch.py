@@ -79,9 +79,18 @@ def select_k_limit(states, mapping) -> int | None:
     ps: Any = getattr(getattr(states, "top_p", None), "np", None)
     if not all(isinstance(a, np.ndarray) and a.ndim == 1 for a in (ks, ps)):
         return None
-    if ks.dtype.kind not in "iu" or ps.dtype != np.float32 or mapping.min() < 0:
+    if ks.dtype.kind not in "iu" or ps.dtype != np.float32:
         return None
-    if mapping.max() >= min(len(ks), len(ps)):
+    if mapping.size == 1:
+        # Avoid array gathers and reductions for a single active request.
+        i = int(mapping[0])
+        if not (0 <= i < len(ks) and i < len(ps)):
+            return None
+        k0 = int(ks[i])
+        if not (1 <= k0 <= _WIDE_MAX_K and 0 < float(ps[i]) <= 1):
+            return None
+        return SMALL_MAX_K if k0 <= SMALL_MAX_K else _WIDE_MAX_K
+    if mapping.min() < 0 or mapping.max() >= min(len(ks), len(ps)):
         return None
     k, p = ks[mapping], ps[mapping]
     if not np.all((k >= 1) & (k <= _WIDE_MAX_K) & (p > 0) & (p <= 1)):
