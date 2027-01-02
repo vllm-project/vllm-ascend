@@ -10,7 +10,11 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 from vllm.logger import logger
 
-from vllm_ascend.model_loader.rfork.types import RFORK_PROTOCOL_VERSION, SeedTransferInfo
+from vllm_ascend.model_loader.rfork.types import (
+    RFORK_PROTOCOL_VERSION,
+    SeedTransferInfo,
+    validate_seed_token,
+)
 
 
 def _join_host_port(host: str, port: int) -> str:
@@ -59,11 +63,19 @@ def fetch_seed_transfer_info(
     seed_url: str,
     seed_key: str,
     request_timeout_sec: float,
+    *,
+    seed_token: str,
 ) -> SeedTransferInfo | None:
+    try:
+        validated_token = validate_seed_token(seed_token)
+    except ValueError:
+        logger.error("RFork seed metadata request requires a valid seed token.")
+        return None
     try:
         response = requests.get(
             f"{seed_url}/get_rfork_transfer_engine_info",
             params={"seed_key": seed_key},
+            headers={"Authorization": f"Bearer {validated_token}"},
             timeout=request_timeout_sec,
             allow_redirects=False,
         )

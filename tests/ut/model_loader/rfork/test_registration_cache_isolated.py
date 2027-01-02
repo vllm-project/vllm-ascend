@@ -171,7 +171,11 @@ def test_session_reuses_inventory_and_final_digest(runtime, monkeypatch, process
     monkeypatch.setattr(session, "_run_seed_heartbeat", lambda *args: None)
     monkeypatch.setattr(session.planner, "report_seed_once", lambda *args, **kwargs: True)
     monkeypatch.setattr(session.planner, "remove_seed", lambda: True)
-    monkeypatch.setattr(runtime.session, "start_rfork_server", Mock(return_value=Mock(is_alive=True, port=1234)))
+    monkeypatch.setattr(
+        runtime.session,
+        "start_rfork_server",
+        Mock(return_value=Mock(is_alive=True, port=1234, seed_token="session-token")),
+    )
     verify = Mock(wraps=session.planner.verify_structural_digest)
     monkeypatch.setattr(session.planner, "verify_structural_digest", verify)
 
@@ -183,7 +187,7 @@ def test_session_reuses_inventory_and_final_digest(runtime, monkeypatch, process
         seed_info = runtime.types.SeedTransferInfo(
             "seed-session", dict(backend.weight_manifest), formats=dict(backend.weight_formats)
         )
-        monkeypatch.setattr(runtime.session, "fetch_seed_transfer_info", lambda *args: seed_info)
+        monkeypatch.setattr(runtime.session, "fetch_seed_transfer_info", lambda *args, **kwargs: seed_info)
         session.state = runtime.types.RForkLifecycleState.LEASED
         session.seed_lease = runtime.lease
         assert session.transfer_from_seed(model, processed_layout)

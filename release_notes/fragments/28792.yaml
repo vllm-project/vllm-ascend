@@ -1,0 +1,9 @@
+pr: 28792
+entries:
+  - category: breaking
+    text: >-
+      Users should be aware that RFork now authenticates seed metadata requests with a per-session random token
+      to fix a vulnerability where predictable seed keys could expose model weights and NPU memory addresses.
+      Custom RFork planners must store the SEED_TOKEN header from POST /add_seed and return it on GET /get_seed;
+      otherwise receivers release the lease and fall back to local loading. Upgrade custom planners together with
+      vLLM Ascend; legacy planners are not supported for RFork transfers.
