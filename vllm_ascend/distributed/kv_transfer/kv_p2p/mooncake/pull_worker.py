@@ -53,6 +53,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKV
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transform.executor import TransformExecutor
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    DEFAULT_ZMQ_TIMEOUT_MS,
     REMOTE_ENGINE_CACHE_MAX_SIZE,
     align_swa_blocks,
     coalesce_adjacent_page_components,
@@ -60,6 +61,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     ensure_zmq_send,
     get_spec_dcp_rank,
     get_spec_dcp_size,
+    get_zmq_timeout_ms,
     worker_rank_to_dcp_rank,
     zmq_ctx,
 )
@@ -109,6 +111,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.engine = engine
         self.vllm_config = vllm_config
         self.pull_transfer_mode = self._get_pull_transfer_mode(vllm_config)
+        self.zmq_timeout_ms = get_zmq_timeout_ms(vllm_config.kv_transfer_config)
         self._process_next = (
             self._process_next_request if self.pull_transfer_mode == "request" else self._process_next_batch
         )
@@ -1684,9 +1687,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 return cached_metadata
 
         path = make_zmq_path("tcp", remote_host, remote_port)
+        timeout_ms = getattr(self, "zmq_timeout_ms", DEFAULT_ZMQ_TIMEOUT_MS)
         with zmq_ctx(zmq.REQ, path) as sock:  # type: ignore[attr-defined]
-            sock.setsockopt(zmq.SNDTIMEO, 1000)  # type: ignore[attr-defined]
-            sock.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
+            sock.setsockopt(zmq.SNDTIMEO, timeout_ms)  # type: ignore[attr-defined]
+            sock.setsockopt(zmq.RCVTIMEO, timeout_ms)  # type: ignore[attr-defined]
             ensure_zmq_send(
                 sock,
                 self.encoder.encode((b"get_meta_msg",)),

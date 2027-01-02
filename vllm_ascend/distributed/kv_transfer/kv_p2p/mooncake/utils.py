@@ -38,6 +38,26 @@ if TYPE_CHECKING:
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
 # Count remote DP engine identities, not their individual ranks or layers.
 REMOTE_ENGINE_CACHE_MAX_SIZE = 16000
+DEFAULT_ZMQ_TIMEOUT_MS = 1000
+MIN_ZMQ_TIMEOUT_MS = 100
+# libzmq passes SNDTIMEO/RCVTIMEO as a C 32-bit signed int.
+MAX_ZMQ_TIMEOUT_MS = 2**31 - 1
+
+
+def validate_zmq_timeout_ms(timeout_ms: Any) -> int:
+    """Validate a Mooncake ZMQ socket timeout in milliseconds."""
+    if type(timeout_ms) is not int or timeout_ms < MIN_ZMQ_TIMEOUT_MS or timeout_ms > MAX_ZMQ_TIMEOUT_MS:
+        raise ValueError(
+            f"Mooncake zmq_timeout_ms must be an integer in [{MIN_ZMQ_TIMEOUT_MS}, {MAX_ZMQ_TIMEOUT_MS}] ms, "
+            f"got {timeout_ms!r}"
+        )
+    return timeout_ms
+
+
+def get_zmq_timeout_ms(kv_transfer_config: Any) -> int:
+    """Read and validate zmq_timeout_ms from kv_connector_extra_config."""
+    timeout_ms = kv_transfer_config.get_from_extra_config("zmq_timeout_ms", DEFAULT_ZMQ_TIMEOUT_MS)
+    return validate_zmq_timeout_ms(timeout_ms)
 
 
 def align_swa_blocks(
@@ -563,6 +583,9 @@ def ensure_zmq_recv(
 
 
 __all__ = [
+    "DEFAULT_ZMQ_TIMEOUT_MS",
+    "MAX_ZMQ_TIMEOUT_MS",
+    "MIN_ZMQ_TIMEOUT_MS",
     "REMOTE_ENGINE_CACHE_MAX_SIZE",
     "SizedDict",
     "as_kv_cache_tensors",
@@ -572,9 +595,11 @@ __all__ = [
     "ensure_zmq_send",
     "get_global_kv_cache_groups",
     "get_group_distinct_specs",
+    "get_zmq_timeout_ms",
     "group_concurrent_contiguous",
     "split_if_not_byte_contiguous",
     "string_to_int64_hash",
+    "validate_zmq_timeout_ms",
     "worker_rank_to_dcp_rank",
     "zmq_ctx",
 ]

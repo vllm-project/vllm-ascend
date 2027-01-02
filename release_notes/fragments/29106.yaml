@@ -1,0 +1,10 @@
+pr: 29106
+entries:
+  - category: config
+    text: >-
+      Users can now configure the ZMQ control and metadata socket timeout for
+      `MooncakeConnectorV2` Pull via `kv_connector_extra_config.zmq_timeout_ms`
+      (default `1000` ms, accepted integer range `100` to `2147483647` ms).
+      Raise this value (for example, to `3000`) under bursty RDMA or
+      control-plane load to avoid transient ACK or metadata RPC timeouts; no
+      action is required to keep the existing `1000` ms default.

@@ -459,6 +459,7 @@ transfer pool; Push uses the prefiller's sending pool.
 | --- | --- | --- |
 | `pull_transfer_mode` | `"request"` | Pull only: submit and complete each request independently. Use `"batch"` to aggregate READs and wait for the whole producer-engine batch. |
 | `transfer_max_workers` | `32` | Positive integer controlling the transfer pool size per worker: D-side READs for Pull, P-side sends for Push. Booleans and strings are rejected. |
+| `zmq_timeout_ms` | `1000` | Pull only: integer in `[100, 2147483647]` (milliseconds) for ZMQ `SNDTIMEO`/`RCVTIMEO` on scheduler control and worker metadata sockets. Booleans, floats, and strings are rejected. Increase (for example, to `3000`) under bursty RDMA or control-plane load to avoid transient ACK or metadata RPC timeouts. |
 | `qos_priority` | Unset | Set the transfer initiator's QoS to an integer from 0 to 7. See [QoS Configuration](#qos-configuration). |
 
 ```json

@@ -7,13 +7,14 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import msgspec
 import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
+import zmq
 from cachetools import LRUCache
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.utils.math_utils import cdiv
@@ -3894,3 +3895,94 @@ def test_pull_unequal_tp_p_tp4_to_d_tp2_packed_components() -> None:
                 p1_raw[p_blk * p_stride + p_off : p_blk * p_stride + p_off + p_len]
             )
     torch.testing.assert_close(d_raw, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("extra, expected", [({}, 1000), ({"zmq_timeout_ms": 3000}, 3000)])
+def test_pull_worker_metadata_socket_applies_configured_zmq_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    extra: dict[str, Any],
+    expected: int,
+) -> None:
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(host_resident=False)])
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(is_deepseek_mla=False, hf_text_config=SimpleNamespace()),
+        speculative_config=None,
+        kv_transfer_config=SimpleNamespace(get_from_extra_config=extra.get),
+    )
+    thread = MooncakePullRecvingThread(
+        engine=MagicMock(),
+        vllm_config=vllm_config,  # type: ignore[arg-type]
+        kv_cache_config=kv_cache_config,  # type: ignore[arg-type]
+        kv_cache_specs=[make_full_spec()],
+        layer_name_to_group_index={"model.layers.0.self_attn": 0},
+        layer_name_to_spec_index={"model.layers.0.self_attn": 0},
+        local_metadata=make_transfer_metadata(engine_id="engine-d"),
+        tp_rank=0,
+        tp_size=1,
+        pp_rank=0,
+        pp_size=1,
+        dp_rank=0,
+        dp_size=1,
+        pcp_rank=0,
+        pcp_size=1,
+        dcp_rank=0,
+        dcp_size=1,
+        device="cpu",
+        ready_event=threading.Event(),
+    )
+    try:
+        assert thread.zmq_timeout_ms == expected
+        socket = MagicMock()
+        context = MagicMock()
+        context.__enter__.return_value = socket
+        expected_meta = make_metadata_groups()
+        thread._build_remote_transfer_layout = MagicMock(  # type: ignore[method-assign]
+            return_value=({0: {(0, 0): [[0]]}}, {0: [(0, 0)]})
+        )
+        monkeypatch.setattr(pull_worker, "zmq_ctx", MagicMock(return_value=context))
+        monkeypatch.setattr(pull_worker, "ensure_zmq_send", MagicMock())
+        monkeypatch.setattr(
+            pull_worker, "ensure_zmq_recv", MagicMock(return_value=msgspec.msgpack.encode(expected_meta))
+        )
+
+        thread._get_remote_metadata("engine-p", "10.0.0.1", 6000)
+
+        assert socket.setsockopt.call_args_list == [
+            call(zmq.SNDTIMEO, expected),  # type: ignore[attr-defined]
+            call(zmq.RCVTIMEO, expected),  # type: ignore[attr-defined]
+        ]
+    finally:
+        thread.executor.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("timeout_ms", [0, -1, 99, 2**31, True, "3000"])
+def test_pull_worker_rejects_invalid_zmq_timeout(timeout_ms: Any) -> None:
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(host_resident=False)])
+    extra = {"zmq_timeout_ms": timeout_ms}
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(is_deepseek_mla=False, hf_text_config=SimpleNamespace()),
+        speculative_config=None,
+        kv_transfer_config=SimpleNamespace(get_from_extra_config=extra.get),
+    )
+    with pytest.raises(ValueError, match="zmq_timeout_ms"):
+        MooncakePullRecvingThread(
+            engine=MagicMock(),
+            vllm_config=vllm_config,  # type: ignore[arg-type]
+            kv_cache_config=kv_cache_config,  # type: ignore[arg-type]
+            kv_cache_specs=[make_full_spec()],
+            layer_name_to_group_index={"model.layers.0.self_attn": 0},
+            layer_name_to_spec_index={"model.layers.0.self_attn": 0},
+            local_metadata=make_transfer_metadata(engine_id="engine-d"),
+            tp_rank=0,
+            tp_size=1,
+            pp_rank=0,
+            pp_size=1,
+            dp_rank=0,
+            dp_size=1,
+            pcp_rank=0,
+            pcp_size=1,
+            dcp_rank=0,
+            dcp_size=1,
+            device="cpu",
+            ready_event=threading.Event(),
+        )
