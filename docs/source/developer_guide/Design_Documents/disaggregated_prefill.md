@@ -164,7 +164,14 @@ Otherwise waiting sibling notifications can exhaust the pool. Connection
 establishment failures are retried up to three attempts; response failures are
 not replayed because P may already have been dispatched. Background HTTP
 failures are collected in a later scheduling step and sent to D workers. A
-connection-establishment failure finishes that receive as failed. Invalid
+connection-establishment failure finishes that receive as failed.
+If a client disconnects before the layerwise proxy starts prefill, the proxy
+wakes waiting callbacks and remembers up to 16,384 cancelled child request IDs
+per worker. For these requests it returns HTTP 410 with
+`X-Mooncake-Dispatch: not-dispatched`. D can then finish the failed receive
+without waiting for a DONE from P. This requires both the updated proxy and
+the updated D connector. Unknown or evicted IDs, an unmarked 410, and errors
+after dispatch retain the existing wait for completion or timeout. Invalid
 metaserver URLs and rejected pool submissions also fail new receives before
 publishing their addresses. When P may
 already have been dispatched, D marks the receive failed but retains its blocks

@@ -210,7 +210,13 @@ class MooncakeMetaserverClient:
     def _on_done(self, request_id: str, task: asyncio.Task) -> None:
         self._tasks.discard(task)
         if not task.cancelled() and (error := task.exception()) is not None:
-            not_dispatched = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
+            # Only the layerwise proxy can confirm cleanup before P dispatch.
+            # Unknown IDs, generic HTTP errors and lost replies may follow a WRITE.
+            not_dispatched = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)) or (
+                isinstance(error, httpx.HTTPStatusError)
+                and error.response.status_code == httpx.codes.GONE
+                and error.response.headers.get("X-Mooncake-Dispatch") == "not-dispatched"
+            )
             self._results.put((request_id, error, not_dispatched))
 
     def record_dispatch_failure(self, request_id: str, error: BaseException, *, not_dispatched: bool) -> None:

@@ -1,0 +1,7 @@
+pr: 29474
+entries:
+  - category: bugfix
+    text: >-
+      In Mooncake PD deployments, Decode no longer waits for the KV transfer
+      timeout when the layerwise proxy confirms that a request was cancelled
+      before prefill dispatch. Update both the proxy and Decode to get this fix.

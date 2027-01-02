@@ -207,7 +207,7 @@ def test_batch_metaserver_dispatches_prompt_list_once():
             metaserver_params={parent_request_id: {}},
             metaserver_expected_ids={parent_request_id: request_ids},
             metaserver_dispatch_tasks={},
-            metaserver_ready_events={parent_request_id: asyncio.Event()},
+            metaserver_waiters={},
         )
         requests = []
         for request_id in request_ids:

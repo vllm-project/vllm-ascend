@@ -437,6 +437,101 @@ def test_fractional_worker_cleanup_keeps_load_nonnegative():
     assert server.active_tokens == server.active_kv_cache == 0
 
 
+def test_cleanup_before_dispatch_rejects_waiting_and_late_callbacks(monkeypatch):
+    async def run():
+        state = proxy.ProxyState([], [])
+        monkeypatch.setattr(proxy, "proxy_state", state)
+        state.register_request_batch("parent", ["a", "b"], {}, 10, "/completions")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client:
+            first = asyncio.create_task(client.post("/v1/metaserver", json={"request_id": "a"}))
+            await asyncio.sleep(0)
+            assert "a" in state.metaserver_params["parent"]
+            await state.cleanup_request_batch("parent")
+            waiting = await asyncio.wait_for(first, timeout=2)
+            late = await client.post("/v1/metaserver", json={"request_id": "b"})
+            for response in (waiting, late):
+                assert response.status_code == 410
+                assert response.headers["X-Mooncake-Dispatch"] == "not-dispatched"
+            assert not state.metaserver_dispatch_tasks
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_cleanup_after_dispatch_never_confirms_cancellation(monkeypatch, failed):
+    async def run():
+        state = proxy.ProxyState([], [])
+        monkeypatch.setattr(proxy, "proxy_state", state)
+        state.register_request_batch("parent", ["child"], {}, 10, "/completions")
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def dispatch(*args):
+            started.set()
+            if failed:
+                raise RuntimeError("P may already be writing")
+            await finish.wait()
+
+        monkeypatch.setattr(proxy, "dispatch_prefill_batch", dispatch)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client:
+            first = asyncio.create_task(client.post("/v1/metaserver", json={"request_id": "child"}))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            if failed:
+                response = await asyncio.wait_for(first, timeout=2)
+                assert response.status_code == 502
+                assert "X-Mooncake-Dispatch" not in response.headers
+            await state.cleanup_request_batch("parent")
+            finish.set()
+            if not failed:
+                assert (await asyncio.wait_for(first, timeout=2)).status_code == 200
+            late = await client.post("/v1/metaserver", json={"request_id": "child"})
+            assert late.status_code == 404
+            assert "X-Mooncake-Dispatch" not in late.headers
+
+    asyncio.run(run())
+
+
+def test_undispatched_confirmation_is_bounded(monkeypatch):
+    async def run():
+        state = proxy.ProxyState([], [])
+        monkeypatch.setattr(proxy, "proxy_state", state)
+        monkeypatch.setattr(proxy, "MAX_UNDISPATCHED_IDS", 1)
+        for child in ("old", "new"):
+            state.register_request_batch(child, [child], {}, 10, "/completions")
+            await state.cleanup_request_batch(child)
+        assert list(state.undispatched_ids) == ["new"]
+        with pytest.raises(proxy.HTTPException) as exc:
+            await proxy.metaserver(_FakeResponse({"request_id": "old"}))
+        assert exc.value.status_code == 404
+        assert not exc.value.headers
+
+    asyncio.run(run())
+
+
+def test_cancelled_batch_waiter_does_not_cancel_siblings(monkeypatch):
+    async def run():
+        state = proxy.ProxyState([], [])
+        monkeypatch.setattr(proxy, "proxy_state", state)
+        state.register_request_batch("parent", ["a", "b", "c"], {}, 10, "/completions")
+        calls = []
+
+        async def dispatch(*args):
+            calls.append(args)
+
+        monkeypatch.setattr(proxy, "dispatch_prefill_batch", dispatch)
+        first, second = [asyncio.create_task(proxy.metaserver(_FakeResponse({"request_id": k}))) for k in ("a", "b")]
+        await asyncio.sleep(0)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert await proxy.metaserver(_FakeResponse({"request_id": "c"})) == {"status": "ok"}
+        assert await asyncio.wait_for(second, timeout=2) == {"status": "ok"}
+        assert len(calls) == 1
+        await state.cleanup_request_batch("parent")
+        assert not state.metaserver_waiters and not state.undispatched_ids
+
+    asyncio.run(run())
+
+
 def test_cancelled_callback_does_not_duplicate_prefill(monkeypatch):
     async def run():
         state = proxy.ProxyState([("p", 1)], [("d", 1)])
@@ -988,7 +1083,7 @@ def test_setup_failure_releases_decoder_and_request_state(monkeypatch, failure):
     assert not state.req_data_dict
     assert not state.metaserver_expected_ids
     assert not state.metaserver_params
-    assert not state.metaserver_ready_events
+    assert not state.metaserver_waiters
     assert not state.metaserver_dispatch_tasks
 
 
