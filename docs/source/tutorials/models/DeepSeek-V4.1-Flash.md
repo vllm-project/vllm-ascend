@@ -25,10 +25,10 @@ one eighth of DeepSeek-V4-Flash. The model accepts text and images and supports
 a continuously adjustable reasoning effort from 1 to 100.
 
 This guide covers single-node, multi-node, Prefill-Decode (PD) disaggregated,
-and KV Cache Pool deployment on A2 and A3 servers and 950DT products.
+and KV Cache Pool deployment on A2 and A3 servers and 950 products.
 
 A2 and A3 support W4A8 and W8A8 weights; W4A8 is recommended for
-performance and used in the examples below. The 950DT examples use the
+performance and used in the examples below. The examples for 950 products use the
 official MXFP checkpoint.
 
 DeepSeek-V4.1-Flash is supported in **vLLM Ascend v0.30.0rc1 and later**.
@@ -55,7 +55,7 @@ The following table summarizes the hardware-specific configurations.
 | --- | --- | --- | --- |
 | A2 | Ascend W4A8 or W8A8; model runner V2 | Two nodes, DP4/TP1/PCP4 | Two nodes (W4A8): Prefill DP4/TP1/PCP2 and Decode DP8/TP1; four nodes (W8A8): Prefill DP4/TP4 and Decode DP8/TP2; optional Memcache KV Cache Pool (W4A8). |
 | A3 | Ascend W4A8, INT8 Engram storage; model runner V2 | One node, DP4/TP4 | Two nodes: Prefill DP4/PCP4/TP1 and Decode DP16/TP1; SWA bounded replay and MegaMoE on Prefill; optional Memcache pooling. |
-| 950DT products | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role; SWA bounded replay on Prefill; optional Memcache or [Mooncake pooling](#deepseek-v41-950dt-mooncake-pool). |
+| 950DT&950PR Products | Original MXFP checkpoint; model runner V2 | One node, DP8/TP1/EP8 | Two nodes, DP8/TP1/EP8 per role; SWA bounded replay on Prefill; optional Memcache or [Mooncake pooling](#deepseek-v41-950dt-mooncake-pool). |
 
 The A2 configurations in this guide also use W4A8 weights and model runner
 V2. The PD configuration uses Mooncake KV transfer, DP4/TP1/PCP2 on the
@@ -80,7 +80,7 @@ W4A8; W8A8 alternatives and their PD layouts are listed in the table.
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A3 series (64GB × 16) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 and Decode DP8/TP2. |
 | `DeepSeek-V4.1-Flash-1017-w4a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 2 nodes for PD (1 Prefill + 1 Decode) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8) | Recommended for A2. For PD, use Prefill DP4/TP1/PCP2 and Decode DP8/TP1. |
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 4 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 (two nodes) and Decode DP8/TP2 (two nodes). |
-| `DeepSeek-V4.1-Flash-1017` (official MXFP) | 950DT products (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
+| `DeepSeek-V4.1-Flash-1017` (official MXFP) | 950DT&950PR Products (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
 
 For A2/A3, you can also use [msModelSlim](https://github.com/Ascend/msmodelslim)
 to prepare a compatible W8A8 checkpoint from the official weights.
@@ -106,7 +106,7 @@ interfaces, and the service ports must not be blocked.
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Select the tab for the target hardware. A2, A3, and 950DT products use
+Select the tab for the target hardware. A2, A3, and 950 products use
 separate images.
 
 === "A3 series"
@@ -154,13 +154,13 @@ separate images.
       "$IMAGE" bash
     ```
 
-=== "950DT products"
+=== "950 products"
 
     Prepare Ascend HDK `{{ release_hdk_version_a5 }}` on each host and verify
     the driver and firmware with `npu-smi info`. See the
     [validated software stack](../../getting_started/installation.md#installation-hardware-software-stack).
 
-    On each participating server, pull the 950DT Ubuntu release image. Set
+    On each participating server, pull the Ubuntu release image for 950 products. Set
     `MODEL_ROOT` to the parent directory of the checkpoint.
 
     ```bash
@@ -354,9 +354,9 @@ vLLM Ascend revision.
 
 ### 5.2 1P1D PD Disaggregated Deployment {: #52-1p1d-pd-disaggregated-deployment }
 
-=== "950DT products"
+=== "950 products"
 
-    #### 950DT DP8 Prefill and DP8 Decode
+    #### DP8 Prefill and DP8 Decode {: #950dt-dp8-prefill-and-dp8-decode }
 
     Use two eight-NPU servers for 1P1D. Both roles use DP8/TP1/EP8, with
     one vLLM API server (one API port) per DP rank.
@@ -369,7 +369,7 @@ vLLM Ascend revision.
     Each API port is the HTTP port of one DP rank's vLLM API server; the
     endpoint URL is `http://<node-ip>:<api-port>`.
 
-    Use the 950DT runtime from [Section 4.1](#41-docker-image-installation)
+    Use the runtime for 950 products from [Section 4.1](#41-docker-image-installation)
     on both nodes. Prefill requires native SWA bounded replay with the PD connector.
 
     Both roles use DSpark with five speculative tokens and
@@ -379,8 +379,8 @@ vLLM Ascend revision.
     Prefill runs the target and draft models in eager mode and keeps
     `multistream_engram_overlap: false`. Decode uses `FULL_DECODE_ONLY` for the
     target model and the default draft graph execution, with
-    `combine_quant_mode: 4` and the recompute scheduler. The examples use the
-    950DT defaults for CPU binding, DSA overlap, and Decode Engram overlap.
+    `combine_quant_mode: 4` and the recompute scheduler. On 950 products, the examples
+    use the defaults for CPU binding, DSA overlap, and Decode Engram overlap.
 
     Both roles enable `VLLM_USE_FASTOKENS=1` and require `fastokens>=0.3.5`.
     `--renderer-num-workers 4` starts four input-rendering workers per API
@@ -403,7 +403,7 @@ vLLM Ascend revision.
     the launcher to start eight child processes on each node. Each child runs
     one local DP rank, so its template sets `--data-parallel-size-local 1`.
 
-    ##### Prepare the 950DT DP Launcher
+    ##### Prepare the DP Launcher {: #prepare-the-950dt-dp-launcher }
 
     On both nodes, create a working directory inside the container:
 
@@ -567,7 +567,7 @@ vLLM Ascend revision.
     Prefill and Decode can start concurrently in separate terminals. Each
     launcher runs in the foreground; keep its terminal open.
 
-    ##### Start the 950DT Decode Node
+    ##### Start the Decode Node {: #start-the-950dt-decode-node }
 
     The recompute scheduler does not support bounded replay, so Decode uses
     `--no-swa-bounded-replay`. Set `max_decode_cudagraph_capture_requests` to
@@ -666,7 +666,7 @@ vLLM Ascend revision.
 
     <a id="deepseek-v41-950dt-prefill"></a>
 
-    ##### Start the 950DT Prefill Node
+    ##### Start the Prefill Node {: #start-the-950dt-prefill-node }
 
     On Prefill, save the following as `~/dsv41-pd/run_dp_template.sh`, beside
     its own `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
@@ -768,11 +768,11 @@ vLLM Ascend revision.
         --vllm-start-port 7100
     ```
 
-    ##### Deploy the 950DT PD Proxy
+    ##### Deploy the PD Proxy {: #deploy-the-950dt-pd-proxy }
 
     Each Prefill and Decode engine reports `Application startup complete.` in
     its terminal when startup is complete. Once all engines are ready, start
-    the proxy inside the 950DT container in a separate terminal on a node that
+    the proxy inside the container in a separate terminal on a node that
     can reach both servers. This proxy serves `MooncakeConnectorV2` in
     non-layerwise pull mode. The command starts four proxy workers on port
     `1999` and registers all eight API endpoints for each role.
@@ -824,9 +824,9 @@ vLLM Ascend revision.
     build. See the [Public FAQs](../../faqs.md) for startup and environment
     troubleshooting.
 
-    ##### 950DT Deployment Extensions
+    ##### Deployment Extensions {: #950dt-deployment-extensions }
 
-    ###### 950DT PCP Prefill (Experimental)
+    ###### PCP Prefill (Experimental) {: #950dt-pcp-prefill-experimental }
 
     For long prompts, PCP can distribute one Prefill request across all eight
     NPUs. Starting from the DP8 Prefill template above, make these changes:
@@ -878,7 +878,7 @@ vLLM Ascend revision.
     See the [Context Parallel guide](../../user_guide/feature_guide/context_parallel.md)
     for PCP details.
 
-    ###### 950DT Decode with Wide Expert Parallelism
+    ###### Decode with Wide Expert Parallelism {: #950dt-decode-with-wide-expert-parallelism }
 
     For higher Decode performance, evaluate a wider EP group across multiple
     Decode servers. Two eight-NPU Decode servers can form DP16/TP1/EP16 while
@@ -1782,12 +1782,12 @@ vLLM Ascend revision.
 
 Select the tab for the target hardware.
 
-=== "950DT products"
+=== "950 products"
 
     #### 5.3.1 Memcache KV Cache Pool {: #531-memcache-kv-cache-pool }
 
     This example adds a DRAM KV Cache Pool to the two-server DP8 Prefill / DP8
-    Decode deployment in [950DT DP8 Prefill and DP8 Decode](#950dt-dp8-prefill-and-dp8-decode). The model layout and ports are
+    Decode deployment in [DP8 Prefill and DP8 Decode](#950dt-dp8-prefill-and-dp8-decode). The model layout and ports are
     the same as ordinary PD deployment.
 
     `MultiConnector` combines `MooncakeConnectorV2` for P-to-D transfer with
@@ -1816,7 +1816,7 @@ Select the tab for the target hardware.
     ```
 
     Reuse `launch_online_dp.py` from
-    [Prepare the 950DT DP Launcher](#prepare-the-950dt-dp-launcher). Save it
+    [Prepare the DP Launcher](#prepare-the-950dt-dp-launcher). Save it
     beside the corresponding pooled `run_dp_template.sh` below. Both roles
     use the same nine-argument template convention, including PP through `$9`.
 
@@ -1997,7 +1997,7 @@ Select the tab for the target hardware.
     ```
 
     After MetaService is ready, start the eight Decode engines with the
-    launcher options from [Start the 950DT Decode Node](#start-the-950dt-decode-node).
+    launcher options from [Start the Decode Node](#start-the-950dt-decode-node).
     Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
     template is this node's pooled role script.
 
@@ -2106,7 +2106,7 @@ Select the tab for the target hardware.
     ```
 
     After MetaService is ready, start the eight Prefill engines with the
-    launcher options from [Start the 950DT Prefill Node](#start-the-950dt-prefill-node).
+    launcher options from [Start the Prefill Node](#start-the-950dt-prefill-node).
     Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
     template is this node's pooled role script.
 
@@ -2114,7 +2114,7 @@ Select the tab for the target hardware.
 
     Each Prefill and Decode engine reports `Application startup complete.` in
     its terminal when startup is complete. Once all engines are ready, start
-    the proxy inside the 950DT container in a separate terminal on a node that
+    the proxy inside the container in a separate terminal on a node that
     can reach both servers. This proxy serves `MooncakeConnectorV2` in
     non-layerwise pull mode. The command starts four proxy workers on port
     `1999` and registers all eight API endpoints for each role.
@@ -3000,16 +3000,16 @@ Select the tab for the target hardware.
       node. `world_size` is the maximum number of LocalServices, not the DP
       size.
 
-#### 5.3.4 Mooncake KV Cache Pool on 950DT {: #deepseek-v41-950dt-mooncake-pool }
+#### 5.3.4 Mooncake KV Cache Pool on 950 products {: #deepseek-v41-950dt-mooncake-pool }
 
-Start with the [950DT DP8 Prefill and DP8 Decode](#950dt-dp8-prefill-and-dp8-decode)
+Start with the [DP8 Prefill and DP8 Decode](#950dt-dp8-prefill-and-dp8-decode)
 templates and launcher. This two-node example uses the original MXFP checkpoint,
 eight NPUs per node and block size 128. `MooncakeConnectorV2` transfers KV from
 Prefill to Decode. A second connector, `AscendStoreConnector`, lets Prefill
 save and load prefixes layer by layer in Mooncake Store. This layerwise
-configuration is experimental on 950DT.
+configuration is experimental on 950 products.
 
-When creating the 950DT containers on both nodes, follow the
+When creating the containers on both nodes, follow the
 [Mooncake environment preparation](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#environment-preparation).
 Expose `/dev/ummu` and `/dev/uburma` and mount the host's `/usr/bin/urma_admin`,
 `/etc/hccn.conf`, `/lib/route.conf` and `/etc/hccl_rootinfo.json` at the same paths.
@@ -3054,7 +3054,7 @@ export MOONCAKE_CONFIG_PATH="$HOME/dsv41-pd/mooncake.json"
 export PYTHONHASHSEED=0
 ```
 
-**Configure the two roles.** In each 950DT template, replace the existing
+**Configure the two roles.** In each template, replace the existing
 `--kv-transfer-config` value with the JSON for that role. For this pool
 verification run, set `--no-enable-prefix-caching` on both roles so repeated
 requests exercise the external pool. Keep `--swa-bounded-replay` on Prefill
@@ -3094,8 +3094,8 @@ Decode:
 }
 ```
 
-**Verify a pool hit.** Launch Decode, Prefill and the proxy using the 950DT
-commands in [Section 5.2](#52-1p1d-pd-disaggregated-deployment). After all
+**Verify a pool hit.** Launch Decode, Prefill and the proxy using the commands
+for 950 products in [Section 5.2](#52-1p1d-pd-disaggregated-deployment). After all
 backend endpoints pass `/health`, run the check on an idle pool. Record the
 master's counters, then send a request with a fresh prefix longer than one block.
 
@@ -3481,7 +3481,7 @@ Keep the following options in the serving command:
 --enable-auto-tool-choice
 ```
 
-### 10.2 Which shared Engram table is still registering on 950DT&950PR products?
+### 10.2 Which shared Engram table is still registering on 950 products? {: #102-which-shared-engram-table-is-still-registering-on-950dt950pr-products }
 
 With `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'`, these
 events come only from the local `SharedUvaBuffer` path, where DP or PCP peers
@@ -3568,5 +3568,5 @@ For common environment, installation, and parameter issues, refer to the
   `FULL_DECODE_ONLY` ACL Graph with DSpark draft graph execution enabled.
 - Production performance qualification and task-level accuracy evaluation are
   not complete.
-- On 950DT, verify external prefix hits on Prefill for the selected pool backend:
+- On 950 products, verify external prefix hits on Prefill for the selected pool backend:
   [Memcache](#5314-start-the-proxy-and-verify-pooling) or [Mooncake Store](#deepseek-v41-950dt-mooncake-pool).
