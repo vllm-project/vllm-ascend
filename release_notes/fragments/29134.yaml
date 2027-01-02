@@ -1,0 +1,4 @@
+pr: 29134
+entries:
+  - category: performance
+    text: On 310P, Model Runner V2 uses less temporary memory for temperature scaling during sampling and MTP verification. It also avoids reading device flags to decide whether to apply temperature and min-p.

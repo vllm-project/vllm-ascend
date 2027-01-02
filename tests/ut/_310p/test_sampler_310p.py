@@ -399,6 +399,81 @@ def test_sampler_accepts_warmup_params_with_empty_history() -> None:
     assert output.logprobs_tensors is not None
 
 
+def test_temperature_min_p_use_host_flags_on_slot_reuse() -> None:
+    import vllm_ascend._310p.worker.v2.sampler as sampler_mod
+
+    sampler = Ascend310PSampler(max_num_reqs=3, device="cpu", vocab_size=3)
+    _add_request(sampler, 0, 1, SamplingParams(temperature=0))
+    _add_request(sampler, 2, 1, SamplingParams(temperature=0.5, min_p=0.2))
+    sampler.apply_staged_writes()
+    rows = torch.tensor([2, 2, 0], dtype=torch.int32)
+    slots = np.array([2, 0], dtype=np.int32)
+    logits = torch.tensor([[1.0, 0.0, -torch.inf], [0.0, -0.5, -1.0], [2.0, 1.0, 0.0]])
+    original = logits.clone()
+    with patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected device synchronization")):
+        processed = sampler.apply_sampling_params(logits, rows, slots)
+    expected = torch.tensor([[2.0, -torch.inf, -torch.inf], [0.0, -1.0, -torch.inf], [2.0, 1.0, 0.0]])
+    torch.testing.assert_close(processed, expected)
+    torch.testing.assert_close(logits, original)
+
+    # Top-k still requires processing, but neither of the other filters is active.
+    _add_request(sampler, 2, 1, SamplingParams(temperature=1.0, top_k=1))
+    sampler.apply_staged_writes()
+    with (
+        patch.object(sampler_mod, "apply_temperature") as temperature,
+        patch.object(sampler_mod, "apply_min_p") as min_p,
+    ):
+        processed = sampler.apply_sampling_params(logits, rows, slots)
+    temperature.assert_not_called()
+    min_p.assert_not_called()
+    expected[0, 0] = 1.0
+    expected[1, 1] = -torch.inf
+    torch.testing.assert_close(processed, expected)
+    torch.testing.assert_close(logits, original)
+
+
+def test_temperature_reuses_fp32_logit_storage() -> None:
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from vllm_ascend._310p.worker.v2.sample.temperature import apply_temperature
+
+    storage = torch.arange(24, dtype=torch.float32).view(4, 6)
+    logits = storage[:, :5]
+    original = storage.clone()
+    mapping = torch.tensor([2, 0, 1, 2])
+    temperatures = torch.tensor([0.0, 1.0, 0.7])
+
+    class CheckStorage(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            output = func(*args, **(kwargs or {}))
+            if isinstance(output, torch.Tensor) and output.shape == logits.shape:
+                assert output.data_ptr() == logits.data_ptr(), f"unexpected logits temporary in {func}"
+            return output
+
+    with CheckStorage():
+        apply_temperature(logits, mapping, temperatures)
+    expected = original[:, :5] / torch.tensor([0.7, 1.0, 1.0, 0.7])[:, None]
+    torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+    torch.testing.assert_close(storage[:, 5], original[:, 5])
+
+
+def test_temperature_preserves_request_state() -> None:
+    from vllm_ascend._310p.worker.v2.sample.temperature import apply_temperature
+
+    for mapping, temperatures in (
+        (torch.tensor(0), torch.tensor([0.0, 0.5])),
+        (torch.tensor(0), torch.tensor([[0.0, 0.5]])),
+        (torch.tensor([1, 0, 1]), torch.tensor([0.0, 0.5])),
+    ):
+        expected = temperatures.clone()
+        divisors = expected[mapping]
+        logits = torch.tensor([[1.0, -2.0]]).repeat(divisors.numel(), 1)
+        scaled = logits / divisors.masked_fill(divisors == 0.0, 1.0).unsqueeze(-1)
+        apply_temperature(logits, mapping, temperatures)
+        torch.testing.assert_close(temperatures, expected, rtol=0, atol=0)
+        torch.testing.assert_close(logits, scaled, rtol=0, atol=0)
+
+
 def test_sampler_temperature_scales_logits_before_argmax() -> None:
     """Non-1 temperature must change relative logits before greedy/top paths."""
     from vllm_ascend._310p.worker.v2.sample.temperature import apply_temperature

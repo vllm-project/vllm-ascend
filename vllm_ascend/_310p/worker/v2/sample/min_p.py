@@ -13,9 +13,7 @@ def apply_min_p(
     min_p: torch.Tensor,
 ) -> None:
     min_p_rows = min_p[expanded_idx_mapping].to(dtype=torch.float32)
-    need = min_p_rows != 0.0
-    if not bool(need.any().item()):
-        return
     probs = torch.softmax(logits, dim=-1, dtype=torch.float32)
-    thresholds = probs.amax(dim=-1, keepdim=True) * min_p_rows.unsqueeze(-1)
-    logits.masked_fill_((probs < thresholds) & need.unsqueeze(-1), float("-inf"))
+    thresholds = probs.amax(dim=-1, keepdim=True).mul_(min_p_rows.unsqueeze(-1))
+    # Disabled rows have a zero threshold, so no probability falls below it.
+    logits.masked_fill_(probs < thresholds, float("-inf"))
