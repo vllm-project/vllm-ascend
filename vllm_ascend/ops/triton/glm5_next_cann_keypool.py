@@ -266,33 +266,35 @@ def _write_keypool_caches_kernel(
         input_row = row // INPUT_WIDTH * INPUT_STRIDE + row % INPUT_WIDTH
         dest = tl.load(writes + input_row).to(tl.int64)
         valid = (dest >= 0) & (dest // PAGE_ROWS < tail_blocks) & (dest % PAGE_ROWS < CAPACITY)
+        if not valid:
+            return
         if SPECULATIVE:
-            k = tl.load(key + row * KEY_STRIDE + cols, valid & (cols < HEAD_DIM), other=0)
-            g = tl.load(
-                gate + row * GATE_STRIDE + cols - HEAD_DIM, valid & (cols >= HEAD_DIM) & (cols < 2 * HEAD_DIM), other=0
-            )
+            k = tl.load(key + row * KEY_STRIDE + cols, cols < HEAD_DIM, other=0)
+            g = tl.load(gate + row * GATE_STRIDE + cols - HEAD_DIM, (cols >= HEAD_DIM) & (cols < 2 * HEAD_DIM), other=0)
             tail_value = tl.where(cols < HEAD_DIM, k, g)
         else:
-            source = tl.load(state_rows + input_row, valid, other=0).to(tl.int64)
-            tail_value = tl.load(state + source * 2 * HEAD_DIM + cols, valid & (cols < 2 * HEAD_DIM), other=0)
-        tl.store(tail + dest * 2 * HEAD_DIM + cols, tail_value, valid & (cols < 2 * HEAD_DIM))
+            source = tl.load(state_rows + input_row).to(tl.int64)
+            tail_value = tl.load(state + source * 2 * HEAD_DIM + cols, cols < 2 * HEAD_DIM, other=0)
+        tl.store(tail + dest * 2 * HEAD_DIM + cols, tail_value, cols < 2 * HEAD_DIM)
     else:
         pool_row = row - tail_rows
         slot = tl.load(slots + pool_row).to(tl.int64)
         valid = (slot >= 0) & (slot < cache_blocks * BLOCK_SIZE)
-        pool_value = tl.load(pooled + pool_row * POOLED_STRIDE + cols, valid & (cols < HEAD_DIM), other=0)
+        if not valid:
+            return
+        pool_value = tl.load(pooled + pool_row * POOLED_STRIDE + cols, cols < HEAD_DIM, other=0)
         if FP8:
             pool_value = pool_value.to(tl.float32)
             maximum = tl.max(tl.abs(pool_value), 0)
             scale = tl.where(maximum > 0, maximum / FP8_E4M3_MAX, 1.0)
             pool_value = pool_value / scale
-            tl.store(scale_cache + slot // BLOCK_SIZE * SCALE_STRIDE + slot % BLOCK_SIZE, scale, valid)
+            tl.store(scale_cache + slot // BLOCK_SIZE * SCALE_STRIDE + slot % BLOCK_SIZE, scale)
         address = cache + slot // BLOCK_SIZE * CACHE_STRIDE + slot % BLOCK_SIZE * HEAD_DIM + cols
-        tl.store(address, pool_value, valid & (cols < HEAD_DIM))
+        tl.store(address, pool_value, cols < HEAD_DIM)
         if INT8:
-            scale = tl.load(pooled_scales + pool_row, valid, other=1.0)
+            scale = tl.load(pooled_scales + pool_row)
             scale_address = scale_cache + slot // BLOCK_SIZE * SCALE_STRIDE + slot % BLOCK_SIZE
-            tl.store(scale_address, scale, valid)
+            tl.store(scale_address, scale)
 
 
 def write_keypool_caches(
