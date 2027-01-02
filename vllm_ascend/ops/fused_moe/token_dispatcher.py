@@ -31,9 +31,13 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_ma
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity, get_standard_mc2_capacity
+from vllm_ascend.ascend_forward_context import (
+    DENSITY_MC2_MIN_EP_SIZE,
+    get_mc2_tokens_capacity,
+    get_standard_mc2_capacity,
+)
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.lora.fused_moe import (
     all2all_lora_indices,
@@ -114,17 +118,24 @@ class MoETokenDispatcher(ABC, Generic[TMoECombineMetadata]):
 class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
     def __init__(self, *, fused_mc2: bool = False, **kwargs):
         super().__init__(**kwargs)
-        device_group = get_mc2_group().device_group
-        # TODO: Try local_rank = ep_group.rank_in_group
-        local_rank = torch.distributed.get_rank(group=device_group)
-        backend = device_group._get_backend(torch.device("npu"))
-        self.moe_all_to_all_group_name = backend.get_hccl_comm_name(local_rank)
-        self.ep_rank_id = get_mc2_group().rank_in_group
-        self.ep_world_size = get_mc2_group().world_size
+        mc2_group = get_mc2_group()
+        self.ep_rank_id = mc2_group.rank_in_group
+        self.ep_world_size = mc2_group.world_size
         profile = get_current_hardware_profile()
+        ascend_config = get_ascend_config()
+        # Looking up the name creates an HCCL communicator. Both dispatchers
+        # are constructed, but the density threshold only applies to ordinary MC2.
+        if fused_mc2:
+            can_use_mc2 = bool(ascend_config.enable_fused_mc2)
+        else:
+            can_use_mc2 = (
+                profile.moe_comm_policy is not MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY
+                or self.ep_world_size >= DENSITY_MC2_MIN_EP_SIZE
+            )
+        self._hccl_group_name = self._get_hccl_group_name() if self.ep_world_size > 1 and can_use_mc2 else None
         self.need_extra_args = profile.supports(HardwareCapability.MOE_DISPATCH_EXTRA_ARGS)
         self.need_shared_expert_args = profile.supports(HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS)
-        self.mc2_comm_alg = get_ascend_config().get_mc2_comm_alg()
+        self.mc2_comm_alg = ascend_config.get_mc2_comm_alg()
 
         # When enable hierarchical communication or A5 case, param `expert_scales` need to be passed in.
         self.need_expert_scale = self.mc2_comm_alg == "hierarchy"
@@ -158,12 +169,23 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         # excluded purely via elastic_info.
         self.fault_tolerance_enabled = vllm_config.parallel_config.enable_fault_tolerance
 
-    def refresh_hccl_group(self) -> None:
-        """Refresh MC2 communicator metadata after HCCL groups are recreated."""
+    @staticmethod
+    def _get_hccl_group_name() -> str:
         device_group = get_mc2_group().device_group
         local_rank = torch.distributed.get_rank(group=device_group)
         backend = device_group._get_backend(torch.device("npu"))
-        self.moe_all_to_all_group_name = backend.get_hccl_comm_name(local_rank)
+        return backend.get_hccl_comm_name(local_rank)
+
+    @property
+    def moe_all_to_all_group_name(self) -> str:
+        if self._hccl_group_name is None:
+            self._hccl_group_name = self._get_hccl_group_name()
+        return self._hccl_group_name
+
+    def refresh_hccl_group(self) -> None:
+        """Refresh only communicators that were in use before sleep."""
+        if self._hccl_group_name is not None:
+            self._hccl_group_name = self._get_hccl_group_name()
 
     def get_dispatch_mc2_kwargs(
         self,
@@ -541,11 +563,6 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
             assert self.local_expert_indices[i] == self.local_expert_indices[i + 1] - 1, (
                 "local_expert_indices must be continuous"
             )
-
-        # TODO: Try local_rank = ep_group.rank_in_group
-        local_rank = torch.distributed.get_rank(group=self.ep_group)
-        backend = self.ep_group._get_backend(torch.device("npu"))
-        self.moe_all_to_all_group_name = backend.get_hccl_comm_name(local_rank)
 
     def _get_split_copy_state(self, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor, torch.npu.Event]:
         if (

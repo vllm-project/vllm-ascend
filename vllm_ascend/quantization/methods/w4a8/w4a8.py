@@ -27,7 +27,6 @@ from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, draft_megamoe_requires_mxfp, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import enable_fusion_gmmswigluquant
@@ -157,15 +156,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 raise ValueError(
                     f"ModelSlim W4A8 MoE TP size ({self.tp_size}) must divide {_MODELSLIM_SCALE_BIAS_PARTITIONS}."
                 )
-
-        try:
-            device_group = get_mc2_group().device_group
-            # TODO: Try local_rank = ep_group.rank_in_group
-            local_rank = torch.distributed.get_rank(group=device_group)
-            backend = device_group._get_backend(torch.device("npu"))
-            self.moe_all_to_all_group_name = backend.get_hccl_comm_name(local_rank)
-        except AttributeError:
-            self.moe_all_to_all_group_name = ""
 
     def get_weight(
         self, num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype

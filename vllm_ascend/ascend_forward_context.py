@@ -51,6 +51,7 @@ _MRV2_DRAFT_ROUTING_CONFIG: ContextVar[VllmConfig | None] = ContextVar("_MRV2_DR
 _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
 _DISPATCH_FFN_COMBINE_TOKENS_PER_RANK_LIMIT = 512
 _MC2_TOKENS_PER_RANK_LIMIT = 512
+DENSITY_MC2_MIN_EP_SIZE = 16
 
 
 def _is_decode_only_node(vllm_config: VllmConfig) -> bool:
@@ -430,7 +431,7 @@ def _select_capacity_and_expert_density_moe_comm_method(
     num_experts_per_device = num_experts // ep_world_size
     if (
         num_experts_per_device <= 24
-        and ep_world_size >= 16
+        and ep_world_size >= DENSITY_MC2_MIN_EP_SIZE
         and (num_tokens is None or num_tokens <= mc2_tokens_capacity)
     ):
         return MoECommType.MC2

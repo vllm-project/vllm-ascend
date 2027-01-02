@@ -107,7 +107,8 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.mock_get_standard_mc2_capacity = self.standard_mc2_capacity_patch.start()
 
         self.mc2_group = MagicMock()
-        self.mc2_group.device_group.return_value._get_backend.return_value.get_hccl_comm_name.return_value = "hccl_123"
+        self.get_comm_name = self.mc2_group.device_group._get_backend.return_value.get_hccl_comm_name
+        self.get_comm_name.return_value = "hccl_123"
         self.mc2_group.rank_in_group = 0
         self.mc2_group.world_size = 8
         self.mc2_group_patch = patch(
@@ -131,7 +132,7 @@ class TestTokenDispatcherWithMC2(TestBase):
             "vllm_ascend.ops.fused_moe.token_dispatcher.get_current_hardware_profile",
             return_value=get_hardware_profile(AscendDeviceType.A3),
         )
-        self.hardware_profile_patch.start()
+        self.mock_hardware_profile = self.hardware_profile_patch.start()
 
         # Mock get_ascend_config()
         mock_ascend_config = MagicMock()
@@ -170,6 +171,46 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.assertEqual(self.dispatcher.ep_world_size, 8)
         self.assertTrue(self.dispatcher.need_extra_args)
         self.assertEqual(self.dispatcher.global_bs, 0)
+        self.get_comm_name.assert_called_once_with(0)
+
+    @patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_mc2_tokens_capacity", return_value=128)
+    def test_hccl_group_lifecycle_by_dispatcher(self, _capacity):
+        # Both dispatchers are registered for the same model configuration.
+        for device, ep_size, enable_fused_mc2, ordinary_eager, fused_eager in (
+            (AscendDeviceType.A3, 1, 1, False, False),
+            (AscendDeviceType.A2, 2, 0, False, False),
+            (AscendDeviceType.A2, 2, 1, False, True),
+            (AscendDeviceType.A2, 15, 0, False, False),
+            (AscendDeviceType.A2, 16, 0, True, False),
+            (AscendDeviceType.A2, 16, 1, True, True),
+            (AscendDeviceType.A3, 2, 0, True, False),
+        ):
+            self.mock_hardware_profile.return_value = get_hardware_profile(device)
+            self.mc2_group.world_size = ep_size
+            self.mock_ascend_config.enable_fused_mc2 = enable_fused_mc2
+            for fused, eager in ((False, ordinary_eager), (True, fused_eager)):
+                with self.subTest(device=device, ep_size=ep_size, enabled=enable_fused_mc2, fused=fused):
+                    self.get_comm_name.reset_mock()
+                    self.get_comm_name.side_effect = ["initial", "restored"]
+                    dispatcher = TokenDispatcherWithMC2(fused_mc2=fused)
+                    if eager:
+                        self.get_comm_name.assert_called_once_with(0)
+                    else:
+                        dispatcher.refresh_hccl_group()
+                        self.get_comm_name.assert_not_called()
+                    self.assertEqual(dispatcher.moe_all_to_all_group_name, "initial")
+                    self.get_comm_name.assert_called_once_with(0)
+                    dispatcher.refresh_hccl_group()
+                    self.assertEqual(dispatcher.moe_all_to_all_group_name, "restored")
+
+    def test_deferred_mc2_lookup_propagates_hccl_failure(self):
+        self.mock_hardware_profile.return_value = get_hardware_profile(AscendDeviceType.A2)
+        self.mc2_group.world_size = 2
+        self.mock_ascend_config.enable_fused_mc2 = 0
+        self.get_comm_name.side_effect = RuntimeError("hcclGetRootInfo failed")
+        dispatcher = TokenDispatcherWithMC2()
+        with self.assertRaisesRegex(RuntimeError, "hcclGetRootInfo"):
+            _ = dispatcher.moe_all_to_all_group_name
 
     def test_lmhead_sync_keeps_dispatch_and_combine_masks_paired(self):
         for lmhead in (False, True):
@@ -808,14 +849,6 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         self.mock_ep_group_prop = patcher1.start()
         self.mock_ep_rank_prop = patcher2.start()
         self.mock_ep_size_prop = patcher3.start()
-
-        # TokenDispatcherWithAll2AllV obtains the local rank while building
-        # the HCCL group name.  A MagicMock group alone is not sufficient on
-        # vLLM v0.26.0: torch.distributed.get_rank still attempts to resolve
-        # the uninitialized default process group first.
-        patcher_rank = patch("torch.distributed.get_rank", return_value=0)
-        self.mock_get_rank = patcher_rank.start()
-        self.addCleanup(patcher_rank.stop)
 
         # Mock torch_npu.npu_moe_token_permute
         patcher4 = patch("torch_npu.npu_moe_token_permute", create=True)

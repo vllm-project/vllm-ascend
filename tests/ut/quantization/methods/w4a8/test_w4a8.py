@@ -23,9 +23,7 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
     output_size = 56
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config")
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_mc2_group")
-    @patch("torch.distributed.get_rank", return_value=0)
-    def setUp(self, mock_get_rank, mock_get_mc2_group, get_current_vllm_config):
+    def setUp(self, get_current_vllm_config):
         mock_vllm_config = Mock()
         mock_vllm_config.quant_config = Mock(quant_description={"group_size": 0})
         mock_vllm_config.quant_config.get_name.return_value = ASCEND_QUANTIZATION_METHOD
@@ -493,8 +491,6 @@ class TestAscendW4A8DynamicFusedMoEEpFalseDpTp(TestBase):
                 "vllm_ascend.quantization.methods.w4a8.w4a8.get_tensor_model_parallel_world_size",
                 return_value=tp_size,
             ),
-            patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_mc2_group"),
-            patch("torch.distributed.get_rank", return_value=0),
         ):
             return AscendW4A8DynamicFusedMoEMethod()
 
