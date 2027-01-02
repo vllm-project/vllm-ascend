@@ -322,6 +322,7 @@ jobs:
       vllm_ascend_branch: ${{ matrix.vllm_ascend_branch }}
       replicas: 1
       size: ${{ matrix.test_config.size }}
+      high_memory: ${{ matrix.test_config.high_memory == true }}
       config_file_path: ${{ matrix.test_config.config_file_path }}
       config_base_path: ${{ matrix.test_config.config_base_path }}
       tests: ${{ matrix.test_config.tests }}

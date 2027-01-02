@@ -5,8 +5,18 @@ import pytest
 from tools import aisbench
 
 
-@pytest.mark.parametrize("reasoning_effort", [None, "low"])
-def test_request_config_reasoning_effort(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reasoning_effort: str | None):
+@pytest.mark.parametrize(
+    ("task_type", "reasoning_effort", "cache_salt"),
+    [
+        ("accuracy", None, None),
+        ("accuracy", "low", None),
+        ("performance", None, "p-formal"),
+        ("performance", None, None),
+    ],
+)
+def test_request_config_generation_kwargs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, task_type, reasoning_effort, cache_salt
+):
     request_conf = tmp_path / "vllm_api_general_chat.py"
     request_conf.write_text(
         "model='test',\n"
@@ -39,7 +49,10 @@ def test_request_config_reasoning_effort(tmp_path: Path, monkeypatch: pytest.Mon
         repetition_penalty=None,
         thinking=True,
         reasoning_effort=reasoning_effort,
-        task_type="accuracy",
+        task_type=task_type,
+        cache_salt=cache_salt,
+        model_path="/model",
+        request_rate=0,
         temperature=None,
         no_pred=False,
     )
@@ -52,6 +65,11 @@ def test_request_config_reasoning_effort(tmp_path: Path, monkeypatch: pytest.Mon
         assert "reasoning_effort=" not in content
     else:
         assert 'reasoning_effort="low"' in content
+    if cache_salt is None:
+        assert "cache_salt=" not in content
+    else:
+        assert f"generation_kwargs=dict(\n            cache_salt={cache_salt!r}," in content
+        assert "ignore_eos=True," in content
 
 
 _SYNTHETIC_TOKENID_TEMPLATE = """from ais_bench.benchmark.datasets import SyntheticDataset
