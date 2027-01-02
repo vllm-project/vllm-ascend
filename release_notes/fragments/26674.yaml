@@ -1,0 +1,10 @@
+pr: 26674
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup failure when fine-grained tensor parallelism
+      (`finegrained_tp_config`, for example `embedding_tensor_parallel_size` or
+      `lmhead_tensor_parallel_size`) was combined with external data parallelism or prefill
+      context parallelism: the engine aborted during startup with a `RuntimeError` while
+      creating the tensor-parallel groups. No configuration change is required, and
+      deployments that use only data and tensor parallelism are unaffected.
