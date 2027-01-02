@@ -1,0 +1,9 @@
+pr: 29718
+entries:
+  - category: performance
+    text: >-
+      Min-P sampling reduces long-vocabulary filtering latency on Atlas A2 by
+      accumulating vocabulary maxima before a single reduction. Isolated ACL
+      graph measurements showed 23–47% lower median operator latency across
+      the tested shapes. No configuration change is required.
+    hardware: [A2]

@@ -157,6 +157,8 @@ class HardwareCapability(Enum):
     # TODO: A5 performance is pending validation because A5 hardware is unavailable;
     # add A5 performance results and enable this capability once hardware is available.
     FUSED_CATEGORICAL_SAMPLING = auto()
+    # Accumulate Min-P vocabulary maxima across tiles before reducing the row.
+    MIN_P_VECTOR_REDUCTION = auto()
     # Use npu_rotary_mul with adjacent pairs (rotary_mode="interleave").
     FUSED_ROTARY_MUL_INTERLEAVE = auto()
     # The fused dequant-SwiGLU-quant V2 operator rejects a zero clamp limit (EZ0026).
@@ -523,6 +525,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.ENGRAM_ROTATED_GATE,
                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
+                HardwareCapability.MIN_P_VECTOR_REDUCTION,
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
                 HardwareCapability.RMS_NORM_CAST,
