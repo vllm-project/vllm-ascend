@@ -175,7 +175,7 @@ extra:
   vllm_version: v0.35.0
   vllm_ascend_version: v0.35.0rc2
   # Stable documentation target used by the developer-preview banner.
-  stable_vllm_ascend_version: v0.30.0
+  stable_vllm_ascend_version: v0.34.0
   # PyPI versions omit the leading "v" and are used by installation commands/tests.
   release_vllm_ascend_version: 0.35.0rc2
   release_vllm_version: 0.35.0

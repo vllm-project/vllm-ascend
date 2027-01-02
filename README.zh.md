@@ -27,16 +27,17 @@ vLLM Ascend Plugin
 ---
 *最新消息* 🔥
 
+- [2027/01] 我们发布了新的正式版本 [v0.34.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.34.0)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.34.0/)开始在 Ascend 上部署 vLLM Ascend Plugin。
 - [2026/12] 我们发布了新的候选版本 [v0.35.0rc2](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.35.0rc2)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.35.0rc/)开始在 Ascend 上部署 vLLM Ascend Plugin。
 - [2026/12] 我们发布了新的补丁版本 [v0.30.0.post2](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/)开始在 Ascend 上部署 vLLM Ascend Plugin。
 - [2026/10] 我们发布了新的正式版本 [v0.30.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/)开始在 Ascend 上部署 vLLM Ascend Plugin。
 - [2026/08] 我们发布了新的正式版本 [v0.23.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.23.0)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.23.0/)开始在 Ascend 上部署 vLLM Ascend Plugin。
 - [2026/05] 我们发布了新的正式版本 [v0.18.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.18.0)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.18.0/)开始在 Ascend 上部署vLLM Ascend Plugin。
-- [2026/02] 我们发布了新的正式版本 [v0.13.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.13.0)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.13.0/)开始在 Ascend 上部署vLLM Ascend Plugin。
 
 <details>
 <summary>更多内容</summary>
 
+- [2026/02] 我们发布了新的正式版本 [v0.13.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.13.0)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.13.0/)开始在 Ascend 上部署vLLM Ascend Plugin。
 - [2025/12] 我们发布了新的正式版本 [v0.11.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.11.0)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.11.0/)开始在Ascend上部署vLLM Ascend Plugin。
 - [2025/09] 我们发布了新的正式版本 [v0.9.1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.9.1)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.9.1/user_guide/feature_guide/Large_Scale_Expert_Parallelism.html)开始在Ascend上部署大型专家并行 (EP)。
 - [2025/08] 我们与vLLM和腾讯合作举办了[vLLM北京Meetup](https://mp.weixin.qq.com/s/7n8OYNrCC_I9SJaybHA_-Q)！请查阅[活动幻灯片](https://drive.google.com/drive/folders/1Pid6NSFLU43DZRi0EaTcPgXsAzDvbBqF)。
@@ -94,7 +95,8 @@ vLLM 昇腾插件 (`vllm-ascend`) 是一个由社区维护的让vLLM在 Huawei A
 | Version    | Release type | Doc                                  |
 |------------|--------------|--------------------------------------|
 | v0.35.0rc2 | 候选版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.35.0rc/getting_started/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.35.0rc/getting_started/installation.html)了解更多 |
-| v0.30.0.post2 | 最新正式/稳定版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/installation.html)了解更多 |
+| v0.34.0 | 最新正式/稳定版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.34.0/getting_started/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.34.0/getting_started/installation.html)了解更多 |
+| v0.30.0.post2 | 正式/稳定版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/installation.html)了解更多 |
 | v0.30.0 | 正式/稳定版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/installation.html)了解更多 |
 | v0.23.0 | 正式/稳定版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.23.0/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.23.0/installation.html)了解更多 |
 
@@ -114,6 +116,7 @@ vllm-ascend有主干分支和开发分支。
 | releases/v0.18.0 | Maintained   | 基于vLLM v0.18.0版本CI看护 |
 | releases/v0.23.0 | Maintained   | 基于vLLM v0.23.0版本CI看护 |
 | releases/v0.30.0 | Maintained   | 基于vLLM v0.30.0版本CI看护 |
+| releases/v0.34.0 | Maintained   | 基于vLLM v0.34.0版本CI看护 |
 | rfc/<feature-name> | Maintained   | 为协作创建的[特性分支](https://docs.vllm.ai/projects/ascend/zh-cn/latest/community/versioning_policy.html#_7) |
 
 请参阅[版本策略](https://docs.vllm.ai/projects/ascend/zh-cn/latest/community/versioning_policy.html)了解更多详细信息。
