@@ -41,6 +41,8 @@
       the legacy DFlash path uses `sample_from_anchor=False`,
       `num_query_per_req = num_speculative_steps + 1`,
       and sample row `s` maps to query offset `s + 1`.
+      With `sample_from_anchor=True`, sample row `s` maps to query offset
+      `s`, so the anchor contributes the first sample.
 - **Algorithm flow**:
   1. Use `num_reqs_override` if given, otherwise `input_batch.num_reqs`.
      Find the maximum scheduled context length among those requests.
@@ -55,8 +57,8 @@
   6. Independently split `num_speculative_steps` across the same workers and write `sample_indices`, `sample_pos`, and `sample_idx_mapping`.
   7. Worker 0 writes the per-request scalar outputs `query_start_loc`, `seq_lens`, `temperature`, and `seeds`.
   8. Flatten the complete launch grid and quotient/remainder-balance graph-safety padding for `query_start_loc`, `seq_lens`, sample buffers, and `query_slot_mapping`.
-- **Supported modes**: Atlas A2, Atlas A3, and Ascend 950. This change was
-  validated on Atlas A3.
+- **Supported modes**: Atlas A2, Atlas A3, and Ascend 950. The original
+  kernel was validated on Atlas A3.
 
 ## Parameters
 
@@ -68,7 +70,7 @@
 | `context_slot_mapping` | Output | Physical KV slot for each target context token | int32 | dense tensor |
 | `sample_indices` | Output | Flattened query-row indices selected from DFlash hidden states for sampling | int64 | dense tensor |
 | `sample_pos` | Output | Absolute position corresponding to each speculative sample | int64 | dense tensor |
-| `sample_idx_mapping` | Output | Maps each speculative sample to its persistent request-state index; padded entries are `-1` | int32 | dense tensor |
+| `sample_idx_mapping` | Output | Maps each speculative sample to its persistent request-state index; padded entries are `-1` | int64 or int32 | dense tensor |
 | `temperature` | Output | Per-request-state sampling temperatures copied from `input_temperature` | float32 | dense tensor |
 | `seeds` | Output | Per-request-state sampling seeds copied from `input_seeds` | int64 | dense tensor |
 | `input_batch` | Input | Target-batch metadata; the launcher reads `num_reqs`, `num_scheduled_tokens`, `positions`, `query_start_loc`, and `idx_mapping` | `InputBatch` | N/A |
@@ -107,7 +109,7 @@
 - `num_sampled` and `num_rejected` are int32 and contain at least `num_reqs` entries. The upstream DFlash path supplies `0 <= num_rejected[req] < ctx_len[req]`; when `num_sampled[req] == 0` during chunked prefill, `num_rejected[req] == 0`.
 - `last_sampled`, `next_prefill_tokens`, `input_temperature`, and `input_seeds` contain at least `max_num_reqs` request-state entries.
 - `block_table` is int32 with shape `[max_num_reqs, max_num_blocks]` and contains manager block IDs; its matching `block_size` must be positive.
-- `query_slot_mapping` and `context_slot_mapping` are int32. Query/context positions and `sample_indices`/`sample_pos` are int64. `sample_idx_mapping` is int32.
+- `query_slot_mapping` and `context_slot_mapping` are int32. Query/context positions and `sample_indices`/`sample_pos` are int64. Warmup uses int64 for `input_batch.idx_mapping` and `sample_idx_mapping`. Direct calls with int32 mappings use a different Triton signature.
 - The legacy DFlash path uses `sample_from_anchor=False` and `num_query_per_req == num_speculative_steps + 1`.
 - Normally `num_reqs * num_query_per_req <= max_num_tokens`. When `speculative_config.prefill_context_kv_only=True` allows `num_reqs * num_query_per_req > max_num_tokens`, the kernel and launcher enforce an overflow clamp with the following caller contract:
     - **Consumable outputs for context-only callers**: `context_positions[:num_target_tokens]` and `context_slot_mapping[:num_target_tokens]` are written in full and remain valid for context KV precompute.
@@ -127,6 +129,27 @@ The worker adapter passes the upstream `block_stride` argument by keyword.
 Each draft group supplies a manager block table and its matching
 `block_size`.
 
+## JIT warmup
+
+With `kernel_config.enable_jit_warmup=True` (the default), the worker
+registers this kernel after draft KV cache setup and before graph capture.
+Only speculators that use DFlash input preparation participate, including
+DFlash and DSpark. EAGLE and MTP skip this registration.
+
+For each draft KV cache group, warmup uses the group's manager block size
+and physical block stride, the draft's DCP size, local rank and interleave,
+and the active sampling layout, including `sample_from_anchor` and
+`num_query_per_req`. It covers all eight context tile widths
+(`BLOCK_SIZE` from 2 through 256 in powers of two). The registry deduplicates
+identical keys across groups. The launcher selects the tile width for
+each batch, with a maximum of 256 context elements per worker.
+
+The block table's row stride, `block_table.stride(0)`, is a separate
+runtime argument marked `do_not_specialize`. Changing its value alone
+does not require another variant. Changes to pointer dtypes, alignment
+or other specialization inputs can still trigger compilation. With warmup
+disabled, Triton compiles uncached variants on first use.
+
 ## Origin and Differences
 
 - **Origin**: Optimized from the legacy DFlash `prepare_dflash_inputs` / `_prepare_dflash_inputs_kernel` behavior already adapted in vLLM-Ascend before the vLLM 0.29.0 upgrade.
@@ -138,6 +161,14 @@ Each draft group supplies a manager block table and its matching
     - CP-aware rank ownership and slot lookup both use manager blocks.
 
 ## Test Cases
+
+The CPU tests cover tile selection and warmup registration.
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q \
+  tests/ut/ops/test_prepare_dflash_inputs_launch.py \
+  tests/ut/model_executor/warmup/test_jit_warmup_dflash.py
+```
 
 The accuracy tests check the optimized Triton launcher directly and exercise the upstream entry point for DCP and null manager blocks.
 
