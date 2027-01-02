@@ -1,0 +1,21 @@
+{
+  "name": "vllm-ascend",
+  "version": "0.1.0",
+  "description": "Agent skills for running and contributing to vLLM on Huawei Ascend NPUs: install and serve, additional-config, model adaptation, testing, and release workflows.",
+  "author": {
+    "name": "vLLM Ascend",
+    "url": "https://github.com/vllm-project/vllm-ascend"
+  },
+  "homepage": "https://docs.vllm.ai/projects/ascend/en/latest/",
+  "repository": "https://github.com/vllm-project/vllm-ascend",
+  "license": "Apache-2.0",
+  "keywords": [
+    "vllm",
+    "ascend",
+    "npu",
+    "inference",
+    "huawei",
+    "cann"
+  ],
+  "skills": "./.agents/skills/"
+}
