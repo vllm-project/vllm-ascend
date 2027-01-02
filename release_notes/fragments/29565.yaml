@@ -1,0 +1,4 @@
+pr: 29565
+entries:
+  - category: bugfix
+    text: Fixed an Ascend A3 device error during variable-length gated delta rule prefill when callers supplied sequence boundaries without precomputed chunk metadata.

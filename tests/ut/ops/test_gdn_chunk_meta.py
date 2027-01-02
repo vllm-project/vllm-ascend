@@ -244,7 +244,9 @@ def test_chunk_gated_delta_rule_fwd_threads_prebuilt_chunk_offsets(
     assert head_sharded_calls == []
 
 
-def test_chunk_gated_delta_rule_fwd_uses_prebuilt_metadata_without_runtime_tolist(
+@pytest.mark.parametrize("prebuilt", [True, False])
+def test_chunk_gated_delta_rule_fwd_passes_host_indices(
+    prebuilt: bool,
     monkeypatch: pytest.MonkeyPatch,
 ):
     prebuilt_meta = type(
@@ -303,14 +305,15 @@ def test_chunk_gated_delta_rule_fwd_uses_prebuilt_metadata_without_runtime_tolis
     monkeypatch.setattr(
         torch.ops._C_ascend,
         "chunk_fwd_o_vllm",
-        lambda *args, **kwargs: _DummyTensor("o_ascend"),
+        lambda *args, **kwargs: captured.update(output_indices=kwargs["chunk_indices"]) or _DummyTensor("o_ascend"),
         raising=False,
     )
-    monkeypatch.setattr(
-        torch.Tensor,
-        "tolist",
-        lambda self: pytest.fail("runtime should not convert device tensors to host tuples"),
-    )
+    if prebuilt:
+        monkeypatch.setattr(
+            torch.Tensor,
+            "tolist",
+            lambda self: pytest.fail("runtime should not convert device tensors to host tuples"),
+        )
 
     chunk.chunk_gated_delta_rule_fwd(
         q=q,
@@ -322,11 +325,11 @@ def test_chunk_gated_delta_rule_fwd_uses_prebuilt_metadata_without_runtime_tolis
         initial_state=initial_state,
         output_final_state=False,
         cu_seqlens=torch.tensor([0, 4, 7], dtype=torch.int32),
-        prebuilt_meta=prebuilt_meta,
+        prebuilt_meta=prebuilt_meta if prebuilt else None,
     )
 
     assert captured["cu_seqlens"] == prebuilt_meta.cu_seqlens_host
-    assert captured["chunk_indices"] == prebuilt_meta.chunk_indices_chunk64_host
+    assert captured["chunk_indices"] == captured["output_indices"] == prebuilt_meta.chunk_indices_chunk64_host
     assert captured["save_new_value"] is True
     assert captured["use_exp2"] is False
     assert captured["transpose_state_layout"] is False
