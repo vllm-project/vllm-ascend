@@ -77,7 +77,7 @@ normal lazy compilation behavior.
 ## Validation
 
 The nightly E2E case is
-`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_kimi_pixel_norm.py`.
+`tests/e2e/pull_request/ops/singlecard_ops/triton/test_kimi_pixel_norm.py`.
 It checks both output dtypes, all pixel values against the CPU reference, empty
 inputs, both dispatch boundaries, large inputs, invalid metadata, dtype/device
 lifecycle, changing graph inputs and a shared dynamic Torch compile graph.
@@ -87,7 +87,7 @@ file does not clear or isolate Triton compilation caches, so this case does not
 independently establish cold-cache compilation coverage.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_kimi_pixel_norm.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_kimi_pixel_norm.py
 ```
 
 CPU unit tests are in

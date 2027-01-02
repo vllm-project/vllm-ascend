@@ -95,8 +95,6 @@ curated_tests:
 # of paying for a runner slot that executes nothing. Move the file back into
 # rotation once the underlying issue is fixed, and remove it from this list.
 skip_tests:
-  # Temporarily skipped: intermittent output mismatch with MRV2 + PP; investigating.
-  - tests/e2e/pull_request/four_card/model_runner_v2/test_kvpp_pp.py
   # Temporarily skipped: the precision check in test_graph_mode.py is
   # unstable; re-enable once the graph mode precision issue is fixed.
   - tests/e2e/pull_request/four_card/test_graph_mode.py
@@ -106,8 +104,6 @@ skip_tests:
   - tests/e2e/pull_request/one_card/model_runner_v2/test_uva.py
   # Temporarily skipped due to flaky failures, pending investigation
   - tests/e2e/pull_request/two_card/test_qwen3_performance.py
-  # Temporarily skipped: this test is currently broken
-  - tests/e2e/pull_request/two_card/lora/test_llama32_lora_tp2.py
   # Temporarily skipped: capture/replay metrics unstable
   - tests/e2e/pull_request/two_card/aclgraph/test_aclgraph_capture_replay.py
   # Temporarily skipped: this test is currently broken
@@ -154,9 +150,9 @@ accuracy_tests:
 runner_mapping:
   # Qwen MXFP weight export and inference require Ascend 950.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8\.py$:
-    default: a5-4
+    default: a5-2
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp8\.py$:
-    default: a5-4
+    default: a5-2
   # Step5's IndexerRegionScore implementation requires Ascend 950.
   # TP2 uses two A5 devices.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc\.py$:
@@ -233,6 +229,11 @@ runner_mapping:
   tests/e2e/pull_request/two_card/ops:
     default: a3-2-ops
     also: a5-1
+  # Gemma 4 full attention requires flash_attn_npu_3; isolate it in its own
+  # partition so installing flash-attn-npu does not affect co-located A3 tests
+  # (e.g. DFlash/DSpark).
+  tests/e2e/pull_request/two_card/test_gemma4\.py$:
+    default: a3-2-gemma4
   tests/e2e/pull_request/two_card:
     default: a3-2
     310p: 310p-2
@@ -278,6 +279,10 @@ partition:
   a3-2:
     runner_label: linux-aarch64-a3-800i-2
     count: 5
+  # Dedicated A3 2-card partition for Gemma 4 so flash-attn-npu stays isolated.
+  a3-2-gemma4:
+    runner_label: linux-aarch64-a3-800i-2
+    count: 1
   # One A3 2-card runner. The run script pins one pytest process to each card.
   a3-2-ops:
     runner_label: linux-aarch64-a3-2

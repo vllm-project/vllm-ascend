@@ -497,7 +497,10 @@ def test_prefill_fuses_raw_gate_and_updates_v_first_state(lower_bound):
     chunk_kda_fwd = MagicMock(return_value=(output, final_state, *([None] * 10)))
 
     with (
-        patch("vllm.third_party.flash_linear_attention.ops.l2norm.l2norm_fwd", side_effect=lambda x: x),
+        patch(
+            "vllm.third_party.flash_linear_attention.ops.l2norm.l2norm_fwd",
+            side_effect=lambda x: nn.functional.normalize(x, dim=-1),
+        ),
         patch("vllm_ascend.ops.kda.chunk_kda_fwd", new=chunk_kda_fwd),
     ):
         actual = attention._run_prefill(
@@ -513,6 +516,11 @@ def test_prefill_fuses_raw_gate_and_updates_v_first_state(lower_bound):
         )
 
     assert actual is output
+    torch.testing.assert_close(chunk_kda_fwd.call_args.args[0], q / q.norm(dim=-1, keepdim=True))
+    torch.testing.assert_close(chunk_kda_fwd.call_args.args[1], k / k.norm(dim=-1, keepdim=True))
+    assert chunk_kda_fwd.call_args.args[6] == 64
+    assert chunk_kda_fwd.call_args.kwargs["use_qk_l2norm_in_kernel"] is False
+    assert chunk_kda_fwd.call_args.kwargs["use_beta_sigmoid_in_kernel"] is False
     assert chunk_kda_fwd.call_args.args[3] is raw_gate
     assert chunk_kda_fwd.call_args.kwargs["use_gate_in_kernel"] is True
     assert chunk_kda_fwd.call_args.kwargs["state_v_first"] is True

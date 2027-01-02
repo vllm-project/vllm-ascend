@@ -2632,6 +2632,20 @@ Refer to [vLLM Benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 >
 > For complete startup commands and parameter descriptions, please refer to the deployment examples in [Section 5](#5-online-service-deployment).
 
+#### Table 3: A2 Multi-Node DP Co-located Deployment
+
+The A2 example in [Section 5.1](#51-multi-node-online-deployment) runs a co-located `DP4/TP8` topology across four Atlas 800I A2 nodes, with `--data-parallel-size-local 1` on every node. It is not part of the PD-disaggregated Tables 1 and 2 above, so its batching configuration is summarized separately here.
+
+| Configuration | NPUs | TP | DP | Max Num Seqs | Max Num Batched Tokens | Max Model Len | Effective Cluster Concurrency |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A2, DP4/TP8 co-located (4 nodes) | 32 (4 A2 nodes) | 8 | 4 | 16 | 4096 | 135000 | 64 |
+
+> `Effective Cluster Concurrency` is `Max Num Seqs` x `DP`: each DP rank admits at most `--max-num-seqs` sequences, so the cluster-wide admission ceiling is their product. For the A2 example this is `16 x 4 = 64`.
+>
+> Requests beyond this ceiling stay in the waiting queue. Waiting time is counted in TTFT and TPOT, so a client concurrency far above 64 measures queueing latency rather than model throughput, and the resulting numbers should not be read as the throughput ceiling of the deployment.
+>
+> To serve a higher concurrency, raise `--max-num-seqs` rather than relying on the queue. Each additional sequence reserves KV cache, so validate the new value against `--max-model-len` and the KV cache capacity reported at startup (see the `Maximum concurrency for L tokens per request` logging noted in [Section 5.1](#51-multi-node-online-deployment)) before adopting it as a default. Long-context workloads tolerate a smaller increase than short-sequence ones.
+
 ### 9.2 Tuning Guidelines
 
 #### 9.2.1 General Tuning Reference
@@ -2659,6 +2673,7 @@ A: For 950PR&950DT products, the W4A4C8 weights of `DeepSeek-V4-Pro-0813` are qu
 - **C8 (FP8 KV cache)**: C8 is a dynamic quantization applied to the KV cache during inference. On 950PR&950DT products, the KV cache is quantized to FP8 (not INT8). It is unrelated to the parameters stored in the weight checkpoint and is controlled only by the serving configuration. DeepSeek-V4-Flash and DeepSeek-V4-Pro share exactly the same C8 scheme:
     - **Attention KV cache** (FP8 by default on 950PR&950DT products; switch back to BF16 with `--kv-cache-dtype bfloat16`): the compressed KV latent, which serves as both K and V, is dynamically quantized per 64-element tile to FP8 (E4M3) with a shared E8M0 scale per tile; the RoPE part of the KV cache stays in BF16, and Q is not quantized.
     - **Indexer cache** (enabled with `--attention_config.indexer_kv_dtype fp8`): both indexer Q and K are first rotated by a Hadamard matrix to spread outliers, and then dynamically quantized per token to FP8 (E4M3) with per-token FP32 scales.
+    - **MXFP4 indexer cache** (optional on 950PR&950DT products, enabled with `--attention_config.indexer_kv_dtype mxfp4`): the same rotated indexer Q and K use the microscaling FP4 format instead — packed E2M1 values with one E8M0 scale per 32 elements. Each row shrinks from 132 to 68 bytes, while the page keeps the compressed-state size so the cache stays in the same KV cache group and the total KV capacity is unchanged; top-k selection follows the same TND/PA_BBND contract as the FP8 path. `auto` still selects FP8, A2/A3 do not support this option, and both PD roles must use the same value.
 
 For W4A4C8 accuracy scores, see [Accuracy Evaluation](#7-accuracy-evaluation).
 

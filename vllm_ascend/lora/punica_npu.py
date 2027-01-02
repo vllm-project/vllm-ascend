@@ -36,7 +36,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._use_triton_lora = ascend_device_type in (AscendDeviceType.A3, AscendDeviceType.A5)
         self._use_torch_ops = not self._use_triton_lora and (
             not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS)
-            or (self.lora_config is not None and self.lora_config.max_lora_rank >= 128)
+            # Match the ranks supported by the BGMV and SGMV expand kernels.
+            or (self.lora_config is not None and self.lora_config.max_lora_rank not in (8, 16, 32, 64))
         )
         ops: ModuleType
         if self._use_triton_lora:
@@ -69,7 +70,15 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         )
         # The existing single-slot packed optimization is separate from
         # the general BGMV / SGMV backend.
-        self._single_lora_slot = ascend_device_type in {AscendDeviceType.A2, AscendDeviceType.A3} and single_lora_slot
+        self._single_lora_slot = (
+            ascend_device_type
+            in {
+                AscendDeviceType.A2,
+                AscendDeviceType.A3,
+                AscendDeviceType._310P,
+            }
+            and single_lora_slot
+        )
         self._single_lora_mask = None
         self._wrapper_id = next(_LORA_WRAPPER_IDS)
         _LORA_WRAPPERS[self._wrapper_id] = self
@@ -103,6 +112,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             vocab_size,
             **kwargs,
         )
+        if not self._use_triton_lora and not self._use_torch_ops:
+            # Narrow expand gathers weights for every row in the graph bucket.
+            self._token_lora_indices[self.indices_len[0] :].fill_(-1)
         if self._use_triton_lora:
             # Upstream updates only the live prefixes. Invalidate retired rows
             # before replaying a graph whose bucket includes padding.
@@ -252,6 +264,24 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         computation, which is suitable for the
         GEMM of lora'b.
         """
+
+        # TP can split a projection below the rank accepted by the direct
+        # expand op. Keep slot selection on device during graph replay.
+        if y_slice_size < x.size(-1) and not self._use_torch_ops and not self._use_triton_lora:
+            if self.is_prefill and self.no_lora:
+                return
+            from vllm.lora.ops import torch_ops
+
+            torch_ops.bgmv_expand_slice(
+                x,
+                w_t_all[:, :, :y_slice_size, :],
+                y,
+                self._get_token_lora_indices(x),
+                y_offset,
+                y_slice_size,
+                add_inputs,
+            )
+            return
 
         expand_slice_fun: Callable = self._expand_slice_prefill if self._use_sgmv() else self._expand_slice_decode
         expand_slice_fun(y, x, w_t_all, y_offset, y_slice_size, add_inputs)
@@ -509,6 +539,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         y = y.view(-1, y.shape[-1])
         assert self._single_lora_mask is not None
         adapter_mask = self._single_lora_mask[: x.size(0)]
+        # Leave trailing padding untouched for both single and packed projections.
+        output_width = sum(output_slices)
+        if y.size(-1) > output_width:
+            y = y[:, :output_width]
 
         if len(lora_b_stacked) == 1:
             a_mat = lora_a_stacked[0][0, 0]
