@@ -5478,6 +5478,259 @@ def test_receive_completion_contract_is_preserved(awaiting_kvs, transfer_failed)
     receiver._send_done_recv_signal.assert_called_once()
 
 
+def _make_proc_not_transfer_receiver() -> Any:
+    receiver: Any = KVCacheRecvingThread.__new__(KVCacheRecvingThread)
+    receiver._is_failed_recv_request = MagicMock(return_value=False)
+    receiver._mark_failed_recv_request = MagicMock()
+    receiver._transfer_kv_cache_all_groups = MagicMock()
+    receiver.request_task_counts_lock = threading.Lock()
+    receiver.request_task_counts = defaultdict(int)
+    receiver.finished_request_markers = set()
+    receiver.pending_reformat_lock = threading.Lock()
+    receiver.pending_reformat = defaultdict(dict)
+    receiver.proc_not_transfer_request_lock = threading.Lock()
+    receiver.proc_not_transfer_request = {}
+    receiver.side_channel_port = receiver.local_handshake_port = 6000
+    receiver._reformat_pending_kv_caches = MagicMock()
+    receiver.task_tracker = MagicMock()
+    receiver.request_queue = MagicMock()
+    return receiver
+
+
+@pytest.mark.parametrize("pulls", [1, 3])
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_proc_not_transfer_entry_cleared_and_idle_port_notified_once(pulls, reverse_order):
+    """Issue #27432: clear proc_not_transfer_request after freeing idle ports."""
+    receiver = _make_proc_not_transfer_receiver()
+    sent: list[tuple[Any, ...]] = []
+    receiver._send_done_recv_signal = lambda *args: sent.append(args)
+
+    observed_on_complete: list[tuple[dict[str, bool], int]] = []
+
+    def record_completion(req_id, report_completion=True):
+        observed_on_complete.append(
+            (dict(receiver.proc_not_transfer_request), receiver.request_queue.task_done.call_count)
+        )
+
+    receiver.task_tracker.update_done_task_count.side_effect = record_completion
+
+    ports = {7000: {"num": 0, "host": "idle-peer"}, 7001: {"num": pulls, "host": "busy-peer"}}
+    metas = [
+        {
+            "request_id": "r",
+            "remote_request_id": "remote-r",
+            "remote_host": "busy-peer",
+            "remote_handshake_port": 7001,
+            "remote_port_send_num": ports,
+            "local_block_ids": ([index],),
+            "all_task_done": index == pulls - 1,
+        }
+        for index in range(pulls)
+    ]
+    for meta in metas:
+        receiver._mark_request_task_submitted(meta)
+    for meta in reversed(metas) if reverse_order else metas:
+        receiver._handle_request(meta)
+
+    assert receiver.proc_not_transfer_request == {}
+    assert not receiver.request_task_counts
+    assert not receiver.finished_request_markers
+    assert [args for args in sent if args[2] == 7000] == [("remote-r", "idle-peer", 7000, ports)]
+    assert len([args for args in sent if args[2] == 7001]) == pulls
+    assert receiver.request_queue.task_done.call_count == pulls
+    # State is already clean before completion is published, and the final
+    # queue task_done() happens after completion accounting.
+    assert observed_on_complete == [({}, pulls - 1)]
+
+
+def test_proc_not_transfer_entry_persists_until_late_submitted_final_pull():
+    """An early non-final pull must keep dedup state until the final pull finishes."""
+    receiver = _make_proc_not_transfer_receiver()
+    sent: list[tuple[Any, ...]] = []
+    receiver._send_done_recv_signal = lambda *args: sent.append(args)
+    ports = {7000: {"num": 0, "host": "idle-peer"}, 7001: {"num": 2, "host": "busy-peer"}}
+    first = {
+        "request_id": "r",
+        "remote_request_id": "remote-r",
+        "remote_host": "busy-peer",
+        "remote_handshake_port": 7001,
+        "remote_port_send_num": ports,
+        "local_block_ids": ([0],),
+        "all_task_done": False,
+    }
+    second = {**first, "local_block_ids": ([1],), "all_task_done": True}
+
+    receiver._mark_request_task_submitted(first)
+    receiver._handle_request(first)
+    assert receiver.proc_not_transfer_request == {"remote-r": False}
+    assert [args for args in sent if args[2] == 7000] == [("remote-r", "idle-peer", 7000, ports)]
+
+    receiver._mark_request_task_submitted(second)
+    receiver._handle_request(second)
+    assert receiver.proc_not_transfer_request == {}
+    assert [args for args in sent if args[2] == 7000] == [("remote-r", "idle-peer", 7000, ports)]
+
+
+def test_proc_not_transfer_concurrent_pulls_do_not_race_or_leak():
+    """A delayed sibling pull cannot re-insert an entry popped by another pull."""
+    receiver = _make_proc_not_transfer_receiver()
+    sent: list[tuple[Any, ...]] = []
+    sent_lock = threading.Lock()
+
+    def record_sent(*args):
+        with sent_lock:
+            sent.append(args)
+
+    receiver._send_done_recv_signal = record_sent
+    ports = {7000: {"num": 0, "host": "idle-peer"}, 7001: {"num": 2, "host": "busy-peer"}}
+    first = {
+        "request_id": "r",
+        "remote_request_id": "remote-r",
+        "remote_host": "busy-peer",
+        "remote_handshake_port": 7001,
+        "remote_port_send_num": ports,
+        "local_block_ids": ([0],),
+        "all_task_done": False,
+    }
+    second = {**first, "local_block_ids": ([1],), "all_task_done": True}
+    receiver._mark_request_task_submitted(first)
+    receiver._mark_request_task_submitted(second)
+
+    first_paused = threading.Event()
+    resume_first = threading.Event()
+    orig_transfer = receiver._transfer_kv_cache_all_groups
+
+    def gated_transfer(meta):
+        orig_transfer(meta)
+        if not meta["all_task_done"]:
+            first_paused.set()
+            assert resume_first.wait(timeout=5.0)
+
+    receiver._transfer_kv_cache_all_groups = gated_transfer
+
+    t1_errors: list[BaseException] = []
+
+    def run_first():
+        try:
+            receiver._handle_request(first)
+        except BaseException as exc:
+            t1_errors.append(exc)
+
+    t1 = threading.Thread(target=run_first)
+    t1.start()
+    try:
+        assert first_paused.wait(timeout=5.0)
+
+        # Pull 2 runs to completion while Pull 1 is paused before freeing idle ports.
+        receiver._handle_request(second)
+        # Pull 2 must NOT pop the entry while Pull 1 has not finished its check.
+        assert receiver.proc_not_transfer_request == {"remote-r": False}
+        receiver.task_tracker.update_done_task_count.assert_not_called()
+    finally:
+        resume_first.set()
+        t1.join(timeout=5.0)
+
+    assert not t1.is_alive()
+    assert not t1_errors
+    assert receiver.proc_not_transfer_request == {}
+    assert [args for args in sent if args[2] == 7000] == [("remote-r", "idle-peer", 7000, ports)]
+    receiver.task_tracker.update_done_task_count.assert_called_once_with("r")
+
+
+def test_proc_not_transfer_concurrent_send_in_flight_does_not_pop_early():
+    """Another pull finishing while the first is mid-send must not pop or duplicate."""
+    receiver = _make_proc_not_transfer_receiver()
+    sent: list[tuple[Any, ...]] = []
+    sent_lock = threading.Lock()
+    in_flight_entered = threading.Event()
+    release_in_flight = threading.Event()
+
+    def gated_send(req_id, host, port, port_map):
+        if port == 7000:
+            in_flight_entered.set()
+            assert release_in_flight.wait(timeout=5.0)
+        with sent_lock:
+            sent.append((req_id, host, port, port_map))
+
+    receiver._send_done_recv_signal = gated_send
+    ports = {7000: {"num": 0, "host": "idle-peer"}, 7001: {"num": 2, "host": "busy-peer"}}
+    first = {
+        "request_id": "r",
+        "remote_request_id": "remote-r",
+        "remote_host": "busy-peer",
+        "remote_handshake_port": 7001,
+        "remote_port_send_num": ports,
+        "local_block_ids": ([0],),
+        "all_task_done": False,
+    }
+    second = {**first, "local_block_ids": ([1],), "all_task_done": True}
+    receiver._mark_request_task_submitted(first)
+    receiver._mark_request_task_submitted(second)
+
+    t1_errors: list[BaseException] = []
+
+    def run_first():
+        try:
+            receiver._handle_request(first)
+        except BaseException as exc:
+            t1_errors.append(exc)
+
+    t1 = threading.Thread(target=run_first)
+    t1.start()
+    try:
+        assert in_flight_entered.wait(timeout=5.0)
+        # Pull 2 enters _send_done_signal_to_free_remote_port while Pull 1 is mid-send.
+        receiver._handle_request(second)
+        assert receiver.proc_not_transfer_request == {"remote-r": False}
+        receiver.task_tracker.update_done_task_count.assert_not_called()
+    finally:
+        release_in_flight.set()
+        t1.join(timeout=5.0)
+
+    assert not t1.is_alive()
+    assert not t1_errors
+    assert receiver.proc_not_transfer_request == {}
+    assert [args for args in sent if args[2] == 7000] == [("remote-r", "idle-peer", 7000, ports)]
+    receiver.task_tracker.update_done_task_count.assert_called_once_with("r")
+
+
+@pytest.mark.parametrize("failure_mode", ["free_remote_port", "transfer"])
+def test_proc_not_transfer_cleanup_survives_free_remote_port_error_and_transfer_error(failure_mode):
+    """Errors during idle-port cleanup or KV transfer must not leak entries or stall completion."""
+    receiver = _make_proc_not_transfer_receiver()
+    sent: list[tuple[Any, ...]] = []
+    ports = {7000: {"num": 0, "host": "idle-peer"}, 7001: {"num": 1, "host": "busy-peer"}}
+
+    def send_signal(req_id, host, port, port_map):
+        sent.append((req_id, host, port, port_map))
+        if failure_mode == "free_remote_port" and port == 7000:
+            raise OSError("simulated zmq failure")
+
+    receiver._send_done_recv_signal = send_signal
+    if failure_mode == "transfer":
+        receiver._transfer_kv_cache_all_groups.side_effect = RuntimeError("transfer failed")
+
+    meta = {
+        "request_id": "r",
+        "remote_request_id": "remote-r",
+        "remote_host": "busy-peer",
+        "remote_handshake_port": 7001,
+        "remote_port_send_num": ports,
+        "local_block_ids": ([1],),
+        "all_task_done": True,
+    }
+    receiver._mark_request_task_submitted(meta)
+    receiver._handle_request(meta)
+
+    assert receiver.proc_not_transfer_request == {}
+    assert not receiver.request_task_counts
+    assert not receiver.finished_request_markers
+    receiver.task_tracker.update_done_task_count.assert_called_once_with("r")
+    receiver.request_queue.task_done.assert_called_once()
+    assert [args for args in sent if args[2] == 7000] == [("remote-r", "idle-peer", 7000, ports)]
+    assert [args for args in sent if args[2] == 7001] == [("remote-r", "busy-peer", 7001, ports)]
+
+
 @pytest.mark.parametrize("pulls", [1, 2, 4])
 def test_head_reformat_preserves_token_head_order_at_scatter_boundary(monkeypatch, pulls):
     """Validate PD's CPU reshape arithmetic, not the external NPU scatter op."""

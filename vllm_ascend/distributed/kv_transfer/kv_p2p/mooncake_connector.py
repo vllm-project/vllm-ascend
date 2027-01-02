@@ -773,8 +773,21 @@ class KVCacheRecvingThread(threading.Thread):
                     self._mark_failed_recv_request(request_id, req_meta["local_block_ids"])
                     logger.exception("Failed to transfer KV cache for request %s: %s", remote_request_id, e)
         finally:
+            try:
+                self._send_done_signal_to_free_remote_port(remote_request_id, remote_host, remote_port_send_num)
+            except Exception:
+                logger.exception(
+                    "Failed to send done signal to free remote port for request %s.",
+                    remote_request_id,
+                )
+            # Mark done only after _send_done_signal_to_free_remote_port so
+            # the pending count reaches zero after every pull has finished its
+            # port-freeing check; otherwise a delayed sibling pull could
+            # re-insert proc_not_transfer_request after the last pull pops it.
             all_tasks_done = self._mark_request_task_done(request_id, all_task_done)
             if all_tasks_done:
+                with self.proc_not_transfer_request_lock:
+                    self.proc_not_transfer_request.pop(remote_request_id, None)
                 transfer_failed = transfer_failed or self._is_failed_recv_request(request_id)
                 if transfer_failed:
                     with self.pending_reformat_lock:
@@ -797,10 +810,7 @@ class KVCacheRecvingThread(threading.Thread):
                     self.task_tracker.update_done_task_count(request_id)
                 else:
                     self.task_tracker.update_done_task_count(request_id, report_completion=False)
-                with self.proc_not_transfer_request_lock:
-                    self.proc_not_transfer_request.pop(remote_request_id, None)
             self.request_queue.task_done()
-            self._send_done_signal_to_free_remote_port(remote_request_id, remote_host, remote_port_send_num)
             # Always send the done signal to the remote host to ensure proper
             # resource cleanup. Failing to do so may cause a memory leak on the
             # remote host.
