@@ -59,10 +59,11 @@ def chunk_fwd_kernel_o(
         boh = i_n * NT
 
     # offset calculation
-    q += (bos * Hg + i_h // (H // Hg)) * K
-    k += (bos * Hg + i_h // (H // Hg)) * K
-    v += (bos * H + i_h) * V
-    o += (bos * H + i_h) * V
+    bos64 = bos.to(tl.int64)
+    q += (bos64 * Hg + i_h // (H // Hg)) * K
+    k += (bos64 * Hg + i_h // (H // Hg)) * K
+    v += (bos64 * H + i_h) * V
+    o += (bos64 * H + i_h) * V
 
     for i_t in range(NT):
         i_tg = boh + i_t
@@ -89,7 +90,8 @@ def chunk_fwd_kernel_o(
         if USE_G:
             offs_t = i_t * BT + tl.arange(0, BT)
             mask_t = offs_t < T
-            g_ptr = g + bos + i_h * T_max
+            g_base = (bos64 + i_h.to(tl.int64) * T_max) if IS_VARLEN else (i_nh.to(tl.int64) * T_max)
+            g_ptr = g + g_base
             b_g = tl.load(g_ptr + offs_t, mask=mask_t, other=0.0)
 
             b_o = b_o * tl.exp(b_g)[:, None]
@@ -141,7 +143,8 @@ def chunk_fwd_o(
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), N * H)
 
-    g = g.transpose(1, 2).contiguous()
+    if g is not None:
+        g = g.transpose(1, 2).contiguous()
     chunk_fwd_kernel_o[grid](
         q=q,
         k=k,

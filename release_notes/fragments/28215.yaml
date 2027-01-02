@@ -1,0 +1,10 @@
+pr: 28215
+entries:
+  - category: bugfix
+    hardware: [A2, A3, A5]
+    text: >-
+      Fixed incorrect decay outputs, missing-argument errors, and compilation
+      failures in Gated DeltaNet (GDN) chunked linear attention when invoked
+      with batched non-varlen (`B > 1`) inputs, and guarded optional `g=None`
+      handling in the relevant low-level chunk helpers (the public GDN entry
+      point still requires the decay tensor).

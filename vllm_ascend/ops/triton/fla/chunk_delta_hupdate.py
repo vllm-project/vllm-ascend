@@ -42,13 +42,6 @@ def chunk_gated_delta_rule_fwd_kernel_hupdate_blockdim64(
     i_nh = tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
     T_max = 1 * T
-    bos, eos = (
-        tl.load(cu_seqlens + i_n).to(tl.int32),
-        tl.load(cu_seqlens + i_n + 1).to(tl.int32),
-    )
-    T = eos - bos
-    NT = tl.cdiv(T, BT)
-    boh = tl.load(chunk_offsets + i_n).to(tl.int32)
     if IS_VARLEN:
         bos, eos = (
             tl.load(cu_seqlens + i_n).to(tl.int32),
@@ -71,16 +64,18 @@ def chunk_gated_delta_rule_fwd_kernel_hupdate_blockdim64(
 
     # main recurrence
     for i_t in range(NT):
-        last_idx = min((i_t + 1) * BT, T) - 1
-        b_g_last = tl.load(g + bos + i_h * T_max + last_idx)
+        if USE_G:
+            last_idx = min((i_t + 1) * BT, T) - 1
+            g_base = (bos.to(tl.int64) + i_h.to(tl.int64) * T_max) if IS_VARLEN else (i_nh.to(tl.int64) * T_max)
+            b_g_last = tl.load(g + g_base + last_idx)
 
-        offs_t = i_t * BT + tl.arange(0, BT)
-        mask_t = offs_t < T
-        g_ptr = g + bos + i_h * T_max
-        b_g = tl.load(g_ptr + offs_t, mask=mask_t, other=0.0)
+            offs_t = i_t * BT + tl.arange(0, BT)
+            mask_t = offs_t < T
+            g_ptr = g + g_base
+            b_g = tl.load(g_ptr + offs_t, mask=mask_t, other=0.0)
 
-        b_g = safe_exp(b_g_last - b_g)
-        b_g_last = tl.exp(b_g_last)
+            b_g = safe_exp(b_g_last - b_g)
+            b_g_last = tl.exp(b_g_last)
 
         # int64 so that bos/offs_t * stride does not overflow int32 for large batches.
         bos64 = bos.to(tl.int64)
@@ -175,7 +170,7 @@ def chunk_gated_delta_rule_fwd_hupdate(
     chunk_offsets: torch.Tensor | None = None,
     update_chunk_offsets: torch.Tensor | None = None,
     num_decodes: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> torch.Tensor:
     # This kernel is slightly different from fla to support Q/K with different head numbers.
     # In fla, Q/K always have the same head number, so Hg is always equal to H.
     B, T, Hg, K, _ = *k.shape, u.shape[-1]
@@ -197,11 +192,15 @@ def chunk_gated_delta_rule_fwd_hupdate(
         )
     assert K <= 256, "current kernel does not support head dimension larger than 256."
 
-    h_update = k.new_empty(B, NT + N, H, K, K, dtype=torch.float32)
-    if cu_seqlens is not None and update_chunk_offsets is None:
-        update_chunk_offsets = prepare_update_chunk_offsets(cu_seqlens, BT)
-    update_indices = update_chunk_offsets[:-1]
-    h_update[:, update_indices, :, :, :] = torch.eye(K, dtype=h_update.dtype, device=h_update.device)
+    if cu_seqlens is None:
+        h_update = k.new_empty(B, NT + 1, H, K, K, dtype=torch.float32)
+        h_update[:, 0, :, :, :] = torch.eye(K, dtype=h_update.dtype, device=h_update.device)
+    else:
+        h_update = k.new_empty(B, NT + N, H, K, K, dtype=torch.float32)
+        if update_chunk_offsets is None:
+            update_chunk_offsets = prepare_update_chunk_offsets(cu_seqlens, BT)
+        update_indices = update_chunk_offsets[:-1]
+        h_update[:, update_indices, :, :, :] = torch.eye(K, dtype=h_update.dtype, device=h_update.device)
 
     def grid(meta):
         return (1, N * H)
@@ -221,5 +220,9 @@ def chunk_gated_delta_rule_fwd_hupdate(
         num_warps=4,
         num_stages=2,
     )
-    h_update[:, : num_decodes * 2, :, :, :] = torch.zeros((K, K), dtype=h_update.dtype, device=h_update.device)
+    if num_decodes > 0:
+        if cu_seqlens is None:
+            h_update[:num_decodes] = 0
+        else:
+            h_update[:, : num_decodes * 2, :, :, :] = 0
     return h_update
