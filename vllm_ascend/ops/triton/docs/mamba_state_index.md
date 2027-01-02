@@ -11,11 +11,17 @@
   true, and a zero row otherwise. Scatter performs
   `S[I[b]] = cast(source[b], S.dtype)`.
 - **Algorithm flow**: Flatten the inner dimensions into a row of `R`
-  elements. Launch a two-dimensional grid
-  `[ceil(R / STATE_IO_BLOCK_SIZE), B]`, with `STATE_IO_BLOCK_SIZE = 1024`.
+  elements. Launch a two-dimensional grid `[ceil(R / T), B]`, where the tile
+  width `T` is `STATE_IO_NARROW_BLOCK_SIZE = 2048` for rows of at most
+  `STATE_IO_NARROW_ROW_SIZE = 2048` elements and `STATE_IO_BLOCK_SIZE = 8192`
+  otherwise. The wide tile keeps the program count low on the production row
+  (`16*128*128 = 262144` elements); the narrow tile avoids masking most lanes
+  on short rows.
   Each program copies one tile of one selected row. Address calculation uses
   the physical row stride, and a mask protects the final partial tile.
-  Gather also masks cache reads for requests without initial state.
+  Gather branches on the request flag before loading the state row. Cold
+  requests write zeros without reading the cache. The hot path uses a static
+  offset mask to reduce scalar work in the load path on Ascend.
 - **Supported modes**: Ascend NPU execution through the installed Triton
   backend. Hardware and graph support depend on that backend. The numerical
   test below runs directly on NPU; it does not independently certify graph
@@ -31,7 +37,7 @@ number of selected rows.
 | --- | --- | --- | --- | --- |
 | `state` | Gather input; scatter input/output | Cache with shape `[N, *inner_dims]` | Floating-point tensor; numerical cases cover FP32 state | ND, contiguous inner dimensions, optionally padded row stride |
 | `indices` | Input | Physical row IDs, shape `[B]` | INT32 or INT64 | 1D, strided input supported |
-| `has_initial_state` | Gather input | Whether each request reads its cached initial state, shape `[B]` | BOOL | 1D, strided input supported |
+| `has_initial_state` | Gather input | Whether each output row contains cached values (true) or zeros (false), shape `[B]` | BOOL | 1D, strided input supported |
 | `output_dtype` | Gather attribute | Output dtype; defaults to `state.dtype` | `torch.dtype` or `None` | N/A |
 | Gather return value | Output | Selected or zeroed rows, shape `[B, *inner_dims]` | `output_dtype` or `state.dtype` | Contiguous ND |
 | `source` | Scatter input | Updated rows, shape `[B, *inner_dims]` | Floating-point tensor; numerical cases cover BF16 source | ND, contiguous inner dimensions |
@@ -47,14 +53,15 @@ number of selected rows.
 - `indices` must be one-dimensional INT32 or INT64 and reside on the same
   device as `state`. IDs refer to physical rows rather than token positions.
   IDs may be unsorted, and the indices tensor need not be contiguous.
-- Callers must ensure row IDs are in range `[0, N)`. The wrapper does not
-  read device index values on the host to validate bounds.
+- Scatter requires every row ID to be in `[0, N)`. Gather requires valid IDs
+  only for requests with a true flag. The wrapper does not read device index
+  values on the host to check bounds.
 - Gather permits repeated row IDs. For deterministic scatter behavior,
   callers must provide unique destination IDs; duplicate destinations can
   race between programs and are not validated by the wrapper.
 - `has_initial_state` must be a BOOL tensor with the same shape and device
-  as `indices`. A false entry produces a zero output row without reading the
-  corresponding cache row. Gather never modifies the cache.
+  as `indices`. A false entry produces a zero row without reading the
+  corresponding index or cache row. Gather never modifies the cache.
 - `source` must have shape `[B, *inner_dims]`, use the same device as `state`,
   and have contiguous inner dimensions. Its row stride is honored. Callers
   must avoid source/destination aliasing that creates cross-program hazards.
@@ -77,11 +84,13 @@ number of selected rows.
 
 ## Test Cases
 
-The nightly test contains 18 cases: 16 combinations of dense/padded storage,
-INT32/INT64 indices, and four state shapes, plus two invalid-layout checks.
-The shapes include `1023`, `1024`, and `1025` elements per row, and the real
-GDN state shape `[8, 128, 128]`. This covers tile boundaries, a multi-tile
-tail, and a production-sized state row.
+The single-card PR test covers 16 combinations of storage layout, index dtype,
+and state shape, plus two invalid-layout checks. The two-card PR test covers
+24 combinations and two invalid-layout checks. They exercise rows of
+`STATE_IO_NARROW_ROW_SIZE`, `STATE_IO_NARROW_ROW_SIZE + 1`,
+`STATE_IO_BLOCK_SIZE - 1`, `STATE_IO_BLOCK_SIZE`, and
+`STATE_IO_BLOCK_SIZE + 1` elements, so both tile widths and both sides of the
+boundaries are covered, and a GDN state shape of `[8, 128, 128]`.
 
 The PyTorch reference checks gathered rows, zero initialization, dtype
 conversion, selected scatter destinations, an unselected row, and padding.

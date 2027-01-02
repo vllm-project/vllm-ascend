@@ -9,6 +9,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.mamba.state_index import (
     STATE_IO_BLOCK_SIZE,
+    STATE_IO_NARROW_ROW_SIZE,
     gather_ssm_states,
     scatter_ssm_states_,
 )
@@ -17,6 +18,11 @@ pytestmark = pytest.mark.skipif(
     not hasattr(torch, "npu") or not torch.npu.is_available(),
     reason="Mamba state index tests require an Ascend NPU",
 )
+
+# This file lives in ``two_card/ops`` because that directory is the operator
+# pool: the lane runs one pytest process per card, and every case here uses only
+# the current device of that process. The cases are therefore single-device and
+# do not need a second card.
 
 
 @pytest.mark.skipif(
@@ -31,6 +37,8 @@ pytestmark = pytest.mark.skipif(
         (1, 1, STATE_IO_BLOCK_SIZE - 1),
         (1, 1, STATE_IO_BLOCK_SIZE),
         (1, 1, STATE_IO_BLOCK_SIZE + 1),
+        (1, 1, STATE_IO_NARROW_ROW_SIZE),
+        (1, 1, STATE_IO_NARROW_ROW_SIZE + 1),
         (8, 128, 128),
     ],
 )
@@ -67,9 +75,11 @@ def test_gather_and_scatter_ssm_states(
     indices = torch.tensor([3, 0, 2], dtype=index_dtype, device="npu")
     has_initial_state = torch.tensor([True, False, True], device="npu")
 
+    # The parent also masks cold indices. This documents the supported sentinel contract.
+    gather_indices = torch.tensor([3, -1, 2], dtype=index_dtype, device="npu")
     gathered = gather_ssm_states(
         state,
-        indices,
+        gather_indices,
         has_initial_state,
         output_dtype=torch.bfloat16,
     )
