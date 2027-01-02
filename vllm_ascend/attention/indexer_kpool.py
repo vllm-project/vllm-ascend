@@ -59,6 +59,7 @@ from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_curr
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_hisparse_enabled
 from vllm_ascend.ops.keypool import KeyPoolOp, build_keypool_op, symmetric_int8
+from vllm_ascend.ops.tilelang.pool_key_indexer import build_pool_selector
 from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
 
 # Below this many query rows per rank, keep every rank scoring the whole
@@ -1091,6 +1092,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
 
     _head_weight_f32: torch.Tensor | None
     _keypool_op: KeyPoolOp | None = None
+    _pool_selector: Callable[..., bool] | None = None
     use_hisparse = False
 
     def __init__(self, vllm_indexer: nn.Module, qk_rope_head_dim: int) -> None:
@@ -1146,6 +1148,15 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             compress_ape=self.index_kpool_compress_ape,
             k_norm=self.k_norm,
             tail_cache=self.tail_cache,
+        )
+        self._pool_selector = build_pool_selector(
+            vllm_indexer.vllm_config,
+            self.k_cache,
+            self.n_head,
+            self.head_dim,
+            self.index_kpool,
+            self.topk_tokens,
+            self.topk_indices_buffer,
         )
         self._init_cann_ops()
         self._head_weight_f32 = None
@@ -1455,18 +1466,41 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             return None
         # PCP ranks without query rows must still supply their owned history.
         indexer_cache, indexer_scale_cache = self._gather_dcp_history(indexer_cache, indexer_scale_cache, gather_blocks)
-        # Empty batches must update caches but skip CANN's unsafe no-work path.
-        # FULL capture retains selection because replay may have live queries.
-        if num_tokens == 0 or (
+        assert q_values is not None and weights is not None
+        empty = num_tokens == 0 or (
             indexer_metadata.num_actual_tokens == 0
             and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
+        )
+        if (
+            self._pool_selector is not None
+            and num_tokens
+            and tail_metadata.decode_query_bound
+            and indexer_metadata.indexer_row_shard is None
+            and indexer_metadata.pcp_hidden_restore_indices is None
+            # Merged draft capture can report mode NONE and replay with live rows.
+            and (not empty or get_forward_context().additional_kwargs.get("capturing", False))
         ):
+            assert self.topk_indices_buffer is not None and indexer_scale_cache is not None
+            output = self.topk_indices_buffer[:num_tokens]
+            if self._pool_selector(
+                q_values,
+                weights,
+                indexer_cache,
+                indexer_scale_cache,
+                indexer_metadata.block_table,
+                indexer_metadata.block_size,
+                indexer_metadata.cum_query_lens,
+                indexer_metadata.positions[:num_tokens],
+                output,
+            ):
+                return output[:, :result_width].unsqueeze(1)
+        # Empty batches have updated the cache but must skip CANN selection.
+        if empty:
             if self.topk_indices_buffer is not None:
                 output = self.topk_indices_buffer[:num_tokens]
                 output.fill_(-1)
                 return output[:, :result_width].unsqueeze(1)
             return torch.full((num_tokens, 1, output_width), -1, dtype=torch.int32, device=hidden_states.device)
-        assert q_values is not None and weights is not None
         # Under TP row sharding the scorer and packer address the rank's
         # slice only; every sliced row still scores its full visible key
         # history, so the packed indices are bitwise-equal to the

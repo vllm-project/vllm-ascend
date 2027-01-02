@@ -1,0 +1,7 @@
+pr: 27473
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash on Ascend 950 can use TileLang to select FP8 KeyPool entries
+      and write sparse attention indices directly during replicated decode.
+      Eligible deployments with JIT warmup enabled select this path automatically.

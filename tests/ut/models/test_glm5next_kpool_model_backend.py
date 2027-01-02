@@ -841,3 +841,64 @@ def test_glm_nonempty_indexer_quantizes_fp8_after_padding(monkeypatch, quantized
     else:
         quantize.assert_not_called()
         assert not {"q_descale", "k_descale", "quant_mode"} & native.call_args.kwargs.keys()
+
+
+@pytest.mark.parametrize(
+    "decode,compute,hit,capturing",
+    [
+        (True, True, True, False),
+        (True, True, False, False),
+        (False, True, True, False),
+        (True, False, True, False),
+        (True, True, True, True),
+    ],
+)
+def test_decode_selector_reuses_native_cache_write(monkeypatch, decode, compute, hit, capturing):
+    context = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.NONE, additional_kwargs={"capturing": capturing})
+    monkeypatch.setattr(backend_module, "get_forward_context", lambda: context)
+    op = Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)
+    nn.Module.__init__(op)
+    op.topk_tokens, op.head_dim, op.index_kpool = 2048, 128, 4
+    op.topk_indices_buffer = torch.full((8, 2176), -1, dtype=torch.int32)
+    op.index_kpool_compress_gate = torch.empty(128, 256)
+    op.index_kpool_compress_ape = torch.zeros(4, 128)
+    op._keypool_op = MagicMock()
+    calls = MagicMock()
+    calls.attach_mock(op._keypool_op.update_caches, "write")
+    op._pool_selector = calls.tilelang
+    op._pool_selector.return_value = hit
+    op._pool_key_indexer = calls.native
+    op._pool_key_indexer.return_value = (torch.empty(6, 2048, dtype=torch.int32), None)
+    op._pack_keypool_indices = calls.pack
+    metadata = _indexer_metadata()
+    metadata.query_start_loc = torch.tensor([0, 6, 6], dtype=torch.int32)
+    metadata.cum_query_lens = metadata.query_start_loc[1:].long()
+    metadata.num_actual_tokens = 0 if capturing else 6
+    metadata.block_size = 32
+    metadata.start_pos = torch.zeros(2, dtype=torch.int32)
+    metadata.pool_tail = torch.zeros(2, dtype=torch.int64)
+    metadata.pooled_slot_mapping = torch.tensor([0, 1], dtype=torch.int64)
+    tail = _tail_metadata()
+    tail.cann_inputs = SimpleNamespace()
+    tail.decode_query_bound = 6 if decode else 0
+    result = op._forward_cann(
+        torch.empty(6, 256, dtype=torch.bfloat16),
+        torch.empty(6, 32, 128, dtype=torch.bfloat16) if compute else None,
+        torch.empty(6, 32) if compute else None,
+        torch.empty(2, 32, 1, 128, dtype=torch.float8_e4m3fn),
+        torch.empty(2, 4, 256),
+        metadata,
+        tail,
+        compute_topk=compute,
+        indexer_scale_cache=torch.empty(2, 32, 1, 1),
+    )
+    expected = ["write"]
+    if compute and decode:
+        expected.append("tilelang")
+        assert op._pool_selector.call_args.args[-2].shape == (6,)
+    if compute and not (decode and hit):
+        expected.extend(["native", "pack"])
+    assert [call[0] for call in calls.mock_calls] == expected
+    if compute and decode and hit:
+        assert result.shape == (6, 1, 2051)
+        assert result.data_ptr() == op.topk_indices_buffer.data_ptr()
