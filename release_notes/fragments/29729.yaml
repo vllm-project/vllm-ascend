@@ -1,0 +1,10 @@
+pr: 29729
+entries:
+  - category: feature
+    text: >-
+      Users can now set "enable_group_semantics": true in mooncake.json to
+      store whole-block KV pool chunks (use_layerwise: false) with Mooncake
+      group ids, so the TP/PP/DCP shards of a chunk are evicted together on a
+      best-effort basis instead of key by key. Requires a Mooncake client and
+      Master that both include kvcache-ai/Mooncake#2180; otherwise the option
+      degrades to ungrouped storage with a warning.
