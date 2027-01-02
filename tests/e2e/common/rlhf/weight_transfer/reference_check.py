@@ -453,6 +453,35 @@ class WeightUpdateTestWorkerExtension:
                 return {"name": name, "weight": layer.weight.data_ptr(), "scale": layer.weight_scale.data_ptr()}
         raise AssertionError("No MXFP8 target projection found")
 
+    def snapshot_deepseek_v41_mxfp8_projections(self):
+        """Track every DeepSeek-V4.1 MXFP8 projection by its checkpoint-facing name."""
+        suffixes = (
+            ".self_attn.wq_b",
+            ".self_attn.indexer.wq_b",
+            ".mlp.shared_experts.gate_up_proj",
+            ".mlp.shared_experts.down_proj",
+        )
+        projections = {}
+        for name, layer in self.get_model().named_modules():
+            weight = getattr(layer, "weight", None)
+            scale = getattr(layer, "weight_scale", None)
+            if not name.endswith(suffixes) or weight is None or scale is None:
+                continue
+            if weight.dtype != torch.float8_e4m3fn:
+                continue
+            projections[name] = {
+                "weight": weight.data_ptr(),
+                "scale": scale.data_ptr(),
+                "weight_shape": tuple(weight.shape),
+                "scale_shape": tuple(scale.shape),
+            }
+        # Six wq_b, one source-layer indexer.wq_b and two shared-expert projections
+        # for each of the six layers in the reduced fixture.
+        assert len(projections) == 19, (
+            f"Expected 19 DeepSeek-V4.1 MXFP8 projections, got {len(projections)}: {sorted(projections)}"
+        )
+        return projections
+
     def start_draft_output_capture(self):
         speculator = self.model_runner.speculator
         self._draft_propose = speculator.propose
