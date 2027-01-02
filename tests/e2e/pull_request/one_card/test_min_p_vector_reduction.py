@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from unittest.mock import MagicMock, Mock
+
 import pytest
 import torch
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+from vllm_ascend.worker.v2.sample import min_p as min_p_module
 from vllm_ascend.worker.v2.sample.min_p import _min_p_kernel, apply_min_p
 
 
@@ -97,3 +100,20 @@ def test_vector_min_p_nan_matches_scalar():
     _run_scalar_min_p(expected, mapping, min_p)
     apply_min_p(logits, mapping, min_p)
     torch.testing.assert_close(logits, expected, rtol=0, atol=0, equal_nan=True)
+
+
+def test_min_p_dispatch_checks_current_profile(monkeypatch):
+    profile = Mock()
+    profile.supports.side_effect = [True, False]
+    kernel = MagicMock()
+    monkeypatch.setattr(min_p_module, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(min_p_module, "get_vectorcore_num", lambda: 1)
+    monkeypatch.setattr(min_p_module, "_min_p_kernel", kernel)
+    logits = torch.empty((1, 8193), dtype=torch.float32)
+    mapping = torch.empty(1, dtype=torch.int32)
+    min_p = torch.empty(1)
+    apply_min_p(logits, mapping, min_p)
+    apply_min_p(logits, mapping, min_p)
+    calls = kernel.__getitem__.return_value.call_args_list
+    assert [call.kwargs["VECTOR_REDUCTION"] for call in calls] == [True, False]
+    profile.supports.assert_called_with(HardwareCapability.MIN_P_VECTOR_REDUCTION)

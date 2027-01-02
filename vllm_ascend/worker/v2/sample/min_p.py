@@ -23,8 +23,6 @@ from vllm.triton_utils import tl, triton
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
-_USE_VECTOR_MIN_P_REDUCTION = get_current_hardware_profile().supports(HardwareCapability.MIN_P_VECTOR_REDUCTION)
-
 
 @triton.jit(do_not_specialize=["num_tokens"])
 def _min_p_kernel(
@@ -89,7 +87,11 @@ def apply_min_p(logits: torch.Tensor, expanded_idx_mapping: torch.Tensor, min_p:
     core_nums = min(num_tokens, vec_core)
 
     BLOCK_SIZE = min(triton.next_power_of_2(vocab_size), 8192)
-    vector_reduction = vocab_size > BLOCK_SIZE and logits.dtype == torch.float32 and _USE_VECTOR_MIN_P_REDUCTION
+    vector_reduction = (
+        vocab_size > BLOCK_SIZE
+        and logits.dtype == torch.float32
+        and get_current_hardware_profile().supports(HardwareCapability.MIN_P_VECTOR_REDUCTION)
+    )
 
     _min_p_kernel[(core_nums,)](
         logits,
