@@ -1,0 +1,8 @@
+pr: 29241
+entries:
+  - category: config
+    text: >-
+      Standalone Qwen3 dense models now use the FA3 attention backend on
+      Atlas A3 and the CANN FlashAttn backend on Atlas A5 by default instead
+      of the previous attention implementation. No switch is required;
+      greedy token choices may change.
