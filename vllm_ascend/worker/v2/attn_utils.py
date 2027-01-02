@@ -1879,14 +1879,17 @@ _BUILD_ATTN_METADATA_MODULE = _speculator
 
 
 @contextmanager
-def build_attn_metadata_wrapper():
-    """Context manager to override attention metadata building for Ascend NPUs."""
-    original_func = _BUILD_ATTN_METADATA_MODULE.build_attn_metadata
+def build_attn_metadata_wrapper(*, builder: Callable[..., Any] | None = None):
+    """Restore the previous builder on exit, including nested draft builds."""
+    # TODO: Drop the module override when vLLM lets each speculator select
+    # the final builder called by DraftModelSpeculator._build_attn_metadata.
+    module = _BUILD_ATTN_METADATA_MODULE
+    previous = module.build_attn_metadata
     try:
-        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = build_attn_metadata
+        module.build_attn_metadata = build_attn_metadata if builder is None else builder
         yield
     finally:
-        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = original_func
+        module.build_attn_metadata = previous
 
 
 @contextmanager
@@ -1903,17 +1906,14 @@ def build_attn_metadata_factory(
     transform_model_metadata: Callable[[ModelSpecificAttnMetadata | None], ModelSpecificAttnMetadata | None]
     | None = None,
 ):
-    """Wrap build_attn_metadata with Ascend draft-model context.
+    """Add draft arguments to the builder active on entry.
 
-    The generic (Ascend) ``build_attn_metadata`` reads ``positions`` inside the
-    DSA/MLA ``build_decode_metadata`` for cos/sin, but the flat upstream
-    speculator path does not forward them. Attention state is left to the
-    caller/backend instead of forcing the legacy speculative state. Must run inside
-    ``build_attn_metadata_wrapper()``.
+    Enter ``build_attn_metadata_wrapper()`` first so the builder accepts
+    Ascend-specific arguments such as ``attn_state`` and ``draft_index``.
     """
-    raw = _BUILD_ATTN_METADATA_MODULE.build_attn_metadata  # cache
+    raw = _BUILD_ATTN_METADATA_MODULE.build_attn_metadata
 
-    def build_attn_metadata(*args, **kwargs):
+    def build_draft_metadata(*args, **kwargs):
         kwargs["positions"] = positions[:pad]
         if is_prefilling is not None:
             kwargs["is_prefilling"] = is_prefilling
@@ -1930,8 +1930,5 @@ def build_attn_metadata_factory(
             )
         return raw(*args, **kwargs)
 
-    try:
-        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = build_attn_metadata
+    with build_attn_metadata_wrapper(builder=build_draft_metadata):
         yield
-    finally:
-        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = raw  # restore

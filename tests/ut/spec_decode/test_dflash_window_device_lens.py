@@ -12,7 +12,7 @@ paths emit the exact integer list and take the sliding-window FIA
 branch.
 """
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -22,6 +22,7 @@ import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.spec_decode import speculator as upstream
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -119,7 +120,6 @@ def _capture_factory(monkeypatch, supplied):
         yield
 
     monkeypatch.setattr(dflash_speculator_module, "build_attn_metadata_factory", factory)
-    monkeypatch.setattr(dflash_speculator_module, "build_attn_metadata_wrapper", nullcontext)
 
 
 def test_mla_draft_eager_and_acl_get_exact_lengths(monkeypatch):
@@ -209,6 +209,7 @@ def test_window_at_model_limit_preserves_valid_draft_rows(monkeypatch, mode):
     # Only four queries of request 0 fit. Request 1 has room for all eight.
     num_rows = 3 if mode == CUDAGraphMode.FULL else 2
     spec = _spec([4096, 2048, 0][:num_rows])
+    original = upstream.build_attn_metadata
     spec._windowed_fia_layers = ("window",)
     spec.attn_backends = dict.fromkeys(("window", "full"), AscendMLABackend)
     monkeypatch.setattr(AscendDFlashSpeculator, "max_model_len", 4096, raising=False)
@@ -247,6 +248,7 @@ def test_window_at_model_limit_preserves_valid_draft_rows(monkeypatch, mode):
     def count_copy(dst, src, *args, **kwargs):
         nonlocal sample_pos_copies
         if dst.device.type == "cpu" and src.data_ptr() == spec.sample_pos.data_ptr():
+            assert upstream.build_attn_metadata is original
             sample_pos_copies += 1
         return copy_tensor(dst, src, *args, **kwargs)
 
@@ -303,14 +305,17 @@ def test_window_at_model_limit_preserves_valid_draft_rows(monkeypatch, mode):
 @pytest.mark.parametrize("a3_sink", [False, True], ids=["a5", "a3"])
 def test_flashmla_window_supplies_unclipped_first_positions(monkeypatch, a3_sink):
     spec = _spec([4096, 4096, 2048, 0])
+    original = upstream.build_attn_metadata
     spec.use_flashmla = not a3_sink
     spec.use_a3_mla_sink = a3_sink
     bounds = []
 
     @contextmanager
     def limit_query_positions(positions, limit):
+        assert upstream.build_attn_metadata is original
         bounds.append((positions.tolist(), limit))
         yield
+        assert upstream.build_attn_metadata is original
         bounds.pop()
 
     spec._windowed_flashmla_builders = (SimpleNamespace(limit_query_positions=limit_query_positions),)

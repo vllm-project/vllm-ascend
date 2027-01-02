@@ -489,19 +489,16 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         if self.prefill_cudagraph_manager.use_breakable_cg:
             self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
         self.on_prefill_begin(self.max_num_reqs)
-        with (
-            build_attn_metadata_wrapper(),
-        ):
-            self.prefill_cudagraph_manager.capture(
-                self._prefill,
-                self.model_state,
-                self.target_input_buffers,
-                self.block_tables,
-                self.target_attn_groups,
-                self.kv_cache_config,
-                progress_bar_desc="Capturing prefill CUDA graphs",
-                pcp_manager=self.pcp_manager,
-            )
+        self.prefill_cudagraph_manager.capture(
+            self._prefill,
+            self.model_state,
+            self.target_input_buffers,
+            self.block_tables,
+            self.target_attn_groups,
+            self.kv_cache_config,
+            progress_bar_desc="Capturing prefill CUDA graphs",
+            pcp_manager=self.pcp_manager,
+        )
         self.on_prefill_end(self.max_num_reqs)
 
         # A prefill producer can keep a multi-step drafter but verify no drafts.
@@ -514,18 +511,15 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         assert self.decode_cudagraph_manager is not None
         self.on_multi_step_decode_begin(self.max_num_reqs)
         decode_fn = self._fused_multi_step_decode if self.supports_decode_metadata_update else self._multi_step_decode
-        with (
-            build_attn_metadata_wrapper(),
-        ):
-            self.decode_cudagraph_manager.capture(
-                decode_fn,
-                self.model_state,
-                self.input_buffers,
-                self.block_tables,
-                self.attn_groups,
-                self.kv_cache_config,
-                progress_bar_desc="Capturing decode CUDA graphs",
-            )
+        self.decode_cudagraph_manager.capture(
+            decode_fn,
+            self.model_state,
+            self.input_buffers,
+            self.block_tables,
+            self.attn_groups,
+            self.kv_cache_config,
+            progress_bar_desc="Capturing decode CUDA graphs",
+        )
         self.on_multi_step_decode_end(self.max_num_reqs)
 
     def _run_model(

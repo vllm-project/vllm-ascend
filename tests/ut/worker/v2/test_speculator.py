@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 from contextlib import nullcontext
+from functools import partial
 from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -17,6 +18,7 @@ from vllm.model_executor import model_loader
 from vllm.model_executor.utils import get_live_param
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_context
+from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
@@ -893,74 +895,52 @@ def test_set_attn_detects_architecture():
         assert speculator.attn_architecture == expected
 
 
-def test_capture_single_step_only_captures_prefill():
-    """Test single-step capture only captures the prefill graph."""
+@pytest.mark.parametrize(
+    "verification_width,supports_update",
+    [(0, True), (1, False), (3, False), (3, True)],
+)
+def test_capture_respects_target_verification(verification_width, supports_update):
+    """Only a draft metadata build inside capture may rebind the upstream builder."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator.last_token_indices = MagicMock()
-    speculator.idx_mapping = torch.ones(2, dtype=torch.int32)
+    speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=verification_width)
+    speculator.supports_decode_metadata_update = supports_update
     speculator.max_num_reqs = 2
-    speculator.prefill_cudagraph_manager = MagicMock()
-    speculator.prefill_cudagraph_manager.use_breakable_cg = True
-    speculator.decode_cudagraph_manager = MagicMock()
+    speculator.last_token_indices = torch.ones(2, dtype=torch.int64)
+    speculator.idx_mapping = torch.ones(2, dtype=torch.int32)
     speculator.model = object()
     speculator.model_state = object()
     speculator.target_input_buffers = object()
-    speculator.block_tables = object()
-    speculator.target_attn_groups = object()
-    speculator.kv_cache_config = object()
-    speculator.pcp_manager = None
-    speculator.num_speculative_steps = 1
-    speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=1)
-    with patch(
-        "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.build_attn_metadata_wrapper",
-        return_value=nullcontext(),
-    ):
-        speculator.capture()
-    speculator.last_token_indices.zero_.assert_called_once_with()
-    speculator.prefill_cudagraph_manager.init_breakable_cg_runner.assert_called_once_with(speculator.model)
-    speculator.prefill_cudagraph_manager.capture.assert_called_once()
-    speculator.decode_cudagraph_manager.capture.assert_not_called()
-
-
-@pytest.mark.parametrize("verification_width", [3] if vllm_version_is("0.36.0") else [3, 0])
-@pytest.mark.parametrize("supports_update", [False, True])
-def test_capture_multi_step_respects_target_verification(verification_width, supports_update):
-    """A prefill producer can keep a multi-step drafter but verify no drafts."""
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator.supports_decode_metadata_update = supports_update
-    speculator.last_token_indices = MagicMock()
-    speculator.idx_mapping = torch.ones(2, dtype=torch.int32)
-    speculator.max_num_reqs = 2
-    speculator.prefill_cudagraph_manager = MagicMock()
-    speculator.prefill_cudagraph_manager.use_breakable_cg = False
-    speculator.decode_cudagraph_manager = MagicMock()
-    speculator.model_state = object()
-    speculator.target_input_buffers = object()
     speculator.input_buffers = object()
-    speculator.block_tables = object()
-    speculator.target_attn_groups = object()
-    speculator.attn_groups = object()
-    speculator.kv_cache_config = object()
     speculator.pcp_manager = None
-    speculator.num_speculative_steps = 3
-    speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=verification_width)
+    speculator.block_tables = object()
+    speculator.target_attn_groups = []
+    speculator.attn_groups = []
+    speculator.kv_cache_config = object()
     speculator._eplb_source_is_padding = torch.zeros(8, dtype=torch.bool)
-    with patch(
-        "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.build_attn_metadata_wrapper",
-        return_value=nullcontext(),
-    ):
-        speculator.capture()
+    original = upstream_speculator.build_attn_metadata
+    captured = []
+
+    def capture(stage, fn, *args, **kwargs):
+        assert upstream_speculator.build_attn_metadata is original
+        captured.append((stage, fn))
+
+    prefill = MagicMock(use_breakable_cg=verification_width == 1)
+    prefill.capture.side_effect = partial(capture, "prefill")
+    speculator.prefill_cudagraph_manager = prefill
+    speculator.decode_cudagraph_manager = SimpleNamespace(capture=partial(capture, "decode"))
+    speculator.capture()
+
+    assert not speculator.last_token_indices.any()
     assert speculator._eplb_source_is_padding.all()
-    assert speculator.idx_mapping.tolist() == [-1, -1]
-    speculator.prefill_cudagraph_manager.capture.assert_called_once()
-    if verification_width == 0:
-        speculator.decode_cudagraph_manager.capture.assert_not_called()
-    else:
-        speculator.decode_cudagraph_manager.capture.assert_called_once()
-        decode = speculator.decode_cudagraph_manager.capture.call_args
-        assert decode.args[0] == (
-            speculator._fused_multi_step_decode if supports_update else speculator._multi_step_decode
-        )
+    assert (speculator.idx_mapping == -1).all()
+    if verification_width == 1:
+        prefill.init_breakable_cg_runner.assert_called_once_with(speculator.model)
+    expected = [("prefill", speculator._prefill)]
+    if verification_width > 1:
+        decode_fn = speculator._fused_multi_step_decode if supports_update else speculator._multi_step_decode
+        expected.append(("decode", decode_fn))
+    assert captured == expected
+    assert upstream_speculator.build_attn_metadata is original
 
 
 @pytest.mark.parametrize(

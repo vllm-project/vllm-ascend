@@ -3343,7 +3343,7 @@ def test_sfa_indexer_li_c4_allocates_and_reshapes_scale_views(monkeypatch):
     assert indexer_scale.dtype == torch.float8_e8m0fnu
 
 
-def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
+def test_attn_state_and_mla_spec(monkeypatch):
     pooling_encoder = SimpleNamespace(
         model_config=SimpleNamespace(runner_type="pooling"),
     )
@@ -3472,18 +3472,32 @@ def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
     with pytest.raises(ValueError, match="requires KVCacheConfig"):
         attn_utils._reshape_kv_cache_v2([], {}, "auto", [], {}, None)
 
-    def stub(**kwargs):
+
+def test_draft_builder_restores_nested_scopes_on_error(monkeypatch):
+    module = attn_utils._BUILD_ATTN_METADATA_MODULE
+    original = module.build_attn_metadata
+
+    def build(**kwargs):
+        if kwargs.get("draft_index") == 1:
+            raise RuntimeError("draft build failed")
         return kwargs
 
-    module = SimpleNamespace(build_attn_metadata=stub)
-    monkeypatch.setattr(attn_utils, "_BUILD_ATTN_METADATA_MODULE", module)
+    monkeypatch.setattr(attn_utils, "build_attn_metadata", build)
     with attn_utils.build_attn_metadata_wrapper():
-        assert module.build_attn_metadata is attn_utils.build_attn_metadata
-    with attn_utils.build_attn_metadata_factory(torch.arange(4), 2, True):
-        forwarded = module.build_attn_metadata()
-    assert forwarded["positions"].tolist() == [0, 1]
-    assert forwarded["is_prefilling"] is True
-    assert module.build_attn_metadata is stub
+        with attn_utils.build_attn_metadata_factory(torch.arange(4), 2, True):
+            outer = module.build_attn_metadata
+            with (
+                pytest.raises(RuntimeError, match="draft build failed"),
+                attn_utils.build_attn_metadata_wrapper(),
+                attn_utils.build_attn_metadata_factory(torch.arange(3), 3, draft_index=1),
+            ):
+                module.build_attn_metadata()
+            assert module.build_attn_metadata is outer
+            forwarded = module.build_attn_metadata()
+            assert forwarded["positions"].tolist() == [0, 1]
+            assert forwarded["is_prefilling"] is True
+        assert module.build_attn_metadata is build
+    assert module.build_attn_metadata is original
 
 
 def test_mrv2_binds_v41_cache_views_directly():

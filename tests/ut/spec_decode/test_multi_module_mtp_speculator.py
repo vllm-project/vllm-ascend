@@ -1,20 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-from contextlib import nullcontext
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
-import numpy as np
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.spec_decode import speculator as upstream
 from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
     MultiModuleMTPSpeculator,
 )
+from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode.multi_module_mtp import speculator as speculator_module
 from vllm_ascend.worker.v2.spec_decode.multi_module_mtp.speculator import (
     AscendMultiModuleMTPSpeculator,
@@ -70,59 +74,71 @@ def test_init_cudagraph_manager_uses_target_query_shapes(mode, expected_mode, qu
 
 
 @pytest.mark.parametrize(
-    "any_prefilling,expected_state",
+    "any_prefilling,expected_state,graph_reqs,graph_tokens",
     [
-        (True, AscendAttentionState.ChunkedPrefill),
-        (False, AscendAttentionState.DecodeOnly),
+        (True, AscendAttentionState.ChunkedPrefill, 2, 8),
+        (False, AscendAttentionState.DecodeOnly, 4, 16),
     ],
 )
-def test_build_attn_metadata_selects_state_by_prefill(any_prefilling, expected_state):
-    """Prefill-shaped windows build as ChunkedPrefill, decode as DecodeOnly."""
-    is_prefilling_np: np.ndarray = np.zeros(4, dtype=bool)
-    is_prefilling_np[0] = any_prefilling
-    input_batch = MagicMock(spec=AscendInputBatch)
-    input_batch.is_prefilling_np = is_prefilling_np
-    positions = torch.zeros(4)
+def test_build_attn_metadata_selects_state_by_prefill(
+    monkeypatch, any_prefilling, expected_state, graph_reqs, graph_tokens
+):
+    """The build hook must work even without a proposal-wide override."""
+
+    class RecordingBuilder:
+        def build(self, common_prefix_len, common_attn_metadata):
+            return common_attn_metadata
+
+    monkeypatch.setattr("vllm_ascend.worker.v2.input_batch.update_cos_sin", lambda _: None)
+    buffers = AscendInputBuffers(4, 16, torch.device("cpu"))
+    batch = AscendInputBatch.make_dummy(2, 8, buffers)
+    batch.is_prefilling_np[:] = [any_prefilling, False]
     speculator = _make_speculator(
-        input_batch=input_batch,
-        input_buffers=SimpleNamespace(positions=positions),
-        vllm_config=SimpleNamespace(parallel_config=object()),
+        input_batch=batch,
+        input_buffers=buffers,
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=64), parallel_config=object()),
+        dcp_size=1,
+        draft_is_prefilling=torch.zeros(4, dtype=torch.bool),
+        draft_attn_layer_names={"draft"},
+        block_tables=SimpleNamespace(
+            input_block_tables=[torch.zeros((4, 1), dtype=torch.int32)],
+            slot_mappings=torch.zeros((1, 16), dtype=torch.int64),
+        ),
+        kv_cache_config=KVCacheConfig(1, [], [KVCacheGroup({}, FullAttentionManager.config(), 16)]),
     )
-    speculator.draft_attn_layer_names = {"layer"}
-    batch_desc = SimpleNamespace(num_tokens=16, cg_mode=CUDAGraphMode.FULL)
-    query_start_loc_np = np.array([0, 4, 8], dtype=np.int32)
-    seq_lens_cpu_upper_bound = torch.arange(8, dtype=torch.int32)
-
-    with (
-        patch.object(speculator_module, "build_attn_metadata_factory", return_value=nullcontext()) as mock_factory,
-        patch.object(
-            MultiModuleMTPSpeculator, "_build_attn_metadata", return_value={"layer": object(), "target": object()}
-        ) as mock_parent,
-    ):
-        result = speculator._build_attn_metadata(2, batch_desc, query_start_loc_np, seq_lens_cpu_upper_bound, 0)
-
-    assert result is mock_parent.return_value
-    assert speculator.draft_graph_replay_metadata == {"layer": result["layer"]}
-    # The Ascend factory receives the prefill flags, the exact per-request
-    # CPU lengths and the selected attention state.
-    factory_args, factory_kwargs = mock_factory.call_args
-    assert factory_args[0] is positions
-    assert factory_args[1] == 16
-    torch.testing.assert_close(factory_args[2], torch.from_numpy(is_prefilling_np))
-    torch.testing.assert_close(factory_kwargs["seq_lens_cpu"], seq_lens_cpu_upper_bound[:2])
-    assert factory_kwargs["attn_state"] == expected_state
-    # All builder arguments pass through to the upstream implementation.
-    mock_parent.assert_called_once_with(
-        2, batch_desc, query_start_loc_np, seq_lens_cpu_upper_bound, 0, True, None, None
+    group = AttentionGroup(
+        backend=AscendAttentionBackend,
+        layer_names=["draft", "target"],
+        kv_cache_spec=cast(Any, object()),
+        kv_cache_group_id=0,
+        metadata_builders=[cast(Any, RecordingBuilder())],
     )
+    speculator.attn_groups = [[group]]
+    # FULL replay pads positions to the graph size, while CPU lengths cover only the two real requests.
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=graph_tokens, num_reqs=graph_reqs)
+    bounds = torch.tensor([9, 13, 0, 0], dtype=torch.int32)
+    original = upstream.build_attn_metadata
+    result = speculator._build_attn_metadata(2, desc, batch.query_start_loc_np, bounds, 0)
+
+    assert upstream.build_attn_metadata is original
+    assert set(result) == {"draft", "target"}
+    assert speculator.draft_graph_replay_metadata == {"draft": result["draft"]}
+    common = result["draft"]
+    assert common.attn_state == expected_state
+    assert common.is_prefilling.tolist() == [any_prefilling, False]
+    torch.testing.assert_close(common.seq_lens_cpu, bounds[:2])
+    assert common.positions.shape == (graph_tokens,)
+    assert common.positions.data_ptr() == buffers.positions.data_ptr()
 
 
 def test_propose_clears_stale_metadata_before_parent():
     """A new proposal clears the previous batch's cache before delegation."""
     speculator = _make_speculator(draft_graph_replay_metadata={"previous": object()})
     batch, result = object(), object()
+    original = upstream.build_attn_metadata
 
     def parent_propose(input_batch):
+        assert upstream.build_attn_metadata is original
         assert speculator.input_batch is input_batch is batch
         assert speculator.draft_graph_replay_metadata is None
         return result
