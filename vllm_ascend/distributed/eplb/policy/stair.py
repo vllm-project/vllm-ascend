@@ -20,7 +20,9 @@ import numpy.typing as npt
 import torch
 from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
+from vllm.logger import logger
 
+from vllm_ascend import ascend_config
 from vllm_ascend.ascend_config import StairConfig
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy._stair_process import receive_planner_response, send_planner_request
@@ -251,7 +253,18 @@ class _Exchange(NamedTuple):
 class StairEplbPolicy(AbstractEplbPolicy):
     """STAIR load statistics and placement planning."""
 
-    def __init__(self, config: StairConfig) -> None:
+    def __init__(self, config: StairConfig | None = None) -> None:
+        if config is None:
+            active = ascend_config._ASCEND_CONFIG
+            stair_cfg = getattr(getattr(active, "eplb_config", None), "stair_config", None)
+            if stair_cfg is None:
+                logger.debug(
+                    "Active ascend_config has no stair_config (initialized=%s); falling back to default StairConfig().",
+                    active is not None,
+                )
+                config = StairConfig()
+            else:
+                config = stair_cfg
         self.config = config
         self._planner_process: subprocess.Popen[bytes] | None = None
         self._planner_connection: Connection | None = None
