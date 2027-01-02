@@ -53,6 +53,9 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     hisparse_shared_host: bool = False
     nhd_layers: tuple[str, ...] = ()
     kv_transforms: dict[str, str] = field(default_factory=dict)
+    # Non-default per-layer MLA layouts (e.g. "token_interleaved:bfloat16").
+    # Empty for legacy component-major MLA and non-MLA layers.
+    mla_cache_layouts: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
@@ -94,6 +97,73 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
                         f"Mooncake transfer metadata for layer {layer_name!r} "
                         f"has {len(values)} {field_name}, expected {num_addrs}."
                     )
+        unknown_mla_layouts = sorted(set(self.mla_cache_layouts) - set(self.layer_names))
+        if unknown_mla_layouts:
+            raise ValueError(f"Mooncake mla_cache_layouts references unknown layers: {unknown_mla_layouts}")
+
+
+def validate_mla_cache_layouts(
+    local: MooncakeTransferMetadata,
+    remote: "MooncakeTransferMetadataGroups",
+    *,
+    require_remote_layers_covered: bool = False,
+    reject_partial_coverage_with_mla_layouts: bool = False,
+) -> None:
+    """Reject mismatched MLA cache layouts or uncovered remote layers before transfer.
+
+    When ``require_remote_layers_covered`` is True (PP=1 Push without KVPP),
+    every layer published by the remote decode peer must exist in ``local``'s
+    transferable owner set so Push cannot silently skip a missing layer and
+    still report completion. When ``reject_partial_coverage_with_mla_layouts``
+    is True (PP>1 or KVPP Push where one producer rank cannot prove global
+    coverage), fail closed if either peer declares non-default MLA layouts
+    while keeping legacy PP/KVPP Push unchanged.
+    """
+    local_layers = set(local.layer_names)
+    remote_layers: dict[str, str | None] = {}
+    for pp in remote.metadata_by_pp_rank.values():
+        pp_layouts = getattr(pp, "mla_cache_layouts", None) or {}
+        for name in pp.layer_names:
+            layout = pp_layouts.get(name)
+            if name in remote_layers and remote_layers[name] != layout:
+                raise ValueError(
+                    f"Mooncake remote metadata has conflicting MLA layouts for layer {name!r}: "
+                    f"{remote_layers[name]!r} vs {layout!r}"
+                )
+            remote_layers[name] = layout
+        for name, layout in pp_layouts.items():
+            if name in remote_layers and remote_layers[name] != layout:
+                raise ValueError(
+                    f"Mooncake remote metadata has conflicting MLA layouts for layer {name!r}: "
+                    f"{remote_layers[name]!r} vs {layout!r}"
+                )
+            remote_layers.setdefault(name, layout)
+
+    local_layouts = getattr(local, "mla_cache_layouts", None) or {}
+    has_mla_layouts = bool(local_layouts) or any(remote_layers.values())
+
+    if reject_partial_coverage_with_mla_layouts and has_mla_layouts:
+        raise ValueError(
+            "Mooncake Push with non-default MLA cache layouts currently requires PP=1 without KVPP "
+            "so each producer rank can verify full remote layer coverage before transfer."
+        )
+
+    if require_remote_layers_covered:
+        missing = sorted(set(remote_layers) - local_layers)
+        if missing:
+            raise ValueError(f"Mooncake producer metadata is missing layers required by remote decode: {missing}")
+
+    if not has_mla_layouts:
+        return
+
+    for name in sorted(local_layers & set(remote_layers)):
+        local_layout = local_layouts.get(name)
+        remote_layout = remote_layers.get(name)
+        if local_layout != remote_layout:
+            raise ValueError(
+                f"Mooncake MLA cache layout mismatch for layer {name!r}: "
+                f"local={local_layout!r}, remote={remote_layout!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -139,9 +209,13 @@ class MooncakePPTransferMetadata:
     hisparse_host_layers: tuple[str, ...] = ()
     nhd_layers: tuple[str, ...] = ()
     kv_transforms: dict[str, str] = field(default_factory=dict)
+    mla_cache_layouts: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
+        unknown_mla_layouts = sorted(set(self.mla_cache_layouts) - set(self.layer_names))
+        if unknown_mla_layouts:
+            raise ValueError(f"Mooncake PP mla_cache_layouts references unknown layers: {unknown_mla_layouts}")
 
     @cached_property
     def layer_name_to_index(self) -> dict[str, int]:

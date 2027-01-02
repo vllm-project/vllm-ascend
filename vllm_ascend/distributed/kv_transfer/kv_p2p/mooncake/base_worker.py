@@ -35,7 +35,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -675,6 +675,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         block_size_scales_per_layer: list[list[int]] = []
         indexer_replication_sizes: list[int] = []
         nhd_layers: list[str] = []
+        mla_cache_layouts: dict[str, str] = {}
         configured_layer_names: set[str] = set()
         # Prefer the allocator's resolved layout over the environment requested at startup.
         layout = getattr(self.kv_cache_config, "kv_cache_layout", None)
@@ -715,6 +716,42 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 spec = self.kv_cache_specs[spec_index]
                 caches = as_kv_cache_tensors(cache_or_caches)
                 transformed = executor is not None and executor.bind(layer_name, spec, caches, self.num_blocks)
+                if (
+                    isinstance(spec, AscendMLAAttentionSpec)
+                    and not isinstance(spec, AscendSFAIndexerCacheSpec)
+                    and spec.mla_cache_layout == "token_interleaved"
+                ):
+                    if transformed:
+                        raise ValueError(
+                            f"Mooncake kv_transform is unsupported on token_interleaved MLA layer {layer_name!r}."
+                        )
+                    if (
+                        self.num_blocks <= 0
+                        or len(caches) != 1
+                        or caches[0].ndim != 4
+                        or caches[0].shape[0] <= 0
+                        or caches[0].shape[0] % self.num_blocks != 0
+                        or spec.kv_lora_rank is None
+                        or spec.qk_rope_head_dim is None
+                    ):
+                        raise ValueError(f"Invalid token_interleaved MLA physical binding for {layer_name!r}")
+                    cache = caches[0]
+                    scale = cache.shape[0] // self.num_blocks
+                    if scale <= 0 or spec.block_size % scale != 0:
+                        raise ValueError(f"Invalid token_interleaved MLA physical binding for {layer_name!r}")
+                    expected_shape = (
+                        spec.block_size // scale,
+                        spec.num_kv_heads,
+                        spec.kv_lora_rank + spec.qk_rope_head_dim,
+                    )
+                    if (
+                        tuple(cache.shape[1:]) != expected_shape
+                        or cache.dtype != spec.dtype
+                        or not cache[0].is_contiguous()
+                        or cache.stride(0) < math.prod(expected_shape)
+                    ):
+                        raise ValueError(f"Invalid token_interleaved MLA physical binding for {layer_name!r}")
+                    mla_cache_layouts[layer_name] = f"token_interleaved:{str(cache.dtype).removeprefix('torch.')}"
                 if isinstance(spec, MambaSpec):
                     wire_spec = _persistent_mamba_transfer_spec(spec, self.vllm_config)
                     if len(wire_spec.shapes) != len(spec.shapes):
@@ -824,6 +861,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             handshake_port=self.handshake_port,
             nhd_layers=tuple(nhd_layers),
             kv_transforms=kv_transforms,
+            mla_cache_layouts=mla_cache_layouts,
         )
         self.kv_cache_specs = transfer_specs
         self.transfer_metadata = transfer_metadata
