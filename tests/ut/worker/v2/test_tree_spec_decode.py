@@ -232,6 +232,7 @@ def test_batch_global_zero_extra_token_reallocation_and_errors():
     assert pos_d[0, :4].tolist() == [0, 6, 7, 8]
     assert bon_d.tolist() == [999, 888]
 
+
 def test_planner_skips_over_depth_candidates_and_reallocates():
     # Request 0 has a 6-node chain (cand_id=6 is at depth 6 >= max_depth=6).
     # Request 1 has a depth-1 branch that should receive the remaining budget.
