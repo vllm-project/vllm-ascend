@@ -21,6 +21,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkSWACache
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 
@@ -230,7 +231,6 @@ def test_v41_full_replay_builds_draft_metadata_once(monkeypatch, mixed):
     manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
     spec = manager.speculator = _speculator(
         attn_backends=backends,
-        query_cudagraph_manager=manager,
         input_buffers=SimpleNamespace(positions=torch.arange(32)),
         arange_np=np.arange(5, dtype=np.int32),
         use_dcp=False,
@@ -266,17 +266,24 @@ def test_draft_graph_manager_binds_speculator_and_update_stream(monkeypatch, mod
     speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
     speculator.update_stream = object()
     modes = []
+    manager = MagicMock()
 
     def init_manager(self, mode):
         modes.append(mode)
-        self.query_cudagraph_manager = SimpleNamespace()
+        if vllm_version_is("0.36.0"):
+            self.query_cudagraph_manager = manager
+        else:
+            self.cudagraph_manager = manager
 
     monkeypatch.setattr(parent, "init_cudagraph_manager", init_manager)
     speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
 
     assert modes == [CUDAGraphMode.NONE if enforce_eager else CUDAGraphMode.FULL_DECODE_ONLY]
-    assert speculator.query_cudagraph_manager.speculator is speculator
-    assert speculator.query_cudagraph_manager.update_stream is speculator.update_stream
+    assert manager.speculator is speculator
+    assert manager.update_stream is speculator.update_stream
+    if not vllm_version_is("0.36.0"):
+        speculator.release_graphs()
+        manager.release_graphs.assert_called_once_with()
 
 
 @pytest.mark.parametrize(

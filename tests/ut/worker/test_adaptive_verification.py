@@ -25,6 +25,7 @@ from vllm_ascend.attention.dsa_v41 import DeepseekV41StateBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
 from vllm_ascend.patch.worker import patch_model_runner
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as dflash_module
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
@@ -136,7 +137,10 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
     )
     spec._context_slot_mappings = [None]
     spec.parallel_drafting_token_id, spec.sample_from_anchor = 0, False
-    spec.query_cudagraph_manager = None
+    if vllm_version_is("0.36.0"):
+        spec.query_cudagraph_manager = None
+    else:
+        spec.cudagraph_manager = None
     for name in ("context_positions", "sample_indices", "sample_pos", "sample_idx_mapping", "temperature", "seeds"):
         setattr(spec, name, None)
     monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))

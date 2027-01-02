@@ -246,8 +246,10 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         # The Ascend graph manager is patched onto the upstream module and
         # created by super().init_cudagraph_manager without a speculator ref.
         # It needs this speculator to update full-graph params, so set it here.
-        self.query_cudagraph_manager.speculator = self
-        self.query_cudagraph_manager.update_stream = self.update_stream
+        manager = self.query_cudagraph_manager if vllm_version_is("0.36.0") else self.cudagraph_manager
+        assert manager is not None
+        manager.speculator = self
+        manager.update_stream = self.update_stream
 
     def set_attn(
         self,

@@ -26,6 +26,7 @@ from vllm_ascend.attention.context_parallel.mla_cp import AscendMLADCPDecodeMeta
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadata, AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
@@ -488,7 +489,10 @@ def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, back
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=padded * width, num_reqs=padded)
     manager = dflash_graph.DFlashAclGraphManager.__new__(dflash_graph.DFlashAclGraphManager)
     manager.speculator = spec
-    spec.query_cudagraph_manager = manager
+    if vllm_version_is("0.36.0"):
+        spec.query_cudagraph_manager = manager
+    else:
+        spec.cudagraph_manager = manager
     replay = Mock()
     direct_replay = Mock()
     monkeypatch.setattr(upstream_dflash, "dispatch_cg_and_sync_dp", lambda *args, **kwargs: (desc, None))
