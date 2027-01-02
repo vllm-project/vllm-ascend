@@ -3,7 +3,7 @@ test_cases:
     model: "Eco-Tech/GLM-5.3-w4a4c8-mxfp4"
     envs:
       ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
-      ASCEND_GLOBAL_LOG_LEVEL: "3"
+      ASCEND_GLOBAL_LOG_LEVEL: "1"
       PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
       TASK_QUEUE_ENABLE: "1"
       OMP_PROC_BIND: "false"
