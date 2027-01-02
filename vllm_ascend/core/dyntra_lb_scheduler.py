@@ -992,11 +992,14 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     # Pad new decode requests to uniform spec decoding size to
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
+                    # A fresh prompt on a Mamba model is not padded: the row runs as a prefill, so its
+                    # recurrent state would also advance over the rejected placeholder drafts.
                     if (
                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
+                        and (num_computed_tokens > 0 or not self.has_mamba_layers)
                     ):
                         padded_num_tokens = 1 + self.num_spec_tokens
                         # Only wait if padding fits an empty batch and leaves room for sampling.

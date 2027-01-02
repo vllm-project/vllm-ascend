@@ -1,0 +1,6 @@
+pr: 28866
+entries:
+  - category: bugfix
+    text: >-
+      Fixed wrong outputs for one-token prompts on hybrid models such as Qwen3.5 with speculative
+      decoding on decode nodes that use the recompute or DyntraLB scheduler.

@@ -289,3 +289,35 @@ def test_cached_final_token_preserves_full_draft_width(
     output = scheduler.schedule()
     assert output.num_scheduled_tokens[request.request_id] == expected
     assert output.scheduled_spec_decode_tokens.get(request.request_id, []) == [-1] * (expected - 1)
+
+
+@pytest.mark.parametrize("scheduler_name", ["RecomputeScheduler", "DyntraLBScheduler"])
+@pytest.mark.parametrize("has_mamba, expected", [(False, 3), (True, 1)])
+def test_fresh_one_token_prompt_is_not_padded_on_mamba_models(
+    monkeypatch, tmp_path, scheduler_name, has_mamba, expected
+):
+    from vllm_ascend.core.dyntra_lb_scheduler import DyntraLBScheduler
+    from vllm_ascend.core.recompute_scheduler import RecomputeScheduler
+
+    scheduler_cls = {"RecomputeScheduler": RecomputeScheduler, "DyntraLBScheduler": DyntraLBScheduler}[scheduler_name]
+    scheduler = _make_scheduler(
+        monkeypatch,
+        tmp_path,
+        scheduler_cls,
+        has_mamba=has_mamba,
+        cache_mode="none",
+        budget=32,
+        role="kv_consumer",
+        speculative_method="mtp",
+        num_speculative_tokens=2,
+    )
+    request = create_request(6, num_tokens=1, block_size=16)
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    # A fresh prompt runs as a prefill: placeholder drafts would advance the
+    # recurrent state past the one prompt token. Attention-only models keep
+    # the padded decode width.
+    assert output.num_scheduled_tokens[request.request_id] == expected
+    assert output.scheduled_spec_decode_tokens.get(request.request_id, []) == [-1] * (expected - 1)
