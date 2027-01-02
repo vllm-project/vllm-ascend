@@ -456,15 +456,10 @@ def test_flashmla_forward_uses_wo_layout_for_the_worker(monkeypatch, fused, num_
         ),
     )
 
-    if fused and num_prefills:
-        with pytest.raises(RuntimeError, match="decode-only batches"):
-            impl.forward(attn, None, rows.flatten(1))
-        impl._prepare_inputs_and_caches.assert_not_called()
-    else:
-        impl.forward(attn, None, rows.flatten(1))
+    impl.forward(attn, None, rows.flatten(1))
     assert project.call_count == int(fused and not num_prefills)
     assert project_fp8.call_count == int(not fused and not num_prefills)
-    assert impl._prefill.call_count == int(not fused and num_prefills)
+    assert impl._prefill.call_count == num_prefills
 
 
 @pytest.mark.parametrize("ratio, rows", [(1, 128), (2, 64)])
