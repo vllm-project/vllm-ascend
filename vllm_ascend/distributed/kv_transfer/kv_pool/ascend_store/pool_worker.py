@@ -613,7 +613,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         )
         return get_physical_layer_index(layer_name, base_layers)
 
-    def _infer_cache_group_metadata(self, group_id: int, layer_names: list[str]):
+    def _infer_cache_group_metadata(self, group_id: int, layer_names: list[str]) -> list[int]:
         if not hasattr(self, "offsets_by_cache_entry"):
             self.offsets_by_cache_entry: dict[str, tuple[int, int]] = {}
         group_addrs: list[int] = []
@@ -624,13 +624,14 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         num_blocks = self._get_host_num_blocks(layer_names[0]) if layer_names else None
         for layer_name in layer_names:
             phys = self._extract_physical_layer_index(layer_name)
-            phys = self._global_to_local_layer.get(phys, phys)
             layer_names_by_physical.setdefault(phys, []).append(layer_name)
 
         layer_cache_entry_offsets = [0]
-        for phys in sorted(layer_names_by_physical):
+        physical_layers = sorted(layer_names_by_physical)
+        for phys in physical_layers:
             if getattr(self, "use_kvpp", False):
-                self.physical_layer_to_group_layers.setdefault(phys, []).append(
+                local_layer = self._global_to_local_layer.get(phys, phys)
+                self.physical_layer_to_group_layers.setdefault(local_layer, []).append(
                     (group_id, len(layer_cache_entry_offsets) - 1)
                 )
             for layer_name in sorted(layer_names_by_physical[phys]):
@@ -665,6 +666,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         self.group_layer_cache_entry_offsets[group_id] = layer_cache_entry_offsets
         self.group_cache_entry_segments[group_id] = group_cache_entry_segments
         self.group_num_layers[group_id] = len(layer_names_by_physical)
+        return physical_layers
 
     def _include_registration_range(
         self, regions: dict[int, tuple[int, int]], cache: torch.Tensor, address: int, size: int
@@ -829,14 +831,15 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
 
         self._align_kv_ptrs(registered_regions)
 
+        group_physical_layers = {}
         if self.use_hybrid:
             for group_id, group_spec in enumerate(self.kv_cache_config.kv_cache_groups):
                 layer_names = [name for name in group_spec.layer_names if name not in (excluded_layer_names or ())]
                 if self.use_kvpp:
                     layer_names = [name for name in layer_names if name in kv_caches]
-                self._infer_cache_group_metadata(group_id, layer_names)
+                group_physical_layers[group_id] = self._infer_cache_group_metadata(group_id, layer_names)
         else:
-            self._infer_cache_group_metadata(0, list(kv_caches.keys()))
+            group_physical_layers[0] = self._infer_cache_group_metadata(0, list(kv_caches.keys()))
 
         # group_num_layers is computed from the actual kv_caches dict which
         # includes ALL attention layers (main + MTP). For single-group models,
@@ -864,6 +867,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             group_num_layers=self.group_num_layers,
             group_layer_cache_entry_offsets=self.group_layer_cache_entry_offsets,
             group_cache_entry_segments=self.group_cache_entry_segments,
+            group_physical_layers=group_physical_layers,
         )
 
         if self.tp_mismatch:

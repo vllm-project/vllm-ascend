@@ -25,6 +25,28 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import Lo
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import ChunkedTokenDatabase
 
 
+def test_decode_pp_registration_preserves_global_layer_ids():
+    worker, _ = _make_pp_layer_count_worker(pp_rank=1)
+    names = worker.kv_cache_config.kv_cache_groups[1].layer_names
+    # Local indices 1 and 3 both fall below the global PP boundary at layer 4.
+    layers = worker._infer_cache_group_metadata(1, list(reversed(names)))
+    assert layers == [5, 7]
+    db = ChunkedTokenDatabase([], [16, 16], partitions=[4, 4])
+    db.set_group_buffers(
+        worker.group_kv_caches_base_addr,
+        worker.group_block_len,
+        group_layer_cache_entry_offsets=worker.group_layer_cache_entry_offsets,
+        group_physical_layers={1: layers},
+    )
+    addresses = worker.group_kv_caches_base_addr[1]
+    sizes = worker.group_block_len[1]
+    assert db.decode_adaptor_prefill_pp(["k@pp_rank:0"], [addresses], [sizes], kv_cache_group_id=1) == (
+        ["k@pp_rank:1"],
+        [addresses],
+        [sizes],
+    )
+
+
 def test_reuse_layout_remap_to_stage_local():
     stage_local = {layer: index for index, layer in enumerate(range(38, 79))}
     local_map = LayerwiseKVPoolWorker._remap_layout_to_stage_local(

@@ -83,6 +83,37 @@ def test_invalid_layer_does_not_alias_another_layer(layer_id):
     assert db.prepare_value_layer(0, 16, [5], layer_id) == ([], [], 0)
 
 
+@pytest.mark.parametrize(
+    "partitions,expected",
+    [
+        ([20, 20], [(0, 0, 3), (1, 3, 7)]),
+        ([8, 12, 20], [(0, 0, 1), (1, 1, 3), (2, 3, 7)]),
+        ([3, 37], [(1, 0, 7)]),
+    ],
+)
+def test_decode_pp_group_entries_match_existence_probes(partitions, expected):
+    db = ChunkedTokenDatabase([], [8, 1152], partitions)
+    db.set_group_buffers(
+        {0: [100], 1: list(range(7))},
+        {0: [8], 1: list(range(10, 17))},
+        group_num_layers={0: 1, 1: 4},
+        group_layer_cache_entry_offsets={0: [0, 1], 1: [0, 1, 3, 6, 7]},
+        group_physical_layers={0: [0], 1: [3, 19, 20, 39]},
+    )
+    keys = ["a@pp_rank:0", "b@pp_rank:0"]
+    values = [db.prepare_value(0, 1152, [block], kv_cache_group_id=1) for block in (1, 2)]
+    addresses = [value[0] for value in values]
+    sizes = [value[1] for value in values]
+    expanded, addrs, lengths = db.decode_adaptor_prefill_pp(keys, addresses, sizes, kv_cache_group_id=1)
+    assert expanded == [f"{prefix}@pp_rank:{rank}" for prefix in ("a", "b") for rank, _, _ in expected]
+    assert addrs == [row[start:end] for row in addresses for _, start, end in expected]
+    assert lengths == [row[start:end] for row in sizes for _, start, end in expected]
+    assert all(addrs)
+    empty = [[], []]
+    assert db.decode_adaptor_prefill_pp(keys, empty, empty, kv_cache_group_id=1)[0] == expanded
+    assert db.decode_adaptor_prefill_pp(keys, empty, empty, kv_cache_group_id=0)[0] == keys
+
+
 @pytest.mark.parametrize("partitions", [[1, 3], [0, 4], [1, 1, 2]])
 # Verify uneven and empty PP partitions preserve every key, address, and size.
 def test_uneven_pp_partitions_preserve_all_entries(partitions):
