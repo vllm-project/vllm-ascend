@@ -1,0 +1,8 @@
+pr: 23899
+entries:
+  - category: bugfix
+    text: >-
+      Fixed AscendStore requests with load_async=true retrying a failed external
+      KV load on every engine step under kv_load_failure_policy='recompute'
+      instead of recomputing locally. This now covers both single-group
+      block-level failures and multi-group receive failures.
