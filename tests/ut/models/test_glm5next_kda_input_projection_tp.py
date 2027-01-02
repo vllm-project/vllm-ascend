@@ -71,7 +71,10 @@ class CollectiveReference:
 
 @pytest.mark.parametrize("size", [2, 4, 8])
 @pytest.mark.parametrize("output_size", [1, 2, 4, 8])
-def test_projection_tp_matches_dense_weights_with_ragged_and_idle_owners(monkeypatch, size, output_size):
+@pytest.mark.parametrize("pad_in_proj_rows", [None, 64])
+def test_projection_tp_matches_dense_weights_with_ragged_and_idle_owners(
+    monkeypatch, size, output_size, pad_in_proj_rows
+):
     """Different KDA and output groups must preserve each DP owner's recurrent state."""
     generator = torch.Generator().manual_seed(91)
     hidden_dim, heads, dim = 7, 8, 2
@@ -148,12 +151,15 @@ def test_projection_tp_matches_dense_weights_with_ragged_and_idle_owners(monkeyp
         if output_op is not None:
             output_op.update_attrs()
         sharded = [w.chunk(size)[local_rank] if index < 4 else w for index, w in enumerate(weights)]
+        in_proj_weight = torch.cat(sharded)
+        if pad_in_proj_rows is not None and in_proj_weight.shape[0] < pad_in_proj_rows:
+            in_proj_weight = F.pad(in_proj_weight, (0, 0, 0, pad_in_proj_rows - in_proj_weight.shape[0]))
         layer = SimpleNamespace(
             prefix="kda",
             num_heads=heads,
             local_num_heads=heads,
             head_dim=dim,
-            in_proj_qkvbfg_a=linear(torch.cat(sharded)),
+            in_proj_qkvbfg_a=linear(in_proj_weight),
             f_b_proj=linear(forget_weight),
             g_b_proj=linear(gate_weight),
             o_proj=linear(output_weight) if output_op is None else output_op.apply,
