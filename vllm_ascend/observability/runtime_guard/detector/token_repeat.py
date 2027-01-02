@@ -169,12 +169,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
 
     def _apply_detector_values(self, getter: Callable[[str, Any], Any]) -> None:
         new_window = max(1, int(getter("window", self._window)))
-        if new_window != self._window and self._states:
-            # B12 fix: also clear _alerted — a req already alerted under the
-            # old window would never be re-evaluated under the new window.
-            self._states.clear()
-            self._consumed_len.clear()
-            self._alerted.clear()
+        window_changed = new_window != self._window
         self._window = new_window
         self._repeat_sum_threshold = max(0, int(getter("repeat_sum_threshold", self._repeat_sum_threshold)))
         self._min_tokens = max(0, int(getter("min_tokens", self._min_tokens)))
@@ -183,8 +178,19 @@ class TokenRepeatDetector(ConfigBackedDetector):
             ignore = coerce_list_int(getter("ignore_token_ids", []), "ignore_token_ids")
         except ValueError as exc:
             logger.error("[runtime_guard: token_repeat] invalid ignore_token_ids: %s; keeping previous", exc)
-            return
-        self._ignore_token_ids = frozenset(ignore)
+            ignore_changed = False
+        else:
+            new_ignore = frozenset(ignore)
+            ignore_changed = new_ignore != self._ignore_token_ids
+            self._ignore_token_ids = new_ignore
+        if (window_changed or ignore_changed) and self._states:
+            # B12 fix: also clear _alerted — a req already alerted under the
+            # old window would never be re-evaluated under the new window.
+            # ignore_token_ids changes stored window content and scoring too,
+            # so replay the cumulative output under the new ignore set.
+            self._states.clear()
+            self._consumed_len.clear()
+            self._alerted.clear()
 
     def clear_finished(self, req_id: str) -> None:
         self._states.pop(req_id, None)

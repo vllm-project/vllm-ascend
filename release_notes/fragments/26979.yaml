@@ -1,0 +1,4 @@
+pr: 26979
+entries:
+  - category: bugfix
+    text: Runtime Guard's token_repeat detector now invalidates per-request windows when ignore_token_ids changes on hot reload, so cumulative output is re-scored under the new ignore set instead of keeping stale cursors and alerted flags.
