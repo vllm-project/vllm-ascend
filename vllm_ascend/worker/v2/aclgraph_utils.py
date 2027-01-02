@@ -17,7 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 from collections.abc import Callable, Hashable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -225,8 +225,14 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         model = ModelWithContext(model, device_metadata=metadata)
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {"pp_handler": pp_handler}
+        local_gather = getattr(model_state, "local_expert_gather_capture", None)
+        scope = (
+            local_gather(self.vllm_config, self._capture_descs.get(CUDAGraphMode.FULL, ()))
+            if local_gather is not None
+            else nullcontext()
+        )
         try:
-            with communicator_switch():
+            with scope, communicator_switch():
                 super().capture(
                     model,
                     model_state,

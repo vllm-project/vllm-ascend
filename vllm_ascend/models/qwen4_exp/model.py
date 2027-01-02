@@ -324,10 +324,29 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 getattr(vllm_config, "speculative_config", None)
             )
         model_layers = self.layers[self.start_layer : self.end_layer]
-        # The host metadata builder can prepare the first block-table column
-        # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
-        # instead of slicing/copying it again in every CausalConv1d call.
         for layer in model_layers:
+            # Only the target model owns these token-aligned shared and routed
+            # branches. The draft and externally computed shared MLPs keep their layout.
+            mlp = getattr(layer, "mlp", None)
+            experts = getattr(mlp, "experts", None)
+            shared = getattr(mlp, "shared_expert", None)
+            gate = getattr(mlp, "shared_expert_gate", None)
+            if (
+                experts is not None
+                and shared is not None
+                and not getattr(mlp, "replicate_shared_expert", True)
+                and gate is not None
+                and getattr(shared, "expert_gate", None) is gate
+                and not use_pcp
+                and parallel.pipeline_parallel_size == parallel.decode_context_parallel_size == 1
+                and not parallel.use_ubatching
+                and not self.use_hc_sequence_parallel
+                and get_ascend_device_type() is AscendDeviceType.A3
+            ):
+                experts._allow_local_expert_join = True
+            # The host metadata builder can prepare the first block-table column
+            # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
+            # instead of slicing/copying it again in every CausalConv1d call.
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True
                 layer.linear_attn.use_packed_gdn = True
