@@ -27,6 +27,7 @@ pytestmark = pytest.mark.usefixtures("sampling_kernel_overrides", "cpu_top_k_top
 
 def _make_vllm_config(**overrides):
     config = SimpleNamespace(
+        max_concurrent_batches=2,
         model_config=SimpleNamespace(
             is_multimodal_model=False,
             is_hybrid=False,
@@ -331,11 +332,12 @@ def test_main_mamba_descriptor_allocates_private_per_layer_pages() -> None:
     assert second_states[0].untyped_storage().nbytes() == 160
 
 
-def test_runner_installs_310p_request_state() -> None:
-    request_state = object()
+def _make_cpu_runner(**config_overrides):
+    """Run the 310P initializer, including the real sampling buffer allocation."""
 
     def init_common_runner(runner, vllm_config, device) -> None:
-        del vllm_config
+        runner.vllm_config = vllm_config
+        runner.masked_token_ids = None
         runner.max_num_reqs = 4
         runner.max_model_len = 128
         runner.max_num_tokens = 32
@@ -351,16 +353,16 @@ def test_runner_installs_310p_request_state() -> None:
             autospec=True,
             side_effect=init_common_runner,
         ),
-        patch.object(
-            model_runner_module,
-            "Ascend310PRequestState",
-            return_value=request_state,
-        ) as request_state_cls,
+        patch.object(model_runner_module, "Ascend310PRequestState") as request_state_cls,
         patch.object(model_runner_module, "is_pin_memory_available", return_value=False),
     ):
-        runner = NPUModelRunner310V2(_make_vllm_config(), torch.device("cpu"))
+        runner = NPUModelRunner310V2(_make_vllm_config(**config_overrides), torch.device("cpu"))
+    return runner, request_state_cls
 
-    assert runner.req_states is request_state
+
+def test_runner_installs_310p_request_state() -> None:
+    runner, request_state_cls = _make_cpu_runner()
+    assert runner.req_states is request_state_cls.return_value
     request_state_cls.assert_called_once_with(
         max_num_reqs=4,
         max_model_len=128,
@@ -525,9 +527,7 @@ def test_postprocess_sampled_keeps_last_token_on_device() -> None:
 @pytest.mark.parametrize("has_rejection_sampler", [False, True])
 @pytest.mark.parametrize("needs_cpu_history", [False, True])
 def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_cpu_history):
-    runner = object.__new__(NPUModelRunner310V2)
-    runner.device = torch.device("cpu")
-    runner.masked_token_ids = None
+    runner, _ = _make_cpu_runner()
     runner.rejection_sampler = MagicMock() if has_rejection_sampler else None
     runner.speculator = None
     runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
@@ -536,16 +536,6 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
     runner.sampler.needs_cpu_token_history.return_value = needs_cpu_history
     runner._postprocess_idx_mapping_np = np.array([1, 0], dtype=np.int32)
     runner._postprocess_query_start_loc_np = np.array([0, 2, 4], dtype=np.int32)
-    runner._last_tokens_staging = torch.empty(2, dtype=torch.int64)
-    for name, dtype in (
-        ("_num_sampled_staging", torch.int32),
-        ("_num_rejected_staging", torch.int32),
-        ("_decode_req_indices", torch.int64),
-        ("_decode_input_indices", torch.int64),
-    ):
-        buffer = model_runner_module.CpuGpuBuffer(2, dtype=dtype, device=runner.device, pin_memory=False)
-        buffer.cpu.zero_()
-        setattr(runner, name, buffer)
     total_len = Ascend310PStagedWriteTensor(2, torch.int32, runner.device)
     total_len.np[:] = 2
     runner.req_states = SimpleNamespace(
@@ -586,7 +576,7 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
 @pytest.mark.parametrize("mask_token_ids", [True, False], ids=["masked", "unmasked"])
 @pytest.mark.parametrize("num_draft_tokens", [0, 1], ids=["normal", "mtp"])
 def test_sample_masks_token_ids_before_grammar_and_sampling(mask_token_ids: bool, num_draft_tokens: int) -> None:
-    runner = object.__new__(NPUModelRunner310V2)
+    runner, _ = _make_cpu_runner()
     runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
     runner.masked_token_ids = torch.tensor([1]) if mask_token_ids else None
 
@@ -615,9 +605,6 @@ def test_sample_masks_token_ids_before_grammar_and_sampling(mask_token_ids: bool
         num_sampled_cpu=num_sampled,
         num_rejected_cpu=num_rejected,
     )
-    for name in ("_num_sampled_staging", "_num_rejected_staging"):
-        buffer = model_runner_module.CpuGpuBuffer(1, dtype=torch.int32, device="cpu", pin_memory=False)
-        setattr(runner, name, buffer)
     batch = SimpleNamespace(
         num_reqs=1,
         num_draft_tokens=num_draft_tokens,
@@ -952,3 +939,42 @@ def test_adjust_kernel_block_sizes_respects_physical_blocks(block_sizes, head_si
 def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
     with pytest.raises(NotImplementedError, match="divides every attention cache block size"):
         _adjust_kernel_block_sizes([96], [128])
+
+
+@pytest.mark.parametrize("pool_size", [2, 3])
+def test_sample_num_sampled_independent_across_steps(pool_size: int) -> None:
+    """Regression for #28241: reusing a slot must not change any pending counts."""
+    runner, _ = _make_cpu_runner(max_concurrent_batches=pool_size)
+    assert len(runner._num_sampled_staging_pool) == len(runner._num_rejected_staging_pool) == pool_size
+    runner.speculator = None
+    runner.rejection_sampler = None
+    runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
+    tokens = torch.tensor([[11]], dtype=torch.int32)
+    runner.sampler = MagicMock(return_value=SimpleNamespace(sampled_token_ids=tokens))
+    runner.sampler.needs_cpu_token_history.return_value = False
+
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_draft_tokens=0,
+        logits_indices=torch.tensor([0]),
+        seq_lens_np=np.array([16384]),
+        prefill_len_np=np.array([32752]),
+        idx_mapping_np=np.array([0], dtype=np.int32),
+    )
+    # Fill the pool, then reuse every slot twice. Only the oldest copy has
+    # completed when the pool is full; keep both views of all pending copies.
+    pending: list[tuple[torch.Tensor, torch.Tensor, int]] = []
+    for step in range(3 * pool_size):
+        if len(pending) == pool_size:
+            pending.pop(0)
+        # Alternate non-final and final chunks: A=0, B=1, A=0 for depth 2.
+        expected = step % 2
+        batch.seq_lens_np[0] = 32752 if expected else 16384
+        _, num_sampled, _ = runner.sample(torch.zeros(1, 3), batch, grammar_output=None)
+        slot = runner._num_sampled_staging_pool[step % pool_size]
+        assert runner._num_sampled_cpu.data_ptr() == slot.cpu.data_ptr()
+        assert num_sampled.data_ptr() == slot.gpu.data_ptr()
+        pending.append((runner._num_sampled_cpu, num_sampled, expected))
+        for cpu_counts, device_counts, count in pending:
+            assert cpu_counts.tolist() == [count]
+            assert device_counts.tolist() == [count]

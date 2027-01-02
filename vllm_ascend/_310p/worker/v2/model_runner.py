@@ -157,8 +157,16 @@ class NPUModelRunner310V2(NPUModelRunner):
             device="cpu",
             pin_memory=pin_memory,
         )
-        self._num_sampled_staging = make_buffer(self.max_num_reqs, torch.int32, pin_memory)
-        self._num_rejected_staging = make_buffer(self.max_num_reqs, torch.int32, pin_memory)
+        # AsyncOutput copies counts to host on a side stream. Keep one slot per
+        # in-flight batch so later steps cannot overwrite pending copies (#28241).
+        num_staging = max(2, vllm_config.max_concurrent_batches or 2)
+        self._num_sampled_staging_pool = [
+            make_buffer(self.max_num_reqs, torch.int32, pin_memory) for _ in range(num_staging)
+        ]
+        self._num_rejected_staging_pool = [
+            make_buffer(self.max_num_reqs, torch.int32, pin_memory) for _ in range(num_staging)
+        ]
+        self._sampling_staging_idx = 0
         # Keep prefill and prefix-cache hits out of FULL mixed graphs.
         self._force_eager_pc_batch = False
         self._force_eager_spec_batch = False
@@ -1356,16 +1364,22 @@ class NPUModelRunner310V2(NPUModelRunner):
             if self.speculator is not None or self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np):
                 self._sampled_tokens_cpu = sampler_output.sampled_token_ids.detach().to("cpu")
             num_reqs = input_batch.num_reqs
+            # Rotate staging buffers so the next step does not overwrite the
+            # counts AsyncOutput is still copying to host for this step (#28241).
+            staging_idx = self._sampling_staging_idx
+            self._sampling_staging_idx = (staging_idx + 1) % len(self._num_sampled_staging_pool)
+            num_sampled_staging = self._num_sampled_staging_pool[staging_idx]
+            num_rejected_staging = self._num_rejected_staging_pool[staging_idx]
             np.copyto(
-                self._num_sampled_staging.np[:num_reqs],
+                num_sampled_staging.np[:num_reqs],
                 can_sample_np,
                 casting="unsafe",
             )
-            self._num_sampled_cpu = self._num_sampled_staging.cpu[:num_reqs]
-            self._num_rejected_cpu = self._num_rejected_staging.cpu[:num_reqs]
-            num_sampled = self._num_sampled_staging.gpu[:num_reqs]
-            self._num_sampled_staging.copy_to_gpu(num_reqs)
-            num_rejected = self._num_rejected_staging.gpu[:num_reqs]
+            self._num_sampled_cpu = num_sampled_staging.cpu[:num_reqs]
+            self._num_rejected_cpu = num_rejected_staging.cpu[:num_reqs]
+            num_sampled = num_sampled_staging.gpu[:num_reqs]
+            num_sampled_staging.copy_to_gpu(num_reqs)
+            num_rejected = num_rejected_staging.gpu[:num_reqs]
             sampler_output.num_sampled = num_sampled
             sampler_output.num_rejected = num_rejected
             return sampler_output, num_sampled, num_rejected
