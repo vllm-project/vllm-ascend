@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 from contextlib import contextmanager
 
@@ -54,10 +55,13 @@ class AttentionLoadGate:
         self.record()
 
     def wait(self, timeout: float = 10.0) -> bool:
+        deadline = time.monotonic() + timeout
         with self._condition:
             while self._event is None:
-                if not self._condition.wait(timeout=timeout):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     return False
+                self._condition.wait(timeout=remaining)
             event = self._event
 
         event.synchronize()
@@ -74,11 +78,11 @@ def reset_attention_load_gate() -> AttentionLoadGate:
 
 
 def get_attention_load_gate() -> AttentionLoadGate:
+    global _attention_load_gate
     with _lock:
-        gate = _attention_load_gate
-    if gate is None:
-        gate = reset_attention_load_gate()
-    return gate
+        if _attention_load_gate is None:
+            _attention_load_gate = AttentionLoadGate()
+        return _attention_load_gate
 
 
 def record_attention_load_kv() -> None:
@@ -92,12 +96,14 @@ def record_attention_load_kv() -> None:
 @contextmanager
 def attention_transfer_window():
     """Allow transfers that can overlap attention."""
+    on_attention_enter: Callable[[], None] | None = None
     with _lock:
         load_gate = _attention_load_gate
+        if load_gate is not None and load_gate.on_attention_enter is not None:
+            on_attention_enter = load_gate.on_attention_enter
+            load_gate.on_attention_enter = None
     if load_gate is not None:
         load_gate.record()
-        on_attention_enter = load_gate.on_attention_enter
         if on_attention_enter is not None:
-            load_gate.on_attention_enter = None
             on_attention_enter()
     yield
