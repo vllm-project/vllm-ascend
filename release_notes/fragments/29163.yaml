@@ -1,0 +1,4 @@
+pr: 29163
+entries:
+  - category: bugfix
+    text: Users no longer hit a host divide-by-zero crash when multi-LoRA shrink or expand operators receive an empty token batch.

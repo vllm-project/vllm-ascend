@@ -597,6 +597,9 @@ void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
     int indices_size = indices.size(0);
     void* y_ptr = y.data_ptr();
     int batch_size = x.size(0);
+    if (batch_size == 0) {
+        return;
+    }
     int input_hidden_token = x.size(1);
     uint32_t lora_rank = y.size(1);
     float scale_f = static_cast<float>(scale);
@@ -610,7 +613,7 @@ void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
         int64_t aiv_num = 0;
         TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
         int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
-        TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
+        TORCH_CHECK(num_tokens_per_core != 0, "num_tokens_per_core should not be 0");
         bgmv_shrink_impl(dtype, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, batch_size, num_tokens_per_core,
                          input_hidden_token, lora_rank, scale_f);
         return 0;
@@ -642,6 +645,9 @@ void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
     int indices_size = indices.size(0);
     void* y_ptr = y.data_ptr();
     int batch_size = x.size(0);
+    if (batch_size == 0) {
+        return;
+    }
     int lora_rank = x.size(1);
     int output_full_dim = y.size(1);
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
@@ -654,7 +660,7 @@ void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
         int64_t aiv_num = 0;
         TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
         int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
-        TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
+        TORCH_CHECK(num_tokens_per_core != 0, "num_tokens_per_core should not be 0");
         bgmv_expand_impl(dtype, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, y_ptr, batch_size,
                          num_tokens_per_core, lora_rank, slice_size, slice_offset, output_full_dim);
         return 0;
@@ -680,6 +686,9 @@ void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
     int seq_len_size = seq_len.size(0);
     void* y_ptr = y.data_ptr();
     int batch_size = x.size(0);
+    if (batch_size == 0) {
+        return;
+    }
     int input_hidden_token = x.size(1);
     uint32_t lora_rank = y.size(1);
     float scale_f = static_cast<float>(scale);
@@ -694,7 +703,7 @@ void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
         int64_t aiv_num = 0;
         TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
         int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
-        TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
+        TORCH_CHECK(num_tokens_per_core != 0, "num_tokens_per_core should not be 0");
         sgmv_shrink_impl(dtype, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr, seq_len_size,
                          y_ptr, batch_size,
                          num_tokens_per_core, input_hidden_token, lora_rank, scale_f);
@@ -726,6 +735,9 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
     int seq_len_size = seq_len.size(0);
     void* y_ptr = y.data_ptr();
     int batch_size = x.size(0);
+    if (batch_size == 0) {
+        return;
+    }
     int lora_rank = x.size(1);
     int output_full_dim = y.size(1);
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
@@ -738,7 +750,7 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
         int64_t aiv_num = 0;
         TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
         int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
-        TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
+        TORCH_CHECK(num_tokens_per_core != 0, "num_tokens_per_core should not be 0");
         sgmv_expand_impl(dtype, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr, seq_len_size, y_ptr, y_ptr,
                          batch_size, num_tokens_per_core, lora_rank, slice_size, slice_offset, output_full_dim);
         return 0;
