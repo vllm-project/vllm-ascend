@@ -63,6 +63,31 @@ llm = LLM(
 )
 ```
 
+## Verify CPU Binding
+
+In each worker's startup log, look for `[cpu_bind_mode]` to identify its rank
+and visible NPUs. The line `The CPU allocation plan is as follows:` introduces
+the planned CPU IDs for that worker. The following examples use NPU 0 and
+abbreviate the CPU lists.
+
+| Device series | Binding mode | Example allocation |
+| --- | --- | --- |
+| A2 | `topo_affinity` | `NPU0: main=[...]  acl=[...]  release=[...]` |
+| A3 | `global_slice` | `NPU0: main=[...]  acl=[...]  release=[...]` |
+| A5 (950PR/950DT) | `topo_affinity` | `Ascend 950 NPU0: worker=[...]` |
+
+After the worker applies thread affinity, `[migrate] NPU:0 -> NUMA [0]`
+identifies the target node for page migration. If migration is disabled or
+`migratepages` is unavailable, the worker logs that it skipped migration
+instead. To verify the main thread's effective CPU list, run
+`taskset -pc <worker-pid>` and compare it with `main` on A2/A3 or `worker` on A5.
+
+On A2 and A3, the IRQ log identifies the target CPUs for `sq_send_trigger_irq`
+and `cq_update_irq` when interrupt binding is available. On A5,
+`[irq] IRQ binding skipped on Ascend 950.` is expected. If host polling threads
+were bound, `[cpu_bind_ascend_950] uvb_poll_window_thread` lists their thread
+and CPU IDs.
+
 ## Requirements
 
 Official vllm-ascend images have already included `util-linux` and `procps` /
@@ -90,35 +115,14 @@ degrade latency or throughput.**
 For optimal locality, use a cpuset that is evenly distributed across NUMA
 nodes. Unbalanced cpusets may reduce the locality benefit of CPU binding.
 
-On 950PR&950DT Products, CPU binding uses NPU-to-CPU affinity from `npu-smi info -t topo`
-to select the worker's affinity NUMA node. Each worker main process is pinned to
-one CPU cluster from that NUMA node. The cluster size is derived from `lscpu`
-`Thread(s) per core`: 8 CPUs when it is 1, and 16 CPUs when it is 2. 950PR&950DT Products
-also pins host `uvb_poll_window_thread` threads to NUMA0 CPUs except CPU0,
-constrained by the current cpuset. In Docker deployments, add `--pid=host` when
-creating the container so vLLM Ascend can discover and bind these host threads.
-950PR&950DT Products still can migrate memory pages when `migratepages` is available, but
-it does not separately pin ACL/release threads and does not apply IRQ binding.
+On A5, use `--pid=host` when creating a Docker container if you need vLLM
+Ascend to discover and bind host polling threads.
 
-For IRQ binding, the process also needs permission to read `/proc/interrupts`
+For IRQ binding on A2 and A3, the process also needs permission to read `/proc/interrupts`
 and write `/proc/irq/*/smp_affinity`. If `irqbalance` is running and the process
 can use `systemctl`, vLLM Ascend stops it before applying IRQ affinity. In
 containers where `systemctl` is unavailable, stop `irqbalance` on the host when
 IRQ affinity matters.
-
-950PR&950DT Products does not apply IRQ binding. When running on 950PR&950DT Products, the log contains
-`[irq] IRQ binding skipped on Ascend 950.` and no `/proc/irq/*/smp_affinity` files are
-written by this feature.
-
-950PR&950DT Products allocation logs use `worker=[...]` instead of `acl=[...]` or
-`release=[...]`, because ACL/release threads are not separately pinned on this
-device type. When UVB polling threads are found and bound, the log also reports
-their thread IDs and CPU pool:
-
-```output
-Ascend 950 NPU0: worker=[...]
-[cpu_bind_ascend_950] uvb_poll_window_thread tids=[...] cpus=[...]
-```
 
 On the host, stop `irqbalance` before starting vLLM when you need stable IRQ
 affinity:
@@ -140,10 +144,8 @@ sudo systemctl start irqbalance
 | --- | --- | --- |
 | `CPU binding skipped: non-ARM CPU detected.` | CPU binding only runs on ARM. | No action needed on x86_64. |
 | `Can not get running npu info.` | No running NPU was found, or `ASCEND_RT_VISIBLE_DEVICES` filtered all NPUs. | Check visible NPU IDs and `npu-smi info`. |
-| `Insufficient CPUs for binding...` | Fewer CPUs are available than the role split requires. Devices with IRQ binding need at least 5 CPUs per logical NPU. 950PR&950DT Products needs one full cluster per worker. | Expand the cpuset or reduce visible NPUs. |
-| `NPU topo affinity not found...` | Topology affinity is unavailable. | On 950PR&950DT Products, worker CPU binding is skipped. On other topo-affinity devices, vLLM Ascend falls back to `global_slice`. Check `npu-smi info -t topo` when topology affinity is expected. |
-| `uvb_poll_window_thread not found... --pid=host` | 950PR&950DT Products could not see host UVB polling threads. | Recreate the Docker container with `--pid=host`, then restart vLLM. |
-| `failed to bind uvb_poll_window_thread... --pid=host` | 950PR&950DT Products found a UVB polling thread but failed to bind it. | Check permissions and recreate the Docker container with `--pid=host` if running in Docker. |
+| `Insufficient CPUs for binding` or `insufficient CPU clusters` | A2 and A3 need at least five CPUs per logical NPU. A5 needs a full CPU cluster per worker. | Check the allowed CPU list and expand the cpuset if needed. |
+| `NPU topo affinity not found` | A2 falls back to dividing the allowed CPUs among NPUs. A5 skips worker binding. | Check `npu-smi info -t topo`. |
+| `uvb_poll_window_thread not found` or `failed to bind uvb_poll_window_thread` | A5 could not see or pin a host polling thread. | Check host thread visibility and affinity permissions. In Docker, use `--pid=host` for visibility. |
 | `The 'migratepages' command is not available...` | Memory migration is skipped, while CPU thread binding still proceeds. | Install `numactl` if NUMA locality or performance is affected. |
-| `[irq] IRQ binding skipped on Ascend 950.` | 950PR&950DT Products does not use the IRQ binding step. | No action needed. Worker main binding and memory migration still proceed. |
 | `Bind cpus failed in rank...` | A binding step failed and CPU binding was skipped for that rank. | Check `taskset`, `lscpu`, `npu-smi`, cpuset size, and `/proc/irq` permissions. |
