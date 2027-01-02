@@ -71,11 +71,11 @@ def test_uses_masked_mc2_graph(mode, backend, draft, global_bs, expected):
     ascend = SimpleNamespace(megamoe_shared_expert_fusion=backend == "cann")
     mc2 = None if global_bs is None else SimpleNamespace(token_dispatcher=SimpleNamespace(global_bs=global_bs))
     with (
-        patch.object(deepseek_v41_module, "get_ascend_config", return_value=ascend),
+        patch("vllm_ascend.ascend_config.get_ascend_config", return_value=ascend),
         patch("vllm_ascend.ascend_forward_context.use_cann_megamoe", return_value=backend == "cann"),
         patch("vllm_ascend.ops.fused_moe.moe_comm_method.get_moe_comm_method", return_value=mc2),
     ):
-        assert deepseek_v41_module._uses_masked_mc2_graph(config, moe, draft) is expected
+        assert deepseek_v41_module.uses_masked_mc2_graph(config, moe, draft) is expected
 
 
 def _rms_norm(value, gamma, eps):
@@ -384,7 +384,7 @@ def test_mega_mhc_ffn_uses_layer_layout_after_model_tag_exits(monkeypatch, draft
     monkeypatch.setattr(deepseek_v41_module, "DeepseekV41MoE", MagicMock(return_value=mlp))
     monkeypatch.setattr(deepseek_v41_module, "RMSNorm", torch.nn.RMSNorm)
     monkeypatch.setattr(deepseek_v41_module, "supports_deepgemm_mega_mhc", lambda: True)
-    monkeypatch.setattr(deepseek_v41_module, "_uses_masked_mc2_graph", lambda *_: False)
+    monkeypatch.setattr(deepseek_v41_module, "uses_masked_mc2_graph", lambda *_: False)
     with set_model_tag("dspark_head") if draft else nullcontext():
         layer = layer_type(runtime, "mtp.0" if draft else "layers.0", config=config, is_draft_layer=draft)
 
