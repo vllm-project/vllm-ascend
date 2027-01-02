@@ -215,8 +215,8 @@ class NPUPlatform(Platform):
         and container remapping; device_id is not a vLLM local rank.
         """
         # Keep runtime initialization lazy and independent of compute-op flags.
-        bootstrap_custom_op_env()
         bootstrap_flashinfer_op_env()
+        bootstrap_custom_op_env()
         import_module("vllm_ascend.vllm_ascend_C")
         return torch.ops._C_ascend.get_physical_device_id(device_id)
 
@@ -435,8 +435,8 @@ class NPUPlatform(Platform):
         global _CUSTOM_OP_REGISTERED
         if _CUSTOM_OP_REGISTERED:
             return
-        bootstrap_custom_op_env()
         bootstrap_flashinfer_op_env()
+        bootstrap_custom_op_env()
         _CUSTOM_OP_REGISTERED = True
 
     @classmethod

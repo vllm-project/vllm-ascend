@@ -1158,15 +1158,54 @@ def test_full_graph_ep_lora_layout(tp, dp, pcp, sp, placement, mixed, error):
 
 
 def test_visible_device_id_to_physical_device_id():
+    calls = []
     with (
-        patch("vllm_ascend.platform.bootstrap_custom_op_env"),
+        patch("vllm_ascend.platform.bootstrap_flashinfer_op_env", side_effect=lambda: calls.append("flashinfer")),
+        patch("vllm_ascend.platform.bootstrap_custom_op_env", side_effect=lambda: calls.append("custom")),
         patch("vllm_ascend.platform.import_module") as load_extension,
         patch.object(torch.ops, "_C_ascend") as ops,
     ):
         ops.get_physical_device_id.return_value = 6
         assert NPUPlatform.visible_device_id_to_physical_device_id(0) == 6
+        assert calls == ["flashinfer", "custom"]
         ops.get_physical_device_id.assert_called_once_with(0)
         load_extension.assert_called_once_with("vllm_ascend.vllm_ascend_C")
+
+
+def test_import_kernels_bootstraps_flashinfer_before_custom_ops(monkeypatch):
+    import vllm_ascend.platform as platform_mod
+
+    calls = []
+    monkeypatch.setattr(platform_mod, "_CUSTOM_OP_REGISTERED", False)
+    with (
+        patch("vllm_ascend.platform.bootstrap_flashinfer_op_env", side_effect=lambda: calls.append("flashinfer")),
+        patch("vllm_ascend.platform.bootstrap_custom_op_env", side_effect=lambda: calls.append("custom")),
+    ):
+        NPUPlatform.import_kernels()
+    assert calls == ["flashinfer", "custom"]
+
+
+def test_bootstrap_custom_op_env_moves_vendor_to_front(monkeypatch, tmp_path):
+    from vllm_ascend.utils import bootstrap_custom_op_env
+
+    vendor_path = tmp_path / "_cann_ops_custom" / "vendors" / "custom_transformer"
+    vendor_lib_path = vendor_path / "op_api" / "lib"
+    vendor_lib_path.mkdir(parents=True)
+    monkeypatch.setattr("vllm_ascend.utils._CUSTOM_OP_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr("vllm_ascend.utils._CUSTOM_OP_VENDOR_DIR", "custom_transformer")
+    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", f"/opt/flashinfer:{vendor_path}:/opt/other:{vendor_path}")
+    monkeypatch.setenv("LD_LIBRARY_PATH", f"/opt/override:{vendor_lib_path}/")
+
+    bootstrap_custom_op_env(include_vendor_lib=True)
+
+    assert os.environ["ASCEND_CUSTOM_OPP_PATH"] == f"{vendor_path}:/opt/flashinfer:/opt/other"
+    # Existing LD_LIBRARY_PATH order should remain untouched (including normalized match).
+    assert os.environ["LD_LIBRARY_PATH"] == f"/opt/override:{vendor_lib_path}/"
+
+    # Already at index 0 with a trailing duplicate and trailing slashes should still normalize and deduplicate.
+    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", f"{vendor_path}/:/opt/flashinfer:{vendor_path}")
+    bootstrap_custom_op_env(include_vendor_lib=False)
+    assert os.environ["ASCEND_CUSTOM_OPP_PATH"] == f"{vendor_path}:/opt/flashinfer"
 
 
 @pytest.mark.parametrize(

@@ -668,19 +668,29 @@ def _round_up(x: int, align: int):
     return (x + align - 1) // align * align
 
 
-def _prepend_env_path(env_name: str, path: str) -> None:
+def _prepend_env_path(env_name: str, path: str, *, move_to_front: bool = False) -> None:
     current_value = os.environ.get(env_name, "")
     path_entries = [entry for entry in current_value.split(":") if entry]
-    if path not in path_entries:
-        path_entries.insert(0, path)
-        os.environ[env_name] = ":".join(path_entries)
+    norm_path = os.path.normpath(path)
+    if any(os.path.normpath(entry) == norm_path for entry in path_entries):
+        if not move_to_front:
+            return
+        deduped = [entry for entry in path_entries if os.path.normpath(entry) != norm_path]
+        new_entries = [path, *deduped]
+        if new_entries == path_entries:
+            return
+        os.environ[env_name] = ":".join(new_entries)
+        return
+    path_entries.insert(0, path)
+    os.environ[env_name] = ":".join(path_entries)
 
 
 def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:
     vendor_path = os.path.join(_CUSTOM_OP_BASE_DIR, "_cann_ops_custom", "vendors", _CUSTOM_OP_VENDOR_DIR)
     if not os.path.exists(vendor_path):
         return
-    _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", vendor_path)
+    # Keep custom_transformer ahead of other vendor libs (e.g. flashinfer) prepended at import time.
+    _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", vendor_path, move_to_front=True)
 
     if include_vendor_lib:
         vendor_lib_path = os.path.join(vendor_path, "op_api", "lib")
