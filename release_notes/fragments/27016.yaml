@@ -1,0 +1,8 @@
+pr: 27016
+entries:
+  - category: performance
+    text: >-
+      Additions and RMSNorm in DeepSeek V4.1 Flash ViT will be fused both
+       between and within layers. And due to differences in the calculation
+        process of npu_add_rms_norm_bias, there may be slight differences
+         in the normalized output.
