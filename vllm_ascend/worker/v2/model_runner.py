@@ -446,16 +446,13 @@ class NPUModelRunner(GPUModelRunner):
                 prepare_kda_verify(layers)
                 self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
 
+    def _has_prompt_scoring(self) -> bool:
+        worker = self.prompt_logprobs_worker
+        return worker is not None and bool(worker.uses_prompt_logprobs.any() or getattr(worker, "token_id_scores", {}))
+
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
-        if (
-            lmhead_tp_enable()
-            and self.prompt_logprobs_worker is not None
-            and (
-                self.prompt_logprobs_worker.uses_prompt_logprobs.any()
-                or getattr(self.prompt_logprobs_worker, "token_id_scores", {})
-            )
-        ):
+        if lmhead_tp_enable() and self._has_prompt_scoring():
             # The prompt-logprobs worker issues a second compute_logits with
             # unpadded rows that desyncs the LM-head collectives and hangs.
             # vLLM #54335 adds fixed-token scoring through the same unpadded
@@ -466,7 +463,29 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        output = super().sample_tokens(grammar_output)
+        pcp = self.pcp_manager
+        # TODO: Upstream keeps the restored tensor alive through draft proposal.
+        # Scope it to sampling until vLLM releases it before proposing drafts.
+        if (
+            pcp is not None
+            and state is not None
+            and self.is_last_pp_rank
+            and self.speculator is not None
+            and getattr(self.speculative_config, "method", None) == "mtp"
+            and type(self).sample is NPUModelRunner.sample  # Custom samplers can bypass _sample_impl.
+            and pcp.can_defer_sampling_restore()
+            # Auxiliary output and prompt scoring may read global rows after sample().
+            and state.aux_hidden_states is None
+            and self.aux_output_connector is None
+            and not self._has_prompt_scoring()
+        ):
+            pcp.defer_sampling_restore = True
+            try:
+                output = super().sample_tokens(grammar_output)
+            finally:
+                pcp.defer_sampling_restore = False
+        else:
+            output = super().sample_tokens(grammar_output)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -1459,6 +1478,8 @@ class NPUModelRunner(GPUModelRunner):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
+        if self.pcp_manager is not None and self.pcp_manager.defer_sampling_restore:
+            hidden_states = self.pcp_manager.restore_hidden_states(hidden_states)
         if not lmhead_tp_enable():
             return super().sample(hidden_states, input_batch, grammar_output)
 

@@ -163,6 +163,7 @@ class AscendPCPManager(PCPManager):
     _is_draft_prefill_sharded: bool = False
     # The batch restore_for_sampling handed to sampling and the speculator.
     _sampling_global_batch: InputBatch | None = None
+    defer_sampling_restore: bool = False
     # Draft input buffers and row count overwritten by staged rank-local
     # draft prefill inputs; the rows are stashed in the _draft_*_stash buffers.
     _staged_draft_inputs: tuple[InputBuffers, int] | None = None
@@ -664,6 +665,12 @@ class AscendPCPManager(PCPManager):
             query_start_loc_np=global_batch.query_start_loc_np[: global_batch.num_reqs + 1],
         )
 
+    def can_defer_sampling_restore(self) -> bool:
+        if not self._is_draft_prefill_sharded or self._hidden_restore_idx is None:
+            return False
+        batch = self._global_batch
+        return batch is not None and not batch.is_dummy and has_requests_to_run_as_prefill(batch)
+
     def restore_for_sampling(
         self,
         hidden_states: torch.Tensor,
@@ -676,7 +683,10 @@ class AscendPCPManager(PCPManager):
         last hidden states; replicated drafts (DSpark) consume them globally.
         """
         assert self._global_batch is not None
-        if self._is_draft_prefill_sharded:
+        if self.defer_sampling_restore:
+            # Keep the local rows, including PCP padding, intact until sample().
+            global_batch = self._global_batch
+        elif self._is_draft_prefill_sharded:
             # Keep local aux states for the sharded draft; only sampling needs
             # the main hidden states restored to the global layout.
             hidden_states, _, global_batch = super().restore_for_sampling(hidden_states, None)
@@ -687,7 +697,8 @@ class AscendPCPManager(PCPManager):
         if self._restore_unpadded_global_batch():
             global_batch = self._expose_unpadded_global_batch(global_batch)
             num_tokens = global_batch.num_tokens
-            hidden_states = hidden_states[:num_tokens]
+            if not self.defer_sampling_restore:
+                hidden_states = hidden_states[:num_tokens]
             if not self._is_draft_prefill_sharded and aux_hidden_states is not None:
                 aux_hidden_states = [states[:num_tokens] for states in aux_hidden_states]
         self._sampling_global_batch = global_batch

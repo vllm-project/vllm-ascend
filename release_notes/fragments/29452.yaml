@@ -1,0 +1,7 @@
+pr: 29452
+entries:
+  - category: performance
+    text: >-
+      Prefill context parallelism (PCP) with sharded multi-token prediction
+      (MTP) now releases the global sampling tensor before drafting on
+      eligible prefills, reducing the amount of memory held during drafting.

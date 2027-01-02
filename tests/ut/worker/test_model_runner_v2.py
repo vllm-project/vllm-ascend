@@ -1,4 +1,5 @@
 import ast
+import weakref
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -1905,6 +1906,63 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
     assert set(runner.pp_handler.broadcasts) == {"sampled", "drafts"}
     assert runner.update_stream is not None
     assert runner.decode_query_len == 2
+
+
+@pytest.mark.parametrize("case", ["prefill", "decode", "scoring", "fixed", "aux", "connector", "eagle3", "replicated"])
+def test_pcp_mtp_sampling_lifetime(case):
+    """The sampler sees global rows, but only a local shard survives for MTP."""
+    runner = _make_runner()
+    runner.is_last_pp_rank = True
+    runner.pp_handler = runner.spec_tree = None
+    runner.speculator = Mock()
+    runner.speculative_config = SimpleNamespace(method="eagle3" if case == "eagle3" else "mtp")
+    runner.aux_output_connector = Mock() if case == "connector" else None
+    runner.model = Mock()
+    runner.req_states = Mock()
+    local = torch.tensor([[1], [3]])
+    expected = torch.arange(1, 5).view(-1, 1)
+    aux = [local] if case == "aux" else None
+    runner.execute_model_state = ExecuteModelState(Mock(), None, None, local, aux, None, set(), None, None, 1)
+    pcp = runner.pcp_manager = AscendPCPManager.__new__(AscendPCPManager)
+    pcp.vllm_config = runner.vllm_config
+    pcp.shard_decode_requests = False
+    pcp._is_draft_prefill_sharded = case != "replicated"
+    pcp._hidden_restore_idx = torch.tensor([0, 2, 1, 3])
+    pcp._global_batch = SimpleNamespace(
+        is_dummy=False, num_tokens=4, num_tokens_after_padding=4, is_prefilling_np=np.array([case != "decode"])
+    )
+    sampled = []
+
+    def sample(self, hidden, batch, grammar_output):
+        assert batch is pcp._global_batch
+        torch.testing.assert_close(hidden, expected)
+        sampled.append(weakref.ref(hidden))
+        return Mock(), None, None
+
+    def after_sampling(compute_logits, hidden, batch, *args):
+        if case == "prefill":
+            assert hidden is local
+            assert sampled[0]() is None
+        else:
+            assert hidden is sampled[0]()
+        raise RuntimeError("stop after sampling")
+
+    runner.prompt_logprobs_worker = SimpleNamespace(
+        uses_prompt_logprobs=np.array([case == "scoring"]),
+        token_id_scores={"r": object()} if case == "fixed" else {},
+        compute_prompt_logprobs=after_sampling,
+    )
+    group = SimpleNamespace(all_gather=lambda x, dim: torch.cat([x, x + 1], dim=dim))
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
+        patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group", return_value=group),
+        patch.object(GPUModelRunner, "sample", sample),
+    ):
+        with pytest.raises(RuntimeError, match="stop after sampling"):
+            runner.sample_tokens(None)
+        # An exception must not leave the next step in deferred mode.
+        restored, _, _ = pcp.restore_for_sampling(local, None)
+        torch.testing.assert_close(restored, expected)
 
 
 def test_sample_tokens_leaves_draft_broadcast_to_upstream():
