@@ -18,7 +18,7 @@ from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
     DeepseekV41SWABackend,
 )
-from vllm_ascend.models.deepseek_v41.cache_config import FLASHMLA_LONG_BYTES
+from vllm_ascend.models.deepseek_v41.cache_config import FLASHMLA_LONG_BYTES, MX_1B_SCALE_KV
 from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup, can_batch
 from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
     allocate_swa_rows,
@@ -40,7 +40,7 @@ class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
         req.flashmla_decode_rows = req.flashmla_write_slots = None
         req.flashmla_long_topk = 0
         if (
-            getattr(self.kv_cache_spec, "cache_dtype_str", None) != "dsv41_flashmla_swa_fp8_e8m0"
+            getattr(self.kv_cache_spec, "cache_dtype_str", None) != MX_1B_SCALE_KV.swa_cache_dtype
             or not self._supports_device_ops
             or (req.causal and req.num_prefills and not full_graph)
             or req.ori_sparse_indices is None
