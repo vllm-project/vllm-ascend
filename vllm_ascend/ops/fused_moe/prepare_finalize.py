@@ -576,17 +576,39 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
+        local_num_tokens = hidden_states.shape[0]
         if self._use_ep_sequence_parallel():
-            return self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
-
-        output = self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
-        ctx = self.lora_context
-        if ctx is not None and ctx.use_ep and self.moe_config.dp_size > 1:
-            # The fixed adapter occupies slot 0 on every expert owner. Match
-            # hidden-state padding and DP rank order, including base-only peers.
-            slots = local_token_slots(ctx, hidden_states.shape[0])
-            ctx.gathered_lora_indices = self._all_gather_token_metadata(slots, padding_value=-1)
+            output = self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
+        else:
+            output = self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
+        self._update_lora_indices(local_num_tokens)
         return output
+
+    def _update_lora_indices(self, local_num_tokens: int) -> None:
+        ctx = self.lora_context
+        if ctx is None:
+            return
+
+        use_sp = self._use_ep_sequence_parallel()
+        needs_gather = (getattr(ctx, "use_ep", False) and self.moe_config.dp_size > 1) or (
+            self.moe_config.pcp_size > 1 and (use_sp or not self.flat_ep)
+        )
+        if needs_gather:
+            if use_sp:
+                # Punica tracks the full pre-SP mapping for this DP/PCP rank;
+                # shard across TP to match this rank's SP activation slice.
+                tp_size = get_tensor_model_parallel_world_size()
+                tp_rank = get_tensor_model_parallel_rank()
+                slots = local_token_slots(ctx, local_num_tokens * tp_size)
+                if tp_size > 1:
+                    slots = torch.tensor_split(slots, tp_size, dim=0)[tp_rank]
+            else:
+                slots = local_token_slots(ctx, local_num_tokens)
+            # Align per-token adapter slots with hidden-state padding and
+            # DP/PCP/EP gather order, including base-only peers.
+            ctx.gathered_lora_indices = self._all_gather_token_metadata(slots, padding_value=-1)
+        else:
+            ctx.gathered_lora_indices = None
 
     def _prepare_with_ep_group(
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE

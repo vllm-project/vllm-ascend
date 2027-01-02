@@ -114,14 +114,16 @@ def test_set_mapping_publishes_context_on_base_layer() -> None:
     base_layer.set_lora_context.assert_called_once_with(context)
 
 
-def test_build_lora_context_propagates_ep_flag() -> None:
+@pytest.mark.parametrize("dp_size,pcp_size", [(1, 1), (2, 1), (1, 2)])
+def test_build_lora_context_propagates_ep_flag(dp_size: int, pcp_size: int) -> None:
     with (
         patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
         patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
     ):
         layer = _make_base_layer(use_ep=True)
         layer.moe_config.moe_parallel_config.ep_rank = 3
-        layer.moe_config.moe_parallel_config.dp_size = 2
+        layer.moe_config.moe_parallel_config.dp_size = dp_size
+        layer.moe_config.moe_parallel_config.pcp_size = pcp_size
         wrapper = AscendFusedMoEWithLoRA(layer)
     context = MoELoRAContext(**{field.name: Mock() for field in fields(MoELoRAContext) if field.init})
     with patch.object(FusedMoEWithLoRA, "_build_lora_context", return_value=context):
@@ -129,7 +131,7 @@ def test_build_lora_context_propagates_ep_flag() -> None:
     assert isinstance(out, MoELoRAContext)
     assert all(getattr(out, field.name) is getattr(context, field.name) for field in fields(MoELoRAContext))
     assert out.use_ep is True
-    assert (out.ep_rank, out.dp_size) == (3, 2)
+    assert (out.ep_rank, out.dp_size, out.pcp_size) == (3, dp_size, pcp_size)
 
 
 @pytest.mark.parametrize("wrapper_cls", [AscendFusedMoEWithLoRA, AscendFusedMoE3DWithLoRA])
@@ -193,6 +195,7 @@ def test_moe_lora_apply_uses_adapter_enabled() -> None:
         split_lora_indices=torch.tensor([0]),
         permuted_lora_indices=torch.tensor([0]),
         exchanged_lora_indices=torch.tensor([0]),
+        gathered_lora_indices=torch.tensor([0]),
     )
     routing = (torch.tensor([0]), torch.tensor([0]))
 
@@ -215,6 +218,7 @@ def test_moe_lora_apply_uses_adapter_enabled() -> None:
     assert not hasattr(context, "split_lora_indices")
     assert not hasattr(context, "permuted_lora_indices")
     assert not hasattr(context, "exchanged_lora_indices")
+    assert not hasattr(context, "gathered_lora_indices")
 
 
 def test_moe_lora_apply_skips_empty_ep_rank() -> None:
@@ -228,24 +232,46 @@ def test_moe_lora_apply_skips_empty_ep_rank() -> None:
     punica_wrapper.add_lora_fused_moe.assert_not_called()
 
 
-def test_allgather_routing_preserves_multi_adapter_and_base_mapping() -> None:
+@pytest.mark.parametrize(
+    "local,pcp_size,gathered,expected",
+    [
+        ([0, -1, 1], 1, None, [0, -1, 0, -1, 1, 1]),
+        ([1], 1, None, [1, -1, 1, -1, -1, -1]),
+        ([0], 2, [0, -1, 1], [0, -1, 0, -1, 1, 1]),
+        ([0], 2, None, "cross-DP/PCP"),
+        ([0], 2, [0, -1], "cross-DP/PCP"),
+    ],
+)
+def test_allgather_routing_preserves_multi_adapter_and_base_mapping(local, pcp_size, gathered, expected) -> None:
     context = SimpleNamespace(
         top_k=2,
-        punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([0, -1, 1])),
+        dp_size=1,
+        pcp_size=pcp_size,
+        punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor(local)),
+        gathered_lora_indices=None if gathered is None else torch.tensor(gathered),
     )
     topk_ids = torch.tensor([[1, 0], [0, 1], [1, 1]])
     # Original flat rows [0..5] land at these expert-sorted positions.
     expanded_row_idx = torch.tensor([2, 0, 1, 3, 4, 5])
 
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
+            _recover_moe_lora_routing_allgather(context, expanded_row_idx, topk_ids)
+        return
+    if pcp_size > 1:
+        expanded_row_idx = expanded_row_idx.view_as(topk_ids)
     expert_ids, lora_slots = _recover_moe_lora_routing_allgather(context, expanded_row_idx, topk_ids)
 
     assert torch.equal(expert_ids, torch.tensor([0, 0, 1, 1, 1, 1]))
-    assert torch.equal(lora_slots, torch.tensor([0, -1, 0, -1, 1, 1]))
+    assert torch.equal(lora_slots, torch.tensor(expected))
 
 
-def test_allgather_ep_replay_masks_stale_slots() -> None:
+@pytest.mark.parametrize("use_ep", [True, False])
+def test_allgather_ep_replay_masks_stale_slots(use_ep: bool) -> None:
     wrapper = SimpleNamespace(token_lora_indices=torch.tensor([1, 0]))
-    ctx = SimpleNamespace(use_ep=True, top_k=1, ep_rank=1, local_num_experts=2, dp_size=1, punica_wrapper=wrapper)
+    ctx = SimpleNamespace(
+        use_ep=use_ep, top_k=1, ep_rank=1, local_num_experts=2, dp_size=1, pcp_size=1, punica_wrapper=wrapper
+    )
     padding = torch.tensor([False, False])
     rows = torch.tensor([1, 0])
     experts = torch.tensor([[3], [2]])
@@ -254,7 +280,7 @@ def test_allgather_ep_replay_masks_stale_slots() -> None:
         patch("vllm_ascend.lora.fused_moe.get_forward_context", return_value=SimpleNamespace(is_padding=padding)),
     ):
         local, slots = _recover_moe_lora_routing_allgather(ctx, rows, experts)
-        assert local.tolist() == [0, 1]
+        assert local.tolist() == ([0, 1] if use_ep else [2, 3])
         assert slots.tolist() == [0, 1]
         # The shorter batch reuses the captured buffer with slot 0 still in its tail.
         padding[1] = True
@@ -279,26 +305,28 @@ def test_allgather_ep_lora_skips_all_remote_routes() -> None:
     assert slots.tolist() == [-1] * 4
 
 
-@pytest.mark.parametrize("dp_size", [1, 2])
-def test_allgather_ep_rank_local_routing(dp_size: int) -> None:
+@pytest.mark.parametrize("dp_size,pcp_size", [(1, 1), (2, 1), (1, 2)])
+def test_allgather_ep_rank_local_routing(dp_size: int, pcp_size: int) -> None:
     ctx = AscendMoELoRAContext(
         **{field.name: Mock() for field in fields(MoELoRAContext) if field.init},
         use_ep=True,
         ep_rank=1,
         dp_size=dp_size,
+        pcp_size=pcp_size,
     )
     ctx.top_k = 2
     ctx.local_num_experts = 2
+    distributed = dp_size > 1 or pcp_size > 1
     ctx.punica_wrapper = Mock(
-        spec_set=PunicaWrapperNPU, token_lora_indices=torch.tensor([1, 0] if dp_size == 1 else [1])
+        spec_set=PunicaWrapperNPU, token_lora_indices=torch.tensor([1] if distributed else [1, 0])
     )
     rows = torch.tensor([1, -1, 0, -1])
     routes = torch.tensor([[3, 0], [2, 1]], dtype=torch.int32)
-    if dp_size > 1:
-        # Local slots alone cannot identify the adapter for a token from another DP rank.
-        with pytest.raises(ValueError, match="cross-DP"):
+    if distributed:
+        # Local slots alone cannot identify the adapter for a token from another DP/PCP rank.
+        with pytest.raises(ValueError, match="cross-DP/PCP"):
             _recover_moe_lora_routing_allgather(ctx, rows, routes)
-        return
+        ctx.gathered_lora_indices = torch.tensor([1, 0])
 
     experts, slots = _recover_moe_lora_routing_allgather(ctx, rows, routes)
     assert experts.tolist() == [0, 1, 0, 0]

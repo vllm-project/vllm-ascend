@@ -67,6 +67,12 @@ def has_lora(lora_context) -> bool:
     return lora_context is not None and not lora_context.punica_wrapper.no_lora
 
 
+def _is_distributed_lora(lora_context) -> bool:
+    dp_size = getattr(lora_context, "dp_size", 1)
+    pcp_size = getattr(lora_context, "pcp_size", 1)
+    return (isinstance(dp_size, int) and dp_size > 1) or (isinstance(pcp_size, int) and pcp_size > 1)
+
+
 def should_use_unfused_quant_moe_for_lora(lora_context, quant_type) -> bool:
     """Keep wrapped quantized MoE layers on their unfused BF16 boundary across capture and eager."""
     if lora_context is None:
@@ -337,10 +343,11 @@ def local_token_slots(lora_context, num_tokens: int) -> torch.Tensor:
 def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
     """Align rank-local expert IDs and adapter slots with the fixed-size dispatch buffer."""
     num_tokens = topk_ids.shape[0]
-    if lora_context.dp_size > 1:
+    if _is_distributed_lora(lora_context):
         slots = getattr(lora_context, "gathered_lora_indices", None)
         if slots is None or slots.numel() != num_tokens:
-            raise ValueError("AllGather EP LoRA requires one cross-DP adapter slot per gathered token.")
+            raise ValueError("AllGather EP LoRA requires one cross-DP/PCP adapter slot per gathered token.")
+        slots = slots.reshape(-1).to(torch.long)
     else:
         slots = local_token_slots(lora_context, num_tokens)
 
@@ -373,16 +380,18 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
         return _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids)
 
     top_k = lora_context.top_k
-    expanded = torch.abs(expanded_row_idx).to(torch.float32)
+    expanded = torch.abs(expanded_row_idx.reshape(-1)).to(torch.float32)
     inv_perm = torch.argsort(expanded)
     expert_per_row = topk_ids.reshape(-1)[inv_perm].to(torch.long)
-
-    # token_lora_indices is a 1D LongTensor sized to max_num_batched_tokens
-    # (host-known constant). Clamping defensively to the last index is a no-op
-    # in normal operation but keeps the gather graph-safe.
     orig_token = inv_perm // top_k
-    token_lora_indices = lora_context.punica_wrapper.token_lora_indices
-    orig_token = orig_token.clamp_(max=token_lora_indices.numel() - 1)
+    num_tokens = topk_ids.shape[0]
+    if _is_distributed_lora(lora_context):
+        token_lora_indices = getattr(lora_context, "gathered_lora_indices", None)
+        if token_lora_indices is None or token_lora_indices.numel() != num_tokens:
+            raise ValueError("AllGather MoE LoRA requires one cross-DP/PCP adapter slot per gathered token.")
+        token_lora_indices = token_lora_indices.reshape(-1).to(torch.long)
+    else:
+        token_lora_indices = local_token_slots(lora_context, num_tokens)
     lora_per_row = token_lora_indices[orig_token]
     return expert_per_row, lora_per_row
 
@@ -487,6 +496,7 @@ class AscendMoELoRAContext(MoELoRAContext):
     exchanged_lora_indices: torch.Tensor | None = None
     ep_rank: int = 0
     dp_size: int = 1
+    pcp_size: int = 1
 
 
 class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
@@ -565,7 +575,11 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         upstream_fields = {field.name: getattr(lora_context, field.name) for field in fields(MoELoRAContext)}
         parallel = self.moe_config.moe_parallel_config
         return AscendMoELoRAContext(
-            **upstream_fields, use_ep=parallel.use_ep, ep_rank=parallel.ep_rank, dp_size=parallel.dp_size
+            **upstream_fields,
+            use_ep=parallel.use_ep,
+            ep_rank=parallel.ep_rank,
+            dp_size=getattr(parallel, "dp_size", 1),
+            pcp_size=getattr(parallel, "pcp_size", 1),
         )
 
     # ------------------------------------------------------------------
