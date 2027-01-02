@@ -243,3 +243,18 @@ def test_draft_kv_worker_passes_process_identity():
     }
     worker.send_dspark_draft_kv("request", descriptor, {0: (7,)})
     assert worker.kv_send_layer_thread.send_dspark_draft_kv.call_args.kwargs["remote_engine_id"] == "decode-b"
+
+
+def test_run_destroys_persist_context_on_base_exception_during_dealer_cleanup(sender, monkeypatch):
+    thread, dealer, _ = sender
+    thread._dealers[PATH] = dealer
+    thread._stopped = True
+    monkeypatch.setattr(thread, "_bind_worker_device", lambda: None)
+    monkeypatch.setattr(
+        thread,
+        "_drain_read_replies",
+        MagicMock(side_effect=KeyboardInterrupt("interrupted during drain")),
+    )
+    with pytest.raises(KeyboardInterrupt, match="interrupted during drain"):
+        thread.run()
+    thread._persist_ctx.destroy.assert_called_once_with(linger=0)

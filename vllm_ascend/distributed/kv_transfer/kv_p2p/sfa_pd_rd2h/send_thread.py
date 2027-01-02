@@ -114,10 +114,15 @@ class MembPullSendingThread(threading.Thread):
     def _ensure_dealer(self, path: str):
         if path not in self._dealers:
             dealer = self._persist_ctx.socket(zmq.DEALER)  # type: ignore[attr-defined]
-            dealer.setsockopt(zmq.LINGER, 0)  # type: ignore[attr-defined]
-            dealer.setsockopt(zmq.SNDHWM, 0)  # type: ignore[attr-defined]
-            dealer.setsockopt(zmq.RCVHWM, 0)  # type: ignore[attr-defined]
-            dealer.connect(path)
+            try:
+                dealer.setsockopt(zmq.LINGER, 0)  # type: ignore[attr-defined]
+                dealer.setsockopt(zmq.SNDHWM, 0)  # type: ignore[attr-defined]
+                dealer.setsockopt(zmq.RCVHWM, 0)  # type: ignore[attr-defined]
+                dealer.connect(path)
+            except BaseException:
+                # The socket is not cached yet, so nothing else can close it.
+                dealer.close(linger=0)
+                raise
             self._dealers[path] = dealer
         return self._dealers[path]
 
@@ -222,15 +227,24 @@ class MembPullSendingThread(threading.Thread):
                 draft_kv_task.error = RuntimeError("MembPull send thread stopped before DSpark draft-KV transfer")
                 if draft_kv_task.completed is not None:
                     draft_kv_task.completed.set()
-            if self._dealers:
+            try:
+                if self._dealers:
+                    try:
+                        self._drain_read_replies(decoder)
+                    except Exception as error:
+                        logger.warning("MembPull final read-reply drain failed: %s", error)
+                    for dealer in self._dealers.values():
+                        try:
+                            dealer.close(linger=0)
+                        except Exception as error:
+                            logger.warning("MembPull dealer close failed: %s", error)
+                    self._dealers.clear()
+            finally:
+                # Always release the context, even if draining replies or closing a dealer raised BaseException.
                 try:
-                    self._drain_read_replies(decoder)
+                    self._persist_ctx.destroy(linger=0)
                 except Exception as error:
-                    logger.warning("MembPull final read-reply drain failed: %s", error)
-                for dealer in self._dealers.values():
-                    dealer.close(linger=0)
-                self._dealers.clear()
-            self._persist_ctx.destroy(linger=0)
+                    logger.warning("MembPull ZMQ context destroy failed: %s", error)
 
     def stop(self, timeout: float = THREAD_SHUTDOWN_TIMEOUT_SECONDS) -> None:
         self._stopped = True
