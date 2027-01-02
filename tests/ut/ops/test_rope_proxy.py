@@ -123,6 +123,49 @@ def test_plain_rope_disables_yarn_explicitly():
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("use_flashmla", [False, True])
+def test_rope_meta_init_does_not_publish_device_caches(monkeypatch, use_flashmla):
+    state = rope_dsv4.RopeGlobalState()
+    monkeypatch.setattr(rope_dsv4, "_ROPE_STATE", state)
+    monkeypatch.setattr(rope_dsv4, "current_platform", SimpleNamespace(device_type="cpu"))
+    vllm_config = SimpleNamespace(
+        speculative_config=None,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+    )
+    kwargs = {
+        "vllm_config": vllm_config,
+        "head_size": 8,
+        "rotary_dim": 8,
+        "max_position_embeddings": 65,
+        "base": 10000,
+        "scaling_factor": 1.5,
+        "use_flashmla": use_flashmla,
+    }
+
+    with torch.device("meta"):
+        meta_rope = ComplexExpRotaryEmbedding(layername="ut.meta_rope", **kwargs)
+
+    assert state.full_rope_cache == {}
+    assert state.flashmla_rope_cache == {}
+    assert state.runtime_buffer == {}
+    assert state.spec_runtime_buffer == {}
+    assert state.layer_info == {}
+    assert state.registry_summary == {}
+
+    materialized_rope = ComplexExpRotaryEmbedding(layername="ut.materialized_rope", **kwargs)
+    meta_buffers = dict(meta_rope.named_buffers())
+    real_buffers = dict(materialized_rope.named_buffers())
+    assert meta_buffers.keys() == real_buffers.keys()
+    assert not meta_rope.state_dict()
+    for name, tensor in real_buffers.items():
+        assert tensor.device.type == "cpu"
+        assert meta_buffers[name].is_meta
+        assert meta_buffers[name].shape == tensor.shape
+        assert meta_buffers[name].dtype == tensor.dtype
+    assert len(state.full_rope_cache) == 1
+    assert len(state.runtime_buffer) == 1
+
+
 # ──────────────────────────────────────────────
 # Equivalence: pad_to + slice  vs  pad-positions + gather + slice
 # ──────────────────────────────────────────────
