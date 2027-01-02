@@ -99,7 +99,13 @@ class MooncakeMemFabricBackend(MooncakeBackend):
             raise RuntimeError("Open the Mooncake Store before submitting a transfer")
         try:
             if put:
-                raw = store.batch_put_from_multi_buffers(keys, addrs, sizes, self._build_replicate_config())
+                config = self._build_replicate_config()
+                # Group ids are best-effort: an unparsable key degrades to
+                # ungrouped inside _compute_group_ids instead of raising,
+                # because any exception here ends the worker below.
+                group_ids = self._compute_group_ids(keys)
+                self._apply_group_ids(config, group_ids)
+                raw = store.batch_put_from_multi_buffers(keys, addrs, sizes, config)
             else:
                 raw = store.batch_get_into_multi_buffers(keys, addrs, sizes)
             values = require_aligned_batch_results("MemFabric Store transfer", keys, raw)
