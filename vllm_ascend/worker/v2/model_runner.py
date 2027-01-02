@@ -1107,6 +1107,17 @@ class NPUModelRunner(GPUModelRunner):
                 cost_context_lens = self.req_states.num_computed_tokens_np[batch_state.idx_mapping_np]
             self.pcp_manager.set_dispatch_batch_req_state(batch_state, cost_context_lens)
         expert_offload.prepare_batch(self, batch_state)
+        self._early_idx_mapping = None
+        if (
+            self.dp_size > 1
+            and not dummy_run
+            and self.pcp_manager is None
+            and batch_state is not None
+            and not batch_state.has_prefill
+        ):
+            # This mapping is independent of graph padding chosen by DP coordination.
+            indices = batch_state.idx_mapping_np
+            self._early_idx_mapping = (indices, async_copy_to_gpu(indices, device=self.device))
         return batch_state, uniform_token_count
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:
@@ -1175,7 +1186,12 @@ class NPUModelRunner(GPUModelRunner):
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        early = getattr(self, "_early_idx_mapping", None)
+        self._early_idx_mapping = None
+        if early is not None and early[0] is idx_mapping_np:
+            idx_mapping = early[1]
+        else:
+            idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
         num_reqs = len(req_ids)
 
         # The batch state already assembled the per-request draft counts in
