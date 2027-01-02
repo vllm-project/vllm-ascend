@@ -10,6 +10,15 @@ from vllm import SamplingParams
 os.environ["VLLM_BATCH_INVARIANT"] = "1"
 
 
+class BatchInvariantWorkerExtension:
+    """Report whether each worker could import the AscendC operator package."""
+
+    def has_batch_invariant_ops(self) -> bool:
+        from vllm_ascend.batch_invariant import HAS_ASCENDC_BATCH_INVARIANT
+
+        return HAS_ASCENDC_BATCH_INVARIANT
+
+
 def _random_prompt(min_words: int = 1024, max_words: int = 1024 * 2) -> str:
     # Generate more realistic prompts that will actually produce varied tokens
     # Use a mix of common English text patterns
@@ -52,17 +61,19 @@ def _random_prompt(min_words: int = 1024, max_words: int = 1024 * 2) -> str:
     return base_prompt
 
 
-def extract_step_logprobs(request_output):
-    if getattr(request_output, "outputs", None):
-        inner = request_output.outputs[0]
-        if hasattr(inner, "logprobs") and inner.logprobs is not None:
-            t = torch.tensor(
-                [inner.logprobs[i][tid].logprob for i, tid in enumerate(inner.token_ids)],
-                dtype=torch.float32,
-            )
-            return t, inner.token_ids
+def extract_step_logprobs(request_output, *, batch_size: int, prompt_idx: int):
+    context = f"BS={batch_size}, prompt={prompt_idx}"
+    assert request_output.outputs, f"Missing completion for {context}"
+    output = request_output.outputs[0]
+    assert len(output.token_ids) > 0, f"No generated tokens for {context}"
+    assert output.logprobs is not None, f"Missing logprobs for {context}"
+    assert len(output.logprobs) == len(output.token_ids), f"Incomplete logprobs for {context}"
 
-    return None, None
+    values = []
+    for step, (token_id, logprobs) in enumerate(zip(output.token_ids, output.logprobs)):
+        assert logprobs and token_id in logprobs, f"Missing sampled token logprob for {context}, step={step}"
+        values.append(logprobs[token_id].logprob)
+    return torch.tensor(values, dtype=torch.float32), output.token_ids
 
 
 def assert_bitwise_batch_invariance(vllm_runner) -> None:
@@ -75,6 +86,8 @@ def assert_bitwise_batch_invariance(vllm_runner) -> None:
     seed = int(os.getenv("VLLM_TEST_SEED", "12345"))
     random.seed(seed)
     tp_size = int(os.getenv("VLLM_TEST_TP_SIZE", "4"))
+    available = vllm_runner.model.collective_rpc("has_batch_invariant_ops")
+    assert available == [True] * tp_size, f"Expected batch_invariant_ops on all {tp_size} workers, got {available}"
 
     # For batch invariance, disable custom all-reduce to ensure deterministic
     # all-reduce operations (custom all-reduce may not be deterministic)
@@ -109,9 +122,7 @@ def assert_bitwise_batch_invariance(vllm_runner) -> None:
         print(f"\n[BS=1] Running prompt {idx}/{len(prompts)} - Preview: {p[:80]}...")
         outs = vllm_runner.model.generate([p], sp, use_tqdm=False)
         assert len(outs) == 1
-        step_logprobs, token_ids = extract_step_logprobs(outs[0])
-        if step_logprobs is None:
-            pytest.skip("Logits are not available on RequestOutput; enable logprobs return to run this test.")
+        step_logprobs, token_ids = extract_step_logprobs(outs[0], batch_size=1, prompt_idx=idx)
         bs1_logprobs_per_prompt.append(step_logprobs)
         bs1_tokens_per_prompt.append(token_ids)
         print(f"[BS=1] Prompt {idx} generated tokens: {token_ids}")
@@ -131,9 +142,7 @@ def assert_bitwise_batch_invariance(vllm_runner) -> None:
     for idx, o in enumerate(outs_batched):
         tokens = o.outputs[0].token_ids if o.outputs else "N/A"
         print(f"[BS={len(prompts)}] Prompt {idx} generated tokens: {tokens}")
-        step_logprobs, token_ids = extract_step_logprobs(o)
-        if step_logprobs is None:
-            pytest.skip("Logits are not available on RequestOutput; enable logprobs return to run this test.")
+        step_logprobs, token_ids = extract_step_logprobs(o, batch_size=len(prompts), prompt_idx=idx)
         bsN_logprobs_per_prompt.append(step_logprobs)
         bsN_tokens_per_prompt.append(token_ids)
 
@@ -249,7 +258,11 @@ def assert_bitwise_batch_invariance(vllm_runner) -> None:
 
 def model_kwargs(model_name: str, *, utilization: float = 0.9, overrides: dict | None = None) -> dict:
     """Engine kwargs shared by the batch-invariance cases; only the model differs."""
-    extra_kwargs: dict = {"enable_chunked_prefill": False, "block_size": 128}
+    extra_kwargs: dict = {
+        "enable_chunked_prefill": False,
+        "block_size": 128,
+        "worker_extension_cls": f"{__name__}.BatchInvariantWorkerExtension",
+    }
     if overrides is not None:
         extra_kwargs["load_format"] = "dummy"
         extra_kwargs["hf_overrides"] = overrides
