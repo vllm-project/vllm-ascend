@@ -1,0 +1,6 @@
+pr: 27105
+entries:
+  - category: performance
+    text: Reduced Engram graph-input preparation overhead for eligible DeepSeek V4.1 Model Runner V2 workloads on Atlas A2.
+    model: DeepSeek-V4.1
+    hardware: [A2]
