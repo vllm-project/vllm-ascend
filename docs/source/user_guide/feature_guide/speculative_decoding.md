@@ -330,6 +330,22 @@ For a target that uses an assistant, such as Gemma 4, set `model` in the
     DeepSeek checkpoints with one MTP prediction layer reuse it for longer
     drafts. Start with `K=1` and check accuracy and throughput before increasing it.
 
+##### Greedy MTP with tensor parallelism
+
+For GLM-5.3 on Ascend, leave `use_local_argmax_reduction` unset unless your
+MTP model supports `get_top_tokens` and you have validated the configuration.
+[Issue #27122](https://github.com/vllm-project/vllm-ascend/issues/27122) tracks
+model support and small-batch performance.
+
+With local argmax, each tensor-parallel rank finds the highest logit in its
+vocabulary shard. The ranks exchange the winning values and global token IDs
+to select the draft token. This saves communication when greedy drafting only
+needs the winning token. Probabilistic drafting and the online acceptance
+estimator need draft logits.
+
+Keep local argmax disabled with [fine-grained LM head tensor parallelism](Fine_grained_TP.md).
+The legacy `enable_reduce_sample` option was removed and cannot enable this path.
+
 #### DFlash
 
 Set `method` to `dflash` and `model` to a checkpoint trained for the target.
