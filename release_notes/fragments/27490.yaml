@@ -1,0 +1,10 @@
+pr: 27490
+entries:
+  - category: bugfix
+    text: >-
+      Starting from the DeepSeek-V4-Flash A3 W8A8 1P1D recipe no longer fails
+      with a `ValidationError` at startup. The preset's prefill command passed
+      the removed `enable_dsa_cp` additional-config key, which `AscendConfig`
+      now rejects; the key is no longer passed. No action is needed if you use
+      the recipe, but drop `enable_dsa_cp` from any hand-written
+      `--additional-config`.
