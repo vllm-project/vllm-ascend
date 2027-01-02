@@ -60,7 +60,8 @@ jobs:
         platforms: 'linux/amd64'
         context: .
         file: .github/workflows/dockerfiles/Dockerfile.ai-review
-        push: true
+        # Forks do not own the Quay repository credentials; build locally only.
+        push: ${{ github.repository_owner == 'vllm-project' }}
         labels: ${{ steps.meta.outputs.labels }}
         tags: ${{ steps.meta.outputs.tags }}
         provenance: false
