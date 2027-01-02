@@ -5687,6 +5687,60 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         self.assertEqual(keys, ["llama-7b@h0@0", "llama-7b@h2@0", "llama-7b@h3@0"])
         self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [101, 0, 103, 104])
 
+    def test_pcp_restore_reuses_only_local_writes_or_live_full_page_leases(self):
+        for case in ("committed", "alias", "expired", "masked", "old_tail", "nonlocal"):
+            with self.subTest(case=case):
+                worker = self._make_worker(pcp_size=2, pcp_rank=0)
+                worker._restore_sources_by_group = {0: {"source": [1]}}
+                worker._temporary_page_sizes = {0: 128}
+                worker._temporary_entry_offsets = {"source": 0}
+                worker._layerwise_save_mask = MagicMock(return_value=[case != "masked"])
+                worker.m_store.batch_is_exist.side_effect = lambda keys, case=case: [
+                    int(case not in ("alias", "nonlocal"))
+                ] * len(keys)
+                worker.m_store.batch_alloc.side_effect = lambda keys, *_: [2000 if "@h0@" in k else 3000 for k in keys]
+                plane = worker._data_plane
+                plane._lease_load_gvas = MagicMock(return_value=[0 if case == "expired" else 1000])
+                requests = [
+                    self._make_request(
+                        req_id=f"r{block}",
+                        save_end_token=16,
+                        target_token_len=16,
+                        token_len_chunk=16,
+                        block_hashes=["h0"],
+                        block_ids=[block],
+                    )
+                    for block in ([7, 8] if case in ("alias", "nonlocal") else [7])
+                ]
+                plane._alloc_gvas_for_save(requests)
+                local = None
+                if case in ("alias", "nonlocal"):
+                    local = SharedBlockData(np.array([7]), np.array([2000 if case == "alias" else 9000]), [], [])
+                temp = plane.allocate_temporary_saves(requests, 0, local)
+                old = None
+                if case == "old_tail":
+                    stale = SharedBlockData(np.array([7]), np.array([600]), [], [])
+                    old = LayerTransferTask(0, [LayerBlockRange(requests[0], 0, 0, 0)], stale)
+                leased, written = plane.build_cross_layer_load_data(requests, 0, old, local, temp)
+                if case in ("committed", "old_tail"):
+                    self.assertEqual(leased.block_gvas_arr.tolist(), [1000])
+                    worker.m_store.batch_alloc.assert_not_called()
+                elif case == "alias":
+                    self.assertEqual(written.block_gvas_arr.tolist(), [2000, 2000])
+                    self.assertEqual(worker.m_store.batch_alloc.call_count, 1)
+                elif case == "nonlocal":
+                    self.assertEqual(written.block_gvas_arr.tolist(), [9000, 3000])
+                else:
+                    self.assertEqual(written.block_gvas_arr.tolist(), [3000])
+                self.assertEqual(plane.has_temporary_saves, case in ("expired", "masked", "nonlocal"))
+                plane.finish_sessions()
+                self.assertFalse(plane.has_temporary_saves)
+                if case in ("committed", "alias"):
+                    worker.m_store.batch_alloc.side_effect = lambda keys, *_: [4000] * len(keys)
+                    fresh = plane.allocate_temporary_saves(requests, 0, local)
+                    self.assertEqual(fresh.block_gvas_arr.tolist(), [4000])
+                    plane.finish_sessions()
+
     def test_pcp_allocates_masked_shared_prefix_and_partial_once(self):
         written: list[str] = []
         partial_key = "llama-7b@partial@r1@0@4@66@0"
