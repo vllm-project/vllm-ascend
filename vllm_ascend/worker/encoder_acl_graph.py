@@ -218,7 +218,10 @@ def maybe_compute_actual_seq_lengths(
     if num_kv_tokens == num_query_tokens:
         return actual, actual
 
-    assert num_kv_tokens % num_query_tokens == 0
+    if num_query_tokens <= 0 or num_kv_tokens % num_query_tokens != 0:
+        raise ValueError(
+            f"num_kv_tokens ({num_kv_tokens}) must be a multiple of positive num_query_tokens ({num_query_tokens})"
+        )
     ratio = num_kv_tokens // num_query_tokens
     return actual, [end * ratio for end in actual]
 
@@ -291,24 +294,26 @@ def update_encoder_graph_params(
             actual_seq_lengths_q, actual_seq_lengths_kv = actual_seq_lengths
 
             torch.npu.graph_task_update_begin(update_stream, handle)
-            torch_npu.npu_fused_infer_attention_score.out(
-                query=query,
-                key=key,
-                value=value,
-                atten_mask=attn_mask,
-                block_table=block_table,
-                input_layout="TND",
-                block_size=block_size,
-                actual_seq_lengths=actual_seq_lengths_q,
-                actual_seq_lengths_kv=actual_seq_lengths_kv,
-                num_key_value_heads=num_kv_heads,
-                num_heads=num_heads,
-                scale=scale,
-                sparse_mode=0,
-                workspace=workspace,
-                out=[output, softmax_lse],
-            )
-            torch.npu.graph_task_update_end(update_stream)
+            try:
+                torch_npu.npu_fused_infer_attention_score.out(
+                    query=query,
+                    key=key,
+                    value=value,
+                    atten_mask=attn_mask,
+                    block_table=block_table,
+                    input_layout="TND",
+                    block_size=block_size,
+                    actual_seq_lengths=actual_seq_lengths_q,
+                    actual_seq_lengths_kv=actual_seq_lengths_kv,
+                    num_key_value_heads=num_kv_heads,
+                    num_heads=num_heads,
+                    scale=scale,
+                    sparse_mode=0,
+                    workspace=workspace,
+                    out=[output, softmax_lse],
+                )
+            finally:
+                torch.npu.graph_task_update_end(update_stream)
             event.record(update_stream)
 
 
