@@ -133,6 +133,84 @@ def test_local_lengths_empty_requests(rows):
     assert (visible.cpu() == 0).all()
 
 
+@pytest.mark.parametrize("world,interleave", [(8, 768), (2, 1)])
+def test_local_lengths_share_compilation_across_request_counts(monkeypatch, world, interleave):
+    from vllm.triton_utils import triton
+
+    from vllm_ascend.ops.triton import sharded_indexer as ops
+
+    # Fresh in-memory JIT state for this kernel only. Disk-cache reuse is
+    # allowed: _do_compile still observes every dispatch specialization.
+    original = ops._local_lengths
+    kernel = triton.jit(original.fn, do_not_specialize=original.do_not_specialize)
+    spy = Mock(wraps=kernel._do_compile)
+    monkeypatch.setattr(kernel, "_do_compile", spy)
+    monkeypatch.setattr(ops, "_local_lengths", kernel)
+    rank = world - 1
+    cycle = world * interleave
+
+    def run(seq, ends, rows):
+        requests = seq.numel()
+        ends_npu, seq_npu = ends.npu(), seq.npu()
+        keys = torch.empty_like(seq_npu)
+        # Rows beyond the view catch any store past the runtime row bound.
+        backing = torch.full((rows + 17, 1), 123, dtype=torch.int32, device="npu")
+        build_local_lengths(seq_npu, ends_npu, keys, backing[:rows], world, rank, interleave)
+        torch.npu.synchronize()
+        assert torch.equal(keys.cpu(), local_visible_lengths(seq, world, rank, interleave))
+        if rows:
+            indices = torch.arange(rows)
+            request_ids = torch.searchsorted(ends, indices, right=True).clamp(max=requests - 1)
+            visible = query_visible_lengths(seq, ends, indices, request_ids)
+            expected = local_visible_lengths(visible, world, rank, interleave)
+            assert torch.equal(backing[:rows].cpu().flatten(), expected)
+        assert (backing[rows:].cpu() == 123).all()
+
+    def random_batch(requests):
+        # Whole ownership cycles in the offsets keep the expected values
+        # non-zero for the last rank, which owns no short sequence.
+        ends = torch.randint(0, 8, (requests,)).cumsum(0).to(torch.int32)
+        seq = ends + (torch.arange(requests) + 1) * cycle + torch.randint(0, 4096, (requests,))
+        return seq.to(torch.int32), ends
+
+    torch.manual_seed(47)
+    # Every step count from 1 to 11: both sides of each bit_length boundary
+    # from 63/64 to 1023/1024 with rows, and zero-row inputs below 33 requests.
+    shapes = [
+        (33, 40),
+        (63, 70),
+        (64, 70),
+        (127, 130),
+        (128, 130),
+        (255, 258),
+        (256, 258),
+        (511, 514),
+        (512, 514),
+        (1023, 1026),
+        (1024, 1026),
+        (1, 0),
+        (2, 0),
+        (4, 0),
+        (8, 0),
+        (16, 0),
+        (31, 0),
+        (32, 0),
+    ]
+    for requests, rows in shapes:
+        seq, ends = random_batch(requests)
+        run(seq, ends, rows)
+    # One query row per request with an empty first request: row r belongs to
+    # request r, so the deepest searches sit right at the bit_length boundary.
+    rows = torch.arange(64, dtype=torch.int32)
+    seq, ends = (rows + 1) * cycle, rows + 1
+    ends[0] = 0
+    for n in (1, 63, 64):
+        run(seq[:n], ends[:n], 0 if n == 1 else n)
+    # Rows past the last query end read as zero and reuse the compiled kernel.
+    run(seq, ends, 100)
+    assert spy.call_count == 1
+
+
 @pytest.mark.parametrize(
     "rows,topk,world,rank,interleave",
     [
