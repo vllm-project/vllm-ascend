@@ -36,6 +36,7 @@
 #include "torch_npu/csrc/framework/utils/OpPreparation.h"
 #include "NPUBridge.h"
 #include "NPUStorageImpl.h"
+#include "deterministic_utils.h"
 
 #define NPU_NAME_SPACE at_npu::native
 using namespace at;
@@ -768,6 +769,14 @@ typedef void (*ReleaseHugeMem)(void *, bool);
     if (unInitMemFunc) {                                                      \
       unInitMemFunc(nullptr, false);                                          \
     }                                                                         \
+  } while (false)
+
+// Opt in only if GetWorkspaceSize reads the deterministic level. OpCommand::Run
+// comes after plan selection, including on the first call after a level change.
+#define EXEC_NPU_CMD_WITH_DETERMINISM(...)                                    \
+  do {                                                                        \
+    ::vllm_ascend::ApplyDeterminismBeforeWorkspaceQuery();                    \
+    EXEC_NPU_CMD(__VA_ARGS__);                                                \
   } while (false)
 
 #endif
