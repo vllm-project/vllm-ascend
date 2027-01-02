@@ -495,6 +495,9 @@ class NPUPlatform(Platform):
     @classmethod
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
+        from vllm_ascend.hisparse.config import defer_colocated_hisparse
+
+        defer_colocated_hisparse(vllm_config)
 
         if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
             compilation_config = vllm_config.compilation_config
@@ -671,8 +674,11 @@ class NPUPlatform(Platform):
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         # Lazy import vllm/vllm-ascend to avoid circular import
+        from vllm_ascend.hisparse.config import restore_colocated_hisparse
         from vllm_ascend.quantization.utils import maybe_auto_detect_quantization
         from vllm_ascend.logger import configure_ascend_file_logging, configure_ascend_logging
+
+        restore_colocated_hisparse(vllm_config)
 
         # 1. Configure logging and early exit
         ascend_log_cfg, old_log_dir = AscendLogConfig.from_config(vllm_config)

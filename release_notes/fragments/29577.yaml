@@ -1,0 +1,8 @@
+pr: 29577
+entries:
+  - category: feature
+    text: >-
+      Users can now set `--pipeline-parallel-size` above 1 for colocated
+      prefill and decode with sparse MLA and the standalone `HiSparseConnector`.
+      Set `kv_role` to `kv_both` and specify one `host_pool_gib` budget across
+      the pipeline stages of each tensor-parallel rank.

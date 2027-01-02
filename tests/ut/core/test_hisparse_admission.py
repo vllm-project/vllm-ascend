@@ -12,14 +12,17 @@ pytest.importorskip("vllm.v1.hisparse.coordinator")
 
 import torch
 from vllm.config.attention import HiSparseConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.distributed.kv_events import BlockRemoved, BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector as CoreHiSparseConnector
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core import kv_cache_planning
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, HiSparseDeviceManager
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+from vllm.v1.hisparse.layout import get_hisparse_page_layer_configs
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheTensor,
@@ -34,6 +37,7 @@ from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvca
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+from vllm_ascend.hisparse.config import defer_colocated_hisparse, restore_colocated_hisparse
 
 
 def _device_managers(coordinator):
@@ -83,7 +87,10 @@ def _cache_configs(
             supports_kv_cache_grouping=False,
         ),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=1, decode_context_parallel_size=1, max_dcp_size=1, world_size=1
+            tensor_parallel_size=1,
+            decode_context_parallel_size=1,
+            max_dcp_size=1,
+            world_size=1,
         ),
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=device_blocks,
@@ -122,6 +129,71 @@ def _cache_configs(
         # Model the number of usable Host pages left after other requests.
         cache.hisparse_host_num_blocks = host_blocks
     return config, cache
+
+
+def test_colocated_hisparse_pp_revalidation():
+    config, _ = _cache_configs(pool_connector=None)
+    config.parallel_config.pipeline_parallel_size = 2
+    config.parallel_config.use_ubatching = False
+    config.speculative_config = None
+    config.scheduler_config.scheduler_reserve_full_isl = True
+    config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    transfer = config.kv_transfer_config
+    options = config.attention_config.hisparse_config
+    for _ in range(2):  # EngineCore validates again after the handshake.
+        defer_colocated_hisparse(config)
+        assert config.kv_transfer_config is config.attention_config.hisparse_config is None
+        restore_colocated_hisparse(config)
+        assert config.kv_transfer_config is transfer
+        assert config.attention_config.hisparse_config is options
+
+    config.parallel_config.decode_context_parallel_size = 2
+    defer_colocated_hisparse(config)
+    assert config.kv_transfer_config is transfer
+    assert config.attention_config.hisparse_config is options
+
+    config.parallel_config.decode_context_parallel_size = 1
+    config.model_config = None
+    defer_colocated_hisparse(config)
+    assert config.kv_transfer_config is transfer
+    assert config.attention_config.hisparse_config is options
+
+
+@pytest.mark.parametrize("cut", [1, 2])
+def test_colocated_hisparse_pp_host_budget(monkeypatch, cut):
+    from tests.ut.core.test_kv_cache_config_builder import builder_inputs, sparse_attention_specs
+
+    config, _ = _cache_configs(pool_connector=None, block_size=128)
+    config.parallel_config.pipeline_parallel_size = 2
+    config.cache_config.num_gpu_blocks_override = None
+    config.cache_config.enable_extensible_kv_cache = False
+    config.num_reprefillable_tokens = 0
+    config.model_config.original_max_model_len = config.model_config.max_model_len
+    builder = AscendKVCacheConfigBuilder()
+    monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
+    layers = [
+        builder_inputs({f"{prefix}.{name}": spec for name, spec in sparse_attention_specs().items()})
+        for prefix in ("target0", "target1", "draft")
+    ]
+    stages = [{k: v for block in shard for k, v in block.items()} for shard in (layers[:cut], layers[cut:])]
+    for stage in stages:
+        stage.update(get_hisparse_page_layer_configs(config, stage))
+    groups = kv_cache_planning.get_global_kv_cache_groups(config, stages)
+    groups.append(groups.pop(0))  # Materialization also accepts device groups first.
+    scheduler, workers = kv_cache_planning.plan_kv_cache(config, stages, [2**28, 2**28], groups)
+    stride = sum(worker.hisparse_host_block_stride for worker in workers)
+    assert stride == 3 * 128 * 656
+    for cache in [scheduler, *workers]:
+        assert cache.kv_transfer_config is config.kv_transfer_config
+        assert cache.hisparse_host_num_blocks == 2**30 // stride
+        assert cache.num_blocks == scheduler.num_blocks > 0
+
+    # Nine logical blocks fit a stage in isolation, but the full replica
+    # needs eight prompt blocks plus the null block and copy-on-write tail.
+    config.kv_transfer_config.kv_connector_extra_config["host_pool_gib"] = 9 * stride / 2**30
+    groups = kv_cache_planning.get_global_kv_cache_groups(config, stages)
+    with pytest.raises(ValueError, match="HiSparse host pool holds"):
+        kv_cache_planning.plan_kv_cache(config, stages, [2**28, 2**28], groups)
 
 
 def _cache_manager(config, cache, *, enable_caching=False, enable_kv_cache_events=False):
