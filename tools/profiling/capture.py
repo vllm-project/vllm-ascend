@@ -223,6 +223,10 @@ def configure_profiler_command(command: list[str] | str, instance: ServeInstance
     """Merge only profiler-owned options into the existing server command."""
     command_args = shlex.split(command) if isinstance(command, str) else list(command)
     profiler_flag = "--profiler-config"
+    for index, arg in enumerate(command_args):
+        if arg.startswith(f"{profiler_flag}="):
+            command_args[index : index + 1] = arg.split("=", 1)
+            break
     existing = json.loads(command_args[command_args.index(profiler_flag) + 1]) if profiler_flag in command_args else {}
     existing.update(
         profiler="torch",
