@@ -1,0 +1,12 @@
+pr: 24195
+entries:
+  - category: performance
+    text: >-
+      Dense sequence parallelism for W8A8 dynamic-quant int8 Qwen3.5 dense
+      models on A3 now fuses the sequence all-gather into the column GEMM
+      (torch_npu.npu_all_gather_quant_mm) and the reduce-scatter into the row
+      GEMM (torch_npu.npu_mm_reduce_scatter_base) for prefill-sized and mixed
+      batches (total tokens >= 128, TP size 2/4/8), replacing the separate
+      AI_CPU collectives. Pure decode batches and unsupported configurations
+      keep the previous unfused layout with identical numerics; no
+      configuration change is required.
