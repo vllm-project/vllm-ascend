@@ -167,6 +167,7 @@ Before starting:
     export VLLM_USE_MODELSCOPE=True
     export HCCL_BUFFSIZE=1024
     export ASCEND_RT_VISIBLE_DEVICES=0,1
+    export VLLM_ENGINE_READY_TIMEOUT_S=4800
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export HCCL_OP_EXPANSION_MODE="AIV"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
