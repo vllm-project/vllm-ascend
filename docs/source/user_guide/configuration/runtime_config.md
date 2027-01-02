@@ -40,6 +40,10 @@ Valid action names: `report`, `dump_kv`. ActionQueue capacity is a fixed interna
 
 Free-space headroom for `dump_kv` (`estimated payload + headroom`) is a fixed internal constant (5GB), not a JSON field.
 
+`auto_cooldown_seconds` is measured on a monotonic clock: system clock adjustments (NTP, manual time updates) can neither shorten nor stretch the wait.
+
+`dump_dir` is read once when a dump is armed, so a hot-reload between arming and writing does not split one dump across two directories. An automatic dump is frozen on TP0 when the dump job is recorded: the job carries the value to the other TP ranks, and the incident report's `dump_dir` names the same directory. A manual dump (`manual_dump`) is armed on every dump rank separately, and each rank takes the value from its own configuration at that moment. The value must therefore be identical on all TP ranks of the group; per-node dump directories that differ across the group are not supported.
+
 Manual dump skips the auto quota and cooldown. Requires `runtime_config_hot_reload=true`.
 
 ## report

@@ -286,7 +286,8 @@ class DumpQuota:
         if self._total_count >= self._max_times:
             return "quota_exceeded"
         if self._last_ts is not None and self._cooldown > 0:
-            if time.time() - self._last_ts < self._cooldown:
+            # monotonic: immune to wall-clock jumps (NTP / manual set).
+            if time.monotonic() - self._last_ts < self._cooldown:
                 return "cooldown_active"
         return None
 
@@ -312,7 +313,7 @@ class DumpQuota:
             if reason is not None:
                 return False, reason
             self._total_count += 1
-            self._last_ts = time.time()
+            self._last_ts = time.monotonic()
             return True, None
 
     def try_consume(self, *, consume_quota: bool = True) -> bool:

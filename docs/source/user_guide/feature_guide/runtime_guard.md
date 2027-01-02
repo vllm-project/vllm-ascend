@@ -91,6 +91,8 @@ Report JSON top-level includes `dump_attempted` (whether `dump_kv` was in `on_tr
 
 **Counting dumps on disk:** prefer directories that contain `request_info.json` or `*.pt`. Pre-arm rejects no longer mkdir under `{dump_root}/{type}/{req_id}/`. TP shard dirs (`dp*_tp*`) are coverage shards for one arm, not extra quota units. Process restart resets in-memory quota; a shared `/data` tree can accumulate across restarts.
 
+**Shard write contract:** a `.pt` shard is created by renaming a sibling `*.pt.part` into place, so a visible `.pt` is never half-written. This is atomic in visibility only (nothing is `fsync`-ed; a power loss can still lose a shard), and a process that dies mid-write can leave a `*.pt.part` behind — it is not a shard, can be deleted, and a `*` glob must skip that suffix. When a shard write fails, Runtime Guard removes that `*.pt.part` again, so a failed write on a full disk does not keep the disk full. All failed shards of a dump are recorded in one `dump_skipped.json` with reason `torch_save_failed`: `detail.failed_shards` and `detail.failed_paths` list the missing shards, `detail.error` and `detail.last_error` give the first and the newest failure, and `detail.partial_paths` names every `*.pt.part` that could not be removed. `detail.partial_removed` is `true` when no partial file is left, also when the write failed before one was created; `detail.partial_existed` tells whether a partial file was written at all.
+
 ## Detectors
 
 | Type | Stage | Typical use |
@@ -207,6 +209,8 @@ Code-path analysis and live verification are tracked separately; Status below re
 | Grammar / structured output | Supported | `logits_finite` default async gate may observe post-grammar logits; use `item_sync: true` for sync kind. |
 
 Residual risks (PD cross-machine, DCP full-sequence stitch, offload-backed dump) stay documentation-only until product requires them.
+
+For `dump_kv`, `dump.dump_dir` is read once when a dump is armed, so a hot-reload between arming and writing does not split one dump across two directories. An automatic dump is frozen on TP0 when the dump job is recorded, and the job carries the value to the other TP ranks, so every rank writes under the leader's root; the incident report's `dump_dir` names that same root. A manual dump (`dump.manual_dump`) is armed on every dump rank separately, and each rank takes the value from its own configuration at that moment instead. The value must therefore be identical on all TP ranks of the group; per-node dump directories that differ across the group are not supported.
 
 ## Related docs
 

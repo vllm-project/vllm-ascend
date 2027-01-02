@@ -1,0 +1,20 @@
+# Release note fragment for PR 26356.
+pr: 26356
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Runtime Guard KV dumps leaving a truncated `.pt` shard behind when
+      a write fails part-way (for example on a full disk), which offline tooling
+      then read as a valid dump. Only complete shards appear now, and the
+      failure is recorded in `dump_skipped.json`.
+  - category: bugfix
+    text: >-
+      Fixed the Runtime Guard `dump.auto_cooldown_seconds` wait being shortened
+      or stretched by system clock changes (NTP, manual time updates). The wait
+      now depends only on elapsed time.
+  - category: bugfix
+    text: >-
+      Fixed a Runtime Guard KV dump being split across two directories when
+      `dump.dump_dir` was hot-reloaded between arming and writing the dump. A
+      dump now always lands in the directory configured when it was armed, which
+      must therefore be identical on all TP ranks.

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from abc import ABC
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from vllm_ascend.logger import init_logger_ascend
@@ -67,6 +68,22 @@ class ActionContext:
     detail: dict[str, Any] = field(default_factory=dict)
     action_overrides: dict[str, Any] = field(default_factory=dict)
     wave_tracker: WaveTracker | None = None
+    # Arm-time dump root, filled by ``_frozen_dump_root`` on its first call.
+    dump_root: Path | None = None
+
+
+def _frozen_dump_root(ctx: ActionContext) -> Path:
+    """The arm-time ``dump_root``: the live config is read once per incident.
+
+    ``dump.dump_dir`` is hot-reloadable, ``dump_kv`` prepares before ``report``
+    and the commits / drain run later on other threads. The dump job, the
+    arm-time ``request_info.json`` and skip markers and the report's
+    ``dump_dir`` therefore all take the root from here: a second read could
+    already return a reloaded value and split one dump across two trees.
+    """
+    if ctx.dump_root is None:
+        ctx.dump_root = Path(ctx.runtime_config.dump_root())
+    return ctx.dump_root
 
 
 class Action(ABC):
@@ -128,6 +145,8 @@ class ReportAction(Action):
                 "dump_count": dump_count,
                 "dump_max_times": dump_max_times,
                 "dump_skip_reason": str(dump_skip_reason) if dump_skip_reason else None,
+                # Arm-time root of the same chain that queued the dump job.
+                "dump_root": _frozen_dump_root(ctx),
                 "dump_arm_wave": ctx.incident.wave,
                 REQUEST_FINISHED_AT_DUMP_KEY: finished_at_dump,
             },
@@ -175,6 +194,9 @@ class DumpKvAction(Action):
         cfg = ctx.action_overrides.get("dump_kv") or {}
         if isinstance(cfg, bool):
             cfg = {}
+        # One read of ``dump_root()`` for this whole arm chain (job, arm-time
+        # request_info / skip markers, report), whatever hot reload does next.
+        dump_root = _frozen_dump_root(ctx)
         incident = ctx.incident
         is_manual = incident.incident_type == MANUAL_TRIGGER_TYPE
         # Manual dump always enumerates the live batch; ``scope`` is ignored.
@@ -185,7 +207,7 @@ class DumpKvAction(Action):
         # per-incident reaped gate; ``all_requests`` filters real reqs below.
         if not is_manual and not RequestGuardStore.get().kv_dump_allowed(str(incident.req_id or "")):
             return _pre_arm_skip(ctx, reason="reaped")
-        base = kv_dump_type_dir(ctx.runtime_config.dump_root(), incident_type=ctx.incident.incident_type)
+        base = kv_dump_type_dir(dump_root, incident_type=ctx.incident.incident_type)
 
         targets = _resolve_dump_targets(ctx, scope)
         if not targets:
@@ -279,7 +301,7 @@ class DumpKvAction(Action):
         # Refund on any exception after a successful consume so soft-fail in
         # ActionExecutor does not leave auto quota / cooldown stuck.
         try:
-            queued_ids = _queue_kv_dumps(ctx, targets)
+            queued_ids = _queue_kv_dumps(ctx, targets, dump_root=dump_root)
             if not queued_ids:
                 ctx.quota.refund(consume_quota=ctx.incident.consume_quota)
                 logger.warning(
@@ -296,6 +318,7 @@ class DumpKvAction(Action):
             infos = _build_request_infos_for_targets(
                 ctx,
                 [target for target in targets if target.req_id in queued_ids],
+                dump_root=dump_root,
             )
             if not infos:
                 return None
@@ -329,7 +352,7 @@ def _dump_skip_kwargs(
 ) -> dict[str, Any]:
     """``write_kv_dump_skipped`` kwargs built at arm time (commit writes them)."""
     return {
-        "dump_root": ctx.runtime_config.dump_root(),
+        "dump_root": _frozen_dump_root(ctx),
         "req_id": str(ctx.incident.req_id or "unknown"),
         "incident_type": str(ctx.incident.incident_type or "unknown"),
         "reason": reason,
@@ -417,8 +440,15 @@ def _detail_for_dump_req(ctx: ActionContext, req_id: str) -> dict[str, Any]:
 def _build_request_infos_for_targets(
     ctx: ActionContext,
     targets: list[_DumpTarget],
+    *,
+    dump_root: Path,
 ) -> list[dict[str, Any]]:
-    """Arm-time TP0: per-target ``write_kv_dump_request_info`` kwargs (commit writes)."""
+    """Arm-time TP0: per-target ``write_kv_dump_request_info`` kwargs (commit writes).
+
+    ``dump_root`` is the arm-time root the dump jobs were queued with, so the
+    commit writes ``request_info.json`` beside the shards even when
+    ``dump.dump_dir`` is reloaded before the commit runs.
+    """
     if runner_tp_rank(ctx.runner) != 0:
         return []
     rc = ctx.runtime_config
@@ -426,7 +456,6 @@ def _build_request_infos_for_targets(
     decode_ids = bool(rc.report_decode_token_ids())
     max_prompt = int(rc.report_max_prompt_token_ids())
     max_output = int(rc.report_max_output_token_ids())
-    dump_root = ctx.runtime_config.dump_root()
     incident_type = str(ctx.incident.incident_type or "unknown")
     wave = ctx.incident.wave
     rank_tag = dump_rank_tag(ctx.runner) if ctx.runner is not None else ctx.rank_tag
@@ -464,8 +493,22 @@ def _build_request_infos_for_targets(
 def _queue_kv_dumps(
     ctx: ActionContext,
     targets: list[_DumpTarget],
+    *,
+    dump_root: Path,
 ) -> set[str]:
     """TP0 records dump jobs; last-PP all TP (incl. TP0) drain at sample end.
+
+    Each job carries the arm-time ``dump_root`` as a ``str``, so drain, the
+    arm-time ``request_info.json`` and the skip markers stay under one tree
+    even if ``dump.dump_dir`` is hot-reloaded mid-window and the pickled job
+    payload stays primitive. TP0 builds these jobs and the merged due-bus
+    broadcasts them to the other TP ranks (``broadcast_when_due`` ->
+    ``broadcast_object``), so peers write under the *leader's* root. That
+    requires ``dump.dump_dir`` to be identical on all TP ranks of the group,
+    which hot-reload provides by applying the leader's config on every rank; a
+    reload that lands while a dump is in flight still leaves that dump under
+    the leader's root. Per-node dump dirs that differ across the group are not
+    supported.
 
     Returns the set of ``req_id`` newly queued. Pending list dedupes by
     ``(wave, req_id)`` (at most one dump job per request per arm wave).
@@ -482,6 +525,7 @@ def _queue_kv_dumps(
     arm_id = uuid.uuid4().hex
     consume = bool(ctx.incident.consume_quota)
     wave = ctx.incident.wave
+    job_root = str(dump_root)
     queued: set[str] = set()
     for target in targets:
         rid = target.req_id
@@ -492,6 +536,7 @@ def _queue_kv_dumps(
                 "consume_quota": consume,
                 "arm_id": arm_id,
                 "wave": int(wave) if wave is not None else None,
+                "dump_root": job_root,
                 "manager_block_ids_by_group": target.rows,
                 **target.wave_fields(),
                 REQUEST_FINISHED_AT_DUMP_KEY: store.is_request_finished(rid),
@@ -629,7 +674,14 @@ class ActionExecutor:
         action_override: list[str] | None = None,
         write_report: bool = True,
         inject_manual_dump_kv: bool = True,
+        dump_root: str | Path | None = None,
     ) -> None:
+        """Run the incident's actions: prepare here, commit on the action worker.
+
+        ``dump_root``: a root the caller already froze for this incident (the
+        local manual dump builds its jobs next to these reports); the live
+        config is read once when omitted. See ``_frozen_dump_root``.
+        """
         if not self.is_action_leader():
             return
         names, det_cfg = self.resolve_actions(incident.incident_type, override=action_override)
@@ -659,6 +711,7 @@ class ActionExecutor:
             detail=detail,
             action_overrides=overrides,
             wave_tracker=self._wave_tracker,
+            dump_root=Path(dump_root) if dump_root is not None else None,
         )
 
         # sync_only → prepare → queue commit; dump_kv before report (post-arm quota).

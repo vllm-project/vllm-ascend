@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -54,22 +55,25 @@ def test_pre_arm_skip_returns_prepared_with_no_marker_persistence():
         runner=None,
         rank_tag="dp0_tp0",
         detail={},
+        dump_root=None,
     )
     prepared = _pre_arm_skip(ctx, reason="quota_exceeded")
     assert prepared.persist_skip_marker is False
     assert "persist_marker" not in prepared.skip  # kwargs stay write_kv_dump_skipped-shaped
     assert prepared.skip["reason"] == "quota_exceeded"
+    skip = prepared.skip
+    assert skip is not None and skip["dump_root"] == Path("/tmp/rg")
     assert ctx.detail["dump_skip_reason"] == "quota_exceeded"
 
 
-def test_report_prepare_surfaces_dump_skip_reason_top_level_only():
+def test_report_prepare_surfaces_dump_skip_reason_top_level_only(tmp_path: Path):
     """dump_skip_reason lands at record top level only, not inside detail."""
     from vllm_ascend.observability.runtime_guard.action.actions import ActionContext, ReportAction
 
     ctx = ActionContext(
         incident=Incident(incident_type="token_repeat", req_id="r1", block_ids=[0], wave=3),
         runner=None,
-        runtime_config=None,
+        runtime_config=SimpleNamespace(dump_root=lambda: tmp_path),
         report_writer=object(),
         kv_reader=None,
         quota=SimpleNamespace(snapshot=lambda: (2, 3)),
@@ -80,6 +84,8 @@ def test_report_prepare_surfaces_dump_skip_reason_top_level_only():
     )
     prepared = ReportAction().prepare(ctx)
     kw = prepared.kwargs
+    # The report names the arm-time root instead of resolving the live config when it is written.
+    assert kw["dump_root"] == tmp_path
     assert kw["dump_skip_reason"] == "quota_exceeded"
     assert "dump_skip_reason" not in kw["detail"]  # dedup: top level only
     assert kw["detail"]["x"] == 1

@@ -34,9 +34,11 @@ from vllm_ascend.observability.runtime_guard.detector.token_repeat import (
     TokenRepeatState,
     push_token_repeat,
 )
-from vllm_ascend.observability.runtime_guard.dump import KvCacheReader, _slice_blocks
+from vllm_ascend.observability.runtime_guard.dump import KvCacheReader, KvDumpSnapshot, _slice_blocks
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
 from vllm_ascend.observability.runtime_guard.state import Incident, RequestGuardStore
+
+from ._helpers import fail_saves_after_partial_write
 
 
 def _dump_rc(tmp_path: Path, **extra) -> SimpleNamespace:
@@ -1237,6 +1239,112 @@ def test_write_snapshots_torch_save_failure_writes_dump_skipped(tmp_path: Path, 
     assert data["reason"] == "torch_save_failed"
     assert data["stage"] == "drain"
     assert "OSError" in data["detail"]["error"]
+    # The save failed before any temp file existed: nothing is left, and
+    # ``partial_existed`` says that nothing was written (let alone removed).
+    assert data["detail"]["partial_removed"] is True
+    assert data["detail"]["partial_existed"] is False
+    assert data["detail"]["failed_shards"] == 1
+    assert "partial_paths" not in data["detail"]
+    # Pre-write failure: neither final .pt nor .part should remain.
+    assert list((tmp_path / "out").glob("*.pt")) == []
+    assert list((tmp_path / "out").glob("*.pt.part")) == []
+
+
+def _kv_dump_snapshot(out_dir: Path, layer: str, *, wave: int = 7) -> KvDumpSnapshot:
+    """One shard of request ``r1`` on rank ``dp0_tp0_pp0_pcp0_dcp0`` under ``out_dir``."""
+    return KvDumpSnapshot(
+        path=out_dir / f"r1_{layer}_req.pt",
+        payload={
+            "req_id": "r1",
+            "incident_type": "token_repeat",
+            "dump_root": str(out_dir.parent / "dump"),
+            "dump_arm_wave": wave,
+            "rank_tag": "dp0_tp0_pp0_pcp0_dcp0",
+            "layer": layer,
+            "tensor": torch.zeros(1),
+        },
+    )
+
+
+def _skip_marker(tmp_path: Path, *, wave: int = 7) -> Path:
+    """``dump_skipped.json`` addressed by shards built with ``_kv_dump_snapshot``."""
+    return tmp_path / "dump" / "token_repeat" / "r1" / f"wave_{wave}" / "dp0_tp0_pp0_pcp0_dcp0" / "dump_skipped.json"
+
+
+def test_write_snapshots_partial_write_removes_truncated_pt(tmp_path: Path, monkeypatch):
+    """Mid-write OSError must not leave a truncated final ``.pt`` for globs."""
+    out_dir = tmp_path / "out"
+    fail_saves_after_partial_write(monkeypatch, refused_part_layers=set())
+
+    assert KvCacheReader.write_snapshots([_kv_dump_snapshot(out_dir, "L0")]) == []
+
+    assert list(out_dir.rglob("*.pt")) == []
+    assert list(out_dir.rglob("*.pt.part")) == []
+    detail = json.loads(_skip_marker(tmp_path).read_text(encoding="utf-8"))["detail"]
+    assert "OSError" in detail["error"]
+    # A partial file had been written and is really gone.
+    assert detail["partial_removed"] is True
+    assert detail["partial_existed"] is True
+    assert "partial_paths" not in detail
+
+
+@pytest.mark.parametrize(
+    # Per flush, per shard: (layer, whether its partial file stays on disk).
+    "flushes",
+    [
+        # One flush, two shards: the first shard's partial file cannot be
+        # unlinked, the second one's can.
+        pytest.param([[("L0", True), ("L1", False)]], id="one-flush-first-shard-left-behind"),
+        # Split batch (queue full) with disjoint chunks: the leftover of the
+        # first flush survives a second flush that cleaned up after itself.
+        pytest.param([[("L0", True), ("L1", False)], [("L2", False)]], id="split-first-flush-leftover"),
+        pytest.param([[("L0", False)], [("L1", True)]], id="split-last-flush-leftover"),
+        # The same shard saved again by a later flush: that attempt replaced
+        # its partial file, so the earlier leftover is no longer reported.
+        pytest.param([[("L0", True)], [("L0", False)]], id="split-retried-shard-supersedes-earlier-result"),
+    ],
+)
+def test_write_snapshots_marker_reports_every_failed_shard_and_leftover(tmp_path: Path, monkeypatch, flushes: list):
+    """One ``torch_save_failed`` marker per dump, aggregated over all shards and flushes.
+
+    The marker used to be rewritten per failed shard and per flush, so the
+    last write alone was on disk: it dropped the failed shards before it and
+    even claimed a complete cleanup while an earlier ``.pt.part`` was still
+    there.
+    """
+    out_dir = tmp_path / "out"
+    refused: set[str] = set()
+    fail_saves_after_partial_write(monkeypatch, refused)
+    failed_paths: list[str] = []
+    leftover_of: dict[str, str] = {}  # final ``.pt`` -> ``.pt.part`` still on disk
+
+    for flush in flushes:
+        refused.clear()
+        refused.update(layer for layer, left_behind in flush if left_behind)
+        shards = [_kv_dump_snapshot(out_dir, layer) for layer, _left_behind in flush]
+        assert KvCacheReader.write_snapshots(shards) == []
+        for shard, (_layer, left_behind) in zip(shards, flush):
+            final = str(shard.path)
+            if final not in failed_paths:
+                failed_paths.append(final)
+            leftover_of.pop(final, None)
+            if left_behind:
+                leftover_of[final] = final + ".part"
+    refused.clear()
+
+    leftovers = list(leftover_of.values())
+    assert sorted(str(p) for p in out_dir.rglob("*.pt.part")) == sorted(leftovers)
+    assert list(out_dir.rglob("*.pt")) == []  # the final .pt is never truncated
+    detail = json.loads(_skip_marker(tmp_path).read_text(encoding="utf-8"))["detail"]
+    assert detail["failed_paths"] == failed_paths
+    assert detail["failed_shards"] == len(failed_paths)
+    assert detail["error"].endswith(f"r1_{flushes[0][0][0]}_req.pt.part")  # the first failure ...
+    assert detail["last_error"].endswith(f"r1_{flushes[-1][-1][0]}_req.pt.part")  # ... and the newest one
+    assert detail["partial_existed"] is True
+    # Clean only when no shard left a partial file behind.
+    assert detail["partial_removed"] is (not leftovers)
+    assert detail.get("partial_paths", []) == leftovers
+    assert ("PermissionError" in detail["partial_remove_error"]) if leftovers else "partial_remove_error" not in detail
 
 
 def test_free_bytes_at_walks_to_existing_ancestor(tmp_path: Path):
@@ -1389,6 +1497,51 @@ def test_dump_kv_arms_when_request_finished_stamps_flag(tmp_path):
         assert data["request_finished_at_dump"] is True
         assert store.get_state("r1") is not None
         assert store.get_state("r1").dump_jobs >= 1
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_dump_kv_job_freezes_dump_root_as_str(tmp_path: Path):
+    """Queued job carries the arm-time ``dump_root`` as a ``str`` (leader value).
+
+    ``RuntimeConfig.dump_root()`` returns a ``Path``; the job dict crosses the
+    pickle boundary of the dump-lane broadcast and lands in log lines, so the
+    frozen value must be a primitive.
+    """
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    pages = torch.arange(8, dtype=torch.float32).view(-1, 1)
+    guard = MagicMock()
+    guard.queue_kv_dump.side_effect = lambda job: True
+    runner = SimpleNamespace(
+        kv_caches={"L0": pages},
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["L0"])]),
+        block_tables=SimpleNamespace(blocks_per_kv_block=1),
+        requests={"r1": SimpleNamespace(block_ids=([1],))},
+        runtime_guard=guard,
+    )
+    arm_root = tmp_path / "arm_root"
+    live = {"root": arm_root}
+    # Path, like production (``dump_root() -> Path``).
+    rc = _dump_rc(tmp_path, dump_root=lambda: live["root"])
+    RequestGuardStore.reset_for_tests()
+    try:
+        ctx = _dump_ctx(
+            tmp_path=tmp_path,
+            incident=Incident(incident_type="token_repeat", req_id="r1", block_ids=[1], wave=1),
+            runner=runner,
+            kv_reader=KvCacheReader(runner),
+            rc=rc,
+        )
+        DumpKvAction().run(ctx)
+        guard.queue_kv_dump.assert_called_once()
+        job = guard.queue_kv_dump.call_args.args[0]
+        assert isinstance(job["dump_root"], str)
+        assert job["dump_root"] == str(arm_root)
+        # The job is a frozen copy, not a live view of the config.
+        live["root"] = tmp_path / "other_root"
+        assert job["dump_root"] == str(arm_root)
     finally:
         RequestGuardStore.reset_for_tests()
 

@@ -38,6 +38,7 @@ Priorities: **P0** every PR / smoke; **P1** full suite; **P2** env-dependent.
 | T4b | spec_acceptance low accept rate | alert — `test_v17e_*` |
 | R1–R6 | block_ids / sensitive ids / truncate | `test_report_sanitize.py` (+ dump request_info) |
 | D1–D5 | dump_kv scope=request, quota, cooldown | Files only for armed req; quota respected |
+| D6 | `.pt` shard write | `.pt.part` + `os.replace`: a mid-write failure leaves no truncated `.pt`; one `torch_save_failed` marker per dump lists every failed shard and names each `.pt.part` that is still on disk (`test_write_snapshots_*`, `test_v23g_*`) |
 | C1–C4 | v1 vs v2 runner hook parity | Same report fields / detector hits |
 | M1 | `iter_local_request_rows` fallbacks | `test_manual_rows.py` |
 | U1 | io token helpers + Store prompt + snapshot cache | `test_io.py` |
@@ -81,6 +82,7 @@ Throughput / µs budgets need Ascend hardware and are not gated here.
 | V12c2–c5 | — | logits_finite item_sync | Sync resolve-before-rewrite; async gate survives logits rewrite; `item_sync` bool validated; late stop-detect skip merges at resolve |
 | V13 | P0-2 | JSONC parsing | `//`, `/* */` comments + trailing commas accepted (string-aware) |
 | V14/14b | B'4 | DumpQuota | Atomic `try_consume` (cap + cooldown); blocked consume doesn't burn; `refund` |
+| V14e/14f | — | DumpQuota monotonic cooldown | Cooldown follows `time.monotonic` (inside → `cooldown_active`, past → allowed); a forward wall-clock jump does not shorten it |
 | V15/15b | B'2 | ReportWriter dedupe | `max_per_req` (default 1) + write-detect at cap; wave backoff (64,×2) between writes |
 | V16/16b | — | detector `clear_finished` | Per-req state (buf/history) fully dropped, no cross-request leaks |
 | V17 | B9 | spec_acceptance short batch | accepted shorter than req_ids: no IndexError |
@@ -91,7 +93,10 @@ Throughput / µs budgets need Ascend hardware and are not gated here.
 | V28d | — | Merged bus collective fail | Submit+drain: due-bcast/payload error refunds handed-off dump jobs; no apply |
 | — | — | Due-broadcast `wave_idx` / cpu_group | Receiver mismatch → `RuntimeError`; wraparound mod 2^24 matches; missing `cpu_group` raises (`test_dist.py`) |
 | V21* | — | default-path merge | Missing JSON keys fall back to `_DEFAULTS` |
-| V23* | — | dump_root / ReportWriter dump_dir | JSON / startup seed / provider |
+| V23* | — | dump_root / ReportWriter dump_dir | JSON / startup seed / root passed by the caller |
+| V23f | — | Arm-time dump_root, one read | Job, arm-time `request_info.json`, drain shards / skip marker and report `dump_dir` all use the first `dump_root()` read of the arm chain (`test_v23f_arm_chain_reads_dump_root_once`) |
+| V23g | — | Queue-full split flush | A dump flushed in several chunks gets one `torch_save_failed` marker that still reports the first chunk's leftover (`test_v23g_queue_full_split_flush_keeps_every_failed_shard_in_one_marker`) |
+| V23e | — | Arm-time dump_root | Drain (shards + skip markers) lands under the `dump_root` frozen on the job, not the live config; the job carries it as `str` (`test_dump_kv_job_freezes_dump_root_as_str`) |
 | V25* | — | rank gate TP0-only | last PP + TP0 detect; leftover exec_scope / detector_placement ignored |
 
 Related behavior contracts changed by the review fixes (mirrored in old UTs):
