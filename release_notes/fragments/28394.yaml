@@ -1,0 +1,9 @@
+pr: 28394
+entries:
+  - category: performance
+    text: >-
+      With `ec_connector_extra_config.similarity_cache.enabled=true`, updating
+      similarity rankings takes less time when many images share a perceptual
+      hash. In a synthetic CPU benchmark on macOS arm64 with 192 images sharing
+      one hash, median cumulative index write time fell from 521 ms to 271 ms
+      over 12 paired rounds.

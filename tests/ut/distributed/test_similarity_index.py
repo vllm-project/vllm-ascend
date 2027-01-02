@@ -354,3 +354,21 @@ def test_statistics_retry_after_lost_response_is_idempotent(server):
 def test_statistics_reject_invalid_counters(invalid):
     with pytest.raises(ValueError, match="nonnegative integers"):
         CacheStatistics(similarity_hits=invalid)
+
+
+def test_reverse_score_updates_keep_ranked_snapshots():
+    index = LocalSimilarityIndex(SimilarityCacheConfig(enabled=True))
+    index.batch_register_phashes([(key, 1, key) for key in "abcde"])
+    index.record_similarity_scores("a", [(0.5, "c"), (0.2, "b"), (float("nan"), "d")])
+    before = index.batch_get_entries(["a"])[0]
+
+    index.record_similarity_scores("e", [(0.7, "a")])
+    index.record_similarity_scores("b", [(0.8, "a"), (0.5, "a")])
+    after = index.batch_get_entries(["a"])[0]
+    assert list(after.ssim_similar_items) == ["e", "b", "c", "d"]
+    assert after.ssim_similar_items["b"] == 0.5
+    assert list(before.ssim_similar_items) == ["c", "b", "d"]
+    assert before.ssim_similar_items["b"] == 0.2
+    index.record_similarity_scores("d", [(0.9, "a")])
+    latest = index.batch_get_entries(["a"])[0]
+    assert list(latest.ssim_similar_items.items()) == [("d", 0.9), ("e", 0.7), ("b", 0.5), ("c", 0.5)]
