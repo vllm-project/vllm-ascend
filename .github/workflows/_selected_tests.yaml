@@ -391,7 +391,7 @@ jobs:
 
       - name: Install FlashInfer Ascend for A5 selected tests
         if: ${{ matrix.group.npu_type == 'a5' }}
-        run: uv pip install --no-deps flashinfer-ascend-a5==0.1.0.post2
+        run: uv pip install --no-deps flashinfer-ascend-a5==0.1.0.post3
 
       - name: Install A5 TileLang
         if: ${{ matrix.group.npu_type == 'a5' }}
@@ -440,6 +440,32 @@ jobs:
             echo "EP_JIT_CACHE_DIR=$RUNNER_TEMP/deep_ep_jit:${cache_dir}/ep_jit"
             echo "TILELANG_CACHE_DIR=${cache_dir}/tilelang"
           } >> "$GITHUB_ENV"
+
+      - name: Install Ascend DeepEP for A5 selected tests
+        if: ${{ matrix.group.npu_type == 'a5' }}
+        timeout-minutes: 25
+        run: |
+          set -eo pipefail
+          arch="$(uname -m)"
+          if [[ "$arch" != "aarch64" && "$arch" != "x86_64" ]]; then
+            echo "Skipping ascend-deepep on $arch"
+            exit 0
+          fi
+          src_dir="$RUNNER_TEMP/Ascend-DeepEP"
+          rm -rf "$src_dir"
+          env -u LD_LIBRARY_PATH -u LD_PRELOAD git clone --depth 1 --branch v1.1.0 \
+            https://github.com/Ascend/DeepEP.git "$src_dir"
+          env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$src_dir" submodule update --init --recursive
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          build_jobs="$(nproc)"
+          if [[ "$build_jobs" -gt 32 ]]; then
+            build_jobs=32
+          fi
+          TORCH_DEVICE_BACKEND_AUTOLOAD=0 CMAKE_BUILD_PARALLEL_LEVEL="$build_jobs" \
+            python3 "$src_dir/experiments/megamoe/scripts/build.py"
+          rm -rf "$src_dir"
+          TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
+            "from ascend_deepep._native import require_native; require_native('smoke'); import ascend_deepep, deep_ep_experimental.megamoe._C, torch, torch_npu, deep_ep"
 
       - name: Build MemFabric AccOffload for sparse KV lifecycle test
         if: ${{ matrix.group.npu_type == 'a3' && contains(matrix.group.tests, 'test_sparse_kv_offload_lifecycle.py') }}

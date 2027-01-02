@@ -109,7 +109,7 @@ esac
 # ===== Install FLA =====
 ARG FLA_VERSION="26.11.0.dev20261210"
 ARG FLA_PACKAGE="flash-linear-attention-npu-a5"
-ARG FLASHINFER_ASCEND_VERSION="0.1.0.post2"
+ARG FLASHINFER_ASCEND_VERSION="0.1.0.post3"
 ARG FLASH_ATTN_NPU_VERSION="0.6.0.post2"
 RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
@@ -171,6 +171,26 @@ esac
 ENV DG_JIT_CACHE_DIR="/tmp/deep_gemm_jit:/opt/deep-build-cache/dg_jit" \
     EP_JIT_CACHE_DIR="/tmp/deep_ep_jit:/opt/deep-build-cache/ep_jit" \
     TILELANG_CACHE_DIR="/opt/deep-build-cache/tilelang"
+
+# ===== Install Ascend DeepEP (Ascend 950, built from source to match Torch/CANN ABI) =====
+ARG ASCEND_DEEPEP_REPO="https://github.com/Ascend/DeepEP.git"
+ARG ASCEND_DEEPEP_TAG="v1.1.0"
+RUN case "$(uname -m)" in \
+  aarch64|x86_64) \
+    env -u LD_LIBRARY_PATH -u LD_PRELOAD git clone --depth 1 --branch "${ASCEND_DEEPEP_TAG}" \
+      "${ASCEND_DEEPEP_REPO}" /tmp/Ascend-DeepEP && \
+    env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C /tmp/Ascend-DeepEP submodule update --init --recursive && \
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    BUILD_JOBS="${MAX_JOBS:-16}" && \
+    if [ "${BUILD_JOBS}" -gt 32 ] 2>/dev/null; then BUILD_JOBS=32; fi && \
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 CMAKE_BUILD_PARALLEL_LEVEL="${BUILD_JOBS}" \
+      python3 /tmp/Ascend-DeepEP/experiments/megamoe/scripts/build.py && \
+    rm -rf /tmp/Ascend-DeepEP && \
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
+      "from ascend_deepep._native import require_native; require_native('smoke'); import ascend_deepep, deep_ep_experimental.megamoe._C, torch, torch_npu, deep_ep" && \
+    python3 -m pip cache purge ;; \
+  *) echo "Skipping ascend-deepep on $(uname -m)" ;; \
+esac
 
 # Append `libascend_hal.so` path (devlib) to LD_LIBRARY_PATH
 RUN echo 'export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib' >> ~/.bashrc
