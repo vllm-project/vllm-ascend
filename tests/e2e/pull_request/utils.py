@@ -253,14 +253,19 @@ def _run_speculative_decoding(
     acceptance_length_rtol: float = ACCEPTANCE_LENGTH_RTOL,
     is_moe: bool = True,
     enable_thinking: bool | None = None,
+    expected_output_substrings: Sequence[str] | None = None,
 ) -> float:
     prompts = list(example_prompts)
+    # Copy the caller's dict, and let a recipe shrink the batch below the
+    # prompt count (single-request recipes like MegaTree).
+    runner_kwargs = dict(runner_kwargs)
+    max_num_seqs = runner_kwargs.pop("max_num_seqs", len(prompts))
     chat_template_kwargs = {} if enable_thinking is None else {"enable_thinking": enable_thinking}
     with VllmRunner(
         model_name,
         enable_expert_parallel=is_moe,
         disable_log_stats=False,
-        max_num_seqs=len(prompts),
+        max_num_seqs=max_num_seqs,
         speculative_config=speculative_config,
         **runner_kwargs,
     ) as vllm_model:
@@ -278,10 +283,13 @@ def _run_speculative_decoding(
             for prompt in prompts
         ]
         sampling_params = SamplingParams(temperature=0, max_tokens=max_tokens)
-        vllm_model.model.generate(
+        outputs = vllm_model.model.generate(
             [TokensPrompt(prompt_token_ids=ids) for ids in prompt_ids],
             sampling_params=sampling_params,
         )
+        if expected_output_substrings is not None:
+            for output, expected in zip(outputs, expected_output_substrings):
+                assert expected in output.outputs[0].text
         metrics = vllm_model.model.get_metrics()
 
     num_drafts = 0

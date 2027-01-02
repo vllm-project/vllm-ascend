@@ -58,6 +58,8 @@ examples and links together.
 | [mamba/cached_decode.py](mamba/cached_decode.py) | `attention/gdn_attn_builder.py` | [cached_decode.md](docs/cached_decode.md) |
 | [mamba/graph_state.py](mamba/graph_state.py) | `attention/gdn_attn_builder.py` | [graph_state.md](docs/graph_state.md) |
 | [spec_decode/entropy_verify.py](spec_decode/entropy_verify.py) | `worker/v2/spec_decode/rejection_sampler_utils.py` | [entropy_verify.md](docs/entropy_verify.md) |
+| [spec_decode/tree/mega_tree.py](spec_decode/tree/mega_tree.py) | `worker/v2/spec_decode/tree/head.py` | [DFlash2 scoring](docs/build_dflash2_tree.md), [Best-first expansion](docs/build_tree_from_sorted_child_scores.md) |
+| [spec_decode/tree/gdn_tree_triton.py](spec_decode/tree/gdn_tree_triton.py) | `attention/gdn.py` | [GDN tree recurrence](docs/tree_recurrent.md) |
 
 ## Shared runner support
 
@@ -205,6 +207,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [sparse_index_remap.py](sparse_index_remap.py) | Model/attention primitive or shared utility |
 | [spec_decode/dflash2_grouped_conv.py](spec_decode/dflash2_grouped_conv.py) | [Causal grouped convolution for Qwen DFlash2](docs/dflash2_grouped_conv.md) |
 | [spec_decode/dspark_swa_indices.py](spec_decode/dspark_swa_indices.py) | Model attention indices |
+| [spec_decode/tree/tree_conv.py](spec_decode/tree/tree_conv.py) | [Tree convolution for branching GDN draft paths](docs/tree_causal_conv1d_triton.md) |
 | [step5/fused_add_rms_norm.py](step5/fused_add_rms_norm.py) | Fused optional FP32 residual add, RMSNorm, and BF16 output cast. [Operator documentation](docs/fused_add_rms_norm_cast.md) |
 | [step5/fused_qknorm_rope.py](step5/fused_qknorm_rope.py) | Step5 fused QK RMSNorm + NeoX RoPE with V passthrough. [Operator documentation](docs/step5_fused_qknorm_rope.md) |
 | [step5/gated_scale.py](step5/gated_scale.py) | Step5 head-wise attention gate: sigmoid + broadcast multiply fused on the caller's offset-0 gate base. [Operator documentation](docs/step5_gated_scale.md) |

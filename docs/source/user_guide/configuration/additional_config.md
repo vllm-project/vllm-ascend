@@ -75,6 +75,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
+| `tree_spec_config`                  | dict | `None`  | Enables [DFlash2 MegaTree](../feature_guide/speculative_decoding.md#dflash2-megatree) tree speculative decoding (`budget`: draft tree nodes per step, up to `128`; defaults to `num_speculative_tokens` when `{}`). |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
@@ -628,28 +629,3 @@ Legacy transfer and speculative scheduling modes that cannot preserve the
 checkpoint boundary keep the existing prefill fallback.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
-
-## Experimental MegaTree decoding
-
-For a BF16 Qwen3.5 hybrid target and a DFlash2 draft on Model Runner V2,
-add the following options to the target server command. Replace the draft path
-with the DFlash2 checkpoint that includes the transition codebooks.
-
-```bash
---speculative-config '{"method":"dflash","model":"/path/to/dflash2","num_speculative_tokens":15}' \
---additional-config '{"tree_spec_config":{"budget":32}}' \
---no-enable-prefix-caching
-```
-
-DFlash2 uses 15 prediction positions. The example selects up to 32 non-root
-nodes across those positions, so the target verifies up to 33 tokens per
-request including the root. The draft forward still uses 16 tokens.
-
-Set `tree_spec_config.budget` to an integer from 1 to 128. A larger tree
-requires more target KV and recurrent state storage. Use
-`"tree_spec_config": {}` to match the node count to the draft depth (15).
-Omit the entire `tree_spec_config` key to disable MegaTree.
-
-Use FA3 with custom mask support and a single pipeline stage without context
-parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0
-and top_k disabled. Logit processors and output logprobs are unsupported.

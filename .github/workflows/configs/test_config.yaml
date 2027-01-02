@@ -181,6 +181,10 @@ runner_mapping:
     default: a5-1
   tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple\.py$:
     default: a5-1
+  # MegaTree tree verification needs mask-aware FA3 on Ascend 950; the BF16
+  # 27B target and its DFlash2 draft fit on one device.
+  tests/e2e/pull_request/one_card/spec_decode/test_dflash_megatree\.py$:
+    default: a5-1
   # Mistral Large 4 targets Ascend 950 for both single-device and TP2 inference.
   tests/e2e/pull_request/one_card/test_mistral_large4\.py$:
     default: a5-1

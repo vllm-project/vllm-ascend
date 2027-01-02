@@ -391,6 +391,25 @@ vllm serve Qwen/Qwen3.8-27B \
 Full draft ACLGraph capture requires full decode ACLGraphs on the target and a
 draft attention backend that supports full graph capture for uniform decode batches.
 
+##### DFlash2 MegaTree
+
+MegaTree extends linear DFlash2 speculative decoding into a multi-branch draft
+tree. Using the checkpoint's transition codebooks, it expands candidate tokens
+into a tree and verifies multiple candidate paths in a single target forward
+pass to improve acceptance length in low-latency decoding.
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3.8-27B \
+  --no-enable-prefix-caching \
+  --speculative-config '{"method":"dflash","model":"z-lab/Qwen3.8-27B-DFlash2","num_speculative_tokens":15}' \
+  --additional-config '{"tree_spec_config":{"budget":32}}'
+```
+
+- `num_speculative_tokens`: Draft tree depth (maximum accepted draft length per step).
+- `tree_spec_config.budget`: Number of draft tree nodes verified per step, up to `128` (must be at least `num_speculative_tokens`). Defaults to `num_speculative_tokens` when `"tree_spec_config": {}` is passed; omit `tree_spec_config` to disable MegaTree. Larger budgets increase target KV cache and recurrent state usage.
+
 ##### LiLiCorr
 
 Use a matching `LiLiCorrDraftModel` checkpoint and set `K` at or below the

@@ -9,9 +9,19 @@ stores the current activations for the next step.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Any
+
 import torch
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    LaunchSpec,
+    TritonWarmupTensor,
+)
 from vllm.triton_utils import tl, triton
+
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
 # Channel blocks per request. The fused kernel walks a request's nodes in one
 # program, so the parallel dimension is the channels.
@@ -55,8 +65,9 @@ def _supports_tensor_layout(
     query_start_loc: torch.Tensor,
     window_rows: torch.Tensor,
     prefix_src: torch.Tensor,
+    bias: torch.Tensor | None,
 ) -> bool:
-    """Check the dtypes and layouts used by the Tree convolution."""
+    """Check the dtypes, devices and layouts used by the Tree convolution."""
     if x.dim() != 2 or conv_state.dim() != 3:
         return False
     if x.dtype != conv_state.dtype or x.dtype not in _SUPPORTED_DTYPES:
@@ -68,6 +79,16 @@ def _supports_tensor_layout(
         return False
     width = window_rows.shape[1]
     if weight.shape != (conv_dim, width) or prefix_src.shape[1] != width - 1:
+        return False
+    if bias is not None and (
+        bias.dim() != 1
+        or bias.numel() != conv_dim
+        or bias.dtype != x.dtype
+        or not bias.is_contiguous()
+        or bias.device != x.device
+    ):
+        return False
+    if any(t.device != x.device for t in (weight, conv_state, cache_indices, query_start_loc, window_rows, prefix_src)):
         return False
     if not 1 <= width - 1 <= MAX_HISTORY_COLUMNS:
         return False
@@ -89,7 +110,22 @@ def _supports_tensor_layout(
     return nodes >= 1 and tokens <= rows * nodes
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "stride_x_row",
+        "stride_x_dim",
+        "stride_out_row",
+        "stride_out_dim",
+        "stride_page",
+        "stride_dim",
+        "stride_column",
+        "stride_weight_dim",
+        "stride_weight_column",
+        "page_stride",
+        "token_last",
+        "nodes",
+    ]
+)
 def _tree_conv_kernel(
     x_ptr,
     out_ptr,
@@ -255,6 +291,177 @@ def _tree_conv_kernel(
         tl.store(base + (width - 2 + node) * stride_column, own, mask=node_live)
 
 
+class TreeConvKernel(AscendTritonJitKernel["TreeConvKernel.CompileKey"]):
+    kernel = _tree_conv_kernel
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        conv_dim: int
+        width: int
+        columns: int
+        slots: int
+        has_bias: bool
+        with_activation: bool
+        dtype: torch.dtype
+        dim_first: bool
+
+    def dispatch(
+        self,
+        *,
+        conv_dim: int,
+        width: int,
+        columns: int,
+        slots: int,
+        has_bias: bool,
+        with_activation: bool,
+        dtype: torch.dtype,
+        dim_first: bool,
+    ) -> TreeConvKernel.CompileKey:
+        return self.CompileKey(
+            conv_dim=conv_dim,
+            width=width,
+            columns=columns,
+            slots=slots,
+            has_bias=has_bias,
+            with_activation=with_activation,
+            dtype=dtype,
+            dim_first=dim_first,
+        )
+
+    def get_warmup_keys(
+        self,
+        *,
+        conv_dim: int,
+        width: int,
+        columns: int,
+        slots: int,
+        has_bias: bool,
+        with_activation: bool,
+        dtype: torch.dtype,
+    ) -> list[TreeConvKernel.CompileKey]:
+        # token_last and nodes are do_not_specialize, so only dtypes, the
+        # constexprs and the page-layout strides key the compilation.
+        return self._trace_dispatch(self.dispatch)(
+            conv_dim=int(conv_dim),
+            width=int(width),
+            columns=int(columns),
+            slots=int(slots),
+            has_bias=bool(has_bias),
+            with_activation=bool(with_activation),
+            dtype=dtype,
+            dim_first=is_conv_state_dim_first(),
+        )
+
+    def warmup_inputs(self, compile_key: TreeConvKernel.CompileKey) -> dict[str, Any]:
+        conv_dim, width, columns = compile_key.conv_dim, compile_key.width, compile_key.columns
+        dtype = compile_key.dtype
+        if compile_key.dim_first:
+            conv_state = TritonWarmupTensor(
+                dtype, shape=(1, conv_dim, columns), strides=(conv_dim * columns, columns, 1)
+            )
+        else:
+            conv_state = TritonWarmupTensor(
+                dtype, shape=(1, columns, conv_dim), strides=(columns * conv_dim, conv_dim, 1)
+            )
+        return dict(
+            x=TritonWarmupTensor(dtype, shape=(1, conv_dim)),
+            out=TritonWarmupTensor(dtype, shape=(1, conv_dim)),
+            conv_state=conv_state,
+            cache=TritonWarmupTensor(torch.int32, shape=(1, compile_key.slots), strides=(compile_key.slots, 1)),
+            query_start_loc=TritonWarmupTensor(torch.int32, shape=(2,)),
+            window_rows=TritonWarmupTensor(torch.int32, shape=(1, width)),
+            prefix_src=TritonWarmupTensor(torch.int32, shape=(1, width - 1)),
+            weight=TritonWarmupTensor(dtype, shape=(conv_dim, width)),
+            bias=TritonWarmupTensor(dtype, shape=(conv_dim,)),
+            # token_last and nodes are do_not_specialize; any value with the
+            # inferred integer type compiles the runtime variant.
+            token_last=1,
+            nodes=1,
+            page_stride=compile_key.slots,
+            conv_dim=conv_dim,
+            width=width,
+            has_bias=compile_key.has_bias,
+            with_activation=compile_key.with_activation,
+            BLOCK=_channels_per_program(conv_dim),
+            rows=1,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        x: torch.Tensor,
+        out: torch.Tensor,
+        conv_state: torch.Tensor,
+        cache: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        window_rows: torch.Tensor,
+        prefix_src: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+        *,
+        token_last: int,
+        nodes: int,
+        page_stride: int,
+        conv_dim: int,
+        width: int,
+        has_bias: bool,
+        with_activation: bool,
+        BLOCK: int,
+        rows: int,
+    ) -> LaunchSpec:
+        dim_stride, column_stride, _ = _state_layout(conv_state)
+        return (rows, triton.cdiv(conv_dim, BLOCK)), dict(
+            # Short kernel pointer names not derivable from the launcher's
+            # tensor argument names; bind them explicitly.
+            state_ptr=conv_state,
+            window_ptr=window_rows,
+            prefix_ptr=prefix_src,
+            bias_ptr=bias,
+            stride_x_row=x.stride(0),
+            stride_x_dim=x.stride(1),
+            stride_out_row=out.stride(0),
+            stride_out_dim=out.stride(1),
+            stride_page=conv_state.stride(0),
+            stride_dim=dim_stride,
+            stride_column=column_stride,
+            stride_weight_dim=weight.stride(0),
+            stride_weight_column=weight.stride(1),
+            page_stride=page_stride,
+            num_warps=_num_warps(BLOCK),
+        )
+
+
+_TREE_CONV_KERNEL = TreeConvKernel()
+
+
+def register_tree_conv_warmup(
+    *,
+    conv_dim: int,
+    width: int,
+    columns: int,
+    slots: int,
+    has_bias: bool,
+    with_activation: bool,
+    dtype: torch.dtype,
+) -> bool:
+    """Register the tree convolution kernel for one GDN layout.
+
+    The convolution page geometry follows the allocated mamba spec, so this
+    runs from ``kernel_warmup`` once the caches exist, inside its own
+    activation window. No-op outside an active window.
+    """
+    _TREE_CONV_KERNEL.register_warmup(
+        conv_dim=conv_dim,
+        width=width,
+        columns=columns,
+        slots=slots,
+        has_bias=has_bias,
+        with_activation=with_activation,
+        dtype=dtype,
+    )
+    return True
+
+
 def tree_causal_conv1d_triton(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -268,17 +475,17 @@ def tree_causal_conv1d_triton(
 ) -> torch.Tensor:
     """Compute Tree convolution and update the request's running state in place."""
     if x.device.type != "npu" or not _supports_tensor_layout(
-        x, weight, conv_state, cache_indices, query_start_loc, window_rows, prefix_src
+        x, weight, conv_state, cache_indices, query_start_loc, window_rows, prefix_src, bias
     ):
         raise ValueError("Unsupported GDN Tree convolution layout")
     tokens, conv_dim = x.shape
     width = window_rows.shape[1]
     rows = query_start_loc.numel() - 1
-    dim_stride, column_stride, columns = _state_layout(conv_state)
+    _, _, columns = _state_layout(conv_state)
     channels = _channels_per_program(conv_dim)
     cache = cache_indices.reshape(-1)
     out = torch.empty((tokens, conv_dim), dtype=x.dtype, device=x.device)
-    _tree_conv_kernel[(rows, triton.cdiv(conv_dim, channels))](
+    _TREE_CONV_KERNEL(
         x,
         out,
         conv_state,
@@ -288,27 +495,18 @@ def tree_causal_conv1d_triton(
         prefix_src,
         weight,
         bias if bias is not None else x,
-        x.stride(0),
-        x.stride(1),
-        out.stride(0),
-        out.stride(1),
-        conv_state.stride(0),
-        dim_stride,
-        column_stride,
-        weight.stride(0),
-        weight.stride(1),
         # Last addressable entry of the packed page table and of the token
         # tables: padding rows still evaluate an address but store nothing.
-        cache_indices.stride(0),
-        tokens - 1,
+        token_last=tokens - 1,
         # Reserved node columns, bounded by the token count (a row cannot hold
         # more tokens than the whole batch).
-        min(columns - (width - 2), tokens),
+        nodes=min(columns - (width - 2), tokens),
+        page_stride=cache_indices.stride(0),
         conv_dim=conv_dim,
         width=width,
         has_bias=bias is not None,
         with_activation=bool(activation),
         BLOCK=channels,
-        num_warps=_num_warps(channels),
+        rows=rows,
     )
     return out

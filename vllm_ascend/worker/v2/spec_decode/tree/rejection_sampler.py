@@ -104,6 +104,9 @@ class TreeRejectionSampler:
             )
         else:
             target_token_ids = logits.argmax(dim=-1)
+        # The walk kernel compiles one variant per target dtype; argmax and
+        # categorical sampling emit different defaults, so pin one dtype.
+        target_token_ids = target_token_ids.to(torch.int32)
 
         slots = parents.shape[1]
         _walk[(num_reqs,)](

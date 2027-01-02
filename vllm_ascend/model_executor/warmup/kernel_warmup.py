@@ -119,6 +119,97 @@ def _register_dspark_swa_indices_warmup(worker: NPUWorker) -> int:
     return registered
 
 
+def _register_megatree_warmup(worker: NPUWorker) -> int:
+    """Late-register the MegaTree kernels; returns the number registered.
+
+    The tree domain (codebook shapes, budget, GDN layer geometry and the
+    allocated state-cache layouts) is only final once the speculator and the
+    KV caches exist, so this runs here rather than from any component
+    ``__init__``.
+    """
+    import torch
+    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+
+    from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+
+    runner = worker.model_runner
+    tree_head = getattr(getattr(runner, "speculator", None), "tree_head", None)
+    vllm_config = worker.vllm_config
+    tree = get_tree_spec_config(vllm_config)
+    speculative = vllm_config.speculative_config
+    if tree_head is None or tree is None or speculative is None:
+        return 0
+    depth = int(speculative.num_speculative_tokens)
+    # ``tree_spec_config`` left as ``{}`` keeps budget unset; the docs and the
+    # speculator default it to the draft depth, so resolve that here instead
+    # of skipping registration entirely.
+    budget = int(tree.budget or depth)
+
+    # The target-side GDN layers carry the tree state; read the allocated
+    # cache pages so the warmup strides match the runtime layouts exactly.
+    gdn_layer = None
+    for layer in vllm_config.compilation_config.static_forward_context.values():
+        if getattr(layer, "tree_state", None) is not None and getattr(layer, "kv_cache", None) is not None:
+            gdn_layer = layer
+            break
+    if gdn_layer is None:
+        return 0
+
+    conv_state = gdn_layer.kv_cache[0]
+    ssm_state = gdn_layer.kv_cache[1]
+    conv_dim = conv_state.shape[1] if is_conv_state_dim_first() else conv_state.shape[2]
+    columns = conv_state.shape[2] if is_conv_state_dim_first() else conv_state.shape[1]
+    width = int(vllm_config.model_config.hf_text_config.linear_conv_kernel_dim)
+    slots = budget + 1
+
+    from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_triton import register_tree_recurrent_warmup
+    from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import register_mega_tree_warmup
+    from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import register_tree_conv_warmup
+
+    registered = 0
+    with runner.jit_warmup_registry.activate():
+        registered += int(
+            register_mega_tree_warmup(
+                pred_vocab=tree_head.predecessor_codebook.shape[0],
+                succ_vocab=tree_head.successor_codebook.shape[0],
+                depth=depth,
+                candidates=tree_head.candidate_size,
+                rank=tree_head.predecessor_codebook.shape[1],
+                budget=budget,
+            )
+        )
+        registered += int(
+            register_tree_conv_warmup(
+                conv_dim=conv_dim,
+                width=width,
+                columns=columns,
+                slots=slots,
+                has_bias=gdn_layer.conv1d.bias is not None,
+                with_activation=bool(gdn_layer.activation),
+                dtype=conv_state.dtype,
+            )
+        )
+        # The recurrence pages are [pages, local v heads, dv, dk]; the query
+        # head count preserves the layer's production GQA ratio.
+        nv = int(ssm_state.shape[1])
+        dv = int(ssm_state.shape[2])
+        dk = int(ssm_state.shape[3])
+        heads = nv * gdn_layer.num_k_heads // max(gdn_layer.num_v_heads, 1)
+        registered += int(
+            register_tree_recurrent_warmup(
+                heads=heads,
+                nv=nv,
+                dk=dk,
+                dv=dv,
+                slots=slots,
+                state_page_stride=ssm_state.stride(0),
+                dtype=torch.bfloat16,
+                state_dtype=ssm_state.dtype,
+            )
+        )
+    return registered
+
+
 def _register_dcp_warmup(worker: NPUWorker) -> None:
     """Bind target and draft attention owners after their group/layout setup."""
     from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
@@ -211,6 +302,7 @@ def kernel_warmup(worker: NPUWorker) -> None:
     registry = worker.model_runner.jit_warmup_registry
 
     dspark_registered = 0
+    megatree_registered = 0
     if HAS_TRITON:
         # Cache-dependent keys are unavailable during model construction.
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
@@ -228,11 +320,14 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
+        megatree_registered = _register_megatree_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)
-    if dspark_registered or pruned:
+    if dspark_registered or megatree_registered or pruned:
         logger.info(
-            "JIT warmup registrations adjusted: %d dspark group(s) added, %d non-Ascend registration(s) pruned.",
+            "JIT warmup registrations adjusted: %d dspark group(s) added, %d megatree registration(s) added, "
+            "%d non-Ascend registration(s) pruned.",
             dspark_registered,
+            megatree_registered,
             pruned,
         )
 

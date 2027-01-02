@@ -1285,7 +1285,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     query_spec = l2norm_fwd(query_spec)
                     key_spec = l2norm_fwd(key_spec)
                 if tree is not None:
-                    from vllm_ascend.ops.gdn_tree_triton import tree_recurrent
+                    from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_triton import tree_recurrent
 
                     core_attn_out_spec = tree_recurrent(
                         query_spec,
