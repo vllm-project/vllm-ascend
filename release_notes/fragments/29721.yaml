@@ -1,0 +1,12 @@
+pr: 29721
+entries:
+  - category: performance
+    text: >-
+      On Atlas A2 (910B3), Gated DeltaNet projection splitting ran up to 4.34x
+      faster for tested Qwen3-Next shapes at TP1, TP4, and TP8, and up to 4.88x
+      faster for tested wide GDN shapes.
+  - category: bugfix
+    text: >-
+      Fixed incorrect outputs during long-context prefill in Gated DeltaNet
+      models using interleaved projections when row offsets exceeded the signed
+      32-bit integer range.
