@@ -99,6 +99,7 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAInde
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter, sp_shard
+from vllm_ascend.models.mistral_large4.qli import MistralQLIMetadataBuilder
 from vllm_ascend.models.mistral_large4.qsfa import token_parallel_prefill
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
 from vllm_ascend.ops.rotary_embedding import (
@@ -451,6 +452,10 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
     the MLA custom op hands this backend for the step.
     """
 
+    @staticmethod
+    def get_builder_cls():
+        return MistralQLIMetadataBuilder
+
     def __init__(self, vllm_indexer: AscendMistralIndexer, qk_rope_head_dim: int) -> None:
         super().__init__(vllm_indexer, qk_rope_head_dim if vllm_indexer.indexer_use_rope else 0)
         self.is_rope_neox_style = False
@@ -534,11 +539,16 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         cos: torch.Tensor,
         sin: torch.Tensor,
         weights: torch.Tensor | None,
+        positions: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         q = self.wq_b(self.q_input_norm(hidden_states))[0].view(-1, self.n_head, self.head_dim)
         ssmax_inputs = None
         if self.ssmax is not None:
-            ssmax_inputs = (self._step_log_positions(q.shape[0]), self.ssmax.s, self.ssmax.b)
+            ssmax_inputs = (
+                positions if positions is not None else self._step_log_positions(q.shape[0]),
+                self.ssmax.s,
+                self.ssmax.b,
+            )
 
         return DeviceOperator.mistral_indexer_query(
             q,

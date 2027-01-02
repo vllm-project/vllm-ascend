@@ -1,0 +1,6 @@
+pr: 29508
+entries:
+  - category: performance
+    text: >-
+      Mistral Large 4 distributes FP8 indexer query projection across tensor parallel ranks during prefill.
+      On Ascend 950DT with TP8, mean time to first token fell by 5.9% for a single cold 128K request.
