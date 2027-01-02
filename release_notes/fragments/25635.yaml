@@ -1,0 +1,10 @@
+pr: 25635
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4 and V4.1 DSpark speculative decoding now skips target-only
+      checkpoint shards when loading the draft model via
+      is_unused_checkpoint_weight, reducing draft model startup I/O without
+      affecting multithreaded or eager safetensors loaders.
+    model: DeepSeek-V4 / DeepSeek-V4.1
+    hardware: [A2, A3]
