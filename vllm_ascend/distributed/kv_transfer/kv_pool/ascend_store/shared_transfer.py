@@ -647,9 +647,7 @@ class SharedPoolTransfer:
 
     def _write_plans(self, request, seen):
         if request.published_prompt_end or request.shared_pool_prefix_end <= request.save_start_token:
-            plans = tuple(plan for plan in self._plans(request, writing=True) if plan.key not in seen)
-            seen.update(plan.key for plan in plans)
-            return plans
+            return tuple(plan for plan in self._plans(request, writing=True) if plan.key not in seen)
 
         # A warm restore often makes the same prefix eligible for saving.
         # Resolve its Store keys before building local address ranges.
@@ -665,9 +663,13 @@ class SharedPoolTransfer:
             raise ValueError("One session must contain unique object keys")
         if not keys:
             return ()
-        seen.update(keys)
         readable = self.io.batch_is_exist(keys)
-        missing = {key for key, hit in zip(keys, readable, strict=True) if not hit}
+        missing: set[str] = set()
+        for key, hit in zip(keys, readable, strict=True):
+            if hit:
+                seen.add(key)
+            else:
+                missing.add(key)
         return tuple(
             plan
             for layout, start, block, digest, chunk_keys in chunks
@@ -706,11 +708,13 @@ class SharedPoolTransfer:
                         # No DMA was submitted. Release the scheduler's save
                         # pin and let a sibling retry the same immutable key.
                         # PD checks all full objects again at final handoff.
-                        seen.difference_update(plan.key for plan in plans)
                         if request.event_id is not None:
                             self.completed_events[request.event_id] = 1
                         logger.warning("Pool PD skipped an unallocated prefix save req=%s", request.req_id)
                         continue
+                    # Only deduplicate missing keys once both probes and allocation
+                    # succeed. A sibling can still publish after a skipped save.
+                    seen.update(plan.key for plan in plans)
                     self.saves.append((request, session))
         except Exception:
             self._abort_all()
