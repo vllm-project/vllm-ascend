@@ -59,7 +59,7 @@ NPU `block_ids` are always included in report detail. Decoding token ids to text
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `level` | str | `"INFO"` | Base Ascend log level |
+| `level` | str / null | `null` (follows `VLLM_LOGGING_LEVEL`, else `"INFO"`) | Base level for the `vllm_ascend` logger tree. Root and `vllm` loggers keep the level vLLM gave them unless named in `modules` |
 | `debug` | list[str] | `[]` | Module path prefixes forced to DEBUG under `vllm_ascend` |
 | `modules` | object | `{}` | Per-logger overrides, e.g. `{"vllm.worker": "WARNING"}` |
 

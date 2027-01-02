@@ -25,7 +25,10 @@ from vllm.logging_utils import ColoredFormatter, NewLineFormatter
 if TYPE_CHECKING:
     from vllm_ascend.ascend_config import AscendLogConfig, LogFileConfig
 
-_FORMAT = "%(levelname)s %(asctime)s [%(fileinfo)s:%(lineno)d] %(message)s"
+# ``ascend_process`` is stamped by ``_format_with_ascend_prefix`` so a line can
+# be attributed to its process when API server, engine core and workers share
+# one console (same idea as vLLM's ``(EngineCore pid=...)`` prefix).
+_FORMAT = "%(levelname)s %(asctime)s [%(ascend_process)s pid=%(process)d] [%(fileinfo)s:%(lineno)d] %(message)s"
 _DATE_FORMAT = "%m-%d %H:%M:%S"
 
 _LOG_DIR = os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
@@ -50,8 +53,19 @@ def init_logger_ascend(name: str) -> _VllmLogger:
     return cast(_VllmLogger, logger)
 
 
-def _resolve_log_level(level: str) -> int:
-    return getattr(logging, str(level).upper(), logging.INFO)
+def _resolve_log_level(level: str | None) -> int:
+    """Numeric value of a level name; ``None`` follows ``VLLM_LOGGING_LEVEL``.
+
+    A name that is not a logging level falls back to INFO and is reported, so a
+    typo in a config is not silently ignored.
+    """
+    if level is None:
+        level = getattr(envs, "VLLM_LOGGING_LEVEL", None) or "INFO"
+    resolved = getattr(logging, str(level).upper(), None)
+    if isinstance(resolved, int):
+        return resolved
+    logging.getLogger("vllm_ascend.logger").warning("[ascend_log] unknown log level %r, using INFO", level)
+    return logging.INFO
 
 
 def _normalize_module_logger(entry: str) -> str:
@@ -104,11 +118,21 @@ _last_applied_ascend_log: tuple[str, tuple[str, ...], tuple[tuple[str, str], ...
 
 
 def apply_ascend_log_level(
-    level: str = "INFO",
+    level: str | None = None,
     debug_modules: list[str] | None = None,
     module_levels: dict[str, str] | None = None,
 ) -> None:
-    """Apply default level and optional per-module overrides for hot-reload / actions."""
+    """Apply the Ascend log level and optional per-module overrides for hot-reload / actions.
+
+    ``level`` names the level of the ``vllm_ascend`` logger tree. ``None``, the
+    default, follows ``VLLM_LOGGING_LEVEL`` like an unset ``ascend_log.level``.
+    A level name that is not recognised, here or in ``module_levels``, falls
+    back to INFO with a warning.
+
+    vLLM's own loggers and the root logger keep the level ``VLLM_LOGGING_LEVEL``
+    or the embedding application gave them, unless an explicit ``module_levels``
+    entry names them (e.g. ``{"vllm.worker": "WARNING"}``).
+    """
     global _last_applied_ascend_log
 
     if logging.root.manager.disable:
@@ -123,38 +147,34 @@ def apply_ascend_log_level(
     default_level = _resolve_log_level(level)
     debug_list = list(debug_modules or ())
     overrides = _merge_module_level_overrides(debug_list, module_levels)
-    level_key = str(level).upper()
+    level_key = logging.getLevelName(default_level)
     debug_key = tuple(debug_list)
     modules_key = tuple(sorted(overrides.items()))
-    needs_debug = default_level <= logging.DEBUG or any(
-        _resolve_log_level(lvl) <= logging.DEBUG for lvl in overrides.values()
-    )
     announce = _last_applied_ascend_log != (level_key, debug_key, modules_key)
 
-    logging.root.setLevel(default_level)
     ascend = logging.getLogger("vllm_ascend")
     ascend.setLevel(default_level)
     ascend.propagate = False
     for h in ascend.handlers:
         if h.level > logging.DEBUG:
             h.setLevel(logging.DEBUG)
-
-    vllm_logger = logging.getLogger("vllm")
-    vllm_logger.setLevel(default_level)
     for name in _iter_logger_names("vllm_ascend"):
         logging.getLogger(name).setLevel(default_level)
-    for name in _iter_logger_names("vllm"):
-        if name != "vllm":
-            logging.getLogger(name).setLevel(default_level)
 
-    for prefix, level_name in overrides.items():
-        _set_logger_tree_level(prefix, _resolve_log_level(level_name))
+    # Resolve each override once, so an unknown name is reported once as well.
+    resolved_overrides = {prefix: _resolve_log_level(level_name) for prefix, level_name in overrides.items()}
+    for prefix, resolved in resolved_overrides.items():
+        _set_logger_tree_level(prefix, resolved)
 
-    if needs_debug:
-        for h in logging.root.handlers:
-            if h.level > logging.DEBUG:
-                h.setLevel(logging.DEBUG)
-        for h in vllm_logger.handlers:
+    # A vLLM-side override below vLLM's handler level would be dropped by that
+    # handler, so lower vLLM's own handlers only when such an override asks for it.
+    vllm_debug_override = any(
+        resolved <= logging.DEBUG
+        for prefix, resolved in resolved_overrides.items()
+        if prefix == "vllm" or prefix.startswith("vllm.")
+    )
+    if vllm_debug_override:
+        for h in logging.getLogger("vllm").handlers:
             if h.level > logging.DEBUG:
                 h.setLevel(logging.DEBUG)
 
@@ -172,7 +192,7 @@ def _use_color() -> bool:
     """Determine if colored output should be used."""
     if envs.NO_COLOR or envs.VLLM_LOGGING_COLOR == "0":
         return False
-    if envs.VLLM_LOGGING_COLOR == "1":
+    if envs.VLLM_LOGGING_COLOR == "1" or getattr(envs, "FORCE_COLOR", False):
         return True
     if envs.VLLM_LOGGING_STREAM == "ext://sys.stdout":
         return hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
@@ -204,14 +224,28 @@ def _infer_module_name(pathname: str) -> str:
         return "core"
 
 
+def _ascend_module_tag(record) -> str | None:
+    """Module tag for an Ascend record, or ``None`` when ``%(fileinfo)s`` already names the file.
+
+    Loggers from ``init_logger_ascend(__name__)`` carry their dotted path, so
+    ``vllm_ascend.observability.runtime_guard.dump`` is tagged
+    ``observability.runtime_guard``. Modules that log through vLLM's shared
+    ``vllm.logger`` object are recognised by file path only and keep the
+    coarse first-segment tag.
+    """
+    name = getattr(record, "name", "") or ""
+    if name == "vllm_ascend" or name.startswith("vllm_ascend."):
+        return ".".join(name.split(".")[1:-1]) or None
+    module = _infer_module_name(record.pathname)
+    return None if record.filename == module + ".py" else module
+
+
 def _format_with_ascend_prefix(self, record, super_format):
+    record.ascend_process = getattr(record, "vllm_process_name", None) or record.processName
     if not _is_ascend_module(record.pathname):
         return super_format(record)
-    module = _infer_module_name(record.pathname)
-    if record.filename == module + ".py":
-        prefix = "[vllm-ascend]"
-    else:
-        prefix = f"[vllm-ascend] [{module}]"
+    tag = _ascend_module_tag(record)
+    prefix = "[vllm-ascend]" if tag is None else f"[vllm-ascend] [{tag}]"
     orig_msg = record.msg
     orig_args = record.args
     try:
@@ -303,6 +337,15 @@ class AscendRotatingFileHandler(RotatingFileHandler):
         )
 
 
+class AscendConsoleHandler(logging.StreamHandler):
+    """Marks the console handler ``configure_ascend_logging`` installs.
+
+    Lets the setup recognise its own handler (and skip a second install)
+    without mistaking a handler another component attached to ``vllm_ascend``
+    for "already configured".
+    """
+
+
 _file_logging_dir = ""
 _file_handler: logging.Handler | None = None
 
@@ -373,7 +416,7 @@ def configure_ascend_logging() -> None:
     This approach is safe for upstream tests and multiprocessing.
     """
     ascend_logger = logging.getLogger("vllm_ascend")
-    if any(handler is not _file_handler for handler in ascend_logger.handlers):
+    if any(isinstance(handler, AscendConsoleHandler) for handler in ascend_logger.handlers):
         return
 
     # Parse stream parameter
@@ -384,7 +427,7 @@ def configure_ascend_logging() -> None:
     else:
         stream = sys.stderr
 
-    handler = logging.StreamHandler(stream)
+    handler = AscendConsoleHandler(stream)
     handler.setLevel(envs.VLLM_LOGGING_LEVEL)
 
     if _use_color():
