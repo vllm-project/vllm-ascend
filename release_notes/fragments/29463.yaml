@@ -1,0 +1,7 @@
+pr: 29463
+entries:
+  - category: bugfix
+    text: >-
+      Runtime Guard now keeps tensor-parallel ranks in sync when you switch
+      `dump.manual_dump` between continuous mode (`true`) and a dump watermark
+      of `1` during hot reload.
