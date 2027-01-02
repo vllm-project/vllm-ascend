@@ -860,6 +860,7 @@ class AscendDSAV41Impl:
                 raise RuntimeError(f"MQA input contract failed for layer {self.role.layer_idx}")
             return selected
 
+        indices_output = shared.topk_indices[:num_tokens]
         selected, candidates = attn.indexer.select_projected(
             prepared_indexer.query,
             prepared_indexer.weights,
@@ -875,16 +876,17 @@ class AscendDSAV41Impl:
             candidates=shared.candidates[:num_tokens],
             candidate_lengths=(None if shared.candidate_lengths is None else shared.candidate_lengths[:num_tokens]),
             topk_lengths=(None if shared.topk_lengths is None else shared.topk_lengths[:num_tokens]),
-            indices_output=shared.topk_indices[:num_tokens],
+            indices_output=indices_output,
         )
         # An empty long-context cache does not write the stable output buffer.
         if selected.shape[1] == 0:
-            shared.topk_indices[: selected.shape[0]].fill_(-1)
-        elif not getattr(attn, "uses_a5_packed_cache", False):
-            shared.topk_indices[: selected.shape[0]].copy_(selected)
+            indices_output[: selected.shape[0]].fill_(-1)
+        # QLI postprocessing returns the exact output view it wrote.
+        elif selected is not indices_output and not getattr(attn, "uses_a5_packed_cache", False):
+            indices_output[: selected.shape[0]].copy_(selected)
         if self.role.is_candidate_source:
             shared.candidates[: candidates.shape[0]].copy_(candidates)
-        return shared.topk_indices[:num_tokens]
+        return indices_output
 
     def _forward_attention(self, attn, q, metadata, compressed_indices, *, source_cache=None):
         """Run SparseFlashMla with the same PA metadata for both operator stages."""

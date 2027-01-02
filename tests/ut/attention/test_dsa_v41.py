@@ -386,7 +386,7 @@ def _impl(role):
     return impl
 
 
-def _attn(selected):
+def _attn(selected, direct_output):
     shared = SimpleNamespace(
         topk_indices=torch.full((TOKENS, TOPK), 7, dtype=torch.int32),
         candidates=torch.full((TOKENS, 1, 8), 7, dtype=torch.int32),
@@ -395,7 +395,7 @@ def _attn(selected):
     )
 
     def select_projected(*args, indices_output, **kwargs):
-        if selected.shape[1] != 0:
+        if direct_output:
             indices_output.copy_(selected)
             return indices_output, None
         return selected, None
@@ -404,8 +404,11 @@ def _attn(selected):
     return SimpleNamespace(shared_state=shared, indexer=indexer), shared
 
 
-@pytest.mark.parametrize(("empty_cache", "use_deepselect"), [(True, False), (False, False), (True, True)])
-def test_index_selection_publishes_shared_output(monkeypatch, empty_cache, use_deepselect):
+@pytest.mark.parametrize(
+    ("empty_cache", "use_deepselect", "direct_output"),
+    [(True, False, False), (False, False, True), (False, False, False), (True, True, False)],
+)
+def test_index_selection_publishes_shared_output(monkeypatch, empty_cache, use_deepselect, direct_output):
     prefix = "model.layers.2.attn"
     monkeypatch.setattr(
         dsa_v41,
@@ -416,7 +419,16 @@ def test_index_selection_publishes_shared_output(monkeypatch, empty_cache, use_d
         ),
     )
     selected = torch.full((TOKENS, 0 if empty_cache else TOPK), 3, dtype=torch.int32)
-    attn, shared = _attn(selected)
+    attn, shared = _attn(selected, direct_output)
+    original_copy = torch.Tensor.copy_
+    copies = []
+
+    def track_copy(dst, src, *args, **kwargs):
+        if dst.data_ptr() == shared.topk_indices.data_ptr():
+            copies.append(src)
+        return original_copy(dst, src, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", track_copy)
     impl = _impl(
         SimpleNamespace(
             has_long_context=True,
@@ -445,6 +457,8 @@ def test_index_selection_publishes_shared_output(monkeypatch, empty_cache, use_d
     assert shared.topk_indices.shape == (TOKENS, TOPK)
     assert torch.all(shared.topk_indices == (-1 if empty_cache else 3))
     assert out is not None and out.shape == (TOKENS, TOPK)
+    assert out.data_ptr() == shared.topk_indices.data_ptr()
+    assert len(copies) == int(not empty_cache)
 
 
 @pytest.mark.parametrize("ratio", [1, 2])

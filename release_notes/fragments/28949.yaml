@@ -1,0 +1,4 @@
+pr: 28949
+entries:
+  - category: performance
+    text: Reduced eager sparse index publication overhead for DeepSeek V4.1 by avoiding a redundant copy when the indexer writes directly to the shared buffer.
