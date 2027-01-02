@@ -472,6 +472,20 @@ a length supported by that checkpoint. If an MLA draft uses BF16 while the
 target uses FP8 KV cache, set `"kv_cache_dtype":"bfloat16"` in
 `speculative_config`.
 
+!!! note "DSpark query layout"
+
+    DSpark checkpoints default to the anchor-first layout (`sample_from_anchor`
+    unset or `true`), where the draft forward runs `K` queries per request. A
+    checkpoint trained in the fill-in (`1 + K`) layout must declare
+    `sample_from_anchor: false` in its draft config; otherwise it is served as
+    anchor-first and the acceptance length can stay close to 1.0 with no error.
+
+    On vLLM releases before the DSpark layout-flag fix (including v0.35.0 and
+    v0.36.0), DSpark reads only the top-level `sample_from_anchor` key of the
+    draft `config.json` and ignores a value nested under `dflash_config`. Set
+    the flag at the top level so the checkpoint works across releases, and keep
+    any `dflash_config.sample_from_anchor` consistent with it.
+
 **Offline inference**
 
 ```python
