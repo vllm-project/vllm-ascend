@@ -1,12 +1,9 @@
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import torch
 
 from tests.ut.base import TestBase
-from tests.ut.quantization.conftest_quantization import (
-    create_mock_ascend_config,
-    create_mock_vllm_config,
-)
+from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.quantization.methods.w8a8.w8a8fp8_dynamic import (
     AscendW8A8FP8DynamicFusedMoEMethod,
@@ -43,19 +40,9 @@ class TestAscendW8A8FP8FusedMoEMethod(TestBase):
     hidden_size = 128
     intermediate_size = 128
 
-    @patch("torch.distributed.get_rank")
-    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_mc2_group")
-    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_ascend_config")
-    def setUp(self, mock_ascend, mock_mc2, mock_rank):
+    def setUp(self):
         with patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_current_vllm_config") as mock_vllm:
             mock_vllm.return_value = create_mock_vllm_config()
-            mock_ascend.return_value = create_mock_ascend_config()
-            mock_mc2.return_value = MagicMock(
-                device_group=Mock(
-                    _get_backend=Mock(return_value=Mock(get_hccl_comm_name=Mock(return_value="test_comm")))
-                )
-            )
-            mock_rank.return_value = 0
             self.quant_method = AscendW8A8FP8DynamicFusedMoEMethod()
 
     def test_quant_type_is_w8a8fp8(self):
