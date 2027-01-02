@@ -357,6 +357,18 @@
 #    Future Plan:
 #       Remove this wrapper when support for vLLM 0.36.0 ends.
 #
+# ** File: platform/patch_weight_offload.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Target: `vllm.model_executor.offloader.uva.is_uva_available`
+#    Why:
+#       Pinned CPU memory alone does not guarantee an NPU UVA mapping.
+#    How:
+#       Select the weight offloader's explicit CPU-to-NPU copy path. Keep
+#       the platform's pinned memory support for other consumers.
+#    Future Plan:
+#       Remove this override when upstream vLLM can select NPU weight
+#       offloading based on a working device mapping.
+#
 # * Worker Patch:
 # ========#
 # Entries are listed in alphabetical order by file name.

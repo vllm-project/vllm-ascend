@@ -1,0 +1,4 @@
+pr: 29703
+entries:
+  - category: bugfix
+    text: Fixed Ascend `--cpu-offload-gb` failures by using explicit copies and keeping GDN, quantized, and non-persistent weight buffers compatible with offload staging.
