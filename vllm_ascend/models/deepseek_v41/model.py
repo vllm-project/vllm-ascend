@@ -2724,6 +2724,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         self.model.process_weights_after_loading()
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if name.startswith("mtp."):
+            return True
         return self.filter_unused_checkpoint_weights and any(
             name.endswith(f"layers.{layer}.engram.embed.{suffix}")
             for layer in self.config.engram_layer_ids

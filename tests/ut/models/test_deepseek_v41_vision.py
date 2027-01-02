@@ -11,7 +11,9 @@ pytest.importorskip(
 
 import torch
 from PIL import Image
+from safetensors.torch import save_file
 from torch import nn
+from vllm.model_executor.model_loader.weight_utils import filter_safetensors_files_by_weight_name
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens, supports_multimodal
 from vllm.model_executor.models.utils import StageMissingLayer
 from vllm.models.deepseek_v41.common.mm_preprocess import (
@@ -321,3 +323,66 @@ def test_v41_enabled_vision_load_rejects_unknown_parameters(monkeypatch):
 
     with pytest.raises(KeyError, match="vision.unknown"):
         wrapper.load_weights([("model.vision.unknown", torch.ones(2))])
+
+
+@pytest.mark.parametrize("filter_engram", [False, True])
+def test_v41_is_unused_checkpoint_weight_skips_mtp_and_retains_multimodal(tmp_path, filter_engram):
+    llm = object.__new__(AscendDeepseekV41LLMForCausalLM)
+    nn.Module.__init__(llm)
+    llm.config = SimpleNamespace(engram_layer_ids=[1, 14])
+    llm.filter_unused_checkpoint_weights = filter_engram
+
+    wrapper = object.__new__(AscendDeepseekV41ForCausalLM)
+    nn.Module.__init__(wrapper)
+    wrapper.language_model = llm
+
+    always_unused = [
+        "mtp.0.attn.wkv.weight",
+        "mtp.1.ffn.experts.0.w1.weight",
+        "mtp.2.head.weight",
+    ]
+    always_retained = [
+        "model.layers.0.self_attn.wq_a.weight",
+        "layers.0.attn.wq_a.weight",
+        "embed.weight",
+        "head.weight",
+        "model.norm.weight",
+        "model.layers.2.engram.embed.weight",
+        "vision.blocks.0.attn.qkv.weight",
+        "model.vision.blocks.0.attn.qkv.weight",
+        "aligner.w1.weight",
+        "model.aligner.w1.weight",
+        "image_start",
+        "image_end",
+        "image_newline",
+    ]
+    engram_weights = [
+        "model.layers.1.engram.embed.weight",
+        "layers.14.engram.embed.scale",
+    ]
+
+    for model in (llm, wrapper):
+        for name in always_unused:
+            assert model.is_unused_checkpoint_weight(name), (type(model).__name__, name)
+        for name in always_retained:
+            assert not model.is_unused_checkpoint_weight(name), (type(model).__name__, name)
+        for name in engram_weights:
+            assert model.is_unused_checkpoint_weight(name) is filter_engram, (type(model).__name__, name)
+
+    target_shard = tmp_path / "model-00001-of-00004.safetensors"
+    vision_shard = tmp_path / "model-00002-of-00004.safetensors"
+    engram_shard = tmp_path / "model-00003-of-00004.safetensors"
+    mtp_shard = tmp_path / "model-00004-of-00004.safetensors"
+
+    save_file({"model.layers.0.self_attn.wq_a.weight": torch.zeros(4)}, target_shard)
+    save_file({"vision.blocks.0.attn.qkv.weight": torch.zeros(4), "image_start": torch.zeros(4)}, vision_shard)
+    save_file({"model.layers.1.engram.embed.weight": torch.zeros(4)}, engram_shard)
+    save_file({"mtp.0.attn.wkv.weight": torch.zeros(4), "mtp.2.head.weight": torch.zeros(4)}, mtp_shard)
+
+    shards = [str(target_shard), str(vision_shard), str(engram_shard), str(mtp_shard)]
+    expected = (
+        [str(target_shard), str(vision_shard)]
+        if filter_engram
+        else [str(target_shard), str(vision_shard), str(engram_shard)]
+    )
+    assert filter_safetensors_files_by_weight_name(shards, wrapper.is_unused_checkpoint_weight) == expected

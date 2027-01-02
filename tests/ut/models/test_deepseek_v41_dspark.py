@@ -14,6 +14,8 @@ pytest.importorskip(
 )
 
 import torch
+from safetensors.torch import save_file
+from vllm.model_executor.model_loader.weight_utils import filter_safetensors_files_by_weight_name
 from vllm.platforms import current_platform
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
@@ -799,3 +801,64 @@ def test_context_kv_uses_one_stacked_wkv_projection(monkeypatch, native_flashmla
         assert [call[3] for call in projected] == [rope, rope]
         assert standard[0][1] is slot_mappings[0]
         assert standard[1][1] is slot_mappings[2]
+
+
+@pytest.mark.parametrize("rotation_path", [None, "/path/to/quarot.safetensors"])
+def test_dspark_is_unused_checkpoint_weight_filters_non_draft_weights(tmp_path, rotation_path):
+    draft = object.__new__(DSparkDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(num_hidden_layers=61)
+    draft.model = SimpleNamespace(num_dspark_layers=3)
+    draft.rotation_path = rotation_path
+
+    # Keep filter_unused_checkpoint_weights unset so external per-tensor
+    # filtering does not reject multithreaded or eager safetensors loaders.
+    assert not getattr(draft, "filter_unused_checkpoint_weights", False)
+
+    retained_always = [
+        "hc_head_fn",
+        "hc_head_base",
+        "hc_head_scale",
+        "context_wkv_proj.weight",
+        "mtp.0.embed.weight",
+        "mtp.0.main_proj.weight",
+        "mtp.0.attn.wkv.weight",
+        "mtp.1.ffn.experts.0.w1.weight",
+        "mtp.2.head.weight",
+        "mtp.2.confidence_head.weight",
+        "mtp.2.markov_head.embed.weight",
+    ]
+    for name in retained_always:
+        assert not draft.is_unused_checkpoint_weight(name), name
+
+    unused_always = [
+        "model.layers.0.self_attn.wq_a.weight",
+        "layers.0.attn.wq_a.weight",
+        "layers.1.engram.embed.weight",
+        "model.layers.14.engram.embed.scale",
+        "model.embed_tokens.weight",
+        "lm_head.weight",
+        "model.norm.weight",
+        "vision.blocks.0.attn.qkv.weight",
+        "aligner.w1.weight",
+        "image_start",
+    ]
+    for name in unused_always:
+        assert draft.is_unused_checkpoint_weight(name), name
+
+    for name in ("embed.weight", "head.weight"):
+        assert draft.is_unused_checkpoint_weight(name) is bool(rotation_path), (name, rotation_path)
+
+    target_shard = tmp_path / "model-00001-of-00004.safetensors"
+    vision_shard = tmp_path / "model-00002-of-00004.safetensors"
+    head_shard = tmp_path / "model-00003-of-00004.safetensors"
+    mtp_shard = tmp_path / "model-00004-of-00004.safetensors"
+
+    save_file({"model.layers.0.self_attn.wq_a.weight": torch.zeros(4)}, target_shard)
+    save_file({"vision.blocks.0.attn.qkv.weight": torch.zeros(4)}, vision_shard)
+    save_file({"embed.weight": torch.zeros(4), "head.weight": torch.zeros(4)}, head_shard)
+    save_file({"mtp.0.attn.wkv.weight": torch.zeros(4)}, mtp_shard)
+
+    shards = [str(target_shard), str(vision_shard), str(head_shard), str(mtp_shard)]
+    expected = [str(mtp_shard)] if rotation_path else [str(head_shard), str(mtp_shard)]
+    assert filter_safetensors_files_by_weight_name(shards, draft.is_unused_checkpoint_weight) == expected

@@ -1,0 +1,10 @@
+pr: 29091
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 target and DSpark speculative decoding models now skip
+      unused safetensors checkpoint shards automatically during startup,
+      avoiding reading MTP-only shards when loading the target model and
+      non-draft shards when loading the DSpark draft model.
+    model: DeepSeek-V4.1
+    hardware: [A2, A3, A5]
