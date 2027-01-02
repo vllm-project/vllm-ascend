@@ -177,9 +177,9 @@ class AisbenchRunner:
         self._init_dataset_conf()
         self._init_request_conf()
         if self.task_type == "spec_decode":
-            assert self.spec_decode_baseline, "spec_decode baseline must contain a rate for every position"
-            from tools.spec_decode_metrics import capture_baseline
+            from tools.spec_decode_metrics import capture_baseline, normalize_acceptance_baseline
 
+            self.spec_decode_baseline = normalize_acceptance_baseline(self.spec_decode_baseline)
             self.metrics_server = _MetricsServer(self.host_ip, self.port)
             self.metrics_baseline = capture_baseline(self.metrics_server, len(self.spec_decode_baseline))
         controller = self._start_profiling()

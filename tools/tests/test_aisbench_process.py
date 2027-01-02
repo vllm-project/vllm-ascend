@@ -204,6 +204,31 @@ def test_constructor_cleans_up_before_next_case(cli, monkeypatch):
     assert all(r._process_cleaned_up for r in instances)
 
 
+def test_quoted_spec_decode_baseline_samples_only_position_zero(cli, monkeypatch):
+    monkeypatch.setattr(aisbench.AisbenchRunner, "_init_dataset_conf", lambda self: None)
+    monkeypatch.setattr(aisbench.AisbenchRunner, "_init_request_conf", lambda self: None)
+    samples = iter(
+        [
+            "",
+            "vllm:spec_decode_num_drafts_total 4\n"
+            'vllm:spec_decode_num_draft_tokens_per_pos_total{position="0"} 4\n'
+            'vllm:spec_decode_num_accepted_tokens_per_pos_total{position="0"} 3\n',
+        ]
+    )
+    monkeypatch.setattr("tools.spec_decode_metrics.fetch_metrics", lambda server: next(samples))
+    config = dict(
+        case_type="spec_decode",
+        baseline="0.75",
+        dataset_path_local=str(cli),
+        model_path=str(cli),
+        request_conf="success",
+        dataset_conf="gsm8k/test",
+        max_out_len=1024,
+        batch_size=1,
+    )
+    assert aisbench.AisbenchRunner("model", 8000, config).result == [0.75]
+
+
 def test_cleanup_failure_stops_scheduling(cli, monkeypatch):
     calls = []
 

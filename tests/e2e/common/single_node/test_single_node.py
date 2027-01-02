@@ -739,10 +739,12 @@ def _task_passed(case_config: dict[str, Any], result: Any) -> bool:
         except (ValueError, AttributeError):
             return False
     if case_type == "spec_decode" and isinstance(result, list):
-        if not isinstance(baseline, list) or len(result) != len(baseline):
+        from tools.spec_decode_metrics import validate_acceptance_rates
+
+        try:
+            validate_acceptance_rates(result, baseline, float(threshold))
+        except (AssertionError, TypeError, ValueError):
             return False
-        tolerance = float(threshold)
-        return all(float(actual) >= float(golden) * (1 - tolerance) for actual, golden in zip(result, baseline))
     return True
 
 
