@@ -205,7 +205,6 @@ presets:
       ASCEND_ENABLE_USE_FABRIC_MEM: '1'
       HCCL_BUFFSIZE: '768'
       HCCL_BUFFSIZE_EP: '768'
-      VLLM_USE_V2_MODEL_RUNNER: '1'
       PYTORCH_NPU_ALLOC_CONF: 'pinned_mem_register:True'
       VLLM_ENGINE_READY_TIMEOUT_S: '2400'
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '1800'
@@ -282,7 +281,6 @@ presets:
       - '128'
     env:
       PYTHONHASHSEED: '0'
-      VLLM_USE_V2_MODEL_RUNNER: '1'
       VLLM_ASCEND_PLE_BACKEND: torch
       VLLM_KV_CACHE_LAYOUT: LBHNC
       VLLM_LOGGING_LEVEL: INFO
@@ -715,7 +713,6 @@ presets:
               kv_port: '31610'
         env:
           VLLM_USE_FASTOKENS: '1'
-          VLLM_USE_V2_MODEL_RUNNER: '1'
           ASCEND_ENABLE_USE_FABRIC_MEM: '1'
           PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
           HCCL_BUFFSIZE: '1024'
@@ -788,7 +785,6 @@ presets:
             MooncakeConnectorV2:
               kv_port: '31630'
         env:
-          VLLM_USE_V2_MODEL_RUNNER: '1'
           ASCEND_ENABLE_USE_FABRIC_MEM: '1'
           PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
           HCCL_BUFFSIZE: '768'
@@ -881,7 +877,6 @@ variants:
           - '--additional-config'
           - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}'
         extra_env:
-          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
           HCCL_BUFFSIZE: '1024'
           HCCL_OP_EXPANSION_MODE: 'AIV'
           OMP_PROC_BIND: 'false'
@@ -994,7 +989,6 @@ variants:
           - '--additional-config'
           - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}'
         extra_env:
-          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
           HCCL_BUFFSIZE: '1024'
           HCCL_OP_EXPANSION_MODE: 'AIV'
           OMP_PROC_BIND: 'false'
@@ -1046,11 +1040,9 @@ variants:
       - '--engram-config'
       - '{"cpu_offload":true}'
     extra_env:
-      PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
       VLLM_KV_CACHE_LAYOUT: 'LBHNC'
-      VLLM_USE_V2_MODEL_RUNNER: '1'
     hardware_overrides:
       ascend_950dt:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
@@ -1071,7 +1063,6 @@ guide_sections:
     ```bash
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=0,1
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export HCCL_BUFFSIZE=1024
     export HCCL_OP_EXPANSION_MODE=AIV
     export OMP_PROC_BIND=false
@@ -1120,7 +1111,6 @@ guide_sections:
     ```bash
     export IFACE_NAME=<cluster-nic-name>   # e.g. eth7 / bond0 of the RoCE plan
     export VLLM_USE_FASTOKENS=1
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export HCCL_BUFFSIZE=1024
@@ -1171,7 +1161,6 @@ guide_sections:
 
     ```bash
     export IFACE_NAME=<cluster-nic-name>   # e.g. eth7 / bond0 of the RoCE plan
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export HCCL_BUFFSIZE=768

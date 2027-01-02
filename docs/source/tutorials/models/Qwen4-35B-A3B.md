@@ -169,7 +169,6 @@ Before starting:
     export ASCEND_RT_VISIBLE_DEVICES=0,1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export HCCL_OP_EXPANSION_MODE="AIV"
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=1
     export OPENBLAS_NUM_THREADS=1
@@ -227,7 +226,6 @@ Before starting:
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export HCCL_BUFFSIZE=768
     export HCCL_BUFFSIZE_EP=768
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
@@ -300,9 +298,7 @@ Before starting:
 
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=2
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_KV_CACHE_LAYOUT=LBHNC
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export VLLM_HOST_IP="${local_ip}"
     export OMP_NUM_THREADS=1
     export OPENBLAS_NUM_THREADS=1
@@ -392,7 +388,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export HCCL_NPU_SOCKET_PORT_RANGE=63000-63099
     export HCCL_BUFFSIZE=512
     export HCCL_BUFFSIZE_EP=512
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_KV_CACHE_LAYOUT=LBHNC
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
@@ -450,7 +445,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export HCCL_NPU_SOCKET_PORT_RANGE=63100-63199
     export HCCL_BUFFSIZE=768
     export HCCL_BUFFSIZE_EP=768
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_KV_CACHE_LAYOUT=LBHNC
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
@@ -564,7 +558,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export ASCEND_CUSTOM_OPP_PATH="$vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
     export LD_LIBRARY_PATH="$vendor/op_api/lib:$ascend_dir:$site_dir/torch/lib:$site_dir/torch_npu/lib:$site_dir/memcache_hybrid/lib:$site_dir/memfabric_hybrid/lib:$site_dir/mooncake:${LD_LIBRARY_PATH:-}"
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export VLLM_USE_V2_MODEL_RUNNER=1 PYTHONHASHSEED=0
+    export PYTHONHASHSEED=0
     export ACL_OP_INIT_MODE=1 ASCEND_ENABLE_USE_FABRIC_MEM=1
     export VLLM_HOST_IP="$local_ip" HCCL_IF_IP="$local_ip"
     export GLOO_SOCKET_IFNAME="$nic_name" TP_SOCKET_IFNAME="$nic_name" HCCL_SOCKET_IFNAME="$nic_name"
@@ -738,10 +732,8 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     local_ip="<LOCAL_SERVICE_IP>"
     export ASCEND_RT_VISIBLE_DEVICES=2
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_KV_CACHE_LAYOUT=LBHNC
     export VLLM_HOST_IP="$local_ip"
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_NUM_THREADS=1
     export OPENBLAS_NUM_THREADS=1
     export VLLM_ENGINE_READY_TIMEOUT_S=10800
@@ -781,10 +773,8 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     local_ip="<LOCAL_SERVICE_IP>"
     export ASCEND_RT_VISIBLE_DEVICES=3
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_KV_CACHE_LAYOUT=LBHNC
     export VLLM_HOST_IP="$local_ip"
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_NUM_THREADS=1
     export OPENBLAS_NUM_THREADS=1
     export VLLM_ENGINE_READY_TIMEOUT_S=10800
@@ -965,7 +955,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export HCCL_BUFFSIZE=512
     export HCCL_BUFFSIZE_EP=512
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_KV_CACHE_LAYOUT=LBHNC
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
@@ -1027,7 +1016,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export HCCL_BUFFSIZE=768
     export HCCL_BUFFSIZE_EP=768
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_KV_CACHE_LAYOUT=LBHNC
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
@@ -1154,7 +1142,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
     export VLLM_USE_MODELSCOPE=True
     export VLLM_SERVER_DEV_MODE=1
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
     export VLLM_ASCEND_PLE_BACKEND=torch
     export VLLM_KV_CACHE_LAYOUT=LBHNC
@@ -1223,7 +1210,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
     export VLLM_USE_MODELSCOPE=True
     export VLLM_SERVER_DEV_MODE=1
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
     export VLLM_ASCEND_PLE_BACKEND=torch
     export VLLM_KV_CACHE_LAYOUT=LBHNC
@@ -1373,10 +1359,8 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
     export VLLM_USE_MODELSCOPE=True
     export VLLM_SERVER_DEV_MODE=1
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
     export VLLM_KV_CACHE_LAYOUT=LBHNC
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
     export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -1427,10 +1411,8 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
     export VLLM_USE_MODELSCOPE=True
     export VLLM_SERVER_DEV_MODE=1
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
     export VLLM_KV_CACHE_LAYOUT=LBHNC
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
     export GLOO_SOCKET_IFNAME="${nic_name}"
