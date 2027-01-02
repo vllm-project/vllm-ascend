@@ -109,6 +109,58 @@ def test_hisparse_rejects_duplicate_children_and_legacy_store_alias(child):
     initialize_children.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("child_names", "upstream_name"),
+    [
+        (["AscendStoreConnector", "SimpleCPUOffloadConnector"], "SimpleCPUOffloadConnector"),
+        (["SimpleCPUOffloadConnector", "OffloadingConnector"], "SimpleCPUOffloadConnector"),
+    ],
+)
+def test_rejects_mixed_ascend_and_upstream_children(child_names, upstream_name):
+    config = _hisparse_store_multi_config(with_hisparse=False)
+    config.kv_transfer_config.kv_connector_extra_config["connectors"] = [
+        {"kv_connector": name, "kv_role": "kv_both"} for name in child_names
+    ]
+    with (
+        patch.object(MultiConnector, "__init__") as initialize_children,
+        pytest.raises(
+            ValueError,
+            match=f"cannot mix Ascend and upstream KV connectors.*{upstream_name}",
+        ),
+    ):
+        AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    initialize_children.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("child_names", "caches"),
+    [
+        (
+            ["AscendStoreConnector", "OffloadingConnector"],
+            {"attention": (object(), object()), "mamba": [object(), object()]},
+        ),
+        (
+            ["SimpleCPUOffloadConnector", "DeferredReadConnector"],
+            {"attention": object(), "mamba": object()},
+        ),
+    ],
+    ids=["ascend-containers", "upstream-tensor-views"],
+)
+def test_register_kv_caches_forwards_selected_format(child_names, caches):
+    config = _hisparse_store_multi_config(with_hisparse=False)
+    config.kv_transfer_config.kv_connector_extra_config["connectors"] = [
+        {"kv_connector": name, "kv_role": "kv_both"} for name in child_names
+    ]
+    children = [SimpleNamespace(register_kv_caches=MagicMock()) for _ in child_names]
+    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
+        connector = AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+
+    connector.register_kv_caches(caches)
+
+    for child in children:
+        child.register_kv_caches.assert_called_once_with(caches)
+
+
 @pytest.mark.parametrize("store_name", ["AscendStoreConnector", "MooncakeConnectorStoreV1"])
 def test_ordinary_store_connector_creation(store_name):
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
