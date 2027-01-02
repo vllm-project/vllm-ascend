@@ -10,7 +10,9 @@ import torch
 import torch.nn as nn
 import vllm.envs as envs
 from transformers import PretrainedConfig
+from vllm.config import VllmConfig
 from vllm.distributed import (
+    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
@@ -27,6 +29,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
@@ -55,8 +58,9 @@ from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41SWAAttention,
     prepare_mega_gate_image_mask,
 )
+from vllm_ascend.models.quarot_utils import TARGET_EMBED_WEIGHT_NAMES, create_and_load_vocab_layer
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
-from vllm_ascend.utils import normalize_deepseek_v41_config
+from vllm_ascend.utils import get_rotation_matrix, get_rotation_path, normalize_deepseek_v41_config
 
 from .model import DeepseekV41MixtureOfExperts, DeepseekV41MoE
 
@@ -444,9 +448,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
     def __init__(self, *, vllm_config, prefix="") -> None:
         super().__init__()
         self.config = vllm_config.speculative_config.draft_model_config.hf_text_config
-
-        from vllm_ascend.utils import get_rotation_path
-
+        self.has_own_embed_tokens = False
         self.rotation_path = get_rotation_path(vllm_config) if vllm_config.quant_config is not None else None
         self.model = DeepseekV41DSparkModel(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -560,6 +562,34 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             context_positions,
             context_slot_mapping,
         )
+
+    def post_process(self, vllm_config: VllmConfig) -> None:
+        """Own the draft embedding on PP stages where the target has none."""
+        pp_group = get_pp_group()
+        if pp_group.world_size == 1 or pp_group.is_first_rank:
+            return
+        if self.has_own_embed_tokens and self.rotation_path is None:
+            return
+        # ``vllm_config`` is the target config; resolve the draft's own loader
+        # so mixed target/draft load formats do not skip or trigger disk reads.
+        draft_load_config = get_draft_load_config(vllm_config)
+        if draft_load_config.load_format == "dummy":
+            # Dummy loading already initialized the draft embedding and must
+            # avoid all checkpoint I/O, including QuaRot target alignment.
+            self.has_own_embed_tokens = True
+            return
+
+        embed = self.model.embed_tokens
+        rotation = get_rotation_matrix(self.rotation_path) if self.rotation_path is not None else None
+        self.model.embed_tokens = create_and_load_vocab_layer(
+            VocabParallelEmbedding,
+            ("embed.weight", *TARGET_EMBED_WEIGHT_NAMES),
+            vllm_config.model_config,
+            embed.weight,
+            rotation,
+            prefix=getattr(embed, "prefix", ""),
+        )
+        self.has_own_embed_tokens = True
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the ``mtp.{i}.*`` draft weights from the target checkpoint.
@@ -684,6 +714,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
 
             prepare_flashmla_input_projections(self.model.layers.values())
 
+        self.has_own_embed_tokens = "model.embed_tokens.weight" in loaded_params
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
         return loaded_params
 

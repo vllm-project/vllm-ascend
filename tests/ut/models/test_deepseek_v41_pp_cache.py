@@ -12,6 +12,7 @@ pytest.importorskip("vllm.transformers_utils.configs.deepseek_v41")
 
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.distributed import parallel_state
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
@@ -426,6 +427,30 @@ def _model_stage(start, end, embedding, use_sp, *, num_layers=6):
     model._mtp_hidden_buffer = None
     model.aux_hidden_state_layers = (0, 1, 4)
     return model
+
+
+@pytest.mark.parametrize(
+    "start,end,received,sent",
+    [(0, 37, (), ()), (37, 38, (), (0,)), (38, 40, (0,), ())],
+)
+def test_v41_pp_aux_slots_capture_stage_start_locally(monkeypatch, start, end, received, sent):
+    group = SimpleNamespace(world_size=3, is_first_rank=start == 0, is_last_rank=end == 40)
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
+    monkeypatch.setattr(v41_model, "get_pp_group", lambda: group)
+    model = _model_stage(start, end, None, False, num_layers=40)
+    model._set_aux_hidden_state_layers((37, 38, 39))
+
+    recv_keys, send_keys = model.aux_hidden_state_slot_keys()
+    prefix = model.AUX_HIDDEN_STATE_KEY
+    assert recv_keys == tuple(f"{prefix}{i}" for i in received)
+    assert send_keys == tuple(f"{prefix}{i}" for i in sent)
+
+    factory = pp_transport.make_empty_intermediate_tensors(
+        model, model._make_empty_intermediate_tensors, include_start_layer=False
+    )
+    tensors = factory(2, torch.float32, torch.device("cpu"))
+    assert {key for key in tensors.tensors if key.startswith(prefix)} == set(recv_keys)
 
 
 @pytest.mark.parametrize("partition", [(3, 3), (1, 2, 2, 1)])

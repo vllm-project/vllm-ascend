@@ -1,0 +1,8 @@
+pr: 28880
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup failure when using DeepSeek V4.1 with DSpark, pipeline
+      parallelism and `--load-format dummy`. Also fixed a mismatch in the number
+      of auxiliary states transferred when a DSpark target layer is the first
+      layer of a pipeline stage.

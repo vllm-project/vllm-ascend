@@ -799,3 +799,150 @@ def test_context_kv_uses_one_stacked_wkv_projection(monkeypatch, native_flashmla
         assert [call[3] for call in projected] == [rope, rope]
         assert standard[0][1] is slot_mappings[0]
         assert standard[1][1] is slot_mappings[2]
+
+
+def _make_bare_dspark(monkeypatch):
+    draft = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.model = torch.nn.Module()
+    draft.model.config = SimpleNamespace(vocab_size=4, hidden_size=2)
+    draft.model.embed_tokens = torch.nn.Embedding(4, 2)
+    draft.model.get_expert_mapping = MagicMock(return_value=[])
+    draft.model.num_dspark_layers = 1
+    draft.model.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(backend=None))
+    draft.config = SimpleNamespace(num_attention_heads=1)
+    draft.has_own_embed_tokens = False
+    draft.rotation_path = None
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_rank", lambda: 0)
+    return draft
+
+
+def _make_load_config(target_format, draft_format):
+    return SimpleNamespace(
+        load_config=SimpleNamespace(load_format=target_format),
+        speculative_config=SimpleNamespace(
+            draft_load_config=SimpleNamespace(load_format=draft_format) if draft_format is not None else None
+        ),
+        model_config=SimpleNamespace(model="/target", hf_text_config=SimpleNamespace(vocab_size=4, hidden_size=2)),
+    )
+
+
+@pytest.mark.parametrize(
+    "pp_size,first,target_format,draft_format,owns,rotated,needs_load",
+    [
+        (1, True, "dummy", None, False, False, False),
+        (2, True, "safetensors", None, False, False, False),
+        (2, False, "dummy", None, False, True, False),
+        (2, False, "safetensors", "dummy", False, False, False),
+        (2, False, "dummy", "safetensors", False, False, True),
+        (2, False, "safetensors", None, True, False, False),
+        (2, False, "safetensors", None, True, True, True),
+    ],
+)
+def test_pp_draft_embedding_load_policy(
+    monkeypatch, pp_size, first, target_format, draft_format, owns, rotated, needs_load
+):
+    draft = _make_bare_dspark(monkeypatch)
+    original = draft.model.embed_tokens
+    draft.has_own_embed_tokens = owns
+    draft.rotation_path = "/rotation" if rotated else None
+    group = SimpleNamespace(world_size=pp_size, is_first_rank=first)
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_pp_group", lambda: group)
+    load = MagicMock(return_value=torch.nn.Embedding(4, 2))
+    rotate = MagicMock()
+    monkeypatch.setattr(deepseek_v41_dspark_module, "create_and_load_vocab_layer", load)
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_rotation_matrix", rotate)
+
+    draft.post_process(_make_load_config(target_format, draft_format))
+
+    assert draft.has_own_embed_tokens is (pp_size > 1 and not first)
+    assert load.call_count == int(needs_load)
+    assert rotate.call_count == int(needs_load and rotated)
+    assert draft.model.embed_tokens is (load.return_value if needs_load else original)
+
+
+def test_dummy_draft_defers_missing_pp_embedding(monkeypatch):
+    from vllm.model_executor.models.utils import PPMissingLayer
+
+    from vllm_ascend.patch.worker import patch_dspark
+
+    draft = _make_bare_dspark(monkeypatch)
+    original = draft.model.embed_tokens
+    group = SimpleNamespace(world_size=2, is_first_rank=False)
+    monkeypatch.setattr(patch_dspark, "get_pp_group", lambda: group)
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_pp_group", lambda: group)
+    target = SimpleNamespace(embed_tokens=PPMissingLayer())
+    patch_dspark._pp_safe_maybe_share_target_embed(draft, draft.model, target)
+    draft.post_process(_make_load_config("dummy", None))
+    assert draft.has_own_embed_tokens
+    assert draft.model.embed_tokens is original
+
+
+@pytest.mark.parametrize("checkpoint_key", [None, "embed.weight", "mtp.0.embed.weight"])
+@pytest.mark.parametrize("rotated", [False, True])
+def test_load_weights_tracks_draft_embedding_ownership(monkeypatch, checkpoint_key, rotated):
+    draft = _make_bare_dspark(monkeypatch)
+    draft.rotation_path = "/rotation" if rotated else None
+    original_weight = draft.model.embed_tokens.weight.detach().clone()
+    real_weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    weights = [(checkpoint_key, real_weight)] if checkpoint_key is not None else []
+    with patch.object(deepseek_v41_dspark_module, "process_eagle_weight", lambda *_: None):
+        loaded = DSparkDeepseekV41ForCausalLM.load_weights(draft, iter(weights))
+
+    # A top-level target embedding is intentionally deferred to post_process
+    # when rotation is required; an MTP-owned embedding is a real draft weight.
+    has_embed = checkpoint_key is not None and (checkpoint_key.startswith("mtp.") or not rotated)
+    assert ("model.embed_tokens.weight" in loaded) is has_embed
+    assert draft.has_own_embed_tokens is has_embed
+    expected_weight = real_weight if has_embed else original_weight
+    torch.testing.assert_close(draft.model.embed_tokens.weight, expected_weight)
+
+
+@pytest.mark.parametrize("checkpoint_key", ("embed.weight", *deepseek_v41_dspark_module.TARGET_EMBED_WEIGHT_NAMES))
+@pytest.mark.parametrize("rotated", [False, True])
+def test_post_process_loads_real_target_embedding_shard(monkeypatch, tmp_path, checkpoint_key, rotated):
+    from safetensors.torch import save_file
+
+    target_weight = torch.arange(24, dtype=torch.float32).reshape(12, 2)
+    save_file({checkpoint_key: target_weight}, str(tmp_path / "model.safetensors"))
+
+    draft = _make_bare_dspark(monkeypatch)
+    original_embed = torch.nn.Embedding(4, 2, dtype=torch.float64)
+    original_embed.prefix = "model.embed_tokens"
+    draft.model.embed_tokens = original_embed
+    original_weight = original_embed.weight.detach().clone()
+    pp_group = SimpleNamespace(world_size=2, is_first_rank=False)
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_pp_group", lambda: pp_group)
+
+    replacement = torch.nn.Embedding(4, 2, dtype=original_embed.weight.dtype)
+    replacement.weight.data.fill_(99)
+    replacement.shard_indices = SimpleNamespace(org_vocab_start_index=2, org_vocab_end_index=5)
+    replacement.quant_method = SimpleNamespace(process_weights_after_loading=MagicMock())
+    constructor = MagicMock(return_value=replacement)
+    rotation = torch.tensor([[0.0, -1.0], [1.0, 0.0]])
+    monkeypatch.setattr(deepseek_v41_dspark_module, "VocabParallelEmbedding", constructor)
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_rotation_matrix", MagicMock(return_value=rotation))
+    draft.rotation_path = "/rotation" if rotated else None
+    config = _make_load_config("safetensors", "safetensors")
+    config.model_config.model = str(tmp_path)
+
+    # Keep the real safetensors lookup, TP shard slicing and rotation loader.
+    draft.post_process(config)
+
+    constructor.assert_called_once_with(
+        4,
+        2,
+        params_dtype=torch.float64,
+        prefix="model.embed_tokens",
+    )
+    expected = torch.zeros(4, 2, dtype=torch.float64)
+    target_shard = target_weight[2:5]
+    if rotated:
+        target_shard = target_shard @ rotation.T
+    expected[:3] = target_shard.to(torch.float64)
+    assert draft.model.embed_tokens is replacement
+    torch.testing.assert_close(replacement.weight, expected)
+    torch.testing.assert_close(original_embed.weight, original_weight)
+    replacement.quant_method.process_weights_after_loading.assert_called_once_with(replacement)
+    assert draft.has_own_embed_tokens

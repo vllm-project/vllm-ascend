@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import typing
+from bisect import bisect_left
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
 from copy import copy
@@ -1880,6 +1881,21 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     self.register_buffer(f"routing_input_ids_{start}", buffer, persistent=False)
                     router.is_routing_input_ids_producer = True
                 router.routing_input_ids_buffer = buffer
+
+    def _cache_aux_pp_layout(self) -> None:
+        # V4.1 captures layer inputs, so the state at start_layer is local.
+        self._aux_first_local_layer = self.start_layer
+        self._aux_slot_base_cached = bisect_left(self.aux_hidden_state_layers, self.start_layer)
+
+    def aux_hidden_state_slot_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        pp = get_pp_group()
+        if pp.world_size < 2:
+            return (), ()
+        base = self._aux_slot_base_cached
+        # The next stage captures its own first layer.
+        end = base if pp.is_last_rank else bisect_left(self.aux_hidden_state_layers, self.end_layer)
+        key = self.AUX_HIDDEN_STATE_KEY
+        return tuple(f"{key}{i}" for i in range(base)), tuple(f"{key}{i}" for i in range(base, end))
 
     def _make_empty_intermediate_tensors(self, batch_size, dtype, device):
         # Profiling executes receiving stages before real PP activations exist.
