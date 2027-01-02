@@ -381,6 +381,13 @@ shared_scheduler: "SharedProxyScheduler | None" = None
 runtime: "WorkerRuntime | None" = None
 
 
+class WaitingNode(NamedTuple):
+    role: ServerRole
+    host: str
+    port: int
+    retries: int = 0
+
+
 @dataclass
 class BackendServer:
     host: str
@@ -472,7 +479,7 @@ class SharedProxyScheduler:
     def __init__(self, prefiller_instances, decoder_instances):
         self._lock = threading.RLock()
         self.request_num = 0
-        self.waiting_nodes: dict[str, tuple[str, tuple[str, int], int]] = {}
+        self.waiting_nodes: dict[str, WaitingNode] = {}
         self._pools: dict[ServerRole, RolePools] = {
             ServerRole.PREFILL: RolePools(),
             ServerRole.DECODE: RolePools(),
@@ -671,7 +678,7 @@ class SharedProxyScheduler:
             self._release_load(ServerRole.DECODE, decoder_key, decoder_load, active_tokens=True)
             self.request_num = max(0, self.request_num - 1)
 
-    def get_waiting_nodes(self) -> dict[str, tuple[str, tuple[str, int], int]]:
+    def get_waiting_nodes(self) -> dict[str, WaitingNode]:
         with self._lock:
             return dict(self.waiting_nodes)
 
@@ -683,32 +690,24 @@ class SharedProxyScheduler:
                 key = server_key(host, port)
                 if key in servers or key in self.waiting_nodes:
                     continue
-                self.waiting_nodes[key] = (role.value, (host, int(port)), 0)
+                self.waiting_nodes[key] = WaitingNode(ServerRole(role.value), host, int(port))
                 waiting_nodes.append(f"{host}:{port}")
         return waiting_nodes
 
-    def mark_waiting_retry(self, key: str, retry_count: int) -> None:
+    def apply_probe_result(self, key: str, node: WaitingNode, healthy: bool, max_retries: int) -> None:
         with self._lock:
-            if key not in self.waiting_nodes:
+            # The listener runs in this process and takes a shallow snapshot.
+            # Removing and re-adding the same address creates a different node.
+            if self.waiting_nodes.get(key) is not node:
                 return
-            instance_type, server, _ = self.waiting_nodes[key]
-            self.waiting_nodes[key] = (instance_type, server, retry_count)
-
-    def activate_waiting_instance(self, role: ServerRole, host: str, port: int) -> None:
-        with self._lock:
-            key = server_key(host, port)
-            self.waiting_nodes.pop(key, None)
-            pool = self._pool(role)
-            if key in pool.tainted:
-                pool.tainted.discard(key)
-                self._push_heap(role, key)
+            if not healthy and node.retries + 1 < max_retries:
+                self.waiting_nodes[key] = node._replace(retries=node.retries + 1)
                 return
-            if self._add_server_no_lock(role, host, port):
-                self.log_status(f"Add {role.value} instance: {host}:{port}.")
-
-    def drop_waiting_instance(self, key: str) -> None:
-        with self._lock:
-            self.waiting_nodes.pop(key, None)
+            del self.waiting_nodes[key]
+            if not healthy:
+                print(f"Instance {key} was not added to the proxy.")
+            elif self._add_server_no_lock(node.role, node.host, node.port):
+                self.log_status(f"Add {node.role.value} instance: {node.host}:{node.port}.")
 
     def remove_instances(self, role: ServerRole, instances: list[tuple[str, int]]) -> bool:
         if not instances:
@@ -716,20 +715,24 @@ class SharedProxyScheduler:
         keys = {server_key(host, port) for host, port in instances}
         with self._lock:
             pool = self._pool(role)
+            for key in keys:
+                node = self.waiting_nodes.get(key)
+                if node is not None and node.role == role:
+                    del self.waiting_nodes[key]
+            keys.intersection_update(pool.servers)
+            if not keys:
+                return False
             if self.request_num > 0:
                 pool.tainted.update(keys)
                 self._reset_heap(role, bump_seq=True)
                 logger.warning("Start to taint %s instances %s.", role.value, sorted(keys))
                 return True
 
-            removed = False
             for key in keys:
-                removed = pool.servers.pop(key, None) is not None or removed
-                self.waiting_nodes.pop(key, None)
+                del pool.servers[key]
             pool.tainted.difference_update(keys)
-            if removed:
-                self._reset_heap(role, bump_seq=True)
-                self.log_status(f"Remove {role.value} instances: {sorted(keys)}.")
+            self._reset_heap(role, bump_seq=True)
+            self.log_status(f"Remove {role.value} instances: {sorted(keys)}.")
             return False
 
     def finalize_tainted_instances(self) -> None:
@@ -828,18 +831,10 @@ class NodeListener:
     def _run(self) -> None:
         while True:
             args = get_global_args()
-            for key, (instance_type, server, retries) in list(self.scheduler.get_waiting_nodes().items()):
-                host, port = server
-                is_valid = asyncio.run(self.check_instance_status(host, port))
+            for key, node in self.scheduler.get_waiting_nodes().items():
+                is_valid = asyncio.run(self.check_instance_status(node.host, node.port))
                 print(f"Checking instance {key}...")
-                retries += 1
-                if is_valid:
-                    self.scheduler.activate_waiting_instance(ServerRole(instance_type), host, port)
-                elif retries >= args.max_waiting_retries:
-                    print(f"Instance {key} was not added to the proxy.")
-                    self.scheduler.drop_waiting_instance(key)
-                else:
-                    self.scheduler.mark_waiting_retry(key, retries)
+                self.scheduler.apply_probe_result(key, node, is_valid, args.max_waiting_retries)
 
             self.scheduler.finalize_tainted_instances()
             time.sleep(args.waiting_retry_interval)
