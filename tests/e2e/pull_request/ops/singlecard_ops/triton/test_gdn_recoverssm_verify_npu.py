@@ -160,6 +160,64 @@ def test_verify_configured_window_dispatch(
     assert grid == (math.ceil(value / args["BV"]), hv, batch)
 
 
+@pytest.mark.parametrize(
+    "window,case",
+    [(q, "fp32") for q in range(1, 18)] + [(4, "bf16"), (6, "strided_a"), (6, "strided_b")],
+)
+def test_verify_projected_window(npu, monkeypatch, record_property, window, case):
+    hk, hv, dim = 16, 32, 128
+    dtype = torch.bfloat16 if case == "bf16" else torch.float32
+    layer, backing = packed_layer(npu, 4, hk, hv, dim, dim, window, dtype, True)
+    _, state, replay = layer.kv_cache
+    before = backing.clone()
+    # Full window, null page, empty row and short tail. Keep the page IDs strided.
+    offsets = [0, window, window + 1, window + 1, 2 * window]
+    pages = [2, -1, 3, 1]
+    starts = torch.tensor(offsets, dtype=torch.int32, device=npu)
+    indices = torch.tensor(pages, dtype=torch.int32, device=npu).repeat_interleave(2)[::2]
+    inputs = model_inputs(npu, offsets[-1], hk, hv, dim, dim)
+    if case in ("strided_a", "strided_b"):
+        a_log, a, b, *rest = inputs
+        gates = torch.stack((a, b[0]), dim=-1)
+        if case == "strided_a":
+            a = gates[..., 0]
+        else:
+            b = gates[..., 1].unsqueeze(0)
+        inputs = (a_log, a, b, *rest)
+    out = torch.empty_like(inputs[-1], memory_format=torch.contiguous_format)
+    launches = trace_launches(monkeypatch, gdn, "_project", "_solve", "_gdn_recoverssm_verify_kernel")
+
+    def run():
+        return verify(inputs, layer, starts, indices, window, out=out)
+
+    assert run() is out
+    a3 = get_current_hardware_profile().supports(HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW)
+    projected = a3 and case == "fp32" and window <= 16
+    expected_kernels = ["_project", "_solve"] if projected else ["_gdn_recoverssm_verify_kernel"]
+    assert [name for name, *_ in launches] == expected_kernels
+    if projected and window in (4, 6, 8, 16):
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            run()
+        # Replay against remapped checkpoints and changed live lengths.
+        pages[0], pages[-1] = pages[-1], pages[0]
+        offsets = [0, window - 1, window, window, 2 * window]
+        starts.copy_(torch.tensor(offsets, dtype=torch.int32, device=npu))
+        indices.copy_(torch.tensor(pages, dtype=torch.int32, device=npu))
+        replay.fill_(float("nan"))
+        out.fill_(float("nan"))
+        graph.replay()
+
+    expected, _, records = cpu_reference(inputs, state, offsets, pages)
+    check_accuracy(out, expected, record_property, "window_verify")
+    check_records(replay, records, dim, record_property, "window_replay")
+    assert (out[:, offsets[1] : offsets[2]] == 0).all()
+    for page, record in records.items():
+        replay[page, :, : record.shape[1]].fill_(float("nan"))
+    # Only live replay records may change, including in the shared page padding.
+    torch.testing.assert_close(backing, before, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("hk,hv,window", [(8, 8, 2), (16, 32, 3), (8, 24, 4), (8, 32, 4)])
 def test_verify_strided_gqa(npu, monkeypatch, record_property, hk, hv, window):
     head_dim = 128

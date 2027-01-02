@@ -8,9 +8,9 @@
 - **Formula**: Apply raw GDN gates, optional Q/K normalization, and the forward
   recurrence below.
 - **Algorithm flow**: Verify the tokens of each speculative request using
-  either the general tiled recurrence or the Atlas A3 single-launch MIX kernel
-  (checkpoint projections, Q/K Gram matrix, recurrence, and fused sigmoid
-  RMSNorm). Both paths leave the persistent checkpoint unchanged.
+  the general tiled recurrence, the Atlas A3 BF16 MIX kernel with fused
+  sigmoid RMSNorm, or the A3 FP32 checkpoint projection. All paths leave
+  the persistent checkpoint unchanged.
 - **Supported modes**: Eager execution and NPU graph replay. The A3
   optimization below is optional. Ascend 950 keeps its existing dispatch.
 
@@ -62,10 +62,9 @@ mixed-core (`MIX`) launch when `K=V=128`, `HK in {8, 16}`, `HV/HK in {2, 3}`,
 Q/K/V, checkpoint and output are BF16, Q/K/V share a packed row allocation,
 default scale and softplus with Q/K normalization are active, checkpoint and
 replay inner strides are dense, offsets and gate parameters have unit stride,
-and Triton-Ascend mixed-core primitives (`scope`) are available. Other shapes
-and unfused calls (`sigmoid_norm=None`) use the general tiled recurrence, while
-the attention layer keeps separate normalization for mixed batches, scatter
-output, and non-MIX layouts.
+and Triton-Ascend mixed-core primitives (`scope`) are available. The attention
+layer keeps separate normalization for mixed batches, scatter output, and
+non-MIX layouts.
 
 Within MIX, Verify rounds each raw output to BF16 before FP32 normalization,
 applies the weight and sigmoid gate, and leaves replay records unchanged. The
@@ -107,6 +106,29 @@ unrolls all four steps. For shorter GQA3 batches, each AIV precomputes the
 first two Q/K pairs and computes later pairs as needed. Replay masks reads
 and writes by live lengths and page IDs.
 
+### Atlas A3 FP32 checkpoint projection
+
+For unfused calls, the A3 profile also supports windows `1 <= Q <= 16`
+with `HK=16`, `HV=32`, `K=V=128` and Q/K normalization enabled.
+It requires BF16 Q/K/V, gates and output, INT32 request metadata, FP32
+checkpoint tiles with inner strides `(128, 1)`, unit head strides for gate
+inputs and parameters, and unit replay field stride. Q/K/V can be packed
+views or separate tensors. Other layouts or longer windows use the tiled
+recurrence. This path does not change Commit or the replay format.
+
+Four kernels compute gates, pack normalized keys and scaled queries,
+project the checkpoint and compute Gram matrices, then apply earlier
+corrections in token order. For a packed vector `x`, each step updates
+`S @ x` as `d * (S @ x) + u * (k_hat @ x)`. This saves repeated full
+state updates. Reordering FP32 reductions can change generated tokens.
+
+The packed row count `R = max(16, next_power_of_2(2 * Q))` leaves equal
+space for keys and queries. The solver specializes on Q and unrolls
+`Q * (Q - 1) / 2` pairs. The cap limits compilation cost. Scratch storage
+uses `4 * (2*T*HV + B*HK*R*(K+R) + B*HV*R*V)` bytes per invocation,
+excluding allocator padding and output. Scratch follows the active stream
+and graph capture. Live row lengths and page IDs remain on device.
+
 ## Parameters
 
 `B` is the number of speculative rows, `T` the flattened token count, `P` the
@@ -147,7 +169,7 @@ convolution, outputs and metadata. This is a storage formula, not measured memor
 ## Constraints
 
 - MIX packs non-unit head strides in `a` and `b`; the general kernel uses the supplied strides directly.
-- All tensors share a device. Non-unit strides on `A_log`, `dt_bias` or `query_start_loc` and padded `checkpoint_state` or `replay_cache` inner strides use the general recurrence.
+- All tensors share a device. Non-unit strides on `A_log` or `dt_bias` use the general recurrence. FP32 projection accepts strided offsets and padding between replay positions, heads and pages.
 - Query offsets start at zero, end at or below `T` for padded inputs, and are nondecreasing. Every request
   span is at most `Q`, the aggregate capacity is `T <= B * Q`, and positive
   page IDs must be in range.
@@ -203,11 +225,13 @@ The checker records per-comparison metrics as `accuracy/<label>` JUnit propertie
 | [test_verify_small_norms_against_ascendc](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L114) | 4 | Token outputs against the AscendC recurrence at four input magnitudes. |
 | [test_verify_empty_and_null_rows](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L121) | 3 | Empty batch and page IDs 0 or -1, with zero or empty outputs and unchanged cache backing. |
 | [test_verify_configured_window_dispatch](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L136) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, and tile/grid checks. |
-| [test_verify_strided_gqa](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L164) | 4 | GQA 1–4, custom softplus, optional normalization, strided A/B, strided log decay and bias, empty rows and null pages on the general recurrence. |
-| [test_verify_sigmoid_norm](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L206) | 7 | Qwen4 and Qwen3.8 Flash Next A3 MTP3 MIX layouts at B1, dense B2, ragged B6, shrunk B10/B16 grids, sparse B16 with four live rows for GQA3, and B32 multi-wave ping-pong reuse. Compare against the FP64 recurrence rounded to BF16 before gated RMSNorm. Reject truncated gate width, non-MIX scalar options, and separate Q/K/V allocations with fused norm before any writes, while verifying unfused separate Q/K/V falls back to the general recurrence. Check untouched replay slots, checkpoint preservation, and NPUGraph replay with NaN-filled buffers, changing lengths and page IDs. |
+| [test_verify_projected_window](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L167) | 20 | A3 FP32 projection for Q=1–16 and fallback for Q=17, BF16 checkpoint or strided gate heads. Compare outputs and replay with the FP64 recurrence. Check null and empty rows, checkpoint and padding preservation, and graph replay at Q=4/6/8/16 with changed lengths and page IDs. |
+| [test_verify_strided_gqa](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L222) | 4 | GQA 1–4, custom softplus, optional normalization, strided A/B, strided log decay and bias, empty rows and null pages on the general recurrence. |
+| [test_verify_sigmoid_norm](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L264) | 7 | Qwen4 and Qwen3.8 Flash Next A3 MTP3 MIX layouts at B1, dense B2, ragged B6, shrunk B10/B16 grids, sparse B16 with four live rows for GQA3, and B32 multi-wave ping-pong reuse. Compare against the FP64 recurrence rounded to BF16 before gated RMSNorm. Reject truncated gate width, non-MIX scalar options, and separate Q/K/V allocations with fused norm before any writes, while verifying unfused separate Q/K/V falls back to the general recurrence. Check untouched replay slots, checkpoint preservation, and NPUGraph replay with NaN-filled buffers, changing lengths and page IDs. |
 
-The 34 cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
-and Qwen3.8-27B TP2 (`HK/HV=8/24`, `Q=9`), both with `K=V=128`.
+The 54 cases include Qwen3.6-35B-A3B TP1 (`HK/HV=16/32`, `Q=1–17`),
+TP4 (`HK/HV=4/8`, `Q=5`)
+and Qwen3.8-27B TP2 (`HK/HV=8/24`, `Q=9`), all with `K=V=128`.
 
 ### Test command
 
@@ -221,7 +245,12 @@ pytest -sv -o junit_family=xunit1 \
 
 ### Recorded NPU results
 
-Atlas A3, CANN 9.3.0.P250, Triton 3.6.0. 34 tests passed. The fused RMSNorm cases matched the FP64 reference at 100% of elements within tolerance. Maximum absolute errors for fused output and replay were 0.014135 and 4.32e-7 or less, respectively. Across all Verify cases the maxima were at most 0.014949 (BF16) and 1.09e-6 (FP32).
+Atlas A3, CANN 9.3.0.P250, Triton 3.6.0. The original 34 tests passed. The fused RMSNorm cases matched the FP64 reference at 100% of elements within tolerance. Maximum absolute errors for fused output and replay were 0.014135 and 4.32e-7 or less, respectively. Across those 34 cases the maxima were at most 0.014949 (BF16) and 1.09e-6 (FP32).
+
+Atlas A3, CANN 9.3.0.P036, Triton-Ascend 3.6.0+dev20261215. All 54
+cases passed, including 20 new projection and fallback cases. For projected Q=1–16 the
+maximum absolute errors against FP64 were below 1.22e-4 for BF16 output
+and 4.54e-7 for FP32 replay fields.
 
 ## Example
 

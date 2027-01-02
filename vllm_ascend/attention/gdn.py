@@ -1143,10 +1143,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             mixed_qkv_non_spec = None
 
         sigmoid_norm = None
-        if (
+        short_window = (
             use_recoverssm
             and not use_tilelang
             and get_current_hardware_profile().supports(HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW)
+        )
+        if (
+            short_window
             and z is not None
             and norm_scatter_out is None
             and not is_mixed_batch
@@ -1175,7 +1178,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
-                allow_strided=fuse_recurrent or use_tilelang or sigmoid_norm is not None,
+                # FP32 Verify and its tiled fallback both honor packed token strides.
+                allow_strided=fuse_recurrent
+                or use_tilelang
+                or sigmoid_norm is not None
+                or (short_window and ssm_state.dtype == torch.float32),
             )
         else:
             query_spec, key_spec, value_spec = None, None, None

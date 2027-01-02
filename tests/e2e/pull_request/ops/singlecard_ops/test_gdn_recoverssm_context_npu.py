@@ -92,16 +92,17 @@ def logical_conv(layer, channel_first):
 
 
 @pytest.mark.parametrize(
-    "global_hv,tp,spec_query_len,state_dtype,channel_first",
+    "global_hv,tp,spec_query_len,state_dtype,channel_first,offset_dtype",
     [
-        pytest.param(QWEN_35B, 4, 5, torch.float32, True, id="qwen36-tp4-mtp4"),
-        pytest.param(QWEN_27B, 2, 9, torch.bfloat16, False, id="qwen38-tp2-dflash8"),
+        pytest.param(QWEN_35B, 1, 6, torch.float32, True, torch.int32, id="qwen36-tp1-dflash2-5"),
+        pytest.param(QWEN_35B, 4, 5, torch.float32, True, torch.int64, id="qwen36-tp4-mtp4"),
+        pytest.param(QWEN_27B, 2, 9, torch.bfloat16, False, torch.int64, id="qwen38-tp2-dflash8"),
     ],
 )
 @pytest.mark.skip_global_cleanup
 @torch.inference_mode()
 def test_multilayer_verify_and_commit_across_steps(
-    npu, monkeypatch, record_property, global_hv, tp, spec_query_len, state_dtype, channel_first
+    npu, monkeypatch, record_property, global_hv, tp, spec_query_len, state_dtype, channel_first, offset_dtype
 ):
     monkeypatch.setattr(gdn_context, "is_conv_state_dim_first", lambda: channel_first)
     hk, hv = 16 // tp, global_hv // tp
@@ -113,7 +114,7 @@ def test_multilayer_verify_and_commit_across_steps(
         layer.num_k_heads, layer.tp_size = 16, tp
     context = gdn_context.GDNRecoverSSMCommitContext.create(layers, spec_query_len=spec_query_len, max_num_reqs=4)
     query_start_offsets = [0, spec_query_len, spec_query_len + 2, spec_query_len + 3, spec_query_len + 3]
-    query_start_loc = torch.tensor(query_start_offsets, dtype=torch.int64, device=npu)
+    query_start_loc = torch.tensor(query_start_offsets, dtype=offset_dtype, device=npu)
     spec_to_sampler_rows = torch.tensor([2, 0, 1, 3], dtype=torch.int32, device=npu)
     # Spec row 1 reads sampler row 0 and clamps 99 to its two-token query span.
     sampler_accepted_counts = torch.tensor([99, 1, spec_query_len - 1, -1], dtype=torch.int32, device=npu)
