@@ -42,6 +42,7 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata, Commo
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
@@ -711,6 +712,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         2. Core attention (custom op)
         3. Output projection
         """
+        if get_ascend_config().enable_mega_gdn:
+            target = torch.empty_like(hidden_states) if output is None else output[: hidden_states.shape[0]]
+            torch.ops.vllm.ascend_mega_gdn_with_output(hidden_states, target, self.prefix)
+            return target
         pcp_group = getattr(self.out_proj, "pcp_group", None)
         local_v_heads = self.num_v_heads // self.tp_size
         head_shape = (local_v_heads, self.head_v_dim)
