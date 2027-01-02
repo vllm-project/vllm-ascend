@@ -1032,10 +1032,18 @@ class TestPCPMetadata:
                         if scenario == "dummy":
                             used_local = torch.zeros_like(used_local)
                         torch.testing.assert_close(local.c2_ring_metadata[1], used_local)
-                        expected_complete = batch.positions[batch.local_ids].remainder(2) == 1
-                        if scenario == "dummy":
-                            expected_complete.zero_()
-                        torch.testing.assert_close(local.c2_complete_mask[: len(batch.local_ids)], expected_complete)
+                        if scenario in {"prefill", "mixed", "empty"}:
+                            assert local.c2_complete_mask is None
+                            assert local.c2_source_positions is None
+                            assert local.c2_source_cos is None
+                            assert local.c2_source_sin is None
+                        else:
+                            expected_complete = batch.positions[batch.local_ids].remainder(2) == 1
+                            if scenario == "dummy":
+                                expected_complete.zero_()
+                            torch.testing.assert_close(
+                                local.c2_complete_mask[: len(batch.local_ids)], expected_complete
+                            )
                 used = torch.zeros_like(global_meta.c2_ring_metadata[1])
                 if scenario != "dummy":
                     used[: len(batch.lengths)] = torch.tensor(batch.lengths, dtype=used.dtype)
@@ -1044,6 +1052,9 @@ class TestPCPMetadata:
                 if scenario != "dummy":
                     complete[: len(batch.positions)] = batch.positions.remainder(2) == 1
                 torch.testing.assert_close(global_meta.c2_complete_mask, complete)
+                torch.testing.assert_close(
+                    global_meta.c2_source_positions, torch.where(complete, global_meta.positions - 1, 0)
+                )
                 assert torch.all(global_meta.slot_mapping == -1)
                 continue
             expected = batch.slots + (128 if kind in {"long_kv", "index_k"} else 0)

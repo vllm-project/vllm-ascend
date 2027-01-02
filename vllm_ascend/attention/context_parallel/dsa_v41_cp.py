@@ -584,10 +584,12 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             local_kwargs.update(
                 num_actual_reqs=local_common.num_reqs if num_actual_reqs is None else num_actual_reqs,
                 build_query=True,
-                # C2 needs each local chunk's start, length and ring page;
-                # token cache writes still use the global metadata.
                 update_cache=not needs_global_metadata or self._cache_kind == "compressor_state",
             )
+            # Local C2 pooling only reads the ring. Prefill cache writes use
+            # the global completion mask, source positions and RoPE tables.
+            if has_prefill and self._cache_kind == "compressor_state" and not self._uses_a5_packed_cache:
+                local_kwargs["c2_ring_only"] = True
             for name in ("common_v41_metadata", "common_v41_batch_metadata"):
                 cache = kwargs.get(name)
                 if cache is not None:

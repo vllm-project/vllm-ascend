@@ -1718,7 +1718,9 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
             self._build_compressor_cache(common, req, **kwargs)
         return req
 
-    def _build_compressor_cache(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
+    def _build_compressor_cache(
+        self, common, req: AscendDSAV41Metadata, *, c2_ring_only: bool = False, **kwargs
+    ) -> None:
         """Publish C2 ring updates and source RoPE metadata for the state cache."""
         req.c2_ring_metadata = None
         req.c2_complete_mask = None
@@ -1735,7 +1737,10 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
             (ring_buffer,) = self._c2_ring_replay_views.get((self._c2_ring_metadata,), 5 * req.num_reqs)
             ring_meta = ring_buffer.view(5, req.num_reqs)
             input_positions = req.positions
-            if self._supports_device_ops:
+            if c2_ring_only:
+                full_source_cos = full_source_sin = None
+                complete_mask = source_positions = source_cos = source_sin = None
+            elif self._supports_device_ops:
                 assert self._c2_full_source_rope is not None, (
                     "Enable device metadata before building compressor metadata"
                 )
@@ -1753,6 +1758,8 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
 
             def build_c2_metadata() -> None:
                 if self._uses_a5_packed_cache and full_source_cos is not None and full_source_sin is not None:
+                    assert complete_mask is not None and source_positions is not None
+                    assert source_cos is not None and source_sin is not None
                     build_c2_ring_metadata(
                         common.query_start_loc,
                         req.seq_lens,
@@ -1783,6 +1790,9 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                 ring_meta[2].copy_(starts)
                 ring_meta[3].copy_(starts)
                 ring_meta[4].copy_(torch.where(used > 0, first_blocks, 0))
+                if c2_ring_only:
+                    return
+                assert complete_mask is not None and source_positions is not None
                 valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(req.num_actual_tokens)
                 token_indices = torch.arange(req.num_input_tokens, device=input_positions.device)
                 valid = token_indices < valid_end
@@ -1803,6 +1813,7 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                     )
                 )
                 if full_source_cos is not None and full_source_sin is not None:
+                    assert source_cos is not None and source_sin is not None
                     gather_idx = source_positions.reshape(-1, 1, 1, 1).expand(
                         req.num_input_tokens,
                         1,
@@ -1829,12 +1840,13 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                 DeviceMetadataStage.COMPRESSOR,
                 build_c2_metadata,
             )
-            req.c2_complete_mask = complete_mask
             req.c2_ring_metadata = ring_meta
-            req.c2_source_positions = source_positions
-            req.c2_source_cos = source_cos
-            req.c2_source_sin = source_sin
             req.c2_metadata_group_id = None if self._device_metadata_in_graph else id(self._c2_complete_mask)
+            if not c2_ring_only:
+                req.c2_complete_mask = complete_mask
+                req.c2_source_positions = source_positions
+                req.c2_source_cos = source_cos
+                req.c2_source_sin = source_sin
 
 
 class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
