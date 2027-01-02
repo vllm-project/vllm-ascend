@@ -385,6 +385,36 @@ vllm serve Qwen/Qwen3-8B \
     `include_output_tokens` in the request's `kv_transfer_params` to collect
     generated-token hidden states as well.
 
+**Exporting long prompts on Ascend**
+
+For long sequences, the default example connector can run out of NPU memory
+when gathering all rows or fail to allocate a single large pinned host tensor.
+To limit both allocations, replace `kv_transfer_config` in the example above
+with the following settings. For online serving, pass the same JSON object to
+`--kv-transfer-config`.
+
+```json
+{
+  "kv_connector": "AscendHiddenStatesConnector",
+  "kv_role": "kv_producer",
+  "kv_connector_extra_config": {
+    "shared_storage_path": "/dev/shm/hidden_states",
+    "num_writer_threads": 1
+  }
+}
+```
+
+Each writer gathers up to 256 MiB of rows at a time and uses up to two
+256 MiB pinned buffers. Start with one writer. More writers can increase
+concurrency and multiply staging and host memory use. The connector holds
+the request's cache blocks until the file has been written.
+
+Allow room for the full output in pageable host memory and on the destination
+filesystem. For example, 131,072 tokens × 6 layers × 6,144 values × 2 bytes
+per BF16 value require 9 GiB for the hidden states alone. A path under
+`/dev/shm` also consumes host memory. The file format and the
+`load_hidden_states` reader are unchanged.
+
 ### Sampling Configuration
 
 #### Draft Sampling
