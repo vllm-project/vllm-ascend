@@ -192,7 +192,7 @@ jobs:
             run: |
               set -euo pipefail
               uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
-              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b4
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0.post2
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
@@ -306,7 +306,7 @@ jobs:
             run: |
               set -euo pipefail
               uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
-              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b4
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0.post2
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
@@ -419,7 +419,7 @@ jobs:
             run: |
               set -euo pipefail
               uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
-              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b4
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0.post2
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
