@@ -233,7 +233,7 @@ presets:
     variants: [ascend_w4a4_w4a8_950dt]
     description: >-
       Prefill: 1 host, topo TP1 × DP4; Decode: 1 host, topo TP1 × DP8 (eight per host). 950DT hosts (96GB × 8 NPUs
-      each) with MemCache; fp8 KV cache, KV offloaded to the DRAM pool.
+      each) with layerwise MooncakeConnectorV2 push and a Prefill MemCache DRAM pool for FP8 KV.
     select:
       frontend: python
       pd_router: ascend
@@ -248,7 +248,7 @@ presets:
     router_port: 18085
     pd_launch:
       hosts: [p, d]
-      proxy: {host: d, bind: $HOST_D}
+      proxy: {host: d, bind: $HOST_D, mode: layerwise}
       stages:
         - {start: [p0, p1, p2, p3, d0, d1, d2, d3, d4, d5, d6, d7], wait: http_ready}
         - {start: [proxy]}
@@ -410,6 +410,7 @@ presets:
                   kv_connector_extra_config:
                     prefill: {dp_size: 4, tp_size: 1, pp_size: 1, pcp_size: 1, dcp_size: 1}
                     decode: {dp_size: 8, tp_size: 1, pp_size: 1, pcp_size: 1, dcp_size: 1}
+                    use_layerwise: true
                     transfer_backend: memfabric
                     memfabric_transfer_protocol: device_urma
                 - kv_connector: AscendStoreConnector
@@ -474,6 +475,7 @@ presets:
                   kv_connector_extra_config:
                     prefill: {dp_size: 4, tp_size: 1, pp_size: 1, pcp_size: 1, dcp_size: 1}
                     decode: {dp_size: 8, tp_size: 1, pp_size: 1, pcp_size: 1, dcp_size: 1}
+                    use_layerwise: true
                     transfer_backend: memfabric
                     memfabric_transfer_protocol: device_urma
                 - kv_connector: AscendStoreConnector
@@ -484,15 +486,15 @@ presets:
                     enable_lookup: false
                     save_decode_cache: false
     runbook: |
-      Measured on 950DT with `quay.io/ascend/vllm-ascend:hy4.1-flash-a5`
+      Layerwise PD on 950DT with `quay.io/ascend/vllm-ascend:hy4.1-flash-a5`
 
       ## Deployment
 
-      One 950DT host runs Prefill (P, four TP1 ranks p0-p3 on devices 0-3, HTTP ports 19100-19103) and one 950DT host runs Decode (D, eight TP1 ranks d0-d7 on devices 0-7, HTTP ports 19200-19207); every rank serves its own HTTP port, so there is no headless instance, and the proxy runs on host D with the router on 18085. Use the Guide's MindIE Motor command in place of the generated proxy on host D. Use a HY4.1 runtime with memcache_hybrid, MemFabric and device URMA on both hosts, and include the vision encoder and processor in both checkpoints. Prepare the MemCache pool on the participating hosts P and D before starting the workers: `mmc-meta.conf` on P (`tcp://<HOST_P>:50381`, config store `:50382`, metrics `:50383`), `mmc-provider.conf` on P (32GB DRAM capacity provider, `device_urma`, `world_size 64`, `max.dram.size 512GB`, `storage.enabled false`) and `mmc-worker.conf` on both hosts (`dram.size 0GB`, client-only); export `MMC_META_CONFIG_PATH` on P and `MMC_LOCAL_CONFIG_PATH=${MEMCACHE_CONFIG_DIR}/mmc-worker.conf` on every host, and set `MEMCACHE_CONFIG_DIR` plus the fabric variables `ASCEND_ENABLE_USE_FABRIC_MEM=1`, `MF_CONFIG_STORE_PORT_START=42000`, `MF_CONFIG_STORE_PORT_END=43000`, `MF_DEVICE_URMA_ENABLE_UBOE=1` and `ACL_OP_INIT_MODE=2`. Start MetaService on P (wait for ports 50381 and 50382), then the 32GB DRAM provider on P (wait for LocalService READY) before the workers. Reserve 32 GiB of DRAM on P in addition to the Engram memory, set `IFACE_NAME` to the local data interface, and use the W4A4 checkpoint on P and the W4A8 checkpoint on D. Wait for the worker ports 19100-19103 and 19200-19207, then run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on host D before starting the proxy on 18085; each request accepts text and up to one image, and video is disabled.
+      One 950DT host runs Prefill (P, four TP1 ranks p0-p3 on devices 0-3, HTTP ports 19100-19103) and one 950DT host runs Decode (D, eight TP1 ranks d0-d7 on devices 0-7, HTTP ports 19200-19207); every rank serves its own HTTP port, so there is no headless instance, and the proxy runs on host D with the router on 18085. Use the generated layerwise proxy on host D. With four proxy workers, allow Decode callbacks on ports 18086-18089. Use a HY4.1 runtime with memcache_hybrid, MemFabric and device URMA on both hosts, and include the vision encoder and processor in both checkpoints. Prepare the MemCache pool on the participating hosts P and D before starting the workers: `mmc-meta.conf` on P (`tcp://<HOST_P>:50381`, config store `:50382`, metrics `:50383`), `mmc-provider.conf` on P (32GB DRAM capacity provider, `device_urma`, `world_size 64`, `max.dram.size 512GB`, `storage.enabled false`) and `mmc-worker.conf` on both hosts (`dram.size 0GB`, client-only); export `MMC_META_CONFIG_PATH` on P and `MMC_LOCAL_CONFIG_PATH=${MEMCACHE_CONFIG_DIR}/mmc-worker.conf` on every host, and set `MEMCACHE_CONFIG_DIR` plus the fabric variables `ASCEND_ENABLE_USE_FABRIC_MEM=1`, `MF_CONFIG_STORE_PORT_START=42000`, `MF_CONFIG_STORE_PORT_END=43000`, `MF_DEVICE_URMA_ENABLE_UBOE=1` and `ACL_OP_INIT_MODE=2`. Start MetaService on P (wait for ports 50381 and 50382), then the 32GB DRAM provider on P (wait for LocalService READY) before the workers. Reserve 32 GiB of DRAM on P in addition to the Engram memory, set `IFACE_NAME` to the local data interface, and use the W4A4 checkpoint on P and the W4A8 checkpoint on D. Wait for the worker ports 19100-19103 and 19200-19207, then run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on host D before starting the proxy on 18085; each request accepts text and up to one image, and video is disabled.
 
       ## Config rationale
 
-      `kv_offload` is set to `ascend_store_memcache`. Prefill: 1 host (P), topo TP1 × DP4 (four TP1 ranks); Decode: 1 host (D), topo TP1 × DP8 (eight TP1 ranks). The engine workers are client-only (`memcache_client_only`, `dram.size 0GB`): a 32GB DRAM provider on P supplies the pool through MemFabric and device URMA, so Prefill KV blocks are reused across requests while Decode receives KV through the MultiConnector (MooncakeConnectorV2 plus the pool). Both roles use fp8 KV cache with `--max-model-len 1048576`, and `--speculative-config` adds five dfly draft tokens.
+      `kv_offload` is set to `ascend_store_memcache`. Prefill: 1 host (P), topo TP1 × DP4 (four TP1 ranks); Decode: 1 host (D), topo TP1 × DP8 (eight TP1 ranks). The engine workers are client-only (`memcache_client_only`, `dram.size 0GB`): a 32GB DRAM provider on P supplies the pool through MemFabric and device URMA, so Prefill KV blocks are reused across requests while MooncakeConnectorV2 pushes each layer to Decode as it becomes ready. Both roles use fp8 KV cache with `--max-model-len 1048576`, and `--speculative-config` adds five dfly draft tokens.
 
 hardware_notes:
   ascend_950dt:
@@ -507,7 +509,7 @@ hardware_notes:
       Replace the source model ID in each generated command with the
       corresponding local checkpoint path and mount the weights in their
       worker containers. PD uses HIXL automatic endpoint discovery. Use the
-      Guide for the per-rank launcher and Coordinator entry point.
+      Guide for the layerwise proxy with MemCache or the coordinator without a pool.
     link:
       label: Hy4.1 Flash experimental deployment guide (PR #28216)
       href: https://github.com/vllm-project/vllm-ascend/pull/28216
@@ -537,25 +539,25 @@ guide_sections:
     curl -fsS "http://${HOST_P}:50383/metrics" | grep '^memcache_segment_capacity_bytes'
     ```
 
-    Prefill looks up and stores blocks layer by layer. Decode receives KV
-    through MooncakeConnectorV2 over MemFabric device URMA. It neither
-    looks up nor writes back blocks. To verify reuse, send a new prefix spanning
+    Both MooncakeConnectorV2 children set `use_layerwise: true`. Decode
+    allocates destination blocks first and calls back to the proxy. Prefill
+    pushes KV layer by layer over MemFabric device URMA. Only Prefill
+    looks up and saves blocks through AscendStoreConnector. To verify reuse, send a new prefix spanning
     several KV blocks to one Prefill rank. After the write completes, repeat
     it on a different rank with a cold local cache. Check that the second
     rank's `vllm:external_prefix_cache_hits_total` and the metadata service's
-    successful GET count both increase.
+    `memcache_query_successes_total` both increase. Layerwise loads copy
+    blocks directly and can leave `memcache_get_hits_dram_total` at zero.
 
-    ### Start MindIE Motor on the Decode host
+    ### Start the layerwise proxy on the Decode host
 
     Launch all four Prefill and eight Decode processes. Each generated command
     exposes one NPU and sets a rank-specific HCCL base port. Check the Decode
     startup log for the 768-token graph capture limit (128 requests with up
     to six verification rows each).
 
-    Use this command in place of the generated Ascend proxy. Both listen on
-    port 18085. Install the MindIE Motor coordinator on D and set `HOST_P`
-    and `HOST_D` in that terminal. Wait for all twelve workers to return HTTP
-    200 from `/health` before starting the coordinator.
+    Set `HOST_P` and `HOST_D` to reachable addresses. Check all twelve
+    workers before starting the proxy.
 
     ```bash
     set -euo pipefail
@@ -565,25 +567,14 @@ guide_sections:
     for port in {19200..19207}; do
         curl -fsS "http://${HOST_D}:$port/health" >/dev/null
     done
-    cat > coord-ports.json <<'JSON'
-    {
-      "api_config": {
-        "coordinator_api_mgmt_port": 18081,
-        "coordinator_obs_port": 18082
-      },
-      "inference_workers_config": {
-        "worker_metaserver_base_port": 18090
-      }
-    }
-    JSON
-    python3 -m coord --config "$PWD/coord-ports.json" --startup-timeout 1500 \
-      --host "${HOST_D}" --port 18085 \
-      --prefill "${HOST_P}:19100,19101,19102,19103" \
-      --decode "${HOST_D}:19200,19201,19202,19203,19204,19205,19206,19207"
+    curl -fsS "http://${HOST_D}:19200/v1/models"
     ```
 
-    From another terminal, check that `http://<HOST_D>:18085/v1/models`
-    advertises `hy4.1-flash`.
+    Run the generated `load_balance_proxy_layerwise_server_example.py`
+    command on D. Clients connect to port 18085. With the default four
+    workers, Decode must also reach ports 18086–18089 for callbacks.
+    Check `http://<HOST_D>:18085/healthcheck` and send a completion request
+    through the proxy. Check the model name on a worker (`/v1/models`).
 
     ## Direct P4D8 without a pool on Ascend 950DT
 

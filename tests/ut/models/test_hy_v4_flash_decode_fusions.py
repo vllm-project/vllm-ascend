@@ -13,6 +13,32 @@ from vllm_ascend.models.hy_v4_flash import ihc
 from vllm_ascend.models.hy_v4_flash import native_model as model
 
 
+@pytest.mark.parametrize("layer_cls", [ihc.FlashHCPreLayer, ihc.FlashHCHeadLayer])
+def test_ihc_eager_optional_hpc_op(layer_cls):
+    layer = object.__new__(layer_cls)
+    torch.nn.Module.__init__(layer)
+    layer.hc_mult, layer.hc_eps, layer.magnitude = 2, 0.0, 2.0
+    layer._inverse_rms = lambda x: torch.ones(x.shape[0], 1)
+    if layer_cls is ihc.FlashHCPreLayer:
+        layer.hc_fn = lambda x: (torch.zeros(x.shape[0], 4),)
+        layer.hc_base, layer.hc_scale = torch.zeros(4), torch.ones(2)
+    else:
+        layer.hc_head_fn = lambda x: (torch.zeros(x.shape[0], 2),)
+        layer.hc_head_base, layer.hc_head_scale = torch.zeros(2), torch.ones(1)
+    x = torch.arange(12.0).view(2, 2, 3)
+
+    # Newer vLLM layers no longer define hpc_op.
+    result = layer._eager_forward(x)
+    if layer_cls is ihc.FlashHCPreLayer:
+        result, post = result
+        torch.testing.assert_close(post, torch.ones(2, 2))
+    torch.testing.assert_close(result, x.mean(dim=1))
+
+    layer.hpc_op = Mock()
+    assert layer._eager_forward(x) is layer.hpc_op.return_value
+    layer.hpc_op.assert_called_once_with(x)
+
+
 def test_ihc_tail_cpu_preserves_fallback():
     pre = object.__new__(ihc.FlashHCPreLayer)
     pre.fuse_decode_tail = True
