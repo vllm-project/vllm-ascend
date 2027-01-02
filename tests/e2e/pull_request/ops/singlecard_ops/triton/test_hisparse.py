@@ -516,3 +516,52 @@ def test_sync_cached_tokens_exact_boundaries_and_single_specialization():
         sync_cached_tokens(dgi_small, ct_small, one_state, src_small, 0)
     with pytest.raises(ValueError):
         sync_cached_tokens(dgi_small, ct_small[:, :8], one_state, src_small, 128)
+
+
+@pytest.mark.skipif(
+    not torch.npu.is_available()
+    or get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="requires Ascend A2, A3, or A5",
+)
+@pytest.mark.parametrize(
+    ("dtype", "latent_dim", "rope_dim"),
+    [
+        pytest.param(torch.bfloat16, 512, 64, id="bf16-latent512-rope64"),
+        pytest.param(torch.uint8, 656, 0, id="c8-empty-rope"),
+    ],
+)
+def test_scatter_packed_kv_invalid_slots_and_rope_storage_edges(dtype, latent_dim, rope_dim):
+    """Guard negative/OOB slots and rope underflow when tensors start at storage offset 0."""
+    rows, pages, block = 6, 4, 128
+    width = latent_dim + rope_dim
+    item_bytes = torch.empty((), dtype=dtype).element_size()
+    slab_cache = torch.full((32 * 1024 * 1024,), 0x5A, dtype=torch.uint8, device="npu")
+    packed_cache = slab_cache[: pages * block * width * item_bytes].view(dtype).view(pages, block, width)
+    packed_cache.zero_()
+
+    slab_latent = torch.zeros(32 * 1024 * 1024, dtype=torch.uint8, device="npu")
+    k_nope = slab_latent[: rows * latent_dim * item_bytes].view(dtype).view(rows, latent_dim)
+    nope_cpu = (torch.arange(rows * latent_dim, dtype=torch.int64) % 97).to(dtype).view(rows, latent_dim)
+    k_nope.copy_(nope_cpu)
+
+    if rope_dim > 0:
+        slab_rope = torch.zeros(32 * 1024 * 1024, dtype=torch.uint8, device="npu")
+        k_rope = slab_rope[: rows * rope_dim * item_bytes].view(dtype).view(rows, rope_dim)
+        rope_cpu = ((torch.arange(rows * rope_dim, dtype=torch.int64) + 13) % 89).to(dtype).view(rows, rope_dim)
+        k_rope.copy_(rope_cpu)
+    else:
+        k_rope = k_nope[:, :0]
+        rope_cpu = nope_cpu[:, :0]
+
+    slots_cpu = torch.tensor([-1, 0, -1, pages * block, 5, 129], dtype=torch.int64)
+    valid_rows = torch.tensor([5], dtype=torch.int32, device="npu")
+    scatter_packed_kv(k_nope, k_rope, packed_cache, slots_cpu.npu(), valid_rows)
+    torch.npu.synchronize()
+
+    expected = torch.zeros((pages, block, width), dtype=dtype)
+    for row, slot in enumerate(slots_cpu.tolist()):
+        if row < 5 and 0 <= slot < pages * block:
+            expected[slot // block, slot % block, :latent_dim] = nope_cpu[row]
+            if rope_dim > 0:
+                expected[slot // block, slot % block, latent_dim:] = rope_cpu[row]
+    torch.testing.assert_close(packed_cache.cpu(), expected, rtol=0, atol=0)

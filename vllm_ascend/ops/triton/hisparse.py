@@ -346,10 +346,16 @@ def scatter_packed_kv_kernel(
     valid = (slot >= 0) & (slot < CACHE_ROWS)
     if HAS_VALID:
         valid = valid & (row < tl.load(valid_rows))
-    a = tl.load(latent + row.to(tl.int64) * LATENT_STRIDE + i, mask=valid & (i < LATENT), other=0)
-    b = tl.load(rope + row.to(tl.int64) * ROPE_STRIDE + i - LATENT, mask=valid & (i >= LATENT) & (i < WIDTH), other=0)
+    if not valid:
+        return
+    a = tl.load(latent + row.to(tl.int64) * LATENT_STRIDE + i, mask=i < LATENT, other=0)
+    if WIDTH > LATENT:
+        b = tl.load(rope + row.to(tl.int64) * ROPE_STRIDE + i - LATENT, mask=(i >= LATENT) & (i < WIDTH), other=0)
+        payload = tl.where(i < LATENT, a, b)
+    else:
+        payload = a
     base = slot.to(tl.int64) // CACHE_BLOCK * CACHE_STRIDE + slot % CACHE_BLOCK * WIDTH
-    tl.store(cache + base + i, tl.where(i < LATENT, a, b), mask=valid & (i < WIDTH))
+    tl.store(cache + base + i, payload, mask=i < WIDTH)
 
 
 @triton.jit
