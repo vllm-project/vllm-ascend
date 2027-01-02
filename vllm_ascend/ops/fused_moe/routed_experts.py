@@ -28,6 +28,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, FusedMoERou
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -420,7 +421,7 @@ class EplbExpertTensorList(list[torch.Tensor]):
         return NotImplemented
 
 
-class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
+class AscendRoutedExperts(RoutedExperts, WeightReloadValidator):  # type: ignore[no-redef]
     """Ascend-owned routed expert container.
 
     This keeps Ascend quant-method selection with the expert weight owner,
@@ -476,6 +477,13 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                     f"{type(scheme).__name__} does not support non-gated activation {moe_config.activation.value}."
                 )
         return method
+
+    def validate_weight_reload(self) -> None:
+        # Both reload_weights and WeightTransfer visit modules, not quantization schemes.
+        scheme = getattr(self.quant_method, "quant_method", None)
+        validate = getattr(scheme, "validate_weight_reload", None)
+        if validate is not None:
+            validate(self)
 
     def get_expert_weights(self) -> Iterable[torch.Tensor | EplbExpertTensorList]:
         try:

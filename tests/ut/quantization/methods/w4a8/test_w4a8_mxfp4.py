@@ -4,9 +4,11 @@ from unittest.mock import MagicMock, Mock, patch
 import torch
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.model_loader.reload.direct import record_checkpoint_layout
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
+from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicLinearMethod,
@@ -318,8 +320,8 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.assertEqual(layer.w13_weight_list[0].dtype, torch.float4_e2m1fn_x2)
         self.assertEqual(layer.w13_weight_scale_list[0].shape, (256, 2, 2))
         self.assertTrue(all(expert.storage_offset() == 0 for experts in weight_views for expert in experts))
-        self.assertFalse(hasattr(layer, "w13_weight"))
-        self.assertFalse(hasattr(layer, "w13_weight_scale"))
+        self.assertEqual(layer.w13_weight.numel(), 0)
+        self.assertEqual(layer.w13_weight_scale.numel(), 0)
         self.assertEqual(self.mock_nz_npu.npu_format_cast.call_count, 2 * self.num_experts)
         self.assertTrue(
             all(
@@ -338,6 +340,97 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
 
         with self.assertRaisesRegex(RuntimeError, "RL weight reload"):
             self.scheme.restore_weights_for_rl_loading(layer)
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.envs_vllm.VLLM_RELOAD_MODE", "auto")
+    def test_expert_reload_rejects_preserved_weights_before_allocation(self, mock_vllm, mock_empty_cache):
+        config = mock_vllm.return_value = create_mock_vllm_config()
+        config.weight_transfer_config = None
+        scheme = AscendW4A8MXFPDynamicFusedMoEMethod()
+        scheme.use_expert_weight_list = True
+        layer = self._make_moe_layer()
+        layer.layer_name = "model.layers.0.mlp.experts"
+        layer.moe_config = SimpleNamespace(moe_parallel_config=SimpleNamespace(enable_eplb=False))
+        record_checkpoint_layout(layer)
+        scheme.process_weights_after_loading(layer)
+
+        names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+        exact_names = [f"{layer.layer_name}.routed_experts.{name}" for name in names]
+        for pattern in ["*.w2_weight_scale", *exact_names]:
+            with self.subTest(pattern=pattern):
+                config.model_config.sleep_preserve_parameter_names = [pattern]
+                with self.assertRaisesRegex(RuntimeError, "sleep_preserve_parameter_names"):
+                    scheme.validate_weight_reload(layer)
+                self.assertTrue(all(p.untyped_storage().nbytes() == 0 for p in layer.parameters()))
+
+        config.model_config.sleep_preserve_parameter_names = [
+            "model.layers.1.mlp.experts.routed_experts.w2_weight_scale",
+            "*.shared_experts.w2_weight_scale",
+            "draft.*",
+        ]
+        scheme.validate_weight_reload(layer)
+        self.assertTrue(all(p.untyped_storage().nbytes() > 0 for p in layer.parameters()))
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
+    def test_expert_reload_updates_captured_views(self, mock_empty_cache):
+        from vllm.model_executor.model_loader.reload.layerwise import (
+            finalize_layerwise_reload,
+            initialize_layerwise_reload,
+            record_metadata_for_reloading,
+        )
+
+        def load(param, loaded_weight):
+            param.data.copy_(loaded_weight)
+
+        def fake_nz(tensor, *args, **kwargs):
+            # A raw checkpoint copy must differ from a repacked weight.
+            return tensor.view(torch.uint8).bitwise_not().view(tensor.dtype)
+
+        self.mock_nz_npu.npu_format_cast.side_effect = fake_nz
+        self.scheme.use_expert_weight_list = True
+        layer = nn.Module()
+        layer.activation = MoEActivation.SITU
+        layer.quant_method = AscendFusedMoEMethod(self.scheme, MagicMock())
+        layer.quant_method.create_weights(layer, 2, 128, 64, torch.bfloat16, weight_loader=load)
+        initial = {}
+        for i, (name, param) in enumerate(layer.named_parameters()):
+            # Distinct bytes for each parameter and expert make slot swaps visible.
+            pattern = torch.arange(param[0].numel(), dtype=torch.uint8).reshape_as(param[0])
+            param[0].copy_(pattern + 2 * i)
+            param[1].copy_(pattern + 2 * i + 1)
+            initial[name] = param.detach().clone()
+        record_metadata_for_reloading(layer)
+        self.scheme.process_weights_after_loading(layer)
+
+        # Keep the views from cold start, as a captured graph would.
+        with patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4._EXTRA_CTX") as context:
+            context.use_mega_moe = True
+            views = self.scheme.get_fused_mc2_weights(layer)
+        captured = {
+            name: [expert.view(torch.uint8) for expert in experts]
+            for name, experts in (
+                ("w13_weight", views.w1),
+                ("w2_weight", views.w2),
+                ("w13_weight_scale", views.w1_scale),
+                ("w2_weight_scale", views.w2_scale),
+            )
+        }
+        config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False, quantization=None, dtype=torch.bfloat16)
+        for offset in (37, 0):
+            initialize_layerwise_reload(layer)
+            for name, value in initial.items():
+                param = getattr(layer, name)
+                param.weight_loader(param, value + offset)
+            finalize_layerwise_reload(layer, config)
+
+            for name, experts in captured.items():
+                expected = initial[name] + offset
+                if name.endswith("_weight"):
+                    expected = expected.bitwise_not()
+                for i, view in enumerate(experts):
+                    self.assertEqual(view.data_ptr(), getattr(layer, f"{name}_list")[i].data_ptr())
+                    torch.testing.assert_close(view, expected[i].reshape(view.shape))
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
@@ -392,7 +485,7 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.scheme.process_weights_after_loading(layer)
 
         self.assertTrue(self.scheme.use_expert_weight_list)
-        self.assertFalse(hasattr(layer, "w13_weight"))
+        self.assertEqual(layer.w13_weight.numel(), 0)
         self.assertFalse(hasattr(layer, "cann_mega_moe_w13_weight_list"))
         with patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4._EXTRA_CTX") as context:
             context.use_mega_moe = True

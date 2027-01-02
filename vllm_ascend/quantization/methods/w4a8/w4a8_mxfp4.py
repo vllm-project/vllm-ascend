@@ -16,12 +16,15 @@
 #
 
 
+from fnmatch import fnmatchcase
 from typing import Any
 
 import torch
 import torch_npu
+import vllm.envs as envs_vllm
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.device_op import DeviceOperator
@@ -173,13 +176,19 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
     quant_type: QuantType = QuantType.W4A8MXFP
     act_quant_type: torch.dtype = torch.float8_e4m3fn
     fused_activations = frozenset({"silu", "situ"})
+    _defer_expert_storage = False
 
     def __init__(self):
         require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
-        text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+        self._defer_expert_storage = envs_vllm.VLLM_RELOAD_MODE == "auto" and vllm_config.weight_transfer_config is None
+        model_config = getattr(vllm_config, "model_config", None)
+        is_draft = getattr(model_config, "runner_type", None) == "draft" and vllm_config.speculative_config is not None
+        self._sleep_prefix = "draft." if is_draft else ""
+        self._sleep_config = vllm_config.speculative_config.target_model_config if is_draft else model_config
+        text = getattr(model_config, "hf_text_config", None)
         # This adapter owns the checkpoint layout used by V4.1 target and DSpark.
         self.deepgemm_packed_weights = (
             DeepGemmPackedWeights(num_shared_experts=getattr(text, "n_shared_experts", None) or 0)
@@ -341,12 +350,98 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             layer.w2_weight_scale.transpose(1, 2),
         ]
 
+    def validate_weight_reload(self, layer: "AscendRoutedExperts") -> None:
+        if not hasattr(layer, "w13_weight_list"):
+            return
+        # This is the same mapping the per-expert checkpoint loader consults.
+        # A migrated slot can have the right shape and address but the wrong expert.
+        if (
+            layer.moe_config.moe_parallel_config.enable_eplb
+            and getattr(layer, "_static_logical_to_local_slot", None) is None
+        ):
+            raise RuntimeError(
+                "W4A8 MXFP4 weight reload requires fixed expert placement. "
+                "Use static EPLB with an expert placement file or disable EPLB."
+            )
+
+        # The sender skips preserved parameters, but repacking reads all four tensors.
+        patterns = getattr(self._sleep_config, "sleep_preserve_parameter_names", ())
+        if patterns:
+            for name in layer._mxfp4_original_shapes:
+                full_name = f"{self._sleep_prefix}{layer.layer_name}.routed_experts.{name}"
+                if any(fnmatchcase(full_name, pattern) for pattern in patterns):
+                    raise RuntimeError(
+                        "W4A8 MXFP4 expert reload requires a full update, but "
+                        f"sleep_preserve_parameter_names matches {full_name}."
+                    )
+
+        if self._defer_expert_storage:
+            # Direct checks storage capacity before restoring the checkpoint layout.
+            # Allocate only for an actual update, keeping the registered parameters,
+            # loaders and zero-length runtime views intact until begin_direct_reload.
+            for name, shape in layer._mxfp4_original_shapes.items():
+                param = getattr(layer, name)
+                if hasattr(param, "_ckpt") and param.untyped_storage().nbytes() == 0:
+                    param.data = param.new_empty(shape).view(-1)[:0]
+
+    def _process_expert_lists(self, layer: torch.nn.Module, w13_scale: torch.Tensor, w2_scale: torch.Tensor) -> None:
+        """Build the canonical N-major slots once and refresh them in place on reload."""
+        is_situ = self._is_situ(layer)
+        sources = {
+            "w13_weight": layer.w13_weight.data,
+            "w2_weight": layer.w2_weight.data,
+            "w13_weight_scale": w13_scale,
+            "w2_weight_scale": w2_scale,
+        }
+        casts = {"w13_weight": self._w13_cast_spec(layer), "w2_weight": fp4_packed_nz()}
+        # Validate all four lists before modifying any graph-visible slot. A
+        # broadcastable shape change would otherwise silently corrupt experts.
+        reloading = any(hasattr(layer, f"{name}_list") for name in sources)
+        if reloading:
+            for name, source in sources.items():
+                slots = getattr(layer, f"{name}_list", None)
+                if slots is None or len(slots) != source.size(0):
+                    raise ValueError(f"{name} changed expert count across weight reloads")
+                dtype = torch.float4_e2m1fn_x2 if is_situ and name == "w13_weight" else source.dtype
+                for slot in slots:
+                    if slot.shape != source.shape[1:] or slot.dtype != dtype or slot.device != source.device:
+                        raise ValueError(f"{name} changed tensor schema across weight reloads")
+
+        for name, source in sources.items():
+            slots = getattr(layer, f"{name}_list") if reloading else []
+            cast = casts.get(name)
+            for index, expert in enumerate(source.unbind(0)):
+                # TODO: Drop the byte copies when aclnnInplaceCopy supports
+                # semantic FP4. Clone before attaching the SiTU dtype.
+                if cast is not None:
+                    expert = expert.clone()
+                    if is_situ and name == "w13_weight":
+                        expert = expert.view(torch.float4_e2m1fn_x2)
+                    expert = cast.cast(expert)
+                if reloading:
+                    target = slots[index]
+                    if expert.dtype == torch.uint8:
+                        target.copy_(expert)
+                    else:
+                        target.view(torch.uint8).copy_(expert.view(torch.uint8))
+                else:
+                    slots.append(expert if cast is not None else expert.clone())
+            if not reloading:
+                setattr(layer, f"{name}_list", slots)
+
+            param = getattr(layer, name)
+            if self._defer_expert_storage and hasattr(param, "_ckpt"):
+                # These ND tensors are never read by a kernel. In ordinary auto
+                # inference avoid keeping a second copy alongside the NZ slots.
+                param.data = param.new_empty(0)
+            else:
+                replace_parameter(layer, name, param.new_empty(0))
+
     def process_weights_after_loading(self, layer):
         """Cast MoE weights to NZ format and reshape their scales for NPU inference.
 
-        Records the original shapes and marks the layer transformed so
-        ``restore_weights_for_rl_loading`` can reverse it before an RL reload.
-        Expert-list weights are intentionally not reversible for RL reload.
+        Batched weights can be restored manually. Expert lists use vLLM's
+        native reload lifecycle and its resettable guard.
         """
         if getattr(layer, "_mxfp4_transformed", False):
             return
@@ -361,6 +456,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.
         # Evaluate after distributed initialization, when the EP group exists.
         self.use_expert_weight_list = self.use_expert_weight_list or use_cann_megamoe(get_current_vllm_config())
+        if self.use_expert_weight_list and getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
         if not hasattr(layer, "_mxfp4_original_shapes"):
             layer._mxfp4_original_shapes = {
                 "w13_weight": tuple(layer.w13_weight.data.shape),
@@ -369,46 +466,23 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 "w2_weight_scale": tuple(layer.w2_weight_scale.data.shape),
             }
         g, n, k = layer.w13_weight_scale.shape
-        layer.w13_weight_scale.data = layer.w13_weight_scale.data.reshape(g, n, k // 2, 2)
+        w13_scale = layer.w13_weight_scale.data.reshape(g, n, k // 2, 2)
+        # Keep padding local so Direct can recover the unpadded checkpoint
+        # from the original parameter storage when using expert lists.
+        w2_scale = layer.w2_weight_scale.data
         g, n, k = layer.w2_weight_scale.shape
         if k % 2 != 0:
             # A TP shard can leave intermediate_size_per_partition // group_size odd
             # (e.g. moe_intermediate_size=2304, group_size=32, tp_size=8 -> 9 groups).
             # The runtime consumes scale groups in pairs, so append one zero group;
             # the weight columns it would correspond to are already out of range.
-            layer.w2_weight_scale.data = torch.nn.functional.pad(
-                layer.w2_weight_scale.data, (0, 1), mode="constant", value=0
-            )
+            w2_scale = torch.nn.functional.pad(w2_scale, (0, 1), mode="constant", value=0)
             k += 1
-        layer.w2_weight_scale.data = layer.w2_weight_scale.data.reshape(g, n, k // 2, 2)
+        w2_scale = w2_scale.reshape(g, n, k // 2, 2)
 
         if self.use_expert_weight_list:
-            is_situ = self._is_situ(layer)
-            # One definition behind both the cast and what get_eplb_weight_views
-            # reports, so the two cannot drift apart.
-            w13_cast_spec = self._w13_cast_spec(layer)
-
-            layer.w13_weight_list = []
-            for weight in layer.w13_weight.data.unbind(dim=0):
-                # aclnnInplaceCopy does not support DT_FLOAT4_E2M1. Clone the
-                # packed bytes while the tensor is still uint8, then attach
-                # the semantic FP4 dtype required by the SiTU operator.
-                expert_weight = weight.clone()
-                if is_situ:
-                    expert_weight = expert_weight.view(torch.float4_e2m1fn_x2)
-
-                layer.w13_weight_list.append(w13_cast_spec.cast(expert_weight))
-            layer.w2_weight_list = [
-                fp4_packed_nz().cast(weight.clone()) for weight in layer.w2_weight.data.unbind(dim=0)
-            ]
-            # GMM-SiTU consumes contiguous N-major expert lists. Ordinary GMM
-            # gets zero-copy transposed views from _get_mlp_weights.
-            layer.w13_weight_scale_list = [scale.clone() for scale in layer.w13_weight_scale.data.unbind(dim=0)]
-            layer.w2_weight_scale_list = [scale.clone() for scale in layer.w2_weight_scale.data.unbind(dim=0)]
-            del layer.w13_weight
-            del layer.w2_weight
-            del layer.w13_weight_scale
-            del layer.w2_weight_scale
+            self._process_expert_lists(layer, w13_scale, w2_scale)
+            layer._already_called_process_weights_after_loading = True
             torch.npu.empty_cache()
 
         else:
@@ -422,9 +496,9 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             layer.w2_weight.data = fp4_packed_nz().cast(layer.w2_weight.data)
             layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
             layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
-            layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(-3, -2)
-            layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(-3, -2)
-        layer._mxfp4_transformed = True
+            layer.w13_weight_scale.data = w13_scale.transpose(-3, -2)
+            layer.w2_weight_scale.data = w2_scale.transpose(-3, -2)
+            layer._mxfp4_transformed = True
 
     def restore_weights_for_rl_loading(self, layer):
         """Undo the NZ/scale transform so the weight loader can reload ND weights.
@@ -432,12 +506,14 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         Reverses the transpose, casts the expert weights back to ND (format 2),
         and restores the scales' original shapes.
         """
+        if hasattr(layer, "w13_weight_list"):
+            raise RuntimeError(
+                "Manual RL weight reload cannot restore MXFP4 expert lists. Use vLLM's reload lifecycle."
+            )
         if not getattr(layer, "_mxfp4_transformed", False):
             return
         if hasattr(layer, "_deepgemm_mega_moe"):
             raise RuntimeError("RL weight reload cannot restore packed DeepGEMM MXFP4 weights.")
-        if self.use_expert_weight_list:
-            raise RuntimeError("RL weight reload is not supported with W4A8-MXFP expert lists (EPLB or MegaMoe).")
         layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
         layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
         layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, 2)
