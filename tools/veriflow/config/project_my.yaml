@@ -1,0 +1,224 @@
+# =============================================================================
+# project_my —— 7 个精度数据集 + 前缀负载长稳测试
+#
+# 参照 project_zh.yaml 编写：同一 NPU 部署（Qwen3.8-27B、TP2、MTP 投解码、
+# 前缀缓存开启）。7 个精度用例 serve 签名相同 → 连续运行时服务复用（模型只
+# 加载一次），长稳用例继续复用同一服务。
+#
+# 用例清单：
+#   acc-ceval / acc-ifeval / acc-piqa / acc-gsm8k / acc-race-high /
+#   acc-mbpp-plus                     —— 已注释备用（见用例处说明）
+#   stab-prefix-26k-380               —— 长稳：19.4k 公共前缀 + 7k 变化
+#       prompt + 380 输出，循环 vllm bench random，最差一轮达标
+#
+# 运行：
+#   python3 run_veriflow.py -c project_my --list
+#   python3 run_veriflow.py -c project_my --dry-run
+#   ./run_veriflow.sh project_my                        # 全部用例
+#   ./run_veriflow.sh project_my --test-case acc-gsm8k  # 单用例
+#
+# 结果：
+#   results/run_*/project_my/veriflow_report.md（及 veriflow_summary.json）
+#   长稳每轮产物：<run>/<project>/stab-prefix-26k-380/long_stability/iter_NNN/
+# =============================================================================
+
+name: my_project
+description: "my verification flow"
+
+# === 环境变量（等价于在 shell 中执行 export 后再启动，作用于每个节点的
+# vllm serve 进程与本地执行的测试工具进程；也可嵌套写在 env.vars 下，
+# 节点级 nodes.<name>.env 可覆盖） ===
+# env:
+#   HCCL_OP_EXPANSION_MODE: "AIV"
+#   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+
+# # === vLLM 引擎 (serve) 配置 ===
+# vllm:
+#   host: 0.0.0.0
+#   port: 8002
+#   trust_remote_code: true
+#   gpu_memory_utilization: 0.7
+#   tensor_parallel_size: 4
+#   data_parallel_size: 1
+#   max-num-seqs: 32
+#   max-model-len: 131072
+#   max-num-batched-tokens: 16384
+#   enable-prefix-caching: true       # 长稳用例的 19.4k 公共前缀靠它缓存复用
+#   enable-auto-tool-choice: true
+#   speculative-config: '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3, "enforce_eager": true}'
+#   compilation-config: '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+#   additional-config: '{"enable_cpu_binding": true}'
+
+# === 外部服务配置 (配置手工拉起的vLLM服务地址和端口)===
+# 为下方所有带 external_server 标记的用例提供缺省值；用例块逐键覆盖。
+external_server:
+  host: 127.0.0.1                # 缺省 127.0.0.1；可为远程机器（如 10.0.0.5）
+  port: 8000                     # 换端口只改这里，无需逐用例修改
+  # model: /mnt/weight2/Qwen3.8-27B  # 如果设置，会覆盖models中的参数，作为测试工具 --model 参数
+  # wait_timeout: 600            # /health 就绪等待（秒），缺省 600
+
+# === vllm bench 公共参数（长稳用例的每轮 bench 使用；用例级可覆盖） ===
+# Keys are vllm bench flag names (underscores → dashes); bool true → bare flag.
+vllm_bench:
+  tokenizer: /mnt/weight2/Qwen3.8-27B     # vllm bench --tokenizer 参数
+  ignore_eos: true
+  # num_prompts: 100                  # 每轮 100 条请求
+  percentile_metrics: "ttft,tpot,itl,e2el"
+  metric_percentiles: "50,99"
+
+# === evalscope 公共参数（精度用例；datasets / test_cases 级 evalscope_args:
+# 块逐键覆盖；与数据集/用例级块同 schema，三级逐键深合并） ===
+evalscope:
+  eval_batch_size: 10
+  # limit: 100                        # 每个精度数据集取样 100 条（透传 --limit）
+  generation_config: {retries: 5, retry_interval: 10, stream: true, temperature: 1.0, timeout: 600, top_p: 0.95}
+
+# === 模型定义（NPU 服务器上的权重） ===
+models:
+  MyModel:
+    path: /mnt/weight2/Qwen3.8-27B   # vllm bench / evalscope 的 --model 参数缺省值（仅作本地 tokenizer / model 缺省名，不会用它启动服务）
+    trust_remote_code: true
+
+# === 数据集定义 ===
+# 注意 max_tokens 上限：prompt + max_tokens 必须 ≤ vllm max-model-len
+# （131072），超限请求会被 vllm 直接 400 拒绝（不是截断）。
+datasets:
+  # ---- 精度（evalscope） ----
+
+  ceval:
+    evalscope_args: {generation_config: {max_tokens: 100000, temperature: 0.0}}
+
+  gsm8k:                            # benchmarks 项目对 128k 上下文模型的参考值
+    evalscope_args: {generation_config: {max_tokens: 64000, timeout: 3600}}
+
+  # prefix_repeat 公共旋钮；序列长度（prefix_input_len / prefix_output_len）
+  # 不在这里定义，由各测试用例的 prefix: 块按需覆盖（见 test_cases 中 prefix-21k/128k-380）
+  gsm8k_prefix:
+    dataset_path: datasets/gsm8k
+    dataset_subset: main
+    dataset_split: test
+    prefix_num: 1
+    prefix_dp: 1
+    prefix_seed: 1024
+
+  ifeval:                           # 不用目录里的 131072 —— 加上 prompt 就超
+    evalscope_args: {generation_config: {max_tokens: 32768}}   # max_model_len(131072) 了
+
+  mbpp_plus:                        # 代码生成 + 执行测试用例判分（主指标 pass@1）
+    # 评分会执行模型生成的代码：默认在 evalscope 进程本地直接跑，开沙箱需
+    # Docker + pip install ms_enclave（见下方被注释的 acc-mbpp-plus 用例）。
+    evalscope_args: {generation_config: {max_tokens: 32768, temperature: 0.0}}
+
+  piqa:                             # 物理常识二选一（0-shot 单选，答案就一个字母）
+    evalscope_args: {generation_config: {max_tokens: 4096, temperature: 0.0}}
+
+  race_high:                        # 英语阅读理解·高中子集（evalscope 任务名
+    dataset_name: race              # race，子集 high；内置 3-shot CoT 单选）
+    evalscope_args:
+      dataset_args:
+        subset_list: [high]
+      generation_config: {max_tokens: 4096, temperature: 0.0}
+
+  # ---- 性能（long_stability 内层 vllm bench） ----
+  random:
+    dataset_name: random            # vllm bench 内置随机提示生成器，无需数据文件
+
+# === 节点 ===
+nodes:
+  local:
+    host: localhost
+
+# === 测试用例 ===
+# criteria 阈值 0.0 为占位，按客户 SLA 收紧。
+test_cases:
+
+  - name: acc-ceval
+    model: MyModel
+    external_server: {}
+    test_tool: evalscope
+    dataset: ceval
+    criteria: [{metric: ceval.score, op: ">=", value: 0.0}]
+
+  - name: acc-ifeval
+    model: MyModel
+    external_server: {}
+    test_tool: evalscope
+    dataset: ifeval
+    criteria: [{metric: ifeval.score, op: ">=", value: 0.0}]
+
+  # ---- mbpp_plus（已注释备用） ----
+  # 评分会【执行】模型生成的代码：默认在 evalscope 进程本地直接跑；解开注释
+  # 前先确认沙箱可用（Docker + pip install ms_enclave），或接受本地执行。
+  # - name: acc-mbpp-plus
+  #   model: MyModel
+  #   test_tool: evalscope
+  #   dataset: mbpp_plus
+  #   evalscope_args:
+  #     sandbox: '{"enabled": true, "engine": "docker"}'
+  #   criteria: [{metric: mbpp_plus.score, op: ">=", value: 0.0}]
+
+  - name: acc-piqa
+    model: MyModel
+    external_server: {}
+    test_tool: evalscope
+    dataset: piqa
+    criteria: [{metric: piqa.score, op: ">=", value: 0.0}]
+
+  - name: acc-gsm8k
+    model: MyModel
+    external_server: {}
+    test_tool: evalscope
+    dataset: gsm8k
+    criteria: [{metric: gsm8k.score, op: ">=", value: 0.0}]
+
+  - name: acc-race-high
+    model: MyModel
+    external_server: {}
+    test_tool: evalscope
+    dataset: race_high
+    criteria: [{metric: race.score, op: ">=", value: 0.0}]
+
+  - name: prefix-20k-40k-700
+    model: MyModel
+    external_server: {}
+    test_tool: prefix_repeat
+    dataset: gsm8k_prefix
+    prefix:
+      prefix_input_len: 30000    # 32000 × 0.8 = 25600 = 1600×block(16)，精确块对齐
+      prefix_output_len: 700
+      repeat_rate: 0.3           # input中内容不变的比例，公共前缀长度prefix_input_len * repeat_rate
+      random_range_ratio: 0.33   # input的长度变化的比例，测试数据长度在[prefix_input_len*(1-random_range_ratio), prefix_input_len*(1+random_range_ratio)]之间随机
+    request_rate: tune_max       # ← 触发自动寻优
+    vllm_bench_args:
+      num_prompts: 500           # 指定每轮 500 条请求（默认 1000 条，太慢）
+      # request_rate: 0.25       # 如果不想寻优最大Request Rate，可直接指定固定值（单位：秒/条请求），同时注释掉request_rate: tune_max
+    tool_timeout: 10800           # 封顶单轮vllm bench 3 小时（防单轮卡死；不封顶总时长）
+    criteria:
+      - {metric: mean_ttft_ms, op: "<=", value: 7000, description: "ttft <= 7s"}
+      - {metric: mean_tpot_ms, op: "<=", value: 30, description: "tpot <= 30ms"}
+
+  # ---- 长稳：19.4k 公共前缀 + 7k 变化 prompt ----
+  # vllm bench random 数据集：每条请求输入 = random_prefix_len（公共前缀，
+  # 所有请求共享，靠 enable-prefix-caching 命中）+ random_input_len 的随机
+  # 采样（变化段，±range_ratio）→ 名义总输入 19400 + 7000 = 26400 token。
+  # runner 给第 i 轮注入 --seed = base+i-1，每轮采样内容不同。
+  - name: stab-prefix-26k-380
+    model: MyModel
+    external_server: {}
+    test_tool: long_stability
+    dataset: random
+    duration_hours: 1             # 循环总时长应改为：24 小时，此处测试方便设置为1小时
+    tool_timeout: 7200            # 封顶单轮vllm bench 120 分钟（防单轮卡死；不封顶总时长）
+    vllm_bench_args:
+      random_prefix_len: 19400    # 公共前缀 19.4k
+      random_input_len: 7000      # 变化段名义长度（均值）：ratio 0.8 → 每条请求的变化段长度在 [1400, 12600] 整数均匀采样；前缀 19400 定长不受 ratio 影响，单条总输入 [20800, 32000]（名义 26400）
+      random_range_ratio: 0.8
+      random_output_len: 380
+      max_concurrency: 10
+    criteria:                     # 以下评估的均为全部迭代中的【最差值】
+      # - {metric: completed, op: ">=", value: 100,
+      #    description: "最差一轮也要完成全部 100 条请求"}
+      - {metric: mean_tpot_ms, op: "<=", value: 10000,
+         description: "最差一轮的 TPOT <= 10s"}
+      - {metric: output_throughput, op: ">", value: 0,
+         description: "最差一轮输出吞吐 > 0"}

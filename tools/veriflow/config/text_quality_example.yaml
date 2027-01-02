@@ -1,0 +1,64 @@
+# =============================================================================
+# 输出文本质量检测（text_quality）配置示例
+#
+# 作用：对 evalscope 精度评测的「逐样本模型最终输出」做四类启发式检测
+#   - 乱码 garbled      ：U+FFFD、异常控制字符、典型 mojibake、Unicode 非字符
+#   - 重复 repetition   ：单字符长串、短周期循环、长块复读、重复行
+#   - 火星文 weird      ：私用区/生僻区码位、组合字符(Zalgo)、变体选择符
+#   - 协议标记 special  ：语义占位标记、协议控制标记、内容边界标记、pipe 标记
+#
+# 结果【仅写入报告】，不参与用例 PASS/FAIL 判定。
+#
+# 开关：写在【每个测试用例】里（test_cases 的条目）。
+#       - 要检测的 evalscope 用例：显式加 `text_quality: true`（本示例每个用例都加了）
+#       - 不写或写 `false`：不检测（默认关闭）
+#       取值只接受 true / false；其它类型会报错。每个用例独立控制、互不影响。
+#
+# 运行：
+#   python3 run_veriflow.py -c text_quality_example --list
+#   python3 run_veriflow.py -c text_quality_example --dry-run
+#   python3 run_veriflow.py -c text_quality_example --limit 8
+# =============================================================================
+
+name: text_quality_example
+description: "输出文本质量检测示例（每个 evalscope 用例显式开启）"
+
+# === 模型定义 ===
+models:
+  Qwen:
+    path: /mnt/d/models/Qwen3-0.6B
+    served_model_name: Qwen      # 需与 vllm serve 的 --served-model-name 一致
+    trust_remote_code: true
+
+# === 数据集定义 ===
+datasets:
+  gsm8k:
+    evalscope_args:
+      eval_batch_size: 3
+      generation_config: {max_tokens: 2048, timeout: 900}
+  gpqa_diamond:
+    evalscope_args:
+      generation_config: {max_tokens: 2048}
+
+# === 测试用例（每个 evalscope 用例都加 text_quality: true）===
+test_cases:
+  - name: acc-gsm8k
+    model: Qwen
+    test_tool: evalscope
+    dataset: gsm8k
+    text_quality: true           # 对模型输出的响应文本进行重复、火星文等文本质量异常检测
+    criteria:
+      - metric: gsm8k.score
+        op: ">="
+        value: 0.2
+        description: "gsm8k overall score >= 0.2（与文本质量检测无关，仅作验收示例）"
+
+  - name: acc-gpqa
+    model: Qwen
+    test_tool: evalscope
+    dataset: gpqa_diamond
+    text_quality: true           # 开启检测
+    criteria:
+      - metric: gpqa_diamond.score
+        op: ">="
+        value: 0.0

@@ -1,0 +1,92 @@
+# =============================================================================
+# 2 小时长稳测试示例（long_stability）
+#
+# 原理：veriflow 正常启动一次模型服务，然后在 duration_hours 时间窗内
+# 连续（轮间无间隔）循环运行 vllm bench serve。每轮产物独立保存在
+#   <run>/<项目>/<用例>/long_stability/iter_NNN/   （vllm_bench.log +
+#   vllm_bench_result.json，日志实时落盘，超时被杀也保留）。
+# 指标聚合取【最差一轮】：吞吐类指标取 N 轮最小值，延迟类（键名含
+# ttft/tpot/latency）取最大值 —— 稳定性 = 最差情况仍满足验收标准。
+#
+# 关键字段：
+#   duration_hours  循环总时长（小时，float）。最后一轮只要在截止前启动
+#                   就会跑完，实际总时长可能略超。必须 > 0（默认 0 =
+#                   一轮都不跑、无指标、criteria 全部失败）。
+#   tool_timeout    只封顶【单轮】内部 vllm bench 子进程（秒），不封顶
+#                   整个循环 —— 防止某一轮卡死无限拖住长稳循环，建议必设。
+#
+# 失败语义：某一轮工具失败/超时不会中断循环（继续收集后续轮次），但只要
+# 有一轮失败，整个用例即判 FAIL（所有 criteria 按 "test tool failed" 处理）。
+#
+# 数据集：random —— vllm bench 内置随机提示生成器，不依赖数据文件，每轮
+# 随机内容不同（runner 给第 i 轮注入 --seed = base+i-1，base 取用例显式
+# seed 参数、缺省 0；不注入则 vllm bench 固定 seed 0，每轮请求完全相同），
+# 符合长稳"持续变化负载"的预期（也可换成 spec_bench / sharegpt / hf /
+# custom 等任何 bench 数据集）。
+#
+# 运行：
+#   ./run_veriflow.sh long_stability_example                      # 完整 2 小时
+#   python3 run_veriflow.py -c long_stability_example --dry-run   # 只预览命令
+#
+# 结果：
+#   results/run_*/long_stability_example/veriflow_report.md（及 veriflow_summary.json）
+#   results/run_*/long_stability_example/stab-random-2h/long_stability/iter_001/...
+#   case_result.json 的 raw.num_iterations / raw.iterations[] 里有每轮完整指标。
+#
+# 说明：本示例用 CPU 冒烟模型（Qwen3-0.6B）+ 轻量负载（8 请求 @ 并发 4，
+# 256/64 长度）验证流程，约 1-2 分钟一轮、2 小时约 60-90 轮；真实项目换成
+# 对应模型 / 输入输出长度 / 并发，并按 SLA 收紧 criteria（如 ttft/tpot 上限、
+# 吞吐下限）即可。
+# =============================================================================
+
+name: long_stability_example
+description: "2小时长稳测试：循环 vllm bench random，最差一轮的指标须达标"
+
+# === vLLM 引擎配置（与 project1 相同的 CPU 冒烟参数） ===
+vllm:
+  host: "0.0.0.0"
+  port: 8000
+  seed: 42
+  max_model_len: 4096
+  gpu_memory_utilization: 0.6
+  trust_remote_code: true
+
+# === 每一轮 vllm bench 的公共参数 ===
+vllm_bench:
+  max_concurrency: 4
+  num_prompts: 8                # 每轮 8 条请求
+  ignore_eos: true              # 固定输出长度，单轮时长稳定可预期
+  percentile_metrics: "ttft,tpot,itl,e2el"
+  metric_percentiles: "50,99"   # 同时产出 p50_* / p99_* 指标
+
+# === 模型定义 ===
+models:
+  Qwen:
+    path: /mnt/d/models/Qwen3-0.6B
+    trust_remote_code: true
+
+# === 数据集定义 ===
+datasets:
+  random:
+    dataset_name: random        # vllm bench 内置随机提示生成器
+
+# === 测试用例 ===
+test_cases:
+  - name: stab-random-2h
+    model: Qwen
+    test_tool: long_stability
+    dataset: random
+    duration_hours: 2           # 循环总时长：2 小时
+    tool_timeout: 10800          # 封顶单轮 3 小时（防单轮卡死；不封顶总时长）
+    vllm_bench_args:
+      random_input_len: 256
+      random_output_len: 64
+      random_range_ratio: 0.8      # vllm 只接受 float:对称 ±0.8 → 输入采样 [51,461]、输出 [12,116]
+      random_prefix_len: 128
+    criteria:                   # 以下评估的均为全部迭代中的【最差值】
+      - {metric: completed, op: ">=", value: 8,
+         description: "最差一轮也要完成全部 8 条请求"}
+      - {metric: mean_tpot_ms, op: "<=", value: 5000,
+         description: "最差一轮的 TPOT <= 5s（CPU 冒烟的宽松上限）"}
+      - {metric: output_throughput, op: ">", value: 0,
+         description: "最差一轮输出吞吐 > 0"}

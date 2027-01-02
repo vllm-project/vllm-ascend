@@ -1,0 +1,70 @@
+# ============================================================
+# Veriflow 验收流程配置 —— 本地 CPU 冒烟项目（默认配置）
+# 一个文件定义1个客户项目（project）。按验收标准 (criteria)
+# 判定通过/失败，最终生成通过/失败报告。
+# NPU/GPU 环境的完整示例见 config/project1.yaml。
+# ============================================================
+
+results_dir: results
+
+env:
+  # 本机/远端节点共用的 CANN/NPU 环境脚本（不存在则跳过）
+  ascend_scripts:
+    - /usr/local/Ascend/cann-9.0.1/aarch64-linux/bin/setenv.bash
+    - /usr/local/Ascend/nnal/atb/set_env.sh
+
+# 计算节点定义。host 留空或为 localhost 表示本机；否则按 SSH 跨节点拉起 vLLM（密钥认证，不支持密码）。
+nodes:
+  local:
+    host: localhost
+    vllm_bin: vllm
+
+# === vLLM 引擎配置（每条键原样转成 CLI flag） ===
+vllm:
+  host: "0.0.0.0"
+  port: 8000
+  seed: 42
+  max_model_len: 4096
+  gpu_memory_utilization: 0.6
+  trust_remote_code: true
+
+# === vllm bench 公共参数（键 = vllm bench flag，原样透传；用例级 vllm_bench_args 逐键覆盖） ===
+vllm_bench:
+  max_concurrency: 1
+  num_prompts: 10              # 冒烟用少量请求；正式可调大
+
+# === 模型定义 ===
+models:
+  Qwen3:
+    path: Qwen/Qwen3-0.6B  # 在线拉取模型，CPU测试改为本地路径/mnt/d/models/Qwen3-0.6B
+    trust_remote_code: true
+
+# === 数据集定义 ===
+datasets:
+  spec_bench:
+    dataset_name: spec_bench
+    dataset_path: ./datasets/spec_bench/question.jsonl
+    dataset_category: writing
+    spec_bench_output_len: 128
+
+# === 测试用例列表 ===
+# node 默认 local、spec_method 默认 baseline，单机基线用例可省略。
+test_cases:
+  - name: perf-specbench-baseline
+    model: Qwen3
+    test_tool: vllm_bench
+    dataset: spec_bench
+    vllm_bench_args:
+      backend: openai-chat
+      endpoint: /v1/chat/completions
+      extra-body: '{"chat_template_kwargs":{"enable_thinking":false}}'
+    # 验收标准：测试工具成功完成且吞吐>0（冒烟基线）
+    criteria:
+      - metric: completed
+        op: ">="
+        value: 1
+        description: 至少完成 1 条请求
+      - metric: output_throughput
+        op: ">"
+        value: 0
+        description: 输出吞吐大于 0

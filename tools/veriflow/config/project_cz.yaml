@@ -1,0 +1,180 @@
+# =============================================================================
+# 外部（手工启动）模型服务测试示例
+#
+# 场景：模型服务已由人工 / 外部系统启动好，veriflow 只负责"测试"这一段——
+#   不启动 vllm、不停止 vllm、不参与启动清理（不会杀掉你手工启动的进程）、
+#   不参与服务复用；等 /health 就绪后直接对既有服务跑测试并判定验收标准。
+#
+# 使用步骤：
+#   1) 手工启动模型服务（示例命令，注意 --served-model-name 与下方模型一致）：
+#        vllm serve /mnt/d/models/Qwen3-0.6B \
+#          --host 0.0.0.0 --port 8000 --served-model-name Qwen3 \
+#          --max-model-len 4096
+#   2) 运行本项目测试（--limit 8 快速冒烟；全量去掉 --limit）：
+#        python3 run_veriflow.py -c external_server_example --limit 8
+#        ./run_veriflow.sh external_server_example --limit 8   # 同样不会杀外部服务
+#   3) 不启动任何东西地预览命令：
+#        python3 run_veriflow.py -c external_server_example --dry-run
+#
+# external_server 字段说明（host:port 模式 —— 指向手工启动的服务）：
+#   host          服务地址，缺省 127.0.0.1；可以是远程机器（如 10.0.0.5），
+#                 测试工具在本机运行、通过 HTTP 访问该地址。
+#   port          必填（base_url 模式除外），外部服务监听的端口。
+#   wait_timeout  /health 就绪等待秒数，缺省 600（服务可能刚启动还在加载模型）；
+#                 超时未就绪则该用例记为失败，不影响其余用例。
+#
+# external_server 字段说明（base_url 模式 —— 指向在线模型服务）：
+#   base_url      OpenAI 兼容在线服务的 API 根地址，与 OpenAI SDK 的
+#                 base_url 同一约定：带版本路径，如
+#                 https://api.siliconflow.cn/v1 。
+#                 设置后 host/port 不再参与（仅从 URL 解析出来做展示）；
+#                 就绪探测改为 GET {base_url}/models（带 Bearer 头），
+#                 401/403 会被立刻判为 API_KEY 被拒（快速失败，不跑
+#                 注定全错的压测）。
+#   api_key       Bearer 认证令牌。投递方式按工具适配：evalscope /
+#                 evalscope_perf 走 --api-key，vllm bench / lm_eval 走
+#                 OPENAI_API_KEY 环境变量；报告中一律脱敏（***），
+#                 不会出现在 veriflow_report.md / json / 工具日志头部。
+#   model         请求里的 model 字段（在线服务的模型 id，如 deepseek-chat），
+#                 覆盖模型条目的 served_model_name —— 设置后模型条目可以
+#                 连 path / served_model_name 都不写（path 仍可选，仅作
+#                 evalscope_perf / vllm bench 的本地分词器）。
+#                 完整的在线服务样例见 config/external_online_example.yaml。
+#
+#   顶层 external_server: 公共块（与 vllm:/evalscope: 平级）一旦出现，
+#   本项目就是 external_server 项目：所有用例默认为外部用例（不写
+#   external_server 字段的用例也继承公共块，等同于 external_server: {}）；
+#   用例块逐键覆盖（用例键优先）。vllm / external_server / sglang 三种引擎
+#   互斥，不得同项目混用。公共块可以只写部分键（如只写 host），端口由
+#   用例给出。
+#
+# 其他注意：
+#   - external_server 项目下用例不得再配 vllm_flags / deploy / 非基准
+#     spec_method（它们只用于"veriflow 自己要启动的服务"，与 external 引擎
+#     互斥，配了会在加载时报错）。
+#   - model.path 不会被用来启动服务：它只作为本地 tokenizer
+#     （vllm_bench / evalscope_perf 需要）与缺省模型名；纯 evalscope / lm_eval
+#     精度用例可以连 path 都不写。
+#   - external_server 项目启动时只做连通性探测（不通则报错退出、不跑用例），
+#     不杀残存进程、不打 "Startup cleanup" 日志；--cleanup 对此类项目无效。
+# =============================================================================
+
+name: cz_project
+description: "外部（手工启动）模型服务测试"
+
+models:
+  GLM:
+    path: /mnt/weight2/glm5.2      # 仅作本地 tokenizer / model缺省名，不会用它启动服务
+    served_model_name: /mnt/weight2/glm5.2  # 必须与手工启动服务的 --served-model-name 一致
+
+# === 外部服务公共块 ===
+# 这是一个 external_server 项目：顶层 external_server: 块一旦出现，本项目的
+# 所有用例默认就是外部用例（不写 external_server 字段的用例也继承公共块，
+# 等同于 external_server: {}）。vllm / external_server / sglang 三种引擎互斥，
+# 不得在同一项目内混用 —— 因此本项目不再写 vllm: 块。
+# 为下方所有用例提供缺省值；用例块逐键覆盖。
+external_server:
+  host: 127.0.0.1                # 缺省 127.0.0.1；可为远程机器（如 10.0.0.5）
+  port: 8000                     # 换端口只改这里，无需逐用例修改
+  # model: /mnt/weight2/Qwen3.8-27B  # 如果设置，会覆盖models中的参数，作为测试工具 --model 参数
+  # wait_timeout: 600            # /health 就绪等待（秒），缺省 600
+
+# === evalscope 公共参数（datasets / test_cases 级 evalscope_args: 块逐键覆盖） ===
+evalscope:
+  eval_batch_size: 10
+  generation_config: {retries: 3, stream: true, timeout: 600}
+
+datasets:
+  aime26:
+    evalscope_args:
+      eval_batch_size: 1            # 长生成串行例外（公共默认 10）
+      generation_config: {max_tokens: 64000, timeout: 6000}
+  gsm8k: {}                              # 任务名 = 键名；原始数据自动落到 datasets/gsm8k/
+  random: {dataset_name: random}         # vllm bench 内置随机提示
+  gsm8k_perf:                            # evalscope perf 语料（与精度共用同一份原始数据）
+    evalscope_perf_dataset: openqa
+    dataset_path: datasets/gsm8k
+    dataset_subset: main
+    dataset_split: test
+    evalscope_perf_args: {max_tokens: 256}
+  # prefix_repeat 公共旋钮；序列长度（prefix_input_len / prefix_output_len）
+  # 不在这里定义，由各测试用例的 prefix: 块按需覆盖（见 test_cases 中 prefix-21k/128k-380）
+  gsm8k_prefix:
+    dataset_path: datasets/gsm8k
+    dataset_subset: main
+    dataset_split: test
+    repeat_rate: 0.97            # 共享前缀占 97%
+    prefix_num: 1
+    prefix_dp: 1
+    prefix_seed: 1024
+  gpqa_diamond:
+    evalscope_args: {generation_config: {max_tokens: 131072, timeout: 6000}}
+
+test_cases:
+  - name: acc-aime26
+    model: GLM
+    external_server: {}
+    test_tool: evalscope
+    dataset: aime26
+    criteria: [{metric: aime26.score, op: ">=", value: 0.0}]
+
+  - name: prefix-32k-2k
+    model: GLM
+    external_server: {}
+    test_tool: prefix_repeat
+    dataset: gsm8k_prefix
+    prefix:
+      prefix_input_len: 32000    # 32000 × 0.8 = 25600 = 1600×block(16)，精确块对齐
+      prefix_output_len: 2000
+    request_rate: tune_max      # ← 触发自动寻优
+    tool_timeout: 10800
+    criteria:
+      - {metric: mean_ttft_ms, op: "<=", value: 5000, description: "ttft <= 10s"}
+      - {metric: mean_tpot_ms, op: "<=", value: 60, description: "tpot <= 50ms"}
+
+  # - name: acc-gpqa-diamond
+  #   model: GLM
+  #   external_server: {}
+  #   test_tool: evalscope
+  #   dataset: gpqa_diamond
+  #   criteria: [{metric: gpqa_diamond.score, op: ">=", value: 0.0}]
+  # # ---- 精度：evalscope gsm8k，直接打外部服务 ----
+  # - name: acc-gsm8k-external
+  #   model: GLM
+  #   test_tool: evalscope
+  #   dataset: gsm8k
+  #   external_server: {}         # ← 关键标记：表示使用外部服务，避免启动vllm；继承顶层公共块，
+  #                                         #    可逐键覆盖（如 {port: 8001}）
+  #   criteria:
+  #     - { metric: gsm8k.score, op: ">=", value: 0.2 }
+
+  # # ---- 性能：evalscope perf（TTFT/TPOT/ITL/吞吐）----
+  # - name: perf-gsm8k-external
+  #   model: GLM
+  #   test_tool: evalscope_perf
+  #   dataset: gsm8k_perf
+  #   external_server: {}                  # 继承顶层公共块 (127.0.0.1:8000)
+  #   evalscope_perf_args:
+  #     parallel: 2
+  #     number: 8
+  #   criteria:
+  #     - { metric: completed, op: ">=", value: 7 }
+  #     - { metric: output_throughput, op: ">", value: 0 }
+
+  # # ---- 性能：vllm bench serve ----
+  # # 外部服务的 served_model_name（Qwen3）不是本地 tokenizer 路径，vllm bench
+  # # 需要显式 --tokenizer 指向本地模型目录才能分词统计。
+  # - name: bench-random-external
+  #   model: GLM
+  #   test_tool: vllm_bench
+  #   dataset: random
+  #   external_server: {}                  # 继承顶层公共块 (127.0.0.1:8000)
+  #   vllm_bench_args:
+  #     tokenizer: /mnt/weight2/Qwen3.8-27B  # 本地分词器（token 统计）
+  #     num_prompts: 8
+  #     max_concurrency: 2
+  #     random_input_len: 256
+  #     random_output_len: 64
+  #   criteria:
+  #     - { metric: completed, op: ">=", value: 7 }
+  #     - { metric: output_throughput, op: ">", value: 0 }

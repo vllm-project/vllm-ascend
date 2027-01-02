@@ -1,0 +1,8 @@
+pyyaml
+requests
+# re-compatible regex engine (repo policy: `import regex as re`, not `import re`)
+regex
+# evalscope accuracy tool + per-benchmark extras (bfcl_v3 / ifeval adapters);
+# datasets/pyarrow/modelscope arrive transitively via evalscope
+evalscope
+evalscope[ifeval]

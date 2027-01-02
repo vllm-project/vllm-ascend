@@ -1,0 +1,114 @@
+# Veriflow 项目配置 —— vllm bench（vllm bench serve）性能测试示例。
+#
+# 用 vllm bench 内置的 `random` 数据集（随机生成 prompt —— 无需数据集
+# 文件）对本地服务的模型跑 `vllm bench serve`，扫描输入/输出序列长度
+# （512 / 1k / 2k）。
+#
+# 本配置等价复现如下调用：
+#
+#   vllm bench serve \
+#     --model /mnt/d/models/Qwen3 \
+#     --dataset-name random \
+#     --random-input-len 512 \
+#     --random-output-len 128 \
+#     --ignore-eos \
+#     --num-prompts 8 \
+#     --percentile-metrics "ttft,tpot,itl,e2el" \
+#     --max-concurrency 1
+#
+# === 配置结构 ===
+#   vllm:        vLLM *引擎*（serve）参数
+#   vllm_bench:  下方所有测试用例共享的 vllm bench *公共* flag。
+#                任意 vllm bench flag 都可放这里（max_concurrency、num_prompts、
+#                ignore_eos、...），原样透传（下划线/横线均可；bool true
+#                → 裸 flag）。建议放在引擎块之后、models 之前。用例级
+#                `vllm_bench_args` 覆盖这里的值（用例优先）。
+#   models / datasets / nodes / test_cases: 同常规写法。
+#
+# 每个测试用例通过 `vllm_bench_args`（random_input_len /
+# random_output_len）设置自己的输入/输出长度；公共块提供所有用例
+# 共享的 flag。
+#
+# 默认：`node: local` 与 `spec_method: baseline` 是内置默认值，
+# 单机基线用例两者均可省略。
+#
+# 运行：
+#   ./run_veriflow.sh vllm_bench_example
+#   python3 run_veriflow.py -c vllm_bench_example --list
+#   python3 run_veriflow.py -c vllm_bench_example --dry-run
+#   python3 run_veriflow.py -c vllm_bench_example --test-case perf-random-512-128 -v
+
+name: vllm_bench
+description: "vllm bench serve random-dataset perf sweep over input/output lengths — single node"
+
+# === vLLM 引擎 (serve) 配置 ===
+vllm:
+  host: 0.0.0.0
+  port: 8000
+  trust_remote_code: true
+  # CPU/本地冒烟：沿用已验证的单机冒烟配置。
+  max_model_len: 4096
+  gpu_memory_utilization: 0.6
+
+# === vllm bench 公共参数 (各 testcase 共享) ===
+# 键为 vllm bench flag 名，原样透传（下划线 → 横线；bool true →
+# 裸 flag）。bench 的负载参数（并发/请求数）就在这里或用例级
+# vllm_bench_args 中配置，不再有用例级独立字段。
+vllm_bench:
+  max_concurrency: 1
+  num_prompts: 8
+  ignore_eos: true
+  percentile_metrics: "ttft,tpot,itl,e2el"
+
+# === 模型定义 ===
+models:
+  Qwen3:
+    path: /mnt/d/models/Qwen3-0.6B
+    trust_remote_code: true
+
+# === 数据集定义 ===
+# `random` 是 vllm bench 内置的随机 prompt 生成器（无需文件）；
+# 输入/输出长度由下方各测试用例的 vllm_bench_args 设置。
+datasets:
+  random:
+    dataset_name: random
+
+# === 节点 ===
+nodes:
+  local:
+    host: localhost
+
+# === 测试用例: 不同输入/输出序列长度 ===
+test_cases:
+  - name: perf-random-512-128
+    model: Qwen3
+    test_tool: vllm_bench
+    dataset: random
+    vllm_bench_args:
+      random_input_len: 512
+      random_output_len: 128
+    criteria:
+      - {metric: completed, op: ">=", value: 1, description: "completed >= 1"}
+      - {metric: output_throughput, op: ">", value: 0, description: "output_throughput > 0"}
+
+  - name: perf-random-1k-1k
+    model: Qwen3
+    test_tool: vllm_bench
+    dataset: random
+    vllm_bench_args:
+      random_input_len: 1024
+      random_output_len: 1024
+    criteria:
+      - {metric: completed, op: ">=", value: 1}
+      - {metric: output_throughput, op: ">", value: 0}
+
+  - name: perf-random-2k-512
+    model: Qwen3
+    test_tool: vllm_bench
+    dataset: random
+    vllm_bench_args:
+      random_input_len: 2048
+      random_output_len: 512
+    criteria:
+      - {metric: completed, op: ">=", value: 1}
+      - {metric: output_throughput, op: ">", value: 0}

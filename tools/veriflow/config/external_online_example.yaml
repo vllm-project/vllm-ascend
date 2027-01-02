@@ -1,0 +1,117 @@
+# =============================================================================
+# 在线模型服务测试示例（OpenAI 兼容 API）
+#
+# 场景：不启动任何 vllm，直接对一个在线模型服务
+#   （ModelScope API-Inference / DashScope 兼容模式 / DeepSeek / SiliconFlow /
+#    内网网关 …）跑精度与性能验收。要点：
+#   - external_server.base_url  API 根地址（OpenAI SDK 同款约定，带 /v1）
+#   - external_server.api_key   Bearer 令牌（所有报告/日志脱敏为 ***）
+#   - external_server.model     请求的 model id，覆盖 served_model_name
+#   - 模型条目无需 served_model_name；path 可选，仅作本地分词器
+#   - 四个工具都支持：evalscope / evalscope_perf（--api-key 传令牌）、
+#     vllm_bench（--base-url + OPENAI_API_KEY 环境变量）、lm_eval
+#     （OPENAI_API_KEY 环境变量；特殊鉴权用 lm_eval_model_args 原样覆盖）
+#
+# 使用步骤：
+#   1) 把下方 base_url / api_key / model 替换为真实服务信息
+#      （api_key 目前是占位符，直接运行会在就绪探测处 401 快速失败）
+#   2) 预览命令（无任何网络请求）：
+#        python3 run_veriflow.py -c external_online_example --dry-run
+#   3) 运行（--limit 8 快速冒烟；全量去掉 --limit）：
+#        python3 run_veriflow.py -c external_online_example --limit 8
+#
+# 其他注意：
+#   - vllm bench / evalscope_perf 在本地分词统计 token：给模型条目一个本地
+#     path（bench 也可用 vllm_bench_args.tokenizer 指定），否则 vllm bench
+#     会拿 --model 的模型 id 联网拉分词器。
+#   - 在线服务没有 /metrics：请求速率调优（request_rate: tune_max）前的
+#     静默等待自动跳过；prefix_repeat 的前缀缓存命中率指标不可用
+#     （在线服务不暴露计数器）。
+#   - 同一服务测多个模型：公共块给 base_url/api_key，用例块只给 model；
+#     用例块也可以整体换一家服务（见最后一个用例）。
+# =============================================================================
+
+name: external_online_example
+description: "在线模型服务（OpenAI 兼容 API）测试示例：veriflow 只测试，不托管服务"
+
+models:
+  online_model:                          # 键名随意；无需 served_model_name
+    # path 可选：仅作 evalscope_perf / vllm bench 的本地分词器（token 计数），
+    # 不会被用来启动服务；纯 evalscope / lm_eval 用例可整个省略。
+    path: /mnt/d/models/Qwen3-0.6B
+
+# === 在线服务公共块（与 vllm:/evalscope: 平级） ===
+# 为下方所有带 external_server 标记的用例提供缺省值；用例块逐键覆盖。
+external_server:
+  base_url: https://api.siliconflow.cn/v1     # OpenAI SDK 同款约定，带 /v1
+  api_key: sk-xxxxxxxxxxxxxxxx                # Bearer 令牌，报告/日志中脱敏
+  model: deepseek-v4-flash                    # 设置测试工具 --model 参数
+  wait_timeout: 60                            # 在线服务秒级就绪即可
+
+# === evalscope 公共参数（datasets / test_cases 级 evalscope_args: 块逐键覆盖） ===
+evalscope:
+  eval_batch_size: 4
+  generation_config: {retries: 3, stream: true, timeout: 600}
+
+datasets:
+  gsm8k: {}                              # 任务名 = 键名；原始数据自动落到 datasets/gsm8k/
+  random: {dataset_name: random}         # vllm bench 内置随机提示
+  gsm8k_perf:                            # evalscope perf 语料（与精度共用同一份原始数据）
+    evalscope_perf_dataset: openqa
+    dataset_path: datasets/gsm8k
+    dataset_subset: main
+    dataset_split: test
+    evalscope_perf_args: {max_tokens: 256}
+
+test_cases:
+  # ---- 精度：evalscope gsm8k ----
+  - name: acc-gsm8k-online
+    external_server: {}                  # 表示测试用例使用外部模型服务
+    model: online_model
+    test_tool: evalscope
+    dataset: gsm8k
+    criteria:
+      - { metric: gsm8k.score, op: ">=", value: 0.5 }
+
+  # ---- 性能：evalscope perf（--model 取覆盖后的在线模型 id；模型条目的 path 作本地分词器） ----
+  - name: perf-gsm8k-online
+    model: online_model
+    test_tool: evalscope_perf
+    dataset: gsm8k_perf
+    external_server:
+      model: Qwen/Qwen3-8B
+    evalscope_perf_args:
+      parallel: 2
+      number: 8
+    criteria:
+      - { metric: completed, op: ">=", value: 7 }
+      - { metric: mean_ttft_ms, op: "<=", value: 2000 }
+
+  # ---- 性能：vllm bench serve（--base-url 指向在线根地址；鉴权走环境变量） ----
+  - name: bench-random-online
+    model: online_model
+    test_tool: vllm_bench
+    dataset: random
+    external_server:
+      model: Qwen/Qwen3-8B
+    vllm_bench_args:
+      tokenizer: /mnt/d/models/Qwen3-0.6B     # 本地分词器（token 统计）
+      num_prompts: 8
+      max_concurrency: 2
+      random_input_len: 256
+      random_output_len: 64
+    criteria:
+      - { metric: completed, op: ">=", value: 7 }
+      - { metric: output_throughput, op: ">", value: 0 }
+
+  # ---- 同理可测另一家服务 / 另一个模型：用例块整体覆盖 base_url/api_key/model ----
+  - name: acc-gsm8k-deepseek
+    model: online_model
+    test_tool: evalscope
+    dataset: gsm8k
+    external_server:
+      base_url: https://api.deepseek.com/v1
+      api_key: sk-yyyyyyyyyyyyyyyy
+      model: deepseek-chat
+    criteria:
+      - { metric: gsm8k.score, op: ">=", value: 0.8 }

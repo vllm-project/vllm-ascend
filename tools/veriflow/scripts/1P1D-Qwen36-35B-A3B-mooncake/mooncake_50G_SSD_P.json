@@ -1,0 +1,10 @@
+{
+  "metadata_server": "P2PHANDSHAKE",
+  "protocol": "ascend",
+  "master_server_address": "10.246.63.49:50088",
+  "global_segment_size": "50GB",
+  "local_buffer_size": "1GB",
+  "enable_ssd_offload": "True",
+  "ssd_offload_path": "/data2/mooncake_p",
+  "enable_ssd_prefetch": "True"
+}

@@ -1,0 +1,240 @@
+name: zh_project
+description: "verification flow for zh"
+
+# === 环境变量（等价于在 shell 中执行 export 后再启动，作用于每个节点的
+# vllm serve 进程与本地执行的测试工具进程；也可嵌套写在 env.vars 下，
+# 节点级 nodes.<name>.env 可覆盖） ===
+# env:
+#   HCCL_OP_EXPANSION_MODE: "AIV"
+#   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+
+# # === vLLM 引擎 (serve) 配置 ===
+# vllm:
+#   host: 0.0.0.0
+#   port: 8001
+#   trust_remote_code: true
+#   gpu_memory_utilization: 0.7
+#   tensor_parallel_size: 2
+#   data_parallel_size: 1
+#   max-num-seqs: 32
+#   max-model-len: 131072
+#   max-num-batched-tokens: 16384
+#   enable-prefix-caching: true
+#   tool-call-parser: hermes
+#   enable-auto-tool-choice: true
+#   speculative-config: '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3, "enforce_eager": true}'
+#   compilation-config: '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+#   additional-config: '{"enable_cpu_binding": true}'
+
+# === 外部服务配置 (配置手工拉起的vLLM服务地址和端口)===
+# 为下方所有带 external_server 标记的用例提供缺省值；用例块逐键覆盖。
+external_server:
+  host: 127.0.0.1                # 缺省 127.0.0.1；可为远程机器（如 10.0.0.5）
+  port: 8636                     # 换端口只改这里，无需逐用例修改
+  # model: dsv41  # 如果设置，会覆盖models中的参数，作为测试工具 --model 参数
+  # wait_timeout: 600            # /health 就绪等待（秒），缺省 600
+  # PD 分离部署的前缀命中率采集源：列出所有 prefiller 节点及其 engine 端口。
+  # 每个端口 = 一个独立 vLLM engine 进程，/metrics 只暴露本 engine 的
+  # prefix-cache 计数器；veriflow 对所有 (host,port) 逐一拉 /metrics 后把
+  # 同名计数器求和，再做 before/after delta → HBM/外部/DRAM/SSD 命中率。
+  # decode 侧不列（不采集）。bench 仍打上方的 host:port（proxy）。
+  # 留空或缺省 = 退回单 base_url 采集（非 PD 部署的当前行为）。
+  #prefillers:
+  #  - host: 10.0.0.1
+  #    ports: [7100, 7101, 7102, 7103]
+  #  - host: 10.0.0.2
+  #    ports: [7100, 7101, 7102, 7103]
+
+# === vllm bench 公共参数（datasets / test_cases 级可逐键覆盖） ===
+# Keys are vllm bench flag names (underscores → dashes); bool true → bare flag.
+vllm_bench:
+  tokenizer: /mnt/share/weight/Qwen3.8-27B   # vllm bench --tokenizer 参数
+  ignore_eos: true
+  # num_prompts: 100
+  # percentile_metrics 选"哪些延迟指标"出统计（均值/中位数/分位数），生成模型默认
+  # 只有 ttft,tpot,itl——补上 e2el 才有端到端延迟；metric_percentiles 选"哪些分位数"
+  # （默认 "99"，即只有 p99_*），加上 50 才会产出 p50_ttft_ms / p50_tpot_ms 等指标。
+  percentile_metrics: "ttft,tpot,itl,e2el"
+  metric_percentiles: "50,99"
+
+# === evalscope 公共参数（datasets / test_cases 级 evalscope_args: 块逐键覆盖） ===
+# 与数据集/用例级 `evalscope_args:` 块同 schema（每个键都是 evalscope eval
+# 命令的参数）。三级逐键深合并：本公共块 < 数据集级 < 用例级。
+evalscope:
+  eval_batch_size: 10
+  # limit: 100
+  generation_config: {retries: 5, retry_interval: 10, stream: true, temperature: 1.0, timeout: 600, top_p: 0.95}
+
+# === Mooncake master服务配置，配置后优先使用 /metrics 采集DRAM和SSD前缀命中率 ===
+mooncake_master:
+  host: 10.246.63.49             # Mooncake master 服务 IP
+  port: 9003                     # Mooncake master 服务端口
+
+# === 模型定义 ===
+models:
+  ZModel:
+    path: /mnt/share/weight/Qwen3.8-27B   # vllm bench / evalscope 的 --model 参数
+    trust_remote_code: true
+
+# === 数据集定义 ===
+# `random` is vllm bench's built-in random-prompt generator (no file needed);
+# the input/output lengths are set per test case via vllm_bench_args below.
+datasets:
+  ceval:
+    evalscope_args: {generation_config: {max_tokens: 100000, temperature: 0.0}}
+
+  # prefix_repeat 公共旋钮；序列长度（prefix_input_len / prefix_output_len）
+  # 不在这里定义，由各测试用例的 prefix: 块按需覆盖（见 test_cases 中 prefix-21k/128k-380）
+  gsm8k_prefix:
+    dataset_path: datasets/gsm8k
+    dataset_subset: main
+    dataset_split: test
+    repeat_rate: 0.8            # 共享前缀占 80%
+    prefix_num: 1
+    prefix_dp: 1
+    prefix_seed: 1024
+
+  humaneval:
+    evalscope_args: {generation_config: {max_tokens: 128000, n: 1, timeout: 12000}}
+
+  # ---- long context ----
+  longbench_v2:
+    evalscope_args:
+      generation_config: {max_tokens: 15000, stream: false}
+      dataset_args: {subset_list: ["short", "medium"]}
+
+  random:
+    dataset_name: random
+
+  # ---- badcase regression ----
+  # badcase 用例库目录（自包含 JSON：请求体 + 验证器）。runner 读取该目录下
+  # 所有 *.json，逐个重放并校验。dataset_path 同时作为 cases_dir 的缺省值。
+  badcases:
+    dataset_path: datasets/badcases
+
+
+# === 节点 ===
+nodes:
+  local:
+    host: localhost
+
+# === 测试用例: 不同输入/输出序列长度 ===
+test_cases:
+
+  - name: acc-ceval
+    model: ZModel
+    external_server: {}
+    test_tool: evalscope
+    dataset: ceval
+    text_quality: true        # 对模型输出的响应文本进行重复、火星文等文本质量异常检测
+    # evalscope_args:
+    #   limit: 2  # ceval有52个子集，--limit按子集生效：每个子集只取2条（共104条），避免测试
+    #             # 时间过长；用例级 evalscope_args 覆盖公共块 limit:100
+    criteria: [{metric: ceval.score, op: ">=", value: 0.5}]
+
+  - name: acc-humaneval
+    model: ZModel
+    external_server: {}
+    test_tool: evalscope
+    dataset: humaneval
+    text_quality: true        # 对模型输出的响应文本进行重复、火星文等文本质量异常检测
+    criteria: [{metric: humaneval.score, op: ">=", value: 0.5}]
+
+  - name: acc-longbench-v2
+    model: ZModel
+    external_server: {}
+    test_tool: evalscope
+    dataset: longbench_v2
+    text_quality: true        # 对模型输出的响应文本进行重复、火星文等文本质量异常检测
+    # evalscope_args:
+    #   limit: 33  # longbench_v2有3个子集，--limit按子集生效
+    criteria: [{metric: longbench_v2.score, op: ">=", value: 0.2}]
+
+  - name: prefix-21k-380
+    model: ZModel
+    external_server: {}
+    test_tool: prefix_repeat
+    dataset: gsm8k_prefix
+    prefix:
+      prefix_input_len: 21500    # 21500 × 0.8 = 17200 = 1075×block(16)，精确块对齐
+      prefix_output_len: 380
+    request_rate: tune_max      # ← 触发自动寻优request_rate
+    tool_timeout: 10800
+    criteria:
+      - {metric: mean_ttft_ms, op: "<=", value: 10000, description: "ttft <= 10s"}
+      - {metric: mean_tpot_ms, op: "<=", value: 50, description: "tpot <= 50ms"}
+
+  - name: prefix-42k-380
+    model: ZModel
+    external_server: {}
+    test_tool: prefix_repeat
+    dataset: gsm8k_prefix
+    prefix:
+      prefix_input_len: 42000    # 42000 × 0.8 = 33600 = 2100×block(16)，精确块对齐
+      prefix_output_len: 380
+    request_rate: tune_max      # ← 触发自动寻优request_rate
+    tool_timeout: 10800
+    criteria:
+      - {metric: mean_ttft_ms, op: "<=", value: 10000, description: "ttft <= 10s"}
+      - {metric: mean_tpot_ms, op: "<=", value: 50, description: "tpot <= 50ms"}
+
+  - name: prefix-128k-380
+    model: ZModel
+    external_server: {}
+    test_tool: prefix_repeat
+    dataset: gsm8k_prefix
+    prefix:
+      prefix_input_len: 128000   # 128000 × 0.8 = 102400 = 6400×block(16)，精确块对齐
+      prefix_output_len: 380
+    request_rate: tune_max      # ← 触发自动寻优request_rate
+    tool_timeout: 10800
+    criteria:
+      - {metric: mean_ttft_ms, op: "<=", value: 10000, description: "ttft <= 10s"}
+      - {metric: mean_tpot_ms, op: "<=", value: 50, description: "tpot <= 50ms"}
+
+  - name: stab-random-24h
+    model: ZModel
+    external_server: {}
+    test_tool: long_stability
+    dataset: random
+    duration_hours: 1           # 循环总时长应改为：24 小时，此处测试方便设置为1小时
+    tool_timeout: 10800          # 封顶单轮 3 小时（防单轮卡死；不封顶总时长）
+    vllm_bench_args:
+      random_input_len: 4300
+      random_output_len: 380
+      random_range_ratio: 0.8
+      random_prefix_len: 17200
+      max_concurrency: 10
+    criteria:                   # 以下评估的均为全部迭代中的【最差值】
+      # - {metric: completed, op: ">=", value: 8, description: "最差一轮也要完成 8 条请求"}
+      - {metric: mean_ttft_ms, op: "<=", value: 20000, description: "ttft <= 20s"}
+      - {metric: mean_tpot_ms, op: "<=", value: 100, description: "tpot <= 100ms"}
+      - {metric: output_throughput, op: ">", value: 0, description: "最差一轮输出吞吐 > 0"}
+
+  # === Badcase 回归测试 ===
+  # 重放 datasets/badcases/ 下全部 badcase JSON 用例（历史坏输出回归），
+  # 每个用例携带完整请求体 + 验证器（断言/解析器/指标/前缀/LLM judge）。
+  # 通过率 pass_rate = 全部验证器在所有重复运行中均通过的 badcase 占比。
+  # 失败 badcase 的 curl 命令、响应原文、不通过原因见报告第 3 章。
+  - name: badcase-suite
+    model: ZModel
+    external_server: {}
+    test_tool: badcase
+    dataset: badcases
+    badcase_args:
+      cases_dir: datasets/badcases     # badcase 用例库目录
+      k_override: 1                    # 每个 badcase 重放 1 次（冒烟；删除则用各用例自身 k=3/5）
+      skip_judge: false                # LLM judge 启用；judge 默认指向同一被测服务（自评）
+      # 如需独立 judge，取消注释：
+      # judge_base_url: http://127.0.0.1:8636/v1
+      # judge_model: /mnt/share/weight/Qwen3.8-27B
+      max_response_chars: 12000
+      http_timeout: 600
+      # 当被测服务内存吃紧时，极端长输出 badcase（completeness02 max_tokens=40000、
+      # structure02=16000、tools02=10000）可能 OOM 拉崩 vLLM。取消注释以下旋钮可把
+      # 每个请求的 max_tokens 钳制到上限（仅当原始值超过上限时生效；未设 max_tokens
+      # 的请求不受影响）。注意：限流可能让长输出类断言（如 min_length）转为失败——
+      # 优先扩服务内存，限流仅作冒烟/应急。
+      # max_tokens_cap: 8192
+    criteria:
+      - {metric: pass_rate, op: ">=", value: 1.0, description: "全部 badcase 回归通过（模型无该缺陷库中的任一坏行为）"}

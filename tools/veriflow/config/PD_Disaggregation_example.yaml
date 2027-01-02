@@ -1,0 +1,214 @@
+# ============================================================
+# Veriflow 验收流程配置 —— DeepSeek-V4-Pro PD 分离部署（A3 1P1D）
+# 一个文件定义1个客户项目（project）。本例为 Prefill/Decode 分离
+# （PD disaggregation）部署：Prefill 与 Decode 分别跑在专用节点组上，
+# 通过 Mooncake KV-transfer 层联动；外加一个 proxy 进程路由请求，
+# bench 直接打 proxy。
+#
+# 拓扑（占位 IP，真实部署前请填真实值）：
+#   prefill  node0 (pnode0)  kv_producer,  tp=16, dp=2, 1 实例 (rank0)
+#   prefill  node1 (pnode1)  kv_producer,  tp=16, dp=2, 1 实例 (rank1)
+#   decode   node0 (dnode0)  kv_consumer,  tp=2,  dp=16, 8 实例 (rank 0-7)
+#   decode   node1 (dnode1)  kv_consumer,  tp=2,  dp=16, 8 实例 (rank 8-15)
+#   proxy                 跑在 prefill node0，端口 1999，bench 目标。
+#
+# veriflow 在此取代 launch_online_dp.py + run_dp_template.sh：所有
+# vllm flag 声明在 YAML，veriflow 直接按 (rank, port, ASCEND_RT_VISIBLE_DEVICES)
+# 派生每个 vLLM 进程。
+# ⚠️ IP/网卡/proxy 脚本路径为占位符，真实部署前请填真实值。
+# ============================================================
+
+results_dir: results
+
+env:
+  ascend_scripts:
+    - /usr/local/Ascend/cann-8.5.1/aarch64-linux/bin/setenv.bash
+    - /usr/local/Ascend/nnal/atb/set_env.sh
+  # === 所有节点共用的环境变量 ===
+  # HCCL_IF_IP 由 local_ip、*SOCKET_IFNAME 由 nic_name 自动推导
+  # （env_utils._derive_network_env），节点独有值见 nodes.<name>.env。
+  vars:
+    HCCL_OP_EXPANSION_MODE: AIV
+    VLLM_RPC_TIMEOUT: "3600000"
+    VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "30000"
+    HCCL_CONNECT_TIMEOUT: "120"
+    OMP_PROC_BIND: "false"
+    OMP_NUM_THREADS: "10"
+    PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+    HCCL_BUFFSIZE: "1024"
+    TASK_QUEUE_ENABLE: "1"
+    LD_PRELOAD: "/usr/lib/aarch64-linux-gnu/libjemalloc.so.2"
+
+# ============================================================
+# 计算节点（跨节点 SSH 拉起，密钥认证）
+# ============================================================
+nodes:
+  pnode0:                      # prefill node0
+    host: 10.0.0.1
+    user: root
+    key_path: ~/.ssh/id_rsa
+    work_dir: /root/veriflow_run
+    vllm_bin: vllm
+    env:
+      nic_name: eth0
+      local_ip: 10.0.0.1
+  pnode1:                      # prefill node1
+    host: 10.0.0.2
+    user: root
+    key_path: ~/.ssh/id_rsa
+    work_dir: /root/veriflow_run
+    vllm_bin: vllm
+    env:
+      nic_name: eth0
+      local_ip: 10.0.0.2
+  dnode0:                      # decode node0
+    host: 10.0.0.3
+    user: root
+    key_path: ~/.ssh/id_rsa
+    work_dir: /root/veriflow_run
+    vllm_bin: vllm
+    env:
+      nic_name: eth0
+      local_ip: 10.0.0.3
+  dnode1:                      # decode node1
+    host: 10.0.0.4
+    user: root
+    key_path: ~/.ssh/id_rsa
+    work_dir: /root/veriflow_run
+    vllm_bin: vllm
+    env:
+      nic_name: eth0
+      local_ip: 10.0.0.4
+
+# === vLLM 引擎共用配置（P/D 共享，每条键原样转成 CLI flag） ===
+vllm:
+  seed: 1024
+  served_model_name: auto
+  max_model_len: 131072
+  max_num_batched_tokens: 4096          # decode 组在 vllm_flags 里覆盖为 120
+  max_num_seqs: 16                      # decode 组覆盖为 60
+  tokenizer_mode: deepseek_v4
+  tool_call_parser: deepseek_v4
+  enable_auto_tool_choice: true
+  reasoning_parser: deepseek_v4
+  safetensors_load_strategy: prefetch
+  model_loader_extra_config: '{"enable_multithread_load": "true", "num_threads": 128}'
+  trust_remote_code: true
+  gpu_memory_utilization: 0.92          # decode 组覆盖为 0.9
+  quantization: ascend
+  enable_expert_parallel: true
+  block_size: 128
+  no_disable_hybrid_kv_cache_manager: true
+
+# === 模型定义 ===
+models:
+  DeepSeek-V4-Pro-w4a8-mtp:
+    path: /root/.cache/modelscope/hub/models/vllm-ascend/DeepSeek-V4-Pro-w4a8-mtp
+    served_model_name: auto
+
+# === 投机解码方法（P/D 共用 mtp, num_speculative_tokens=1, enforce_eager） ===
+spec_methods:
+  mtp:
+    method: mtp
+    num_speculative_tokens: 1
+    extra_args:
+      enforce_eager: true
+
+# === 数据集 ===
+datasets:
+  spec_bench:
+    dataset_name: spec_bench
+    dataset_path: ./datasets/spec_bench/question.jsonl
+
+# ============================================================
+# 测试用例：PD 分离部署
+# deploy.kind: pd_disaggregation
+# groups: prefill / decode 两组；每组 placements 决定在哪些节点起多少实例。
+# proxy: 路由进程（bench 目标）；prefiller/decoder 路由表留空时由
+#        veriflow 从 groups 自动生成（host + vllm_start_port+i 每实例）。
+# ============================================================
+test_cases:
+  - name: perf-dsv4pro-pd-a3
+    model: DeepSeek-V4-Pro-w4a8-mtp
+    test_tool: vllm_bench
+    dataset: spec_bench
+    spec_method: mtp
+    deploy:
+      kind: pd_disaggregation
+      groups:
+        # ---- Prefill 组（kv_producer）----
+        - role: prefill
+          dp_size: 2
+          tp_size: 16
+          dp_address: 10.0.0.1        # = prefill node0 local_ip（组 master）
+          dp_rpc_port: 12321
+          vllm_start_port: 7100
+          placements:
+            - node: pnode0
+              dp_rank_start: 0
+              dp_size_local: 1
+            - node: pnode1
+              dp_rank_start: 1
+              dp_size_local: 1
+          env:
+            HCCL_EXEC_TIMEOUT: "204"
+          vllm_flags:
+            enforce_eager: true
+            kv_transfer_config: '{"kv_connector":"MooncakeHybridConnector","kv_role":"kv_producer","kv_port":"30200","engine_id":"1","kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":16},"decode":{"dp_size":16,"tp_size":2}}}'
+            additional_config: '{"enable_cpu_binding": true, "enable_dsa_cp": true, "enable_fused_mc2": 1}'
+
+        # ---- Decode 组（kv_consumer）----
+        - role: decode
+          dp_size: 16
+          tp_size: 2
+          dp_address: 10.0.0.3        # = decode node0 local_ip（组 master）
+          dp_rpc_port: 12321
+          vllm_start_port: 7100
+          placements:
+            - node: dnode0
+              dp_rank_start: 0
+              dp_size_local: 8
+            - node: dnode1
+              dp_rank_start: 8
+              dp_size_local: 8
+          env:
+            HCCL_EXEC_TIMEOUT: "2000"
+            HCCL_CONNECT_TIMEOUT: "1200"
+          vllm_flags:
+            max_num_batched_tokens: 120
+            max_num_seqs: 60
+            gpu_memory_utilization: 0.9
+            no_enable_prefix_caching: true
+            compilation_config: '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+            kv_transfer_config: '{"kv_connector":"MooncakeHybridConnector","kv_role":"kv_consumer","kv_port":"30800","engine_id":"8","kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":16},"decode":{"dp_size":16,"tp_size":2}}}'
+            additional_config: '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"recompute_scheduler_enable":true}'
+
+      # ---- PD proxy（bench 目标）----
+      proxy:
+        # ← 真实部署前改为 load_balance_proxy_layerwise_server_example.py 的实际路径
+        script: /path/to/load_balance_proxy_layerwise_server_example.py
+        node: pnode0                  # 跑在 prefill node0
+        host: 10.0.0.1
+        port: 1999
+        ready: tcp                    # proxy 是自定义服务，用 TCP 端口探测就绪
+        # prefiller/decoder 路由表留空 → veriflow 从 groups 自动生成
+        # （2 prefiller + 16 decoder host:port）
+
+    vllm_bench_args:
+      backend: openai-chat
+      endpoint: /v1/chat/completions
+      # ← 填 P/D 实例实际对外暴露的 served-model-name（auto → 模型真实名）
+      model: auto
+      extra-body: '{"chat_template_kwargs":{"enable_thinking":false}}'
+      max_concurrency: 16
+      num_prompts: 480
+    # 验收标准（冒烟基线；真实硬件下按延迟/吞吐收紧）
+    criteria:
+      - metric: completed
+        op: ">="
+        value: 1
+        description: 至少完成 1 条请求
+      - metric: output_throughput
+        op: ">"
+        value: 0
+        description: 输出吞吐大于 0
