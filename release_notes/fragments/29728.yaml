@@ -1,0 +1,8 @@
+pr: 29728
+entries:
+  - category: feature
+    text: >-
+      Users can now enable best-effort grouped memory eviction for whole-block
+      Mooncake KV pool writes with `enable_group_semantics: true` in
+      mooncake.json. This option is disabled by default and requires a Mooncake
+      client and Master that support group IDs.
