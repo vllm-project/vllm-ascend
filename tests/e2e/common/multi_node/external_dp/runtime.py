@@ -52,7 +52,6 @@ PROXY_READY_POLL_SECONDS = 1
 RANK_LOG_TAIL_LINES = int(os.environ.get("KV_POOL_PD_RANK_LOG_TAIL_LINES", "8"))
 RANK_LOG_ERROR_TAIL_LINES = int(os.environ.get("KV_POOL_PD_RANK_LOG_ERROR_TAIL_LINES", "200"))
 PROGRESS_LOG_INTERVAL_SECONDS = int(os.environ.get("KV_POOL_PD_PROGRESS_LOG_INTERVAL_S", "30"))
-MOONCAKE_EVICTION_HIGH_WATERMARK_RATIO = 0.9
 MOONCAKE_EVICTION_RATIO = 0.1
 MOONCAKE_DEFAULT_KV_LEASE_TTL = 11000
 MOONCAKE_LIBRARY_PATHS = (
@@ -259,7 +258,7 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
             "--metrics_port",
             str(self.mooncake_config.metrics_port),
             "--eviction_high_watermark_ratio",
-            str(MOONCAKE_EVICTION_HIGH_WATERMARK_RATIO),
+            str(self.mooncake_config.eviction_high_watermark_ratio),
             "--eviction_ratio",
             str(MOONCAKE_EVICTION_RATIO),
             "--default_kv_lease_ttl",

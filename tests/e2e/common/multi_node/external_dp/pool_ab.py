@@ -88,7 +88,7 @@ POOL_METRICS = (
 # metric family names regardless of their prefix.
 STORAGE_TIER_WRITE_METRICS = {"offload_completed": r"(?:^|_)master_offload_completed(?:_total)?$"}
 STORAGE_TIER_READ_METRICS = {
-    "file_cache_hits": r"(?:^|_)file_cache_hit_nums(?:_total)?$",
+    "file_cache_hits": r"(?:^|_)file_cache_hit_nums(?:_total|_)?$",
     "promotions_completed": r"(?:^|_)master_promotion_completed(?:_total)?$",
     "promotions_admitted": r"(?:^|_)master_promotion_admitted(?:_total)?$",
 }
@@ -103,6 +103,7 @@ STORAGE_TIER_USAGE_METRICS = {
 }
 STORAGE_TIER_DIAGNOSTIC_METRICS = {
     "put_alloc_failures": r"(?:^|_)master_put_start_alloc_failures(?:_total)?$",
+    "put_failed_items": r"(?:^|_)master_batch_put_end_failed_items(?:_total)?$",
     "put_partial_allocations": r"(?:^|_)master_put_start_partial_allocations(?:_total)?$",
     "evictions": r"(?:^|_)master_successful_evictions(?:_total)?$",
     "offloads_enqueued": r"(?:^|_)master_offload_enqueued(?:_total)?$",
