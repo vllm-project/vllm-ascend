@@ -134,17 +134,12 @@ def _mooncake_setup_has_config_dict() -> bool:
 def _mooncake_supports_group_semantics() -> bool:
     """True when ``ReplicateConfig`` carries ``group_ids`` (kvcache-ai/Mooncake#2180)."""
     try:
-        from mooncake.store import ReplicateConfig  # type: ignore
-
         # pybind11 exposes the attribute on the class. A Python class may only
         # set it in __init__, so fall back to an instance; a constructor that
         # needs arguments cannot be probed that way and stays unsupported.
         if hasattr(ReplicateConfig, "group_ids"):
             return True
-        try:
-            return hasattr(ReplicateConfig(), "group_ids")
-        except Exception:
-            return False
+        return hasattr(ReplicateConfig(), "group_ids")
     except Exception:
         return False
 

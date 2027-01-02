@@ -135,10 +135,10 @@ class TestGroupSemanticsConfig(unittest.TestCase):
 
 # (2) F2 SDK capability probe: class attr OR instance attr, never raises
 class TestGroupSemanticsProbe(unittest.TestCase):
-    def _probe(self, store_module) -> bool:
+    def _probe(self, rc_class) -> bool:
         # lru_cache(maxsize=1) must not leak across cases (C3).
         mooncake_module._mooncake_supports_group_semantics.cache_clear()
-        with patch.dict(sys.modules, {"mooncake.store": store_module}):
+        with patch.object(mooncake_module, "ReplicateConfig", rc_class):
             result = mooncake_module._mooncake_supports_group_semantics()
         mooncake_module._mooncake_supports_group_semantics.cache_clear()
         return result
@@ -147,7 +147,6 @@ class TestGroupSemanticsProbe(unittest.TestCase):
         boom = lambda self: (_ for _ in ()).throw(AssertionError("must not construct: class attr hit"))  # noqa: E731
         sets_gid = lambda self: setattr(self, "group_ids", None)  # noqa: E731
         raises = lambda self: (_ for _ in ()).throw(RuntimeError("no live master"))  # noqa: E731
-        module = ModuleType("mooncake.store")
         for name, rc, expected in (
             ("class_attr", type("RC", (), {"group_ids": None, "__init__": boom}), True),
             ("instance_only", type("RC", (), {"__init__": sets_gid}), True),
@@ -156,13 +155,17 @@ class TestGroupSemanticsProbe(unittest.TestCase):
             ("ctor_raises", type("RC", (), {"__init__": raises}), False),
         ):
             with self.subTest(rc=name):
-                setattr(module, "ReplicateConfig", rc)  # noqa: B010 - mypy: ModuleType has no static attr
-                self.assertIs(self._probe(module), expected)
+                self.assertIs(self._probe(rc), expected)
 
-        broken = ModuleType("mooncake.store")
-        setattr(broken, "__getattr__", lambda _name: (_ for _ in ()).throw(ImportError("simulated missing wheel")))  # noqa: B010
-        with self.subTest(case="import failure"):
-            self.assertFalse(self._probe(broken))
+        # The outer except still guards any class-level explosion (hasattr only
+        # absorbs AttributeError): a metaclass __getattr__ raising RuntimeError
+        # must degrade to False, never propagate out of the cached probe.
+        class BoomMeta(type):
+            def __getattr__(cls, name: str) -> None:
+                raise RuntimeError("class-level attribute lookup exploded")
+
+        with self.subTest(case="class_lookup_raises"):
+            self.assertFalse(self._probe(BoomMeta("RC", (), {})))
 
 
 # (3)(5)(6)(7) F3/F4/F5/B4/C1/C4: computation, put paths, init, faults, send chain
