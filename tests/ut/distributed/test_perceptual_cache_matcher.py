@@ -1,5 +1,6 @@
 import random
 from concurrent.futures import wait
+from contextlib import ExitStack
 from threading import Event, Thread, get_ident
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -7,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from vllm_ascend.distributed.ec_transfer.cache_matcher import build_cache_matcher
 from vllm_ascend.distributed.ec_transfer.similarity import memcache_resized_tensor_store as resized_store_module
 from vllm_ascend.distributed.ec_transfer.similarity import phash as phash_module
 from vllm_ascend.distributed.ec_transfer.similarity import phash_ssim_matcher as matcher_module
@@ -20,11 +22,16 @@ from vllm_ascend.distributed.ec_transfer.similarity.phash_ssim_matcher import (
     PhashSSIMCacheMatcher,
 )
 from vllm_ascend.distributed.ec_transfer.similarity.similarity_cache_config import (
+    DEFAULT_DATA_RANGE,
     MIN_RESIZED_IMAGE_RECV_BUFFER_SIZE,
     SimilarityCacheConfig,
 )
 from vllm_ascend.distributed.ec_transfer.similarity.similarity_index import (
     SimilarityCacheItem,
+)
+from vllm_ascend.distributed.ec_transfer.similarity.ssim import (
+    build_patch_gray_plane,
+    ssim_score,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
 
@@ -784,3 +791,59 @@ def test_four_band_lookup_keeps_distance_three_boundary():
         assert sum(len(bucket) for bucket in matcher._index._phash_band_index.values()) == 2 * PHASH_NUM_BANDS
     finally:
         matcher.shutdown()
+
+
+def test_build_cache_matcher_forwards_ssim_data_range_to_scoring() -> None:
+    grid = (1, 4, 4)
+    current = torch.zeros(16, 12, dtype=torch.float32)
+    candidate = torch.full((16, 12), 0.01, dtype=torch.float32)
+    current_gray = build_patch_gray_plane(current, grid, merge_size=2)
+    candidate_gray = build_patch_gray_plane(candidate, grid, merge_size=2)
+    assert current_gray is not None and candidate_gray is not None
+
+    custom_data_range = 1.0
+    expected_default = ssim_score(current_gray, candidate_gray, data_range=DEFAULT_DATA_RANGE)
+    expected_custom = ssim_score(current_gray, candidate_gray, data_range=custom_data_range)
+    assert expected_default is not None and expected_custom is not None
+    assert expected_custom < expected_default
+
+    with ExitStack() as stack:
+        default_matcher = build_cache_matcher(
+            MagicMock(),
+            SimilarityCacheConfig(enabled=True, matcher="phash_ssim"),
+            merge_size=2,
+            model_id="test-model",
+        )
+        stack.callback(default_matcher.shutdown)
+        custom_matcher = build_cache_matcher(
+            MagicMock(),
+            SimilarityCacheConfig(enabled=True, matcher="phash_ssim", ssim_data_range=custom_data_range),
+            merge_size=2,
+            model_id="test-model",
+        )
+        stack.callback(custom_matcher.shutdown)
+
+        assert isinstance(default_matcher, PhashSSIMCacheMatcher)
+        assert isinstance(custom_matcher, PhashSSIMCacheMatcher)
+        resized_key = custom_matcher._tensor_store.get_resized_key("candidate", grid, candidate.shape, candidate.dtype)
+        request = ResizedTensorLoadRequest(0, resized_key, candidate.nbytes)
+
+        default_scores = default_matcher._tensor_store.calculate_ssim_results(current, [candidate], [request])
+        custom_scores = custom_matcher._tensor_store.calculate_ssim_results(current, [candidate], [request])
+
+        assert len(default_scores) == 1 and default_scores[0][1] == "candidate"
+        assert len(custom_scores) == 1 and custom_scores[0][1] == "candidate"
+        assert default_scores[0][0] == pytest.approx(expected_default)
+        assert custom_scores[0][0] == pytest.approx(expected_custom)
+        assert custom_scores[0][0] != pytest.approx(default_scores[0][0])
+
+
+@pytest.mark.parametrize("invalid_data_range", [0, -1.0, True, "2.0", float("nan"), float("inf")])
+def test_memcache_resized_store_rejects_invalid_ssim_data_range(invalid_data_range: object) -> None:
+    with pytest.raises(ValueError, match="ssim_data_range"):
+        MemcacheResizedTensorStore(
+            MagicMock(),
+            2,
+            "test-model",
+            ssim_data_range=invalid_data_range,  # type: ignore[arg-type]
+        )

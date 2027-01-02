@@ -98,6 +98,7 @@ def _build_phash_ssim(
         merge_size,
         model_id,
         config.resized_image_recv_buffer_size,
+        ssim_data_range=config.ssim_data_range,
     )
     return PhashSSIMCacheMatcher(
         backend,
