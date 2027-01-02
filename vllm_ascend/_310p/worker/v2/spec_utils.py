@@ -233,9 +233,9 @@ def greedy_rejection_sample_cpu(
     )
 
 
-def _draw_uniform(generator: torch.Generator | None, device: torch.device) -> float:
+def _draw_uniform(generator: torch.Generator | None, device: torch.device) -> torch.Tensor:
     uniform = torch.rand((1,), dtype=torch.float32, device=device, generator=generator)
-    return float(uniform.clamp_min_(_UNIFORM_TINY).item())
+    return uniform.clamp_min_(_UNIFORM_TINY)
 
 
 def _sample_from_probs_row(probs_row: torch.Tensor, generator: torch.Generator | None) -> int:
@@ -273,7 +273,7 @@ def probabilistic_rejection_sample_cpu(
 
     # Softmax once on-device; per-step gathers stay cheap for small K.
     probs = torch.softmax(target_logits, dim=-1, dtype=torch.float32)
-    target_argmax_cpu = target_logits.argmax(dim=-1).to(dtype=torch.int32).detach().cpu().numpy()
+    target_argmax_cpu = None
     draft_cpu = draft_sampled_cpu.to(dtype=torch.int32).numpy()
 
     for batch_idx in range(num_reqs):
@@ -283,6 +283,9 @@ def probabilistic_rejection_sample_cpu(
             continue
         req_state_idx = int(idx_mapping_np[batch_idx])
         is_greedy = float(temperature_np[req_state_idx]) < _SAMPLING_EPS
+        # Only mixed batches need the target reduction and its device-to-host copy.
+        if is_greedy and target_argmax_cpu is None:
+            target_argmax_cpu = target_logits.argmax(dim=-1).to(dtype=torch.int32).detach().cpu().numpy()
         gen = source_generators.get(req_state_idx)
 
         accepted = 0
@@ -309,14 +312,16 @@ def probabilistic_rejection_sample_cpu(
                     sampled_cpu[batch_idx, accepted] = _sample_from_probs_row(row, gen)
                     accepted += 1
                     break
-                p_draft = float(probs[logit_idx, draft_token].item())
+                # Transfer one decision instead of reading both FP32 operands.
+                p_draft = probs[logit_idx, draft_token]
                 u = _draw_uniform(gen, target_logits.device)
-                if u < p_draft:
+                if (u < p_draft).item():
                     sampled_cpu[batch_idx, accepted] = draft_token
                     accepted += 1
                     continue
-                # Reject: sample recovered token from residual (zero draft mass).
-                row = probs[logit_idx].clone()
+                # This private softmax row is consumed once. The sampler already
+                # clones the residual before dividing it by the noise.
+                row = probs[logit_idx]
                 row[draft_token] = 0.0
                 sampled_cpu[batch_idx, accepted] = _sample_from_probs_row(row, gen)
                 accepted += 1
@@ -328,9 +333,7 @@ def probabilistic_rejection_sample_cpu(
             accepted += 1
             break
 
-        if accepted == 0:
-            sampled_cpu[batch_idx, 0] = int(target_argmax_cpu[start])
-            accepted = 1
+        # Every nonempty span emits a recovery token or reaches the bonus row.
         num_sampled_cpu[batch_idx] = accepted
 
     return (
