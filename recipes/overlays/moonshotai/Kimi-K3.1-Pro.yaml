@@ -23,12 +23,12 @@ variants:
     extra_args: ['--quantization', ascend]
     install:
       docker:
-        command: docker pull quay.io/ascend/vllm-ascend:v0.34.0-a3
-        note: Use this image on every A3 host. For openEuler use quay.io/ascend/vllm-ascend:v0.34.0-a3-openeuler.
+        command: docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3
+        note: Use this image on every A3 host. For openEuler use quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3-openeuler.
       pip: false
     hardware_overrides:
       ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.34.0-a3
+        docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3
         docker_shm_size: 300g
         install:
           docker:
@@ -52,12 +52,12 @@ variants:
     extra_args: ['--quantization', ascend]
     install:
       docker:
-        command: docker pull quay.io/ascend/vllm-ascend:v0.34.0-a5
-        note: Use this image on every 950DT host. For openEuler use quay.io/ascend/vllm-ascend:v0.34.0-a5-openeuler.
+        command: docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
+        note: Use this image on every 950DT host. For openEuler use quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5-openeuler.
       pip: false
     hardware_overrides:
       ascend_950dt:
-        docker_image: quay.io/ascend/vllm-ascend:v0.34.0-a5
+        docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
         install:
           docker:
             vllm_version: "0.34.0"
@@ -512,7 +512,7 @@ presets:
       Set `PREFILL_NODE_1` through `PREFILL_NODE_8` and `DECODE_NODE_1`
       through `DECODE_NODE_8` to the data-network IP addresses. Set
       `IFACE_NAME` to the current host's data-network
-      interface. For openEuler, use `quay.io/ascend/vllm-ascend:v0.34.0-a3-openeuler`.
+      interface. For openEuler, use `quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3-openeuler`.
 
       Use the [A3 target checkpoint](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8)
       and the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark)
@@ -830,7 +830,7 @@ presets:
     strategy: pd_cluster
     variants: [ascend_w4a8]
     router_port: 30000
-    image: quay.io/ascend/vllm-ascend:v0.34.0-a3
+    image: quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3
     source: &kimi_pool_source
       label: Kimi K3.1 Pro §5.3 pooled PD
       href: &kimi_pool_url https://github.com/vllm-project/vllm-ascend/blob/f20ce55f0c17f54287ceec85bbf32a5bf4410a9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md?plain=1#L1503-L2410
@@ -1029,7 +1029,7 @@ presets:
     strategy: pd_cluster
     variants: [ascend_mxfp]
     router_port: 30000
-    image: quay.io/ascend/vllm-ascend:v0.34.0-a5
+    image: quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
     source: *kimi_pool_source
     select: *kimi_pool_selection
     remove_env: [VLLM_SSM_CONV_STATE_LAYOUT]
