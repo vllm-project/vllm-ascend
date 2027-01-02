@@ -37,10 +37,12 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
             raise RuntimeError("torch_profiler_dir cannot be empty.")
         msmonitor_use_daemon = False
         with_op_stack = False
+        data_simplification = True
         with suppress(RuntimeError):
             ascend_config = get_ascend_config()
             msmonitor_use_daemon = ascend_config.msmonitor_use_daemon
             with_op_stack = ascend_config.torch_npu_profiler_with_stack
+            data_simplification = ascend_config.torch_npu_profiler_data_simplification
         if msmonitor_use_daemon:
             raise RuntimeError(
                 "additional_config.msmonitor_use_daemon and torch profiler cannot be enabled at the same time."
@@ -49,6 +51,8 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
         self._trace_name = trace_name
         self._default_with_stack = bool(profiler_config.torch_profiler_with_stack and with_op_stack)
         self._with_stack_override: bool | None = None
+        self._default_data_simplification = bool(data_simplification)
+        self._data_simplification_override: bool | None = None
         self.profiler: Any = None
 
     def set_output_name(self, worker_name: str) -> None:
@@ -59,15 +63,26 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
         # An accepted session is active even before its delayed start.
         if self._active:
             return
-        if profiler_kwargs is None or "with_stack" not in profiler_kwargs:
+        if profiler_kwargs is None:
             self._with_stack_override = None
+            self._data_simplification_override = None
             return
-        with_stack = profiler_kwargs["with_stack"]
-        if not isinstance(with_stack, bool):
-            raise ValueError("profiler_kwargs.with_stack must be a boolean.")
-        self._with_stack_override = with_stack
+        if "with_stack" in profiler_kwargs:
+            with_stack = profiler_kwargs["with_stack"]
+            if not isinstance(with_stack, bool):
+                raise ValueError("profiler_kwargs.with_stack must be a boolean.")
+            self._with_stack_override = with_stack
+        else:
+            self._with_stack_override = None
+        if "data_simplification" in profiler_kwargs:
+            data_simplification = profiler_kwargs["data_simplification"]
+            if not isinstance(data_simplification, bool):
+                raise ValueError("profiler_kwargs.data_simplification must be a boolean.")
+            self._data_simplification_override = data_simplification
+        else:
+            self._data_simplification_override = None
 
-    def _create_profiler(self, with_stack: bool) -> Any:
+    def _create_profiler(self, with_stack: bool, data_simplification: bool = True) -> Any:
         profiler_config = self._profiler_config
         experimental_config = torch_npu.profiler._ExperimentalConfig(
             export_type=torch_npu.profiler.ExportType.Text,
@@ -76,7 +91,7 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
             aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
             l2_cache=False,
             op_attr=False,
-            data_simplification=True,
+            data_simplification=data_simplification,
             record_op_args=False,
             gc_detect_threshold=None,
         )
@@ -100,7 +115,12 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
     def _start(self) -> None:
         with_stack = self._with_stack_override
         self._with_stack_override = None
-        profiler = self._create_profiler(self._default_with_stack if with_stack is None else with_stack)
+        data_simplification = self._data_simplification_override
+        self._data_simplification_override = None
+        profiler = self._create_profiler(
+            self._default_with_stack if with_stack is None else with_stack,
+            self._default_data_simplification if data_simplification is None else data_simplification,
+        )
         try:
             profiler.start()
         except Exception:
@@ -134,6 +154,7 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
         super().stop()
         # A delayed session may be stopped before _start consumes its override.
         self._with_stack_override = None
+        self._data_simplification_override = None
 
     def _profiler_step(self) -> bool:
         return True
