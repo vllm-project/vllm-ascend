@@ -242,3 +242,26 @@ def test_joint_indexer_gate_and_payload(separate):
     assert launches[0]["SEPARATE_INDEXER_INPUT"] is separate
     assert payload.shape == (rows, 67)
     assert payload.dtype == torch.int32
+
+
+def test_split_qkv_rejects_conflicting_weight_offsets():
+    namespace, launches = _load_wrapper("split_qkv_rmsnorm_mrope")
+    weight = torch.zeros(256, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="fp32_unit_offset"):
+        namespace["triton_split_qkv_rmsnorm_mrope"](
+            qkv=torch.empty(1, 1536, dtype=weight.dtype),
+            q_weight=weight,
+            k_weight=weight,
+            cos_sin=torch.empty(3, 1, 64, dtype=weight.dtype),
+            num_q_heads=2,
+            num_kv_heads=1,
+            head_size=256,
+            eps=1e-6,
+            mrope_section=[11, 11, 10],
+            is_interleaved=True,
+            rope_dim=64,
+            has_gate=True,
+            weight_offset=1.0,
+            fp32_unit_offset=True,
+        )
+    assert not launches

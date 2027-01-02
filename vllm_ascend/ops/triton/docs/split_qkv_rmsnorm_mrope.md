@@ -28,6 +28,7 @@
 | `has_gate` | Attribute | Whether packed Q also contains a per-head gate |
 | `positions` | Optional input | int32/int64 `[tokens]` or `[3, tokens]` |
 | `weight_offset` | Optional attribute | Explicit offset applied to Q/K weights in their parameter dtype; defaults to zero |
+| `fp32_unit_offset` | Optional attribute | Add one to raw Q/K weights in FP32 and keep the result in FP32 for the norm multiply. Defaults to false. |
 | Return | Output | Flattened Q, K, V and Gate tensors; independent allocations |
 
 ## Constraints
@@ -38,13 +39,18 @@ contiguous BF16, and positions/cache must be on the same device. The full cache
 is nonempty BF16 `[cache_rows, rope_dim]` with contiguous rotary width. Weights
 are contiguous `[head_size]` on the QKV device in BF16, FP16 or FP32.
 
-Direct-position mode adds one to raw Q/K weights **in their parameter dtype**
+With `fp32_unit_offset=True`, pass raw Q/K weights and keep `weight_offset` at
+zero. Qwen3.5 uses this mode for BF16 norm parameters with both direct
+rotary lookup and pre-gathered rows (including MTP). The kernel adds one
+exactly once in FP32. Output dtypes are unchanged.
+
+By default, direct-position mode adds one to raw Q/K weights **in their parameter dtype**
 before normalization; legacy mode does not. Do not pass pre-offset weights to
 the direct-position mode. Positions are clamped inside the kernel and may have
 non-contiguous token/axis strides. Single-axis inputs reuse the position across
 the three rotary axes.
 
-The model integration is narrower than the shared API: enabled output gate,
+The QSA integration is narrower than the shared API: enabled output gate,
 head size 256, rotary width 64, NeoX-style interleaved sections `[11, 11, 10]`,
 and exact packed geometry. MTP layers and unsupported layouts keep the upstream
 path. Projection GEMM, KV-cache publication and sigmoid gating are not fused.
@@ -64,17 +70,24 @@ gate into the model's stable output buffer; fallback projection must still
 populate that buffer before returning.
 
 Both wrappers accept `weight_offset`. A nonzero offset is applied exactly once,
-including when direct positions are supplied. With offset zero, direct-position
-mode retains its historical implicit unit offset; gathered-cache mode retains
+including when direct positions are supplied. With both offset options at their
+defaults, direct-position mode retains its historical implicit unit offset; gathered-cache mode retains
 its historical effective-weight interpretation. QSA passes raw weights and an
-explicit unit offset. Weight addition rounds to the parameter dtype before
-normalization, matching a separately materialized Gemma norm weight.
+explicit unit offset, which rounds to the parameter dtype before normalization.
+
+The shared wrapper without a gate output buffer also accepts
+`fp32_unit_offset=True`. This option is mutually exclusive with a nonzero
+`weight_offset`. It follows the FP32 addition in vLLM's
+`GemmaRMSNorm.forward_native`. The one-token regression
+`test_qwen_mrope_fp32_unit_offset` uses an identity rotation in both lookup
+modes to check the normalization result and the unchanged V and gate tensors
+exactly.
 
 ## Origin and Differences
 
 Extends the existing shared split/norm/MRoPE operator. PR #22086 adds optional
 direct rotary lookup and in-kernel unit weight offsets, and routes eligible
-QSA model calls through it. Omitting positions preserves the legacy semantics.
+QSA model calls through it. Omitting positions and offset options preserves the legacy semantics.
 
 The wrapper uses one Triton launch entry for gathered-cache and full-cache
 inputs, containing the normalization and rotary computation. Lookup mode is
