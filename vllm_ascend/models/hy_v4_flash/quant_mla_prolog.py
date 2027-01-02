@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fuse HY4 SWA decode projections and leave rotary and C8 writes to the normal path."""
+"""HY4 SWA decode projections and in-place rotary embedding."""
 
 import torch
 import torch_npu
@@ -18,6 +18,16 @@ ACL_FORMAT_ND = 2
 ACL_FORMAT_FRACTAL_NZ = 29
 
 
+def mx_scheme(projection):
+    """Resolve the group-32 MXFP8 scheme shared by HY4 input projections."""
+    scheme = getattr(projection.quant_method, "quant_method", None)
+    if isinstance(scheme, AscendFp8BlockLinearMethod) and scheme.use_mxfp8:
+        scheme = scheme.mxfp8_method
+    if isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod) and scheme.group_size == MXFP8_GROUP_SIZE:
+        return scheme
+    return None
+
+
 def prepare(layer, previous=None):
     """Pack the verified A5 SWA layout only. Keep captured addresses on reload."""
     try:
@@ -30,12 +40,8 @@ def prepare(layer, previous=None):
         return None
     projections = (layer.q_a_proj, layer.q_b_proj, layer.kv_a_proj_with_mqa)
 
-    def scheme(p):
-        s = getattr(p.quant_method, "quant_method", None)
-        return s.mxfp8_method if isinstance(s, AscendFp8BlockLinearMethod) and s.use_mxfp8 else s
-
-    schemes = tuple(scheme(p) for p in projections)
-    if not all(isinstance(s, AscendW8A8MXFP8DynamicLinearMethod) and s.group_size == MXFP8_GROUP_SIZE for s in schemes):
+    schemes = tuple(mx_scheme(p) for p in (*projections, layer.linear_gate))
+    if any(s is None for s in schemes):
         logger.info_once("HYV4 Prolog retains native projections for a non-MXFP8 layer.")
         return None
     if any(s.dynamic_mx_quant_scale_alg != 0 for s in schemes):
@@ -76,7 +82,11 @@ def prepare(layer, previous=None):
     )
 
 
-def project(layer, hidden):
+def project(layer, hidden, positions):
+    """Return the complete rotated query, temporary KV and shared MXFP8 gate input."""
+    from vllm_ascend.device.device_op import DeviceOperator
+    from vllm_ascend.ops.triton.hy_v4_flash.mrope_factors import gather_mrope_factors
+
     state = layer._hy4_quant_prolog
     n = hidden.shape[0]
     x, scale = torch_npu.npu_dynamic_mx_quant(hidden.contiguous(), dst_type=torch.float8_e4m3fn, scale_alg=0)
@@ -97,4 +107,10 @@ def project(layer, hidden):
         norm_eps=state["eps"],
     )
     kv = state["cache"].reshape(-1, 576)[:n]
-    return q[:, :, :512], q[:, :, 512:], kv[:, :512], kv[:, 512:]
+    cache = layer.rotary_emb._match_cos_sin_cache_dtype(q)
+    cos, sin = gather_mrope_factors(cache, positions, layer._mrope_channel_bits)
+    # The partial rotary adaptor treats each token as a batch of length one.
+    cos, sin = cos.view(n, 1, 1, layer.rope_dim), sin.view(n, 1, 1, layer.rope_dim)
+    for value in (q, kv):
+        DeviceOperator.apply_partial_rotary_inplace(value, cos, sin, start=layer.latent_dim, end=layer.kv_width)
+    return q, kv, x, scale

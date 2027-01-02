@@ -11,6 +11,7 @@ from functools import partial
 from typing import Any, ClassVar, cast
 
 import torch
+import torch_npu
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend, CacheOnlyAttentionImpl
@@ -198,14 +199,12 @@ class FlashAttentionBackend(CacheOnlyAttentionBackend):
 
 class FlashAttentionImpl(CacheOnlyAttentionImpl):
     @staticmethod
-    def forward_paged(
-        layer, meta, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, *, reuse_prefill_output=False
-    ):
+    def forward_paged(layer, meta, hidden, q_c, q, q_pe, kv_c, k_pe, positions, out, *, reuse_prefill_output=False):
         cache = layer.kv_cache.view(-1, layer.cache_width)
         block_size = layer.kv_cache.shape[2]
         num_tokens = meta.query_start_loc[-1]
         if not num_tokens:
-            return out
+            return out.zero_()
         snapshot = layer.topk_snapshot
         if snapshot is not None:
             snapshot[:num_tokens].fill_(-1)
@@ -250,7 +249,7 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
             from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_expanded_window
 
             value = attend_expanded_window(
-                q_nope[:num_tokens],
+                q[:num_tokens],
                 q_pe[:num_tokens],
                 cache,
                 meta,
@@ -267,10 +266,12 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                     return value
                 out[:num_tokens].copy_(value)
                 return out
-        query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
+        if q_pe is None:
+            query, wv = q[:num_tokens], layer._decode_value_projection
+        else:
+            query, wv = layer._absorb_query(q[:num_tokens], q_pe[:num_tokens])
         if full_graph:
-            _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out)
-            return out
+            return _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out)
 
         if keys is not None and layer.incremental_index_pool:
             layer._update_index_pool(cache, block_size, meta, keys, positions)
@@ -1115,12 +1116,17 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         from .flashmla import attend_window, window_plan
 
         plan = window_plan(layer, meta, num_tokens, query.device)
-        context = attend_window(layer, meta, query, plan=plan)
-        value = _head_bmm(context, wv)
-        out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
-        out[:num_tokens].masked_fill_(plan.write_slots[:, None] < 0, 0)
+        heads = attend_window(layer, meta, query, plan=plan)
+        value = torch_npu.npu_transpose_batchmatmul(heads, wv, perm_x1=(0, 1, 2), perm_y=(1, 0, 2))
+        value = value.reshape_as(out[:num_tokens])
+        value.masked_fill_(plan.write_slots[:, None] < 0, 0)
         logger.info_once("HYV4 Flash uses public FlashMLA BAND attention with a persistent decode cache.")
-        return
+        if num_tokens == out.shape[0]:
+            return value
+        out[:num_tokens].copy_(value)
+        out[num_tokens:].zero_()
+        return out
+    out.zero_()
     geometry = {}
     if layer.use_pd_decode:
         # Cache only read-only tensors within this forward and stream.
@@ -1176,7 +1182,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         if snapshot is not None:
             snapshot[:num_tokens, :window].copy_(selected.flatten(0, 1))
         logger.info_once("HYV4 Flash uses compact CANN C8 attention for sliding-window Decode.")
-        return
+        return out
     shared_positions = None
     if (
         layer.share_swa_c8_reads
@@ -1235,7 +1241,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                 torch.index_select(history, 0, window_rows, out=target)
         layer._attend_decoded(query, selected, rows, wv, out[:num_tokens])
         out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
-        return
+        return out
 
     score_groups = (
         layer.indexer is not None
@@ -1506,7 +1512,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             context = _compact_c8_context(layer, query, cache, tables, block_size, selected, preserve_gaps=use_pki)
         value = _head_bmm(context, wv)
         out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
-        return
+        return out
     compact_sparse = (
         layer.use_pd_decode
         and layer.native_decode_attention
@@ -1601,6 +1607,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     if shared_positions is not None:
         # Inactive queries may overlap live KV rows in the unfolded view.
         out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
+    return out
 
 
 def _dense_decode_candidates(visible, width):

@@ -79,10 +79,10 @@ from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import head_bmm as _head_bmm
 from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_packed_cache_rows
 from vllm_ascend.quantization.methods.base import PreparedLinearInput as _PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
-from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from vllm_ascend.utils import attention_calculation_stream, maybe_trans_nz, npu_stream_switch
 
+from . import quant_mla_prolog
 from .attention_backend import FlashAttentionBackend, FlashAttentionImpl, get_flash_attention_metadata
 from .attention_backend import FlashAttentionMetadata as FlashAttentionMetadata
 from .attention_backend import FlashMetadataBuilder as FlashMetadataBuilder
@@ -999,7 +999,11 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             is_neox_style=False,
         )
         self._mrope_channel_bits = None
-        if self.use_eager_prefill_rotary and HAS_TRITON and getattr(self.rotary_emb, "mrope_interleaved", False):
+        if (
+            (self.use_eager_prefill_rotary or (self.use_pd_decode and self.is_window_layer))
+            and HAS_TRITON
+            and getattr(self.rotary_emb, "mrope_interleaved", False)
+        ):
             from vllm_ascend.ops.triton.hy_v4_flash.mrope_factors import mrope_channel_bits
 
             self._mrope_channel_bits = mrope_channel_bits(self.rotary_emb.mrope_section)
@@ -1175,7 +1179,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and value.shape[-1] % 64 == 0
         )
 
-    def _project_output_gate(self, hidden_states: torch.Tensor, fuse_gate: bool) -> torch.Tensor:
+    def _project_output_gate(self, hidden_states: torch.Tensor | PreparedLinearInput, fuse_gate: bool) -> torch.Tensor:
         logits = self.linear_gate(hidden_states)[0]
         return logits if fuse_gate else logits.sigmoid()
 
@@ -1247,20 +1251,21 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and is_prefill_batch(meta)
             and meta.query_start_loc[0] == 0
         )
-        quant_prolog = getattr(self, "_hy4_quant_prolog", None)
+        gate_input: torch.Tensor | PreparedLinearInput
         if (
-            quant_prolog is not None
+            self._hy4_quant_prolog is not None
             and graph_decode
             and hidden_states.dtype == torch.bfloat16
-            and 0 < hidden_states.shape[0] <= quant_prolog["slots"].numel()
+            and 0 < hidden_states.shape[0] <= self._hy4_quant_prolog["slots"].numel()
         ):
-            from .quant_mla_prolog import project
-
-            q_nope, q_pe, kv_c, k_pe = project(self, hidden_states)
+            q, kv, activation, scales = quant_mla_prolog.project(self, hidden_states, positions)
+            gate_input = PreparedLinearInput(activation, scales, hidden_states.dtype)
+            kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), dim=-1)
+            q_pe = None  # The prolog already rotated the full query.
             q_c = None
             logger.info_once("HY4 quant prolog active")
-            q = q_nope
         else:
+            gate_input = hidden_states
             q_a = None
             kv = None
             if full_prefill and hidden_states.ndim == 2 and hidden_states.dtype == torch.bfloat16:
@@ -1284,24 +1289,25 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 and 512 <= q.shape[0] <= MAX_NATIVE_PREFILL_ROTARY_ROWS
                 and (self.nope_dim, self.latent_dim, self.rope_dim) == (192, 512, 64)
             ):
-                q_nope, q_pe, kv_c, k_pe = triton_ops.pack_attention_projections(q, kv, self.rope_dim)
+                q, q_pe, kv_c, k_pe = triton_ops.pack_attention_projections(q, kv, self.rope_dim)
             else:
                 kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
-                q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
+                q, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
             kv_c = self.kv_a_layernorm(kv_c)
-        from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import pack_decode_rotary_inputs
 
-        rotary_inputs = (
-            pack_decode_rotary_inputs(q_pe, k_pe)
-            if getattr(self, "decode_data_fusions", False) and graph_decode and torch.npu.is_current_stream_capturing()
-            else None
-        )
-        if rotary_inputs is None:
-            rotary_inputs = q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous()
-        q_pe, k_pe = self._rotate_qk(positions, *rotary_inputs)
-        q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
+            from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import pack_decode_rotary_inputs
+
+            rotary_inputs = (
+                pack_decode_rotary_inputs(q_pe, k_pe)
+                if self.decode_data_fusions and graph_decode and torch.npu.is_current_stream_capturing()
+                else None
+            )
+            if rotary_inputs is None:
+                rotary_inputs = q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous()
+            q_pe, k_pe = self._rotate_qk(positions, *rotary_inputs)
+            q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
         out_shape = (q.shape[0], self.local_heads * self.v_dim)
-        out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)
+        out = hidden_states.new_empty(out_shape) if full_prefill or graph_decode else hidden_states.new_zeros(out_shape)
         fuse_gate = self.fuse_attn_output_gate and graph_decode and self._can_fuse_output_gate(out)
         prefill_overlap = self.use_cann_prefill and full_prefill and q.shape[0] >= 2048
         overlap_gate = (
@@ -1318,17 +1324,17 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             )
             gate_stream.wait_stream(main_stream)
             with npu_stream_switch(gate_stream, enabled=True):
-                hidden_states.record_stream(gate_stream)
-                gate = self._project_output_gate(hidden_states, fuse_gate)
+                gate_input.record_stream(gate_stream)
+                gate = self._project_output_gate(gate_input, fuse_gate)
 
         out = self._forward_paged(
-            hidden_states, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, reuse_prefill_output=full_prefill
+            hidden_states, q_c, q, q_pe, kv_c, k_pe, positions, out, reuse_prefill_output=full_prefill
         )
         if overlap_gate:
             main_stream.wait_stream(gate_stream)
             gate.record_stream(main_stream)
         else:
-            gate = self._project_output_gate(hidden_states, fuse_gate)
+            gate = self._project_output_gate(gate_input, fuse_gate)
 
         if fuse_gate:
             native_decode = self.native_decode_attention and is_decode_batch(meta)
@@ -1361,7 +1367,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         self,
         hidden,
         q_c,
-        q_nope,
+        q,
         q_pe,
         kv_c,
         k_pe,
@@ -1372,14 +1378,14 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
     ):
         metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict) or self.layer_name not in metadata:
-            return out
+            return out.zero_()
         wait_for_kv_layer_from_connector(self.layer_name)
         output = FlashAttentionImpl.forward_paged(
             self,
             metadata[self.layer_name],
             hidden,
             q_c,
-            q_nope,
+            q,
             q_pe,
             kv_c,
             k_pe,
@@ -1427,14 +1433,16 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 keys = (native_rms_norm(keys, norm) if is_decode_batch(meta) else norm(keys)).bfloat16()
         if use_fused_write:
             payload, scales = self._quantize_c8(kv_c[:num_tokens])
+            ring_plan = None
             if (
                 full_graph
                 and getattr(self, "flashmla_cache", None) is not None
                 and meta.flashmla_request_slots is not None
             ):
-                from .flashmla import write_cache
+                from .flashmla import seed_decode_cache, window_plan, write_cache
 
-                write_cache(self, meta, payload, k_pe[:num_tokens], scales)
+                ring_plan = window_plan(self, meta, num_tokens, cache.device)
+                seed_decode_cache(self, meta, ring_plan)
             if index_norm is not None:
                 return self.ops.write_c8_rows(
                     cache,
@@ -1459,6 +1467,8 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                     None if keys is None else keys[start:stop],
                     positions[..., start:stop],
                 )
+            if ring_plan is not None:
+                write_cache(self, meta, ring_plan)
         else:
             kv = self._pack_kv(kv_c[:num_tokens], k_pe[:num_tokens])
             write_packed_cache_rows(cache, slots, kv, keys, positions)
@@ -1691,17 +1701,9 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
 
     def _prepare_prefill_input_projection(self):
         query, kv = self.q_a_proj, self.kv_a_proj_with_mqa
-
-        def mx_scheme(layer):
-            scheme = getattr(layer.quant_method, "quant_method", None)
-            if isinstance(scheme, AscendFp8BlockLinearMethod):
-                return scheme.mxfp8_method if scheme.use_mxfp8 else None
-            return scheme
-
-        schemes = mx_scheme(query), mx_scheme(kv)
+        schemes = quant_mla_prolog.mx_scheme(query), quant_mla_prolog.mx_scheme(kv)
         if not all(
-            isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod)
-            and scheme.group_size == 32
+            scheme is not None
             and layer.bias is None
             and layer.weight.device.type == "npu"
             and layer.weight.ndim == 2
@@ -1793,10 +1795,14 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             assert self._decode_value_projection is not None
             self._decode_key_projection.copy_(wk)
             self._decode_value_projection.copy_(wv)
-        if self.use_pd_decode and self.native_decode_attention and self.is_window_layer:
-            from .quant_mla_prolog import prepare
-
-            self._hy4_quant_prolog = prepare(self, self._hy4_quant_prolog)
+        if (
+            self.use_pd_decode
+            and self.native_decode_attention
+            and self.is_window_layer
+            and is_950()
+            and self._mrope_channel_bits is not None
+        ):
+            self._hy4_quant_prolog = quant_mla_prolog.prepare(self, self._hy4_quant_prolog)
             if self._hy4_quant_prolog is not None:
                 logger.info_once("Quant MLA SWA prepared")
 
@@ -1877,3 +1883,7 @@ class PreparedLinearInput(_PreparedLinearInput):
 
     def is_contiguous(self):
         return False
+
+    def record_stream(self, stream):
+        self.quantized.record_stream(stream)
+        cast(torch.Tensor, self.scale).record_stream(stream)

@@ -1,0 +1,12 @@
+pr: 29442
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash reuses query buffers, native projection layouts and MXFP8
+      activations in sliding-window attention during graph-mode decode.
+      A pre-rebase HY4.1 Flash W4A8 benchmark on four Ascend 950DT NPUs
+      (DP4 × TP1) used virtual prefill, 131,072 input and 1,024 output tokens,
+      96% prefix hits and simulated mean DFly acceptance of 3.5 tokens per step.
+      At 1, 4 and 16 concurrent requests per NPU, mean time between streaming
+      events (ITL) fell by 2.00%, 2.64% and 2.79%, respectively, and mean time
+      per output token (TPOT) fell by 1.99%, 2.64% and 2.80%.

@@ -27,6 +27,7 @@ class WindowPlan:
     cache_lens: torch.Tensor
     block_table: torch.Tensor
     write_slots: torch.Tensor
+    write_positions: torch.Tensor
     seed_positions: torch.Tensor | None = None
     seed_slots: torch.Tensor | None = None
     schedule: torch.Tensor | None = None
@@ -130,7 +131,7 @@ def window_plan(layer, meta, num_tokens, device):
         # A clipped Q6 prefix keeps the original query positions.
         cache_lens = (lengths - origin * page - queries + used).to(torch.int32).clamp_min(0)
         cache_lens.masked_fill_(used == 0, 0)
-        plan = shared[key] = WindowPlan(cu, used, cache_lens, table, write_slots)
+        plan = shared[key] = WindowPlan(cu, used, cache_lens, table, write_slots, logical.masked_fill_(~live, -1))
         if getattr(meta, "flashmla_seed_flags", None) is not None:
             # Import history before Q1..Q6: the current writer supplies the
             # whole query group, including the first query's longer history.
@@ -146,14 +147,17 @@ def window_plan(layer, meta, num_tokens, device):
     return plan
 
 
-def write_cache(layer, meta, payload, rope, scales):
-    """Preserve the original C8 quantizer's values before BF16 attention."""
-    plan = window_plan(layer, meta, payload.shape[0], payload.device)
-    seed_decode_cache(layer, meta, plan)
-    slots = plan.write_slots
-    latent = payload.reshape(-1, scales.shape[-1], 128).float() * scales.reshape(-1, scales.shape[-1], 1)
-    rows = torch.cat((latent.flatten(1).bfloat16(), rope.reshape(-1, 64)), dim=-1)
-    write_packed_cache_rows(layer.flashmla_cache.view(-1, FLASHMLA_QK_DIM), slots, rows, None, None)
+def write_cache(layer, meta, plan):
+    """Refresh current ring rows from the C8 slots just written on this stream."""
+    cache = layer.kv_cache
+    copy_c8_rows_to_bf16(
+        cache.view(-1, cache.shape[-1]),
+        meta.block_table,
+        cache.shape[2],
+        plan.write_positions,
+        plan.write_slots.view_as(plan.write_positions),
+        layer.flashmla_cache.view(-1, FLASHMLA_QK_DIM),
+    )
 
 
 def write_packed(layer, meta, packed):
@@ -233,7 +237,7 @@ def seed_cache(layer, cache, meta, block_size):
 
 
 def attend_window(layer, meta, query, *, plan=None):
-    """Invoke the public BAND adapter with the persistent request rings."""
+    """Return the BAND adapter output in its native [heads, tokens, latent] layout."""
     if plan is None:
         plan = window_plan(layer, meta, query.shape[0], query.device)
     if plan.schedule is None:
@@ -248,4 +252,4 @@ def attend_window(layer, meta, query, *, plan=None):
         metadata=plan.schedule,
         attn_mask=layer.flashmla_mask,
     )
-    return output.transpose(0, 1)
+    return output

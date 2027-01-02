@@ -2444,16 +2444,3 @@ def test_fused_decode_keypool_reuses_rope_factors_across_layers(monkeypatch):
     expected_other = torch.cat(position_factors(second, other_positions[::4], False, True), dim=-1)
     torch.testing.assert_close(second.encode_keys(raw, other_positions, decode_factor_cache=other), expected_other)
     assert evaluated == [first, second]
-
-
-def test_quant_swa_does_not_absorb_query_twice():
-    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
-    torch.nn.Module.__init__(layer)
-    layer._hy4_quant_prolog = {}
-    layer.latent_dim = 512
-    layer._decode_key_projection = torch.empty(2, 192, 512)
-    layer._decode_value_projection = torch.empty(2, 512, 256)
-    latent, rotary = torch.randn(3, 2, 512), torch.randn(3, 2, 64)
-    query, value = layer._absorb_query(latent, rotary)
-    assert torch.equal(query, torch.cat((latent, rotary), dim=-1))
-    assert value is layer._decode_value_projection
