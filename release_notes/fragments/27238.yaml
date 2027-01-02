@@ -1,0 +1,9 @@
+pr: 27238
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Qwen4Exp MTP draft cache configuration detaching from the live shared
+      CacheConfig when ReplaySSM or KDA RecoverSSM is enabled, preventing stale
+      hybrid block_size values during KV-cache planning.
+    model: qwen4-exp
+    hardware: [A2, A3]
