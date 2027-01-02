@@ -195,6 +195,85 @@ def test_failed_unregister_retains_host_owner_for_safe_retry(monkeypatch):
     assert events == ["close", "close"]
 
 
+def test_unpin_tensor_quiesce_failure_keeps_mapping(monkeypatch):
+    """OH-01: a failed/negative quiesce must not close the mapping (fail closed)."""
+    events: list[object] = []
+
+    class Registration:
+        def __init__(self, allocation):
+            self.tensor = allocation
+            self.device = torch.device("cpu")
+
+        def close(self):
+            events.append("close")
+
+    monkeypatch.setattr(host_pool, "MappedHostTensor", Registration)
+    from vllm_ascend.hisparse import decode_host_task
+
+    backend = AscendHiSparseBackend()
+    tensor = torch.empty(8, dtype=torch.uint8)
+    backend.pin_tensor(tensor)
+    registration = tensor._hisparse_registration
+
+    # quiesce returns a negative failure: no close, registration kept.
+    monkeypatch.setattr(decode_host_task, "quiesce", lambda device=None: -1)
+    with pytest.raises(RuntimeError, match="quiesce did not drain"):
+        backend.unpin_tensor(tensor)
+    assert events == []
+    assert tensor._hisparse_registration is registration
+
+    # quiesce raises: same fail-closed behavior, exception chained.
+    def _raise(device=None):
+        raise RuntimeError("dma sync failed")
+
+    monkeypatch.setattr(decode_host_task, "quiesce", _raise)
+    with pytest.raises(RuntimeError, match="quiesce did not drain"):
+        backend.unpin_tensor(tensor)
+    assert events == []
+    assert tensor._hisparse_registration is registration
+
+    # A callback still in flight after synchronize (positive count) also keeps
+    # the mapping pinned.
+    monkeypatch.setattr(decode_host_task, "quiesce", lambda device=None: 2)
+    with pytest.raises(RuntimeError, match="quiesce did not drain"):
+        backend.unpin_tensor(tensor)
+    assert events == []
+    assert tensor._hisparse_registration is registration
+
+    # Retry once the drain succeeds: close, registration retired.
+    monkeypatch.setattr(decode_host_task, "quiesce", lambda device=None: 0)
+    backend.unpin_tensor(tensor)
+    assert events == ["close"]
+    assert not hasattr(tensor, "_hisparse_registration")
+
+
+def test_unpin_tensor_quiesce_exception_keeps_mapping(monkeypatch):
+    """OH-01: quiesce raising is not swallowed into a failing-open close."""
+    events: list[object] = []
+
+    class Registration:
+        def __init__(self, allocation):
+            self.tensor = allocation
+            self.device = torch.device("cpu")
+
+        def close(self):
+            events.append("close")
+
+    monkeypatch.setattr(host_pool, "MappedHostTensor", Registration)
+    from vllm_ascend.hisparse import decode_host_task
+
+    monkeypatch.setattr(decode_host_task, "quiesce", lambda device=None: (_ for _ in ()).throw(RuntimeError("boom")))
+    backend = AscendHiSparseBackend()
+    tensor = torch.empty(8, dtype=torch.uint8)
+    backend.pin_tensor(tensor)
+    registration = tensor._hisparse_registration
+    with pytest.raises(RuntimeError, match="quiesce did not drain") as excinfo:
+        backend.unpin_tensor(tensor)
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+    assert events == []
+    assert tensor._hisparse_registration is registration
+
+
 @pytest.fixture
 def shared_offload_sdk(monkeypatch):
     import sys

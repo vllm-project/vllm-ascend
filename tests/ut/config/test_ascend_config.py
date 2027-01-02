@@ -44,6 +44,7 @@ from vllm_ascend.ascend_config import (
     DyntraLBConfig,
     EplbConfig,
     FinegrainedTPConfig,
+    HisparseCpuGatherConfig,
     KVPPConfig,
     LogFileConfig,
     QuantizedAllReduceConfig,
@@ -3557,3 +3558,40 @@ class TestEplbConfig(TestBase):
 
         self.assertEqual(ascend_config.eplb_config, EplbConfig(load_collection_phase="prefill"))
         self.assertEqual(test_vllm_config.additional_config, additional_config)
+
+
+class TestHisparseCpuGatherConfig(TestBase):
+    """The decode HostTask switch is opt-in and rejects unknown keys."""
+
+    def test_defaults_to_off(self):
+        config = HisparseCpuGatherConfig()
+        self.assertFalse(config.decode)
+        ascend = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
+        self.assertFalse(ascend.hisparse_cpu_gather.decode)
+
+    def test_lax_bool_and_unknown_key(self):
+        self.assertTrue(HisparseCpuGatherConfig(decode="true").decode)  # type: ignore[arg-type]
+        self.assertFalse(HisparseCpuGatherConfig(decode="false").decode)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            HisparseCpuGatherConfig(enabled=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            HisparseCpuGatherConfig(decode=True, engine="hosttask")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            HisparseCpuGatherConfig(decode_scope="all")  # type: ignore[arg-type]
+
+    def test_parses_from_additional_config(self):
+        decode_only = AscendConfig(
+            sparse_kv_offload_config=SparseKVOffloadConfig(),
+            hisparse_cpu_gather={"decode": True},  # type: ignore[arg-type]
+        )
+        self.assertTrue(decode_only.hisparse_cpu_gather.decode)
+        with self.assertRaises(ValueError):
+            AscendConfig(
+                sparse_kv_offload_config=SparseKVOffloadConfig(),
+                hisparse_cpu_gather={"decode": True, "unknown": 1},  # type: ignore[arg-type]
+            )
+        with self.assertRaises(ValueError):
+            AscendConfig(
+                sparse_kv_offload_config=SparseKVOffloadConfig(),
+                hisparse_cpu_gather={"decode": True, "decode_scope": "followers"},  # type: ignore[arg-type]
+            )

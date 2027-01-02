@@ -143,7 +143,9 @@ class MemFabricSharedHostRegion:
         if registered_size != pool_size or not device_ptr:
             raise RuntimeError("MemFabric shared Host mapping differs from the initialized pool")
         if not leader:
-            # Metadata-only view: SDK import supplies device access, not a follower CPU mapping.
+            # The SDK maps the shared Host pool into every local worker at the
+            # same virtual address (shared memfd, read/write), so followers can
+            # use the broadcast address for CPU access as well as the local DVA.
             buffer = (ctypes.c_ubyte * pool_size).from_address(address)
             owner = torch.frombuffer(buffer, dtype=torch.int8)
             # Legacy VMM imports expose the common VA; mapped Host pools need a local DVA lookup.
