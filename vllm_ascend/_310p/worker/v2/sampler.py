@@ -73,7 +73,7 @@ class Ascend310PSampler:
         seeds_gpu = torch.zeros(max_num_reqs, dtype=torch.int64, device=device)
         top_k_gpu = torch.full(
             (max_num_reqs,),
-            fill_value=max(self.vocab_size, 1),
+            fill_value=self.vocab_size,
             dtype=torch.int32,
             device=device,
         )
@@ -86,7 +86,7 @@ class Ascend310PSampler:
         self.seeds_cpu = torch.zeros(max_num_reqs, dtype=torch.int64, device="cpu")
         self.top_k_cpu = torch.full(
             (max_num_reqs,),
-            fill_value=max(self.vocab_size, 1),
+            fill_value=self.vocab_size,
             dtype=torch.int32,
             device="cpu",
         )
@@ -114,7 +114,7 @@ class Ascend310PSampler:
             self.draft_temperature_cpu = torch.zeros_like(self.temperature_cpu)
             self.sampling_states.draft_temperature = SimpleNamespace(gpu=torch.zeros_like(temperature_gpu))
         self._temperature_np = np.zeros(max_num_reqs, dtype=np.float32)
-        self._top_k_np = np.full(max_num_reqs, fill_value=max(self.vocab_size, 1), dtype=np.int32)
+        self._top_k_np = np.full(max_num_reqs, fill_value=self.vocab_size, dtype=np.int32)
         self._top_p_np = np.ones(max_num_reqs, dtype=np.float32)
         self._min_p_np = np.zeros(max_num_reqs, dtype=np.float32)
         self._repetition_penalty_np = np.ones(max_num_reqs, dtype=np.float32)
@@ -162,13 +162,9 @@ class Ascend310PSampler:
         temperature = float(sampling_params.temperature)
         top_p = float(sampling_params.top_p)
         top_k = int(sampling_params.top_k)
-        if self.vocab_size <= 0:
-            # Late-bind from logits on first sample if caller omitted vocab_size.
-            vocab_size = max(top_k, 1)
-        else:
-            vocab_size = self.vocab_size
-        if top_k <= 0 or top_k > vocab_size:
-            top_k = vocab_size
+        # Keep zero as the unrestricted sentinel until the first logits supply the vocabulary size.
+        if top_k <= 0 or (self.vocab_size > 0 and top_k > self.vocab_size):
+            top_k = self.vocab_size
 
         self._temperature_np[req_idx] = temperature
         self._top_p_np[req_idx] = top_p
@@ -256,11 +252,10 @@ class Ascend310PSampler:
             return
         self.vocab_size = int(vocab_size)
         self.sampling_states.vocab_size = self.vocab_size
-        # Replace unset top_k defaults (initialized to 1 when vocab was unknown).
-        unset = self._top_k_np <= 1
+        unset = (self._top_k_np <= 0) | (self._top_k_np > self.vocab_size)
         self._top_k_np[unset] = self.vocab_size
         self.top_k_cpu[unset] = self.vocab_size
-        self.sampling_states.top_k.gpu[unset] = self.vocab_size
+        self.sampling_states.top_k.gpu.copy_(self.top_k_cpu, non_blocking=True)
 
     def needs_cpu_token_history(self, idx_mapping_np: np.ndarray) -> bool:
         return bool(np.any(self._use_penalty[idx_mapping_np]) or np.any(self._use_bad_words[idx_mapping_np]))
