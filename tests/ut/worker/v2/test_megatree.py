@@ -137,6 +137,7 @@ def test_history_tracks_nodes_not_accepted_length():
 
 
 def test_sample_commits_current_tree_batch_once():
+    from vllm_ascend.utils import vllm_version_is
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
     batch = object()
@@ -144,13 +145,16 @@ def test_sample_commits_current_tree_batch_once():
     runner = Mock(spec_tree=object())
     runner._sample_impl.return_value = result
     assert NPUModelRunner.sample(runner, None, batch, None) is result
-    assert runner.mock_calls == [
-        call._sample_impl(None, batch, None),
-        call.speculator.commit_spec_tree(batch, result[1]),
-    ]
+    expected = [call._sample_impl(None, batch, None)]
+    if vllm_version_is("0.36.0"):
+        expected.append(call.speculator.commit_spec_tree(batch, result[1]))
+    assert runner.mock_calls == expected
     runner.spec_tree = None
     assert NPUModelRunner.sample(runner, None, batch, None) is result
-    runner.speculator.commit_spec_tree.assert_called_once()
+    if vllm_version_is("0.36.0"):
+        runner.speculator.commit_spec_tree.assert_called_once()
+    else:
+        runner.speculator.commit_spec_tree.assert_not_called()
 
 
 def test_tree_commit_shares_sampler_path_until_next_step():
@@ -248,7 +252,7 @@ def spec():
 def test_propose_compacts_before_dflash_and_publishes_new_parents(spec):
     from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
-    spec.spec_tree_parents = torch.full((2, 4), -1, dtype=torch.int32)
+    spec.tree_parents_by_req = torch.full((2, 4), -1, dtype=torch.int32)
     spec._parents = torch.tensor([[-1, 0, 0, 2]], dtype=torch.int32)
     batch = NS(
         num_reqs=1,
@@ -267,7 +271,7 @@ def test_propose_compacts_before_dflash_and_publishes_new_parents(spec):
     with patch.object(DFlash2Speculator, "propose", side_effect=propose):
         state = torch.zeros(1)
         spec.propose(batch, {}, {}, torch.arange(4), [torch.arange(4) + 10], *([state] * 6), num_speculative_tokens=3)
-    assert spec.spec_tree_parents.tolist() == [[-1] * 4, [-1, 0, 0, 2]]
+    assert spec.tree_parents_by_req.tolist() == [[-1] * 4, [-1, 0, 0, 2]]
 
 
 def test_conv_history_fits_standard_dflash_state():

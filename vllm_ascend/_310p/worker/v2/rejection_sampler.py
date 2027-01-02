@@ -11,7 +11,6 @@ import torch
 from vllm.config import SpeculativeConfig
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
-from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch
 from vllm_ascend._310p.worker.v2.sample.logprob import gather_logprobs
@@ -23,12 +22,18 @@ from vllm_ascend._310p.worker.v2.spec_utils import (
     get_num_sampled_and_rejected_cpu,
     probabilistic_rejection_sample_cpu,
 )
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.36.0"):
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler as ChainRejectionSampler
+else:
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import ChainRejectionSampler
 
 _SAMPLING_EPS = 1e-5
 PLACEHOLDER_TOKEN_ID = -1
 
 
-class RejectionSampler310V2(RejectionSampler):
+class RejectionSampler310V2(ChainRejectionSampler):
     """MTP rejection sampler for 310P MRv2.
 
     - ``temperature≈0``: greedy argmax verify on NPU.

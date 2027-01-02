@@ -46,7 +46,7 @@ def _make_config(method: str, speculator_class: str | None, *, custom_method: st
             method=method,
             enforce_eager=None,
             custom_method=custom_method,
-            speculator_config=SimpleNamespace(speculator_class=speculator_class),
+            speculator_config=SimpleNamespace(speculator_class=speculator_class, drafts_trees=False),
         ),
     )
 
@@ -388,7 +388,11 @@ def custom_speculators(monkeypatch):
     class DummyBaseSpeculator:
         pass
 
+    class DummyDraftModelSpeculator(DummyBaseSpeculator):
+        pass
+
     base_mod.BaseSpeculator = DummyBaseSpeculator
+    base_mod.DraftModelSpeculator = DummyDraftModelSpeculator
     monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.spec_decode.speculator", base_mod)
 
     class CustomNoReqStates(DummyBaseSpeculator):

@@ -134,8 +134,15 @@ def test_capture_without_dummy_scope_keeps_existing_layout(buffers):
 
 
 def test_dummy_batch_uses_upstream_active_rows_and_preserves_padding(buffers):
-    with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+    chain = torch.tensor([[-1, 0]], dtype=torch.int32).repeat(16, 1)
+    with (
+        patch.object(buffers, "spec_tree_chain", chain, create=True),
+        patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
+    ):
         batch = AscendInputBatch.make_dummy(4, 7, buffers, uniform_token_count=2)
+    assert batch.spec_tree_parents is not None
+    assert batch.spec_tree_parents.data_ptr() == chain.data_ptr()
+    assert batch.spec_tree_parents.shape == (4, 2)
 
     assert (batch.num_reqs, batch.num_tokens) == (3, 6)
     assert (batch.num_reqs_after_padding, batch.num_tokens_after_padding) == (4, 7)
