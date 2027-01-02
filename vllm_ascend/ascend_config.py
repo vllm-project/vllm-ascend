@@ -398,7 +398,9 @@ def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.exp
 # Keys of additional_config.eplb_config (and of its stair_config) that the
 # Model Runner V2 EPLB supports. Any other key is warned about and left out of
 # the typed config.
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
+_V2_EPLB_CONFIG_FIELDS = frozenset(
+    {"load_collection_phase", "mode", "expert_placement_path", "stair_config", "auto_peak_to_mean_threshold"}
+)
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 
@@ -409,9 +411,10 @@ class EplbConfig:
     # Restricts which batch phase contributes to the upstream EPLB expert-load
     # window; any prefill request marks the batch as prefill.
     load_collection_phase: str = "all"
-    mode: Literal["dynamic", "static"] = "dynamic"
+    mode: Literal["dynamic", "static", "auto"] = "dynamic"
     stair_config: StairConfig = dataclasses.field(default_factory=StairConfig)
     expert_placement_path: str | None = None
+    auto_peak_to_mean_threshold: float = Field(default=1.05, gt=1.0, allow_inf_nan=False)
 
     @classmethod
     def from_additional_config(cls, eplb_config: Any) -> EplbConfig:
@@ -1370,8 +1373,10 @@ class AscendConfig:
         if not parallel_config.enable_eplb and not is_draft_config_context():
             # Disabled drafts inherit the target-only settings below but never
             # collect EPLB load. Keep target validation strict.
-            if self.eplb_config.mode == "static":
-                raise ValueError("additional_config.eplb_config.mode='static' requires --enable-eplb.")
+            if self.eplb_config.mode != "dynamic":
+                raise ValueError(
+                    f"additional_config.eplb_config.mode={self.eplb_config.mode!r} requires --enable-eplb."
+                )
             if self.eplb_config.load_collection_phase != "all":
                 raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
             if self.eplb_config.expert_placement_path is not None:

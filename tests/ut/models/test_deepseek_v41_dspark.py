@@ -44,6 +44,7 @@ from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalL
         (False, "dynamic", True, 16),
         (True, "static", True, 16),
         (True, "dynamic", True, 0),
+        (True, "auto", True, 0),
         (True, "dynamic", False, 16),
     ],
 )

@@ -255,11 +255,28 @@ above deviate from them, and when to do the same:
 These fields may also be passed together as JSON through `--eplb-config`.
 Keep upstream fields in `--eplb-config`; Ascend EPLB fields under
 `additional_config.eplb_config` are `load_collection_phase`, `mode`,
-`expert_placement_path`, and `stair_config`.
+`auto_peak_to_mean_threshold`, `expert_placement_path`, and `stair_config`.
 
 Ascend extends the upstream `policy` field without adding a second selector.
 For example, use `--eplb-config.policy default` to run the upstream policy;
 omit it or set it to `stair` to run STAIR.
+
+### Skip planning for balanced traffic
+
+To keep collecting load but skip unnecessary planning cycles, use
+`--enable-eplb --additional-config '{"eplb_config":{"mode":"auto"}}'`.
+This works with both `stair` and `default`. The default mode remains `dynamic`.
+
+At each scheduled rearrangement, Auto EPLB computes the busiest EP rank's load
+divided by the mean rank load for each MoE layer and sampled step. It averages
+these ratios separately for each registered model. All ranks must agree to
+skip the shared cycle. A partial window, a layer with no load on a sampled
+step, or a model at or above the threshold keeps the normal planning path.
+Placement export still evaluates the current layout on skipped cycles.
+
+The default `auto_peak_to_mean_threshold` is `1.05`. Raising it skips more
+cycles and can mask individual hot layers. Compare balanced and skewed traffic
+on your deployment to account for the extra reductions at each full window.
 
 ### Static Deployment Import
 

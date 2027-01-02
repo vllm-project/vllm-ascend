@@ -42,7 +42,7 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
                 )
 
     @staticmethod
-    def _make_controller(load_collection_phase="all", log_balancedness=False, policy="stair"):
+    def _make_controller(load_collection_phase="all", log_balancedness=False, policy="stair", mode="dynamic"):
         parallel_config = SimpleNamespace(
             enable_eplb=True,
             # Explicit communicator skips the group-wide consensus, which
@@ -60,6 +60,7 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
             torch.device("cpu"),
             ascend_eplb_config=EplbConfig(
                 load_collection_phase=load_collection_phase,
+                mode=mode,
             ),
         )
         controller._has_registered_models = True
@@ -83,6 +84,26 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
 
         self.assertIsInstance(default_controller.eplb_policy, DefaultEplbPolicy)
         self.assertIsInstance(stair_controller.eplb_policy, StairEplbPolicy)
+
+    def test_auto_default_policy_records_samples_without_placement_export(self):
+        controller = self._make_controller(policy="default", mode="auto", load_collection_phase="prefill")
+        controller.set_batch_phase(False)
+        with (
+            patch("vllm.distributed.eplb.eplb_state.CpuGpuEvent"),
+            patch("torch.accelerator.current_device_index", return_value=0),
+        ):
+            controller.prepare_load()
+        state = controller.state
+        state.should_record_tensor = torch.tensor(False)
+        with (
+            patch.object(state, "prepare_forward"),
+            patch.object(state, "_should_record_current_step", return_value=True),
+        ):
+            controller.prepare_forward(object(), 7)
+        self.assertEqual(state.auto_threshold, 1.05)
+        self.assertTrue(state._tracks_load_sample_axis)
+        self.assertTrue(state._is_load_sampling_step)
+        self.assertTrue(state._should_collect_local_load)
 
     def test_setup_from_mapping_uses_current_upstream_contract(self):
         controller = self._make_controller()
@@ -234,6 +255,7 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
                 enable_elastic_ep=enable_elastic_ep,
             ):
                 state = self._make_state()
+                state.auto_threshold = 1.05
                 state.parallel_config.enable_elastic_ep = enable_elastic_ep
                 state._has_fresh_recorded_load = True
 

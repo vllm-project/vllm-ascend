@@ -743,7 +743,7 @@ class TestAscendConfig(TestBase):
         # A static config without a placement path is rejected in
         # AscendConfig.derive_and_validate, where --enable-eplb is known.
         invalid_cases: tuple[dict[str, Any], ...] = (
-            {"mode": "auto"},
+            {"mode": "unknown"},
             {"expert_placement_path": ""},
             {"expert_placement_path": "   "},
             {"expert_placement_path": ".json"},
@@ -753,6 +753,14 @@ class TestAscendConfig(TestBase):
         for kwargs in invalid_cases:
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 EplbConfig(**kwargs)
+
+    def test_eplb_auto_threshold(self):
+        self.assertEqual(EplbConfig(mode="auto").auto_peak_to_mean_threshold, 1.05)
+        config = EplbConfig.from_additional_config({"mode": "auto", "auto_peak_to_mean_threshold": 1.125})
+        self.assertEqual(config.auto_peak_to_mean_threshold, 1.125)
+        for threshold in (0.9, 1.0, math.inf, math.nan, True):
+            with self.subTest(threshold=threshold), self.assertRaisesRegex(ValueError, "auto_peak_to_mean_threshold"):
+                EplbConfig(mode="auto", auto_peak_to_mean_threshold=threshold)
 
     def test_eplb_load_collection_phase_validation(self):
         self.assertEqual(
@@ -3376,7 +3384,7 @@ class TestEplbConfig(TestBase):
                 elif failure == "missing_path":
                     fields.pop("expert_placement_path")
                 elif failure == "bad_mode":
-                    fields["mode"] = "auto"
+                    fields["mode"] = "unknown"
                 elif failure == "bad_json":
                     fields["expert_placement_path"] = "/tmp/.json"
                 else:
@@ -3388,6 +3396,7 @@ class TestEplbConfig(TestBase):
         config = self._vllm_config(enable_eplb=False)
         for fields in (
             {"mode": "static", "expert_placement_path": "deployment.json"},
+            {"mode": "auto"},
             {"load_collection_phase": "prefill"},
             {"expert_placement_path": "/tmp/placement.json"},
         ):

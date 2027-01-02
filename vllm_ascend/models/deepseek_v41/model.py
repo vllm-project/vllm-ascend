@@ -295,7 +295,7 @@ class DeepseekV41MoE(nn.Module):
         ascend_config = get_ascend_config()
         self.enable_eplb = parallel_config.enable_eplb
         self.n_redundant_experts = parallel_config.eplb_config.num_redundant_experts
-        if is_draft_layer and is_deepgemm_mega_moe_requested() and ascend_config.eplb_config.mode == "dynamic":
+        if is_draft_layer and is_deepgemm_mega_moe_requested() and ascend_config.eplb_config.mode != "static":
             # The DeepGEMM draft keeps its checkpoint placement during target migration.
             self.enable_eplb = False
             self.n_redundant_experts = 0

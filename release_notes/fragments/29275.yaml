@@ -1,0 +1,7 @@
+pr: 29275
+entries:
+  - category: feature
+    text: >-
+      With EPLB enabled, set `additional_config.eplb_config.mode` to `"auto"`
+      to skip expert placement planning and weight transfers when all registered
+      models have balanced load. The default mode remains `"dynamic"`.
