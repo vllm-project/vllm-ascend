@@ -351,14 +351,22 @@ class TestC8MXFPQfaQueryPlan(TestBase):
                 )
 
     def test_prefill_keeps_the_scale_in_tnd_untouched(self):
-        # G=4, so a 21-token query crosses the operator's G*Q_S boundary.
-        seen = self._forward([0, 21], max_query_len=21)
+        # G=4, so a 33-token query crosses the operator's G*Q_S boundary.
+        seen = self._forward([0, 33], max_query_len=33)
         self.assertEqual(seen["layout"], "TND")
         self.assertIs(seen["scale"], seen["source_scale"])
 
+    def test_eight_token_verification_with_sixteen_query_heads_per_kv_head(self):
+        self.impl.num_kv_heads = 1
+        scale = torch.arange(56 * 16 * 4 * 2).to(torch.uint8).view(56, 16, 4, 2)
+        reordered, layout = self.impl._qfa_query_scale_for_layout(scale, 8)
+        self.assertEqual(layout, "N2TGD")
+        self.assertTrue(torch.equal(reordered[0], scale))
+        self.assertEqual(self.impl._qfa_query_scale_for_layout(scale, 9)[1], "TND")
+
     def test_boundary_value_still_takes_the_decode_layout(self):
-        # G*Q_S == 80 exactly; the operator doc recommends N2TGD at or below.
-        self.assertEqual(self._forward([0, 20], max_query_len=20)["layout"], "N2TGD")
+        # G=4 and Q_S=32 reach the inclusive limit of 128.
+        self.assertEqual(self._forward([0, 32], max_query_len=32)["layout"], "N2TGD")
 
     def test_mtp_verify_queries_take_the_decode_layout(self):
         # MTP verify steps are SpecDecoding with 1+spec query tokens each;
