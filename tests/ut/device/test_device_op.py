@@ -707,7 +707,7 @@ def test_a5_part1_defaults_to_fp8_writer():
     writer.assert_called_once_with("fp8", kv, slot, key_cache, scale_cache)
 
 
-def test_a5_part1_uses_explicit_format():
+def test_a5_part1_uses_explicit_packaged_writer_format():
     kv = torch.zeros((1, 128), dtype=torch.bfloat16)
     key_cache = torch.zeros((1, 1, 1, 64), dtype=torch.uint8)
     scale_cache = torch.zeros((1, 1, 1, 4), dtype=torch.uint8)
@@ -719,9 +719,248 @@ def test_a5_part1_uses_explicit_format():
             None,
             slot,
             indexer_scale_cache=scale_cache,
-            indexer_kv_format="fp8",
+            indexer_kv_format="mxfp4",
         )
-    writer.assert_called_once_with("fp8", kv, slot, key_cache, scale_cache)
+    writer.assert_called_once_with("mxfp4", kv, slot, key_cache, scale_cache)
+
+
+def test_a5_part1_writes_hif4_values_and_defers_scales_to_part3():
+    kv = torch.zeros((2, 128), dtype=torch.bfloat16)
+    key_cache = torch.zeros((1, 2, 1, 64), dtype=torch.uint8)
+    scale_cache = torch.zeros((1, 2, 1, 2), dtype=torch.float32)
+    slot = torch.tensor([0, 1], dtype=torch.int32)
+    values = torch.ones((2, 64), dtype=torch.uint8)
+    scales = torch.ones((2, 2), dtype=torch.float32)
+    with (
+        mock.patch.object(dop, "_quantize_indexer_hif4", return_value=(values, scales)) as quantize,
+        mock.patch.object(dop, "_scatter_paged_indexer_cache") as scatter,
+        mock.patch.object(dop, "_write_index_key") as writer,
+    ):
+        out_kv, out_scale = A5DeviceAdaptor.indexer_quant_scatter_part1(
+            kv,
+            key_cache,
+            None,
+            slot,
+            indexer_scale_cache=scale_cache,
+            indexer_kv_format="hif4",
+        )
+    assert out_kv is values
+    assert out_scale is scales
+    quantize.assert_called_once_with(kv)
+    scatter.assert_called_once_with(key_cache, slot, values)
+    writer.assert_not_called()
+
+
+def test_a5_part3_writes_hif4_scale_plane():
+    scale_cache = torch.zeros((1, 2, 1, 2), dtype=torch.float32)
+    slot = torch.tensor([0, 1], dtype=torch.int32)
+    scales = torch.ones((2, 1, 2), dtype=torch.float32)
+    with mock.patch.object(dop, "_scatter_paged_indexer_cache") as scatter:
+        A5DeviceAdaptor.dsa_indexer_scatter_scale_part3(scales, scale_cache, slot)
+    scatter.assert_called_once_with(scale_cache, slot, scales)
+    with mock.patch.object(dop, "_scatter_paged_indexer_cache") as scatter:
+        A5DeviceAdaptor.dsa_indexer_scatter_scale_part3(None, scale_cache, slot)
+    scatter.assert_not_called()
+
+
+def test_a5_quant_scatter_publishes_hif4_values_and_scales():
+    query = torch.zeros((2, 2, 128), dtype=torch.bfloat16)
+    key = torch.zeros((2, 128), dtype=torch.bfloat16)
+    key_cache = torch.zeros((1, 2, 1, 64), dtype=torch.uint8)
+    scale_cache = torch.zeros((1, 2, 1, 2), dtype=torch.float32)
+    slot = torch.tensor([0, 1], dtype=torch.int32)
+    q_quant = torch.zeros((2, 2, 64), dtype=torch.uint8)
+    q_scale = torch.ones((2, 2, 2), dtype=torch.float32)
+    kv_values = torch.zeros((2, 64), dtype=torch.uint8)
+    kv_scale = torch.ones((2, 2), dtype=torch.float32)
+    with (
+        mock.patch.object(A5DeviceAdaptor, "indexer_quantize_query", return_value=(q_quant, q_scale)) as quant_query,
+        mock.patch.object(A5DeviceAdaptor, "indexer_quant_scatter_part1", return_value=(kv_values, kv_scale)) as part1,
+        mock.patch.object(A5DeviceAdaptor, "dsa_indexer_scatter_scale_part3") as part3,
+    ):
+        out_q, out_q_scale, out_kv, out_kv_scale = A5DeviceAdaptor.indexer_quant_scatter(
+            query,
+            key,
+            key_cache,
+            scale_cache,
+            None,
+            slot,
+            indexer_kv_format="hif4",
+        )
+    assert out_q is q_quant
+    assert out_q_scale is q_scale
+    assert out_kv is kv_values
+    assert out_kv_scale is kv_scale
+    quant_query.assert_called_once_with(query, "hif4")
+    part1.assert_called_once_with(
+        key,
+        key_cache,
+        None,
+        slot,
+        indexer_scale_cache=scale_cache,
+        indexer_kv_format="hif4",
+    )
+    part3.assert_called_once_with(kv_scale, scale_cache, slot)
+
+
+_HIF4_PAGED_BLOCKS = 4
+_HIF4_PAGED_BLOCK_SIZE = 8
+_HIF4_HEAD_DIM = 128
+_HIF4_VALUES_PER_ROW = _HIF4_HEAD_DIM // 2
+
+
+def _hif4_paged_cache(dtype: torch.dtype, width: int) -> torch.Tensor:
+    return torch.zeros(_HIF4_PAGED_BLOCKS, _HIF4_PAGED_BLOCK_SIZE, 1, width, dtype=dtype)
+
+
+def _hif4_paged_rows(count: int) -> torch.Tensor:
+    """Distinct, non-zero packed rows so a wrongly addressed write is visible."""
+    rows = torch.arange(1, count + 1, dtype=torch.float32).reshape(count, 1, 1)
+    return rows.expand(count, 1, _HIF4_VALUES_PER_ROW).contiguous().to(torch.uint8)
+
+
+def test_hif4_scatter_lands_on_the_slot_block_and_offset():
+    cache = _hif4_paged_cache(torch.uint8, _HIF4_VALUES_PER_ROW)
+    slots = torch.tensor([0, _HIF4_PAGED_BLOCK_SIZE + 1, 3 * _HIF4_PAGED_BLOCK_SIZE + 7])
+    rows = _hif4_paged_rows(slots.numel())
+
+    dop._scatter_paged_indexer_cache(cache, slots, rows)
+
+    for slot, row in zip(slots.tolist(), rows.tolist()):
+        block, offset = divmod(slot, _HIF4_PAGED_BLOCK_SIZE)
+        assert cache[block, offset, 0].tolist() == row[0]
+    # Exactly the addressed rows moved, nothing else.
+    written = (cache != 0).any(dim=-1).any(dim=-1)
+    assert int(written.sum()) == slots.numel()
+
+
+def test_hif4_pad_slots_do_not_wrap_into_the_last_block():
+    cache = _hif4_paged_cache(torch.uint8, _HIF4_VALUES_PER_ROW)
+    slots = torch.tensor([_HIF4_PAGED_BLOCK_SIZE + 2, -1, -1])
+    rows = _hif4_paged_rows(slots.numel())
+
+    dop._scatter_paged_indexer_cache(cache, slots, rows)
+
+    # The one real token is written.
+    assert cache[1, 2, 0].tolist() == rows[0, 0].tolist()
+    # The padding rows must not have reached the last block's last row ...
+    assert int(cache[_HIF4_PAGED_BLOCKS - 1, _HIF4_PAGED_BLOCK_SIZE - 1].sum()) == 0
+    # ... nor any slot other than the one they were redirected onto.
+    written = (cache != 0).any(dim=-1).any(dim=-1)
+    assert int(written.sum()) == 1
+
+
+def test_hif4_pad_slots_keep_the_first_row_value():
+    cache = _hif4_paged_cache(torch.uint8, _HIF4_VALUES_PER_ROW)
+    slots = torch.tensor([0, -1])
+    rows = _hif4_paged_rows(slots.numel())
+
+    dop._scatter_paged_indexer_cache(cache, slots, rows)
+
+    # Row 0 is written last, so the padding rows redirecting onto it cannot
+    # clobber it with the value it held before the write.
+    assert cache[0, 0, 0].tolist() == rows[0, 0].tolist()
+
+
+@pytest.mark.parametrize(
+    "slots",
+    [
+        [-1, -1, -1],
+        [-1, _HIF4_PAGED_BLOCK_SIZE + 2, -1],
+        [-1, 2 * _HIF4_PAGED_BLOCK_SIZE + 3],
+        [0, -1],
+    ],
+)
+def test_hif4_pad_only_and_leading_pad_mappings_leave_other_slots_untouched(slots: list[int]):
+    values = _hif4_paged_cache(torch.uint8, _HIF4_VALUES_PER_ROW)
+    values.fill_(0x5A)
+    scales_per_row = _HIF4_HEAD_DIM // 64
+    scale_cache = _hif4_paged_cache(torch.float32, scales_per_row)
+    scale_cache.fill_(0.25)
+    rows = _hif4_paged_rows(len(slots))
+    scales = torch.arange(1, len(slots) * scales_per_row + 1, dtype=torch.float32).reshape(
+        len(slots), 1, scales_per_row
+    )
+    expected_values = values.clone()
+    expected_scales = scale_cache.clone()
+    for row_idx, slot in enumerate(slots):
+        if slot >= 0:
+            block, offset = divmod(slot, _HIF4_PAGED_BLOCK_SIZE)
+            expected_values[block, offset] = rows[row_idx]
+            expected_scales[block, offset] = scales[row_idx]
+    slot_mapping = torch.tensor(slots)
+
+    dop._scatter_paged_indexer_cache(values, slot_mapping, rows)
+    dop._scatter_paged_indexer_cache(scale_cache, slot_mapping, scales)
+
+    # A graph-replay or idle-DP batch can have no compressed output (all PAD)
+    # or leading padding. Padding rows must not modify slot 0 (the reserved
+    # null page) or any other slot not selected by a valid row.
+    assert torch.equal(values, expected_values)
+    assert torch.equal(scale_cache, expected_scales)
+
+
+def test_hif4_empty_slot_mapping_is_a_no_op():
+    values = _hif4_paged_cache(torch.uint8, _HIF4_VALUES_PER_ROW)
+    values.fill_(0x5A)
+    scales_per_row = _HIF4_HEAD_DIM // 64
+    scale_cache = _hif4_paged_cache(torch.float32, scales_per_row)
+    scale_cache.fill_(0.25)
+    expected_values = values.clone()
+    expected_scales = scale_cache.clone()
+    slot_mapping = torch.empty(0, dtype=torch.int64)
+
+    dop._scatter_paged_indexer_cache(values, slot_mapping, torch.empty((0, 1, _HIF4_VALUES_PER_ROW), dtype=torch.uint8))
+    dop._scatter_paged_indexer_cache(
+        scale_cache, slot_mapping, torch.empty((0, 1, scales_per_row), dtype=torch.float32)
+    )
+
+    assert torch.equal(values, expected_values)
+    assert torch.equal(scale_cache, expected_scales)
+
+
+def test_hif4_scatter_writes_the_scale_plane():
+    scales_per_row = _HIF4_HEAD_DIM // 64
+    values = _hif4_paged_cache(torch.uint8, _HIF4_VALUES_PER_ROW)
+    scale_cache = _hif4_paged_cache(torch.float32, scales_per_row)
+    slots = torch.tensor([_HIF4_PAGED_BLOCK_SIZE + 3, -1])
+    rows = _hif4_paged_rows(slots.numel())
+    scales = torch.full((slots.numel(), 1, scales_per_row), 0.5, dtype=torch.float32)
+
+    dop._scatter_paged_indexer_cache(values, slots, rows)
+    dop._scatter_paged_indexer_cache(scale_cache, slots, scales)
+
+    assert torch.equal(scale_cache[1, 3, 0], scales[0, 0])
+    assert int(scale_cache[_HIF4_PAGED_BLOCKS - 1, _HIF4_PAGED_BLOCK_SIZE - 1].sum()) == 0
+
+
+def test_hif4_quantize_packs_values_and_block_scales(monkeypatch):
+    calls: list[tuple[tuple[int, ...], int]] = []
+
+    def fake_quant(x: torch.Tensor, axis: int = -1) -> tuple[torch.Tensor, torch.Tensor]:
+        calls.append((tuple(x.shape), axis))
+        return (
+            torch.zeros(x.shape[0], _HIF4_VALUES_PER_ROW, dtype=torch.uint8),
+            torch.zeros(x.shape[0], _HIF4_HEAD_DIM // 64, dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(dop, "hif4_dynamic_quant", fake_quant)
+
+    values, scales = dop._quantize_indexer_hif4(torch.randn(2, 3, _HIF4_HEAD_DIM))
+
+    assert calls == [((6, _HIF4_HEAD_DIM), -1)]
+    assert (values.dtype, values.shape) == (torch.uint8, (2, 3, _HIF4_VALUES_PER_ROW))
+    assert (scales.dtype, scales.shape) == (torch.float32, (2, 3, 2))
+
+
+def test_hif4_quantize_rejects_a_head_dim_off_the_block(monkeypatch):
+    quant = mock.Mock()
+    monkeypatch.setattr(dop, "hif4_dynamic_quant", quant)
+
+    with pytest.raises(ValueError, match="is not a multiple of the HiFloat4 block"):
+        dop._quantize_indexer_hif4(torch.randn(1, 64 + 32))
+
+    quant.assert_not_called()
 
 
 def test_a5_warmup_writes_fp8_dummy_cache():
@@ -737,6 +976,18 @@ def test_a5_warmup_writes_fp8_dummy_cache():
     assert data_cache.dtype == torch.float8_e4m3fn
     assert scale_cache.shape == (1, 1, 1, 1)
     assert scale_cache.dtype == torch.float32
+
+
+def test_a5_warmup_uses_hif4_quantizer():
+    hidden = torch.zeros((2, 128), dtype=torch.bfloat16)
+    slot = torch.zeros((2,), dtype=torch.int32)
+    with (
+        mock.patch.object(dop, "_quantize_indexer_hif4") as quantize,
+        mock.patch.object(dop, "_write_index_key") as writer,
+    ):
+        A5DeviceAdaptor.warmup_indexer_quant_scatter(hidden, slot, indexer_kv_format="hif4")
+    quantize.assert_called_once_with(hidden)
+    writer.assert_not_called()
 
 
 def test_write_index_key_routes_both_formats_to_the_packaged_writer():
@@ -778,15 +1029,20 @@ def test_pack_mxfp4_scale_accepts_flat_and_paired_bytes():
     torch.testing.assert_close(dop._pack_mxfp4_scale(paired).view(torch.uint8), paired, rtol=0, atol=0)
 
 
-def test_a5_prepare_dsa_indexer_key_scale_uses_cache_dtype():
+def test_a5_prepare_dsa_indexer_key_scale_uses_format():
     key_scale = torch.arange(8, dtype=torch.uint8).reshape(1, 2, 1, 4)
-    prepared_key_scale = A5DeviceAdaptor.prepare_dsa_indexer_key_scale(key_scale)
+    prepared_key_scale = A5DeviceAdaptor.prepare_dsa_indexer_key_scale(key_scale, indexer_kv_format="mxfp4")
     assert prepared_key_scale.shape == (1, 2, 1, 2, 2)
     assert prepared_key_scale.dtype == torch.float8_e8m0fnu
     fp8_key_scale = torch.ones((1, 2, 1, 1), dtype=torch.float32)
-    prepared_fp8 = A5DeviceAdaptor.prepare_dsa_indexer_key_scale(fp8_key_scale)
+    prepared_fp8 = A5DeviceAdaptor.prepare_dsa_indexer_key_scale(fp8_key_scale, indexer_kv_format="fp8")
     assert prepared_fp8.shape == (1, 2, 1)
     assert prepared_fp8.dtype == torch.float32
+    hif4_key_scale = torch.arange(4, dtype=torch.float32).reshape(1, 2, 1, 2)
+    prepared_hif4 = A5DeviceAdaptor.prepare_dsa_indexer_key_scale(hif4_key_scale, indexer_kv_format="hif4")
+    assert prepared_hif4.shape == (1, 2, 1, 2)
+    assert prepared_hif4.dtype == torch.float32
+    assert prepared_hif4 is hif4_key_scale
 
 
 def test_a5_indexer_quantize_query_routes_by_format():
@@ -794,9 +1050,12 @@ def test_a5_indexer_quantize_query_routes_by_format():
     fp8_scale = torch.ones((1, 2), dtype=torch.float32)
     mx_query = torch.arange(8, dtype=torch.uint8).reshape(1, 2, 4)
     mx_scale = torch.arange(8, dtype=torch.uint8).reshape(1, 2, 2, 2)
+    hif4_query = torch.arange(8, dtype=torch.uint8).reshape(1, 2, 4)
+    hif4_scale = torch.ones((1, 2, 2), dtype=torch.float32)
     with (
         mock.patch.object(torch_npu, "npu_dynamic_quant", return_value=(fp8_query, fp8_scale)) as fp8_op,
         mock.patch.object(torch_npu, "npu_dynamic_mx_quant", return_value=(mx_query, mx_scale), create=True) as mx_op,
+        mock.patch.object(dop, "_quantize_indexer_hif4", return_value=(hif4_query, hif4_scale)) as hif4_op,
     ):
         q, s = A5DeviceAdaptor.indexer_quantize_query("q", indexer_kv_format="fp8")
         assert q is fp8_query
@@ -808,18 +1067,24 @@ def test_a5_indexer_quantize_query_routes_by_format():
         assert s.shape == (1, 2, 2, 2)
         assert s.dtype == torch.float8_e8m0fnu
         mx_op.assert_called_once_with("q", dst_type=torch_npu.float4_e2m1fn_x2)
+        q, s = A5DeviceAdaptor.indexer_quantize_query("q", indexer_kv_format="hif4")
+        assert q is hif4_query
+        assert s is hif4_scale
+        hif4_op.assert_called_once_with("q")
 
 
 def test_get_dsa_indexer_quant_mode_follows_format():
     assert BaseDeviceAdaptor.get_dsa_indexer_quant_mode("int8") == 2
     assert A5DeviceAdaptor.get_dsa_indexer_quant_mode("fp8") == 1
     assert A5DeviceAdaptor.get_dsa_indexer_quant_mode("mxfp4") == 5
+    assert A5DeviceAdaptor.get_dsa_indexer_quant_mode("hif4") == 6
 
 
 def test_get_dsa_indexer_kv_dtype_follows_format():
     assert BaseDeviceAdaptor.get_dsa_indexer_kv_dtype("int8") == torch.int8
     assert A5DeviceAdaptor.get_dsa_indexer_kv_dtype("fp8") == torch.float8_e4m3fn
     assert A5DeviceAdaptor.get_dsa_indexer_kv_dtype("mxfp4") == torch.uint8
+    assert A5DeviceAdaptor.get_dsa_indexer_kv_dtype("hif4") == torch.uint8
 
 
 def test_dsa_lightning_indexer_metadata_buffer_size_follows_device_cores():

@@ -35,7 +35,11 @@ from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt
 from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.quantization.utils import QUANT_DTYPES, get_dynamic_mx_quant_scale_alg
+from vllm_ascend.quantization.utils import (
+    QUANT_DTYPES,
+    get_dynamic_mx_quant_scale_alg,
+    hif4_dynamic_quant,
+)
 
 if TYPE_CHECKING:
     from vllm_ascend.attention.indexer import QLIMetadataConfig
@@ -56,8 +60,11 @@ class _IndexerKVFormat(NamedTuple):
 _INDEXER_KV_FORMATS = {
     "fp8": _IndexerKVFormat(torch.float8_e4m3fn, 1),
     "mxfp4": _IndexerKVFormat(torch.uint8, 5),
+    # HiF4 is supported on A6 hardware only.
+    "hif4": _IndexerKVFormat(torch.uint8, 6),
     "int8": _IndexerKVFormat(torch.int8, 2),
 }
+_HIF4_INDEXER_BLOCK_SIZE = 64
 
 
 def _pack_mxfp4_scale(scale: torch.Tensor) -> torch.Tensor:
@@ -89,6 +96,77 @@ def _write_index_key(quant_mode: str, key, slot_mapping, data_cache, scale_cache
         quant_mode=quant_mode,
         **writer_kwargs,
     )
+
+
+def _quantize_indexer_hif4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``[..., head_dim]`` activations to packed HiFloat4 values and block scales.
+
+    The packaged ``indexer_quant_cache`` writer has no HiFloat4 mode, so the
+    indexer cache path quantizes with ``hif4_dynamic_quant`` and publishes
+    both cache planes through ``_scatter_paged_indexer_cache``. Returns
+    ``([..., head_dim // 2] uint8, [..., head_dim // 64] float32)``.
+    """
+    head_dim = x.shape[-1]
+    if head_dim % _HIF4_INDEXER_BLOCK_SIZE:
+        raise ValueError(
+            f"indexer head dim {head_dim} is not a multiple of the HiFloat4 block {_HIF4_INDEXER_BLOCK_SIZE}"
+        )
+    values, scales = hif4_dynamic_quant(x.reshape(-1, head_dim), axis=-1)
+    return (
+        values.view(*x.shape[:-1], head_dim // 2),
+        scales.reshape(*x.shape[:-1], head_dim // _HIF4_INDEXER_BLOCK_SIZE),
+    )
+
+
+def _scatter_paged_indexer_cache(
+    cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    rows: torch.Tensor,
+) -> None:
+    """Scatter packed indexer rows into a ``[blocks, block_size, ...]`` paged cache.
+
+    The packed indexer cache planes are views with a page offset, so they are
+    not contiguous and cannot be flattened with ``view(-1, width)``; the two
+    paged dimensions are addressed directly instead. Packed uint8 value planes
+    are written through a uint8 view; float32 scale planes are written directly.
+    Both go through indexed assignment instead of ``index_copy_``.
+
+    ``PAD_SLOT_ID`` (-1) rows are redirected, not wrapped: torch floor-divides
+    -1 into block -1, offset ``block_size - 1``, which silently overwrites a
+    live row of the last block. Full-graph replay keeps those slots in the
+    mapping (``dsa_v1`` documents that the padded tail carries them) and the
+    delivered compress epilog skips negative slots inside its kernel, so they
+    must not address the cache here either.
+
+    The redirection must not let padding rows touch a live cache row. When row
+    0 is a real token, padding rows are aimed at row 0's slot and carry row 0's
+    bytes, so duplicate destinations write identical data and no other slot is
+    touched. Row 0 is not guaranteed to be a real token: graph-replay and
+    idle-DP batches with no compressed output can have an all-PAD or
+    leading-PAD mapping. In that case padding rows are aimed at physical slot
+    0 and write slot 0's existing bytes back; slot 0 belongs to the scheduler's
+    reserved null block and is never a valid compressed destination, so the
+    cache content is unchanged while valid rows still write their own slots.
+    This stays free of host synchronization and reductions so graph replay can
+    execute it.
+    """
+    if slot_mapping.numel() == 0:
+        return
+    slots = slot_mapping.reshape(-1).to(torch.int64)
+    source = rows.reshape(-1, *cache.shape[2:])
+    if cache.dtype == torch.uint8:
+        if source.dtype != torch.uint8:
+            source = source.view(torch.uint8)
+    else:
+        source = source.to(cache.dtype)
+    valid = slots >= 0
+    row0_valid = slots[:1] >= 0
+    head = torch.where(row0_valid, slots[:1], torch.zeros_like(slots[:1]))
+    safe = torch.where(valid, slots, head.expand_as(slots))
+    keep = valid.reshape((valid.shape[0],) + (1,) * (source.ndim - 1))
+    fill = torch.where(row0_valid, source[:1], cache[0, 0].unsqueeze(0)).expand_as(source)
+    source = torch.where(keep, source, fill)
+    cache[safe // cache.shape[1], safe % cache.shape[1]] = source
 
 
 if HAS_TRITON:
@@ -1081,7 +1159,7 @@ class BaseDeviceAdaptor:
         return weights.to(torch.float16)
 
     @staticmethod
-    def prepare_dsa_indexer_key_scale(indexer_scale_cache):
+    def prepare_dsa_indexer_key_scale(indexer_scale_cache, indexer_kv_format: str = "int8"):
         """Non-A5: cast key dequant scale to float16."""
         return indexer_scale_cache.squeeze(-2).to(torch.float16)
 
@@ -1948,7 +2026,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
     @staticmethod
     def indexer_quantize_query(q, indexer_kv_format: str = "fp8"):
-        """Quantize and prepare indexer query for QLI. A5: FP8 by default, packed MXFP4 when format is mxfp4."""
+        """Prepare the indexer query for QLI: FP8 by default, packed MXFP4 or packed HiFloat4."""
+        if indexer_kv_format == "hif4":
+            return _quantize_indexer_hif4(q)
         if indexer_kv_format == "mxfp4":
             q_quant, q_scale = torch_npu.npu_dynamic_mx_quant(q, dst_type=torch_npu.float4_e2m1fn_x2)
             return q_quant.view(torch.float4_e2m1fn_x2), _pack_mxfp4_scale(q_scale)
@@ -1968,7 +2048,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     ):
         """Quantize q and publish the KV rows into the packed indexer cache."""
         q, q_scale = A5DeviceAdaptor.indexer_quantize_query(q, indexer_kv_format)
-        A5DeviceAdaptor.indexer_quant_scatter_part1(
+        kv_out, kv_scale = A5DeviceAdaptor.indexer_quant_scatter_part1(
             kv,
             indexer_k_cache,
             indexer_full_cache,
@@ -1976,7 +2056,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             indexer_scale_cache=indexer_scale_cache,
             indexer_kv_format=indexer_kv_format,
         )
-        return q, q_scale, kv, None
+        if kv_scale is not None:
+            A5DeviceAdaptor.dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping)
+        return q, q_scale, kv_out, kv_scale
 
     @staticmethod
     def indexer_quant_scatter_part1(
@@ -1989,21 +2071,36 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     ):
         """Part1 of multi-stream indexer scatter.
 
-        The packaged writer publishes data and scale together, so Part3 stays a no-op
-        and ``None`` is returned as the KV scale."""
+        FP8/MXFP4 publish data and scale together through the packaged writer, so
+        ``None`` is returned as the KV scale and Part3 stays a no-op. HiFloat4 writes
+        its packed values here and returns the block scales for Part3.
+        """
         if kv is None:
             return None, None
+        if indexer_kv_format == "hif4":
+            values, scales = _quantize_indexer_hif4(kv)
+            _scatter_paged_indexer_cache(indexer_k_cache, slot_mapping, values)
+            return values, scales
         _write_index_key(indexer_kv_format, kv, slot_mapping, indexer_k_cache, indexer_scale_cache)
         return kv, None
 
     @staticmethod
     def dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping):
-        """Part3 of multi-stream indexer scatter. A5: the Part1 writer already handled scale."""
-        pass
+        """Part3 of multi-stream indexer scatter.
+
+        A5 FP8/MXFP4 scales were already written in Part1 (``kv_scale`` is None);
+        the HiFloat4 path writes its separate FP32 scale plane here.
+        """
+        if kv_scale is None:
+            return
+        _scatter_paged_indexer_cache(indexer_scale_cache, slot_mapping, kv_scale)
 
     @staticmethod
-    def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
-        """Warm up the packaged FP8 indexer cache writer with one dummy cache row."""
+    def warmup_indexer_quant_scatter(hidden_states, slot_mapping, indexer_kv_format: str = "fp8"):
+        """Warm up the indexer quantization path for the selected cache format."""
+        if indexer_kv_format == "hif4":
+            _quantize_indexer_hif4(hidden_states)
+            return
         key = hidden_states.new_zeros((1, 1, 1, hidden_states.shape[-1]), dtype=torch.float8_e4m3fn)
         scale = hidden_states.new_zeros((1, 1, 1, 1), dtype=torch.float32)
         A5DeviceAdaptor.indexer_quant_scatter_part1(
@@ -2018,9 +2115,16 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return weights.float()
 
     @staticmethod
-    def prepare_dsa_indexer_key_scale(indexer_scale_cache):
-        """A5: FP32 per-token key scale for FP8, packed (D/64, 2) E8M0 for MXFP4."""
-        if indexer_scale_cache.dtype == torch.uint8:
+    def prepare_dsa_indexer_key_scale(indexer_scale_cache, indexer_kv_format: str = "fp8"):
+        """A5: per-format key dequant scale for QLI.
+
+        FP8 keeps one FP32 scale per row, MXFP4 packs its E8M0 bytes as
+        ``(D/64, 2)`` pairs, and HiFloat4 passes its ``(B, N, 1, D/64)`` FP32
+        scales through unchanged.
+        """
+        if indexer_kv_format == "hif4":
+            return indexer_scale_cache
+        if indexer_kv_format == "mxfp4":
             return _pack_mxfp4_scale(indexer_scale_cache)
         return indexer_scale_cache.squeeze(-2).float()
 
