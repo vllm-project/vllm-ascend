@@ -26,6 +26,7 @@ from uuid import uuid4
 
 import torch
 import vllm.envs as envs_vllm
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import logger
 from vllm.platforms import Platform, PlatformEnum
 
@@ -103,6 +104,9 @@ else:
     AscendConfig = None
 
 
+# Engine requests use MessagePack, whose largest integer is uint64.
+_MAX_THINKING_TOKEN_BUDGET = (1 << 64) - 1
+
 _CUSTOM_OP_REGISTERED = False
 # TODO: Temporary Ascend allowlist overriding the upstream breakable-graph
 # Remove once all models finish breakable-graph migration.
@@ -164,6 +168,18 @@ class NPUPlatform(Platform):
             select_provisional_eplb_communicator(config)
         elif config.communicator not in ("hixl", "torch_gloo"):
             raise ValueError(f"Ascend EPLB requires the torch_gloo or hixl communicator, got {config.communicator!r}.")
+
+    @classmethod
+    def validate_request(cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams) -> None:
+        super().validate_request(processed_inputs, params)
+        budget = getattr(params, "thinking_token_budget", None)
+        if budget is not None and budget > _MAX_THINKING_TOKEN_BUDGET:
+            # Formatting an arbitrarily large integer can itself raise ValueError.
+            raise VLLMValidationError(
+                f"thinking_token_budget must be at most {_MAX_THINKING_TOKEN_BUDGET} "
+                "to fit the engine request transport.",
+                parameter="thinking_token_budget",
+            )
 
     @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
