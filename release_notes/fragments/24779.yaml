@@ -1,0 +1,7 @@
+pr: 24779
+entries:
+  - category: bugfix
+    text: >-
+      Fixed NaN draft predictions and unexpectedly low DSpark acceptance with
+      floating-point sliding-window drafts in P/D serving. No configuration
+      change is required.
