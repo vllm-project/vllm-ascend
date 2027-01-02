@@ -864,6 +864,62 @@ class TestAscendSFAMetadataBuilder(TestBase):
         assert builder.device == device
         assert builder.vllm_config == vllm_config
 
+    @patch_distributed_groups(dcp_size=2, needs_mocks=False)
+    def test_trim_rows_reuses_cached_view(self):
+        kv_cache_spec = MagicMock()
+        kv_cache_spec.block_size = 128
+        vllm_config = MagicMock()
+        vllm_config.cache_config.block_size = 16
+        vllm_config.scheduler_config.max_num_seqs = 16
+        vllm_config.parallel_config.prefill_context_parallel_size = 1
+        vllm_config.model_config.max_model_len = 1024
+        vllm_config.model_config.get_head_size.return_value = 64
+        vllm_config.model_config.dtype = torch.float16
+        vllm_config.model_config.hf_text_config.qk_rope_head_dim = 64
+        vllm_config.speculative_config.num_speculative_tokens = 0
+        builder = AscendSFAMetadataBuilder(
+            kv_cache_spec=kv_cache_spec,
+            layer_names=["layer1"],
+            vllm_config=vllm_config,
+            device=torch.device("cpu"),
+        )
+
+        table = torch.arange(12, dtype=torch.int32).reshape(6, 2)
+        first = builder._trim_rows(table, 2, builder._BLOCK_TABLE)
+        torch.testing.assert_close(first, table[:2])
+        # Repeated calls reuse the identical view.
+        second = builder._trim_rows(table, 2, builder._BLOCK_TABLE)
+        assert second is first
+        # The cached view shares storage, so in-place updates stay visible.
+        table[0, 0] = 999
+        assert second[0, 0].item() == 999
+        # A different row count invalidates the entry.
+        third = builder._trim_rows(table, 3, builder._BLOCK_TABLE)
+        assert third is not first
+        torch.testing.assert_close(third, table[:3])
+        # An exact-size buffer is passed through unchanged (no slice dispatch).
+        exact = torch.arange(4, dtype=torch.int32).reshape(2, 2)
+        assert builder._trim_rows(exact, 2, builder._SEQ_LENS) is exact
+        # A replacement tensor invalidates the entry.
+        replacement = torch.arange(12, dtype=torch.int32).reshape(6, 2) + 100
+        fourth = builder._trim_rows(replacement, 2, builder._BLOCK_TABLE)
+        torch.testing.assert_close(fourth, replacement[:2])
+        # Same storage address but a different stride must miss as well.
+        base = torch.arange(12, dtype=torch.int32).reshape(6, 2)
+        view_a = builder._trim_rows(base[:3], 2, builder._SLOT_MAPPING)
+        strided = base.view(3, 4)[:, :2]
+        assert strided.data_ptr() == base.data_ptr()
+        view_b = builder._trim_rows(strided, 2, builder._SLOT_MAPPING)
+        assert view_b is not view_a
+        torch.testing.assert_close(view_b, strided[:2])
+        # Builders constructed without __init__ (graph-capture / test paths)
+        # lazily create the cache on first use.
+        bare = object.__new__(AscendSFAMetadataBuilder)
+        t = torch.arange(12, dtype=torch.int32).reshape(6, 2)
+        v1 = bare._trim_rows(t, 2, bare._BLOCK_TABLE)
+        assert bare._trim_rows(t, 2, bare._BLOCK_TABLE) is v1
+        torch.testing.assert_close(v1, t[:2])
+
     @patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config")
     @patch("vllm_ascend.attention.sfa_v1.get_cos_and_sin_mla")
     @patch_distributed_groups(dcp_size=2, needs_mocks=False)
