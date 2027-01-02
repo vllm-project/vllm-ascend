@@ -280,9 +280,11 @@ def test_mapped_restore_failure_retains_descriptors_and_prevents_resubmission(mo
         (8192, "A5", 65),
         (8192, "A3", 48),
         (8192, "A3", 49),
+        (8192, "A3", 257),
     ],
 )
-def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, device_type, batch_size):
+@pytest.mark.parametrize("background", [False, True])
+def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, device_type, batch_size, background):
     import sys
 
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
@@ -310,7 +312,11 @@ def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, d
     mapping = NS(host_address=4096, device_ptr=device_base, device=torch.device("cpu"))
     worker.shared_host_region = NS(base_tensor=NS(_hisparse_registration=mapping))
 
-    worker._restore_pages([object()])
+    if background:
+        worker.async_restore = True
+        worker._copy_pages([object()])
+    else:
+        worker._restore_pages([object()])
 
     submit.assert_not_called()
     sparse_copy.assert_called_once()
@@ -473,7 +479,8 @@ def test_async_restore_propagates_submission_failure():
 
 
 @pytest.mark.parametrize(("count", "chunks"), [(1, [1]), (256, [256]), (257, [256, 1]), (512, [256, 256])])
-def test_private_mte_background_restore(monkeypatch, count, chunks):
+@pytest.mark.parametrize("shared", [False, True], ids=["private", "shared-tp0"])
+def test_mte_owner_background_restore(monkeypatch, count, chunks, shared):
     import sys
 
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
@@ -483,12 +490,26 @@ def test_private_mte_background_restore(monkeypatch, count, chunks):
     mapping = NS(
         host_address=4096, device_ptr=8192, nbytes=count * 64, device=torch.device("cpu"), closed=False, _urma_pool=None
     )
-    manager = NS(is_host_writer=True, shared_region=None, source=NS(_hisparse_registration=mapping))
+    source = NS(_hisparse_registration=mapping)
+    region = NS(base_tensor=source) if shared else None
+    manager = NS(is_host_writer=True, shared_region=region, source=source)
     monkeypatch.setattr(worker, "uses_memfabric_pd", lambda transfer: True)
     monkeypatch.setattr(worker.AscendHiSparseOffloadManager, "from_host_pool", lambda pool: manager)
-    monkeypatch.setattr(HiSparseConnectorWorker, "initialize", lambda *args, **kwargs: None)
+
+    def initialize(state, *args, **kwargs):
+        state.is_host_writer = kwargs["is_host_writer"]
+
+    monkeypatch.setattr(HiSparseConnectorWorker, "initialize", initialize)
     state = worker.AscendHiSparseConnectorWorker.__new__(worker.AscendHiSparseConnectorWorker)
-    state.initialize([NS(runtime=NS(host_pool=NS(vllm_config=NS(kv_transfer_config=None))))], [], 1, 1, "cpu", [])
+    state.initialize(
+        [NS(runtime=NS(host_pool=NS(vllm_config=NS(kv_transfer_config=None))))],
+        [],
+        1,
+        1,
+        "cpu",
+        [],
+        shared_host_region=region,
+    )
     state.async_restore = True
     state.backend = AscendHiSparseBackend()
     copy = Mock(return_value=0)

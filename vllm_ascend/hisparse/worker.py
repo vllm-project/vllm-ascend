@@ -50,10 +50,10 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             is_host_writer=is_host_writer,
             **host_leader_kwargs,
         )
-        # A private MTE pool exposes the owner's local DVA. URMA uses a
-        # separate arena and must not submit through the module-level API.
+        # Both private MTE owners and shared TP0 have a local device mapping.
+        # URMA uses a separate arena and cannot use module-level sparse_copy.
         self._owner_mapping = None
-        if manager is not None and manager.is_host_writer and manager.shared_region is None:
+        if manager is not None and manager.is_host_writer:
             registration = manager.source._hisparse_registration
             if registration._urma_pool is None:
                 self._owner_mapping = registration

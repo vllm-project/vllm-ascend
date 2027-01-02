@@ -2,6 +2,6 @@ pr: 29672
 entries:
   - category: performance
     text: >-
-      HiSparse restores pages from private MemFabric MTE host pools in
-      asynchronous batches of up to 256 descriptors. This reduces interference
-      with concurrent decode during long-prefix imports.
+      HiSparse now batches background KV restores on MemFabric MTE pool
+      owners, including TP0 of a shared pool. Each asynchronous copy handles
+      up to 256 descriptors to limit interference with concurrent decode.
