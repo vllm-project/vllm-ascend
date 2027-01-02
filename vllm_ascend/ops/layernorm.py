@@ -77,6 +77,8 @@ class AscendRMSNorm(RMSNorm):
         if has_norm_bias:
             self.bias = torch.nn.Parameter(torch.zeros(hidden_size), requires_grad=False)
             self.bias.weight_loader = self._bias_weight_loader
+            # Residual paths read this placeholder even when the checkpoint has no bias for this layer.
+            self.bias.dummy_weight_value = 0.0
 
     def _bias_weight_loader(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor) -> None:
         if param.numel() == 1 and loaded_weight.numel() == 1:

@@ -3,7 +3,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config import set_current_vllm_config
+from vllm.config.load import LoadConfig
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
+from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 
 from vllm_ascend.ops import layernorm as ascend_layernorm
@@ -89,15 +91,21 @@ def test_ascend_rms_norm_forwards_enforce_enable(default_vllm_config):
     assert layer._enforce_enable is True
 
 
-def test_RMSNorm_creates_bias_from_quant_description(default_vllm_config):
+def test_RMSNorm_dummy_loading_keeps_missing_bias_neutral(default_vllm_config):
     quant_config = MagicMock()
     quant_config.quant_description = {"model.layers.0.input_layernorm.bias": "W8A8"}
     default_vllm_config.quant_config = quant_config
 
-    layer = RMSNorm(hidden_size=8, eps=1e-05)
+    layers = torch.nn.ModuleList([RMSNorm(hidden_size=8) for _ in range(2)])
+    DummyModelLoader(LoadConfig(load_format="dummy")).load_weights(layers, MagicMock())
 
-    assert layer.bias is not None
-    assert not layer.bias.requires_grad
+    # Only the first layer receives a bias when the real weights arrive.
+    loaded, missing = layers
+    assert not missing.bias.requires_grad
+    bias = torch.full_like(loaded.bias, 0.25)
+    loaded.bias.weight_loader(loaded.bias, bias)
+    torch.testing.assert_close(loaded.bias, bias)
+    torch.testing.assert_close(missing.bias, torch.zeros_like(missing.bias), rtol=0, atol=0)
 
 
 @patch("vllm_ascend.ops.layernorm.enable_custom_op", return_value=True)
