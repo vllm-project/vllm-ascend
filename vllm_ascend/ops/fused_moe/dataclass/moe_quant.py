@@ -23,6 +23,16 @@ import torch_npu
 
 from vllm_ascend.quantization.quant_type import QuantType
 
+# W2A8 shares the MXFP8 dynamic activation dispatch and parameter contract,
+# while its mixed W2/MXFP4 expert weights run through a dedicated grouped FFN.
+_MXFP_QUANT_TYPES = (
+    QuantType.W8A8MXFP,
+    QuantType.W4A4MXFP,
+    QuantType.W4A8MXFP,
+    QuantType.W4A16MXFP,
+    QuantType.W2A8MXFP,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class MoEMxfpParams:
@@ -51,12 +61,7 @@ class MoEQuantParams:
     @property
     def is_mxfp(self) -> bool:
         """Whether the layer uses an MXFP format rather than HiFloat4."""
-        return self.quant_type in (
-            QuantType.W8A8MXFP,
-            QuantType.W4A4MXFP,
-            QuantType.W4A8MXFP,
-            QuantType.W4A16MXFP,
-        )
+        return self.quant_type in _MXFP_QUANT_TYPES
 
     @property
     def is_mxfp_or_hif4(self) -> bool:
@@ -87,6 +92,7 @@ class MoEQuantParams:
     @property
     def dispatch_with_quant(self) -> bool:
         return self.quant_type in (
+            QuantType.W2A8MXFP,
             QuantType.W8A8,
             QuantType.W4A8,
             QuantType.W8A8MXFP,
@@ -134,13 +140,7 @@ def _build_mxfp_params(
     mxfp_use_bf16: bool | None = None,
 ) -> MoEMxfpParams | None:
     # HiFloat4 reuses the MXFP leaf parameter payload but is not an MXFP format.
-    if quant_type not in [
-        QuantType.W8A8MXFP,
-        QuantType.W4A4MXFP,
-        QuantType.W4A8MXFP,
-        QuantType.W4A16MXFP,
-        QuantType.W4A4HIF4,
-    ]:
+    if quant_type not in _MXFP_QUANT_TYPES and quant_type != QuantType.W4A4HIF4:
         return None
 
     has_explicit_mxfp_args = any(

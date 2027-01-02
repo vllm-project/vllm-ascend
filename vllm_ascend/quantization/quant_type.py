@@ -39,6 +39,7 @@ class QuantType(Enum):
     W8A16FP = 10  # W is FP8, A is BF16 or FP16
     W4A4HIF4 = 11  # W and A are HiFloat4
     W4A8HIF4MXFP8 = 12  # W is HiFloat4, A is MXFP8
+    W2A8MXFP = 13  # W is mixed W2/MXFP4, A is MXFP8
 
 
 # Quant types whose weight layouts the A5 MegaMoe (FUSED_MC2) operator supports.

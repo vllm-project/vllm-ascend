@@ -57,6 +57,12 @@ def apply_moe_mlp(
     Quant path is dispatched by each FusedMoEMethod with explicit typed kernel flags.
     """
 
+    supports_fused_mlp = getattr(quant_method, "supports_fused_mlp", None)
+    if callable(supports_fused_mlp) and supports_fused_mlp(mlp_compute_input.activation) is True:
+        # Fused expert MLPs execute gate/up, activation, and down as one op, so
+        # there is no pre-down milestone event to overlap shared-expert work.
+        return quant_method.apply_fused_mlp(mlp_compute_input), None
+
     # When LoRA adapter is used in quantized weight, use individual lora impl.
     use_unfused_for_lora = False
     lora_context = mlp_compute_input.lora_context
