@@ -308,6 +308,13 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
     reorder_batch_threshold: int = 1
     metadata_cls: type[AscendMetadata] = AscendMetadata
 
+    # Slots into self._trimmed_views.
+    _SLOT_MAPPING, _QSL = range(2)
+    # One cached row-trimmed view per common-metadata buffer, indexed by the
+    # slots above. Created lazily on first trim: builders constructed via
+    # __new__ (graph-capture and test paths) skip __init__.
+    _trimmed_views: list[tuple[tuple, torch.Tensor] | None] | None = None
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -362,6 +369,37 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             treat_short_extends_as_decodes=not common_attn_metadata.pcp_partitioned,
         )
 
+    def _trim_rows(self, tensor: torch.Tensor, rows: int, slot: int) -> torch.Tensor:
+        """Return ``tensor[:rows]``, reusing the cached view when nothing changed.
+
+        Slicing an NPU tensor pays one dispatcher round-trip (~5 us of host
+        time) even when the range is full. The runner passes persistent
+        buffers whose address, layout and active row count are unchanged
+        across decode steps, so the trimmed view can be reused while the key
+        matches. The view shares storage with the source, so in-place updates
+        remain visible, and holding it keeps the allocator from reusing the
+        address for a different tensor.
+        """
+        if tensor.shape[0] == rows:
+            return tensor
+        views = self._trimmed_views
+        if views is None:
+            views = self._trimmed_views = [None] * 2
+        view_key = (
+            tensor.data_ptr(),
+            tensor.shape,
+            tensor.stride(),
+            tensor.dtype,
+            tensor.device,
+            rows,
+        )
+        cached = views[slot]
+        if cached is not None and cached[0] == view_key:
+            return cached[1]
+        view = tensor[:rows]
+        views[slot] = (view_key, view)
+        return view
+
     def build(
         self,
         common_prefix_len: int,
@@ -385,7 +423,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             speculative_config=self.speculative_config,
             vllm_config=self.vllm_config,
         )
-        slot_mapping = common_attn_metadata.slot_mapping[:num_actual_tokens]
+        slot_mapping = self._trim_rows(common_attn_metadata.slot_mapping, num_actual_tokens, self._SLOT_MAPPING)
         attn_state = common_attn_metadata.attn_state
 
         causal = common_attn_metadata.causal
@@ -393,7 +431,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         attn_mask = self.attn_mask_builder.get_attention_mask(causal, self.model_config)
 
         # Reuse the runner-maintained device boundaries without another H2D.
-        query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
+        query_start_loc = self._trim_rows(common_attn_metadata.query_start_loc, num_reqs + 1, self._QSL)
 
         actual_seq_lengths_q = query_start_loc_cpu[1:].tolist()
         # vLLM main keeps speculative-decode request metadata at the real

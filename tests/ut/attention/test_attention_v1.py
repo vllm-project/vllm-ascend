@@ -170,6 +170,74 @@ class TestAscendAttentionMetadataBuilder(TestBase):
         self.assertEqual(pcp_builder.pcp_size, 2)
         self.assertIs(pcp_builder.metadata_cls, AscendMetadata)
 
+    def test_trim_rows_reuses_cached_view(self):
+        builder = self.builder
+        table = torch.arange(12, dtype=torch.int32).reshape(6, 2)
+        first = builder._trim_rows(table, 2, builder._SLOT_MAPPING)
+        torch.testing.assert_close(first, table[:2])
+        # Repeated calls reuse the identical view.
+        second = builder._trim_rows(table, 2, builder._SLOT_MAPPING)
+        assert second is first
+        # The cached view shares storage, so in-place updates stay visible.
+        table[0, 0] = 999
+        assert second[0, 0].item() == 999
+        # A different row count invalidates the entry.
+        third = builder._trim_rows(table, 3, builder._SLOT_MAPPING)
+        assert third is not first
+        torch.testing.assert_close(third, table[:3])
+        # An exact-size buffer is passed through unchanged (no slice dispatch).
+        exact = torch.arange(4, dtype=torch.int32).reshape(2, 2)
+        assert builder._trim_rows(exact, 2, builder._QSL) is exact
+        # A replacement tensor invalidates the entry.
+        replacement = torch.arange(12, dtype=torch.int32).reshape(6, 2) + 100
+        fourth = builder._trim_rows(replacement, 2, builder._SLOT_MAPPING)
+        torch.testing.assert_close(fourth, replacement[:2])
+        # Same storage address but a different stride must miss as well.
+        base = torch.arange(12, dtype=torch.int32).reshape(6, 2)
+        view_a = builder._trim_rows(base[:3], 2, builder._QSL)
+        strided = base.view(3, 4)[:, :2]
+        assert strided.data_ptr() == base.data_ptr()
+        view_b = builder._trim_rows(strided, 2, builder._QSL)
+        assert view_b is not view_a
+        torch.testing.assert_close(view_b, strided[:2])
+        # Builders constructed without __init__ (graph-capture / test paths)
+        # lazily create the cache on first use.
+        bare = object.__new__(AscendAttentionMetadataBuilder)
+        t = torch.arange(12, dtype=torch.int32).reshape(6, 2)
+        v1 = bare._trim_rows(t, 2, bare._SLOT_MAPPING)
+        assert bare._trim_rows(t, 2, bare._SLOT_MAPPING) is v1
+        torch.testing.assert_close(v1, t[:2])
+
+    def test_build_reuses_trimmed_slot_mapping_and_qsl_views(self):
+        builder = self.builder
+        offsets = torch.tensor([0, 1, 5, 0, 0], dtype=torch.int32)
+        lengths = torch.tensor([5, 4], dtype=torch.int32)
+        common = AscendCommonAttentionMetadata(
+            query_start_loc=offsets,
+            query_start_loc_cpu=offsets,
+            seq_lens=lengths,
+            seq_lens_cpu=lengths,
+            num_reqs=2,
+            num_input_tokens=5,
+            num_actual_tokens=5,
+            max_query_len=4,
+            max_seq_len=5,
+            block_table_tensor=torch.zeros((2, 1), dtype=torch.int32),
+            slot_mapping=torch.arange(10),
+            is_prefilling=torch.tensor([True, True]),
+            attn_state=AscendAttentionState.ChunkedPrefill,
+        )
+        with patch.object(builder.attn_mask_builder, "get_attention_mask", return_value=None):
+            first = builder.build(0, common)
+            second = builder.build(0, common)
+        assert first.slot_mapping is second.slot_mapping
+        assert first.query_start_loc is second.query_start_loc
+        torch.testing.assert_close(first.slot_mapping, common.slot_mapping[:5])
+        torch.testing.assert_close(first.query_start_loc, offsets[:3])
+        # In-place buffer updates remain visible through the cached views.
+        common.slot_mapping[0] = 999
+        assert second.slot_mapping[0].item() == 999
+
     def test_pcp_context_controls_short_extends_and_cache_slots(self):
         self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 2
         builder = AscendAttentionMetadataBuilder(None, [], self.mock_vllm_config, self.mock_device)
