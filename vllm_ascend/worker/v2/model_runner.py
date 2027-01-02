@@ -401,6 +401,19 @@ class NPUModelRunner(GPUModelRunner):
             # memory profiling.
             join_nz_warm_thread()
 
+        if getattr(self, "spec_tree", None) is not None:
+            # Upstream SpecTreeInputs.apply() mutates input_batch.positions
+            # from chain offsets to logical tree depths; refresh Ascend's
+            # cached cos/sin immediately afterward so RoPE reads tree depths.
+            spec_tree = self.spec_tree
+            _orig_apply = spec_tree.apply
+
+            def _ascend_apply_spec_tree(input_batch, dummy: bool) -> None:
+                _orig_apply(input_batch, dummy)
+                update_cos_sin(input_batch.positions)
+
+            spec_tree.apply = _ascend_apply_spec_tree  # type: ignore[method-assign]
+
         if self.is_pooling_model:
             from vllm.model_executor.models.transformers.pooling import (
                 ClassifierWithReshape,

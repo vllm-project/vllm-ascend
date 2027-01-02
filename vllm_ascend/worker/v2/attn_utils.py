@@ -420,6 +420,9 @@ def build_attn_metadata(
             # TODO(vllm-project/vllm#71940): [PATCH] Retain parent forwarding until vLLM builds Ascend metadata.
             spec_tree_parents=spec_tree_parents,
             pcp_cache_group_idx=i if pcp_context is not None else None,
+            spec_tree_parents=getattr(input_batch, "spec_tree_parents", None),
+            spec_tree_depths=getattr(input_batch, "spec_tree_depths", None),
+            spec_tree_anc_masks=getattr(input_batch, "spec_tree_anc_masks", None),
             **common_attn_metadata_extra_kwargs,
         )
         common_attn_metadata.pcp_partitioned = pcp_partitioned

@@ -15,9 +15,13 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from typing import Any
+
 from vllm.triton_utils import tl, triton
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.gpu.sample.gumbel import _DRAFT_NOISE_SALT, _log1p_neg_stable, spec_step_seed, tl_rand32
-from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator, DFlash2TreeSpeculator
+from vllm.v1.worker.gpu.spec_decode.dflash2.tree_commit import PagedKVCommit
 
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
@@ -126,3 +130,86 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
     # The model's compute_candidates aligns DP rows and exchanges TopK
     # candidates directly, without going through sample_draft.
     _lmhead_tp_sample_draft_supported = True
+
+
+def _normalize_ascend_kv_cache_views(
+    kv_cache: object,
+    *,
+    num_kv_heads: int,
+    block_size: int,
+) -> list[Any]:
+    """Normalize Ascend's 5D / tuple / NHD KV cache into 4D HND-ordered views
+    `(num_blocks, num_heads, tokens_per_block, dim)` with `stride(-1) == 1` so
+    upstream vLLM's `PagedKVCommit` Triton kernel can be reused directly."""
+    import torch
+
+    raw_tensors: list[torch.Tensor]
+    if isinstance(kv_cache, torch.Tensor):
+        if kv_cache.dim() == 5 and kv_cache.shape[0] == 2:
+            raw_tensors = [kv_cache[0], kv_cache[1]]
+        elif kv_cache.dim() == 4:
+            raw_tensors = [kv_cache]
+        else:
+            raise ValueError(
+                f"Unsupported Ascend KV cache tensor shape {tuple(kv_cache.shape)} for DFlash2Tree commit."
+            )
+    elif isinstance(kv_cache, (tuple, list)) and len(kv_cache) >= 2:
+        raw_tensors = [t for t in kv_cache if isinstance(t, torch.Tensor) and t.numel() > 0]
+    else:
+        raise ValueError(f"Unsupported Ascend KV cache container {type(kv_cache).__name__} for DFlash2Tree commit.")
+
+    views: list[torch.Tensor] = []
+    for tensor in raw_tensors:
+        if tensor.dim() != 4 or tensor.stride(-1) != 1:
+            raise ValueError(
+                f"Expected 4D contiguous-tail KV cache view for DFlash2Tree commit, "
+                f"got shape={tuple(tensor.shape)}, stride={tensor.stride()}."
+            )
+        if tensor.shape[1] == num_kv_heads and tensor.shape[2] == block_size:
+            views.append(tensor)
+        elif tensor.shape[1] == block_size and tensor.shape[2] == num_kv_heads:
+            # NHD -> HND zero-copy view preserving stride(-1) == 1.
+            views.append(tensor.transpose(1, 2))
+        else:
+            # Already 4D (e.g. packed/non-standard heads); pass through if head/block dims match upstream.
+            views.append(tensor)
+    return views
+
+
+class AscendDFlash2TreeSpeculator(DFlash2TreeSpeculator, AscendDFlash2Speculator):
+    """Calibrated DFlash-2 Tree-16 speculative drafter on Ascend NPUs.
+
+    Reuses upstream `DFlash2TreeSpeculator` (`CalibratedTreeBuilder`,
+    `PagedKVCommit`, `compact_tree_taps_and_positions`, `restore_chain_positions`)
+    together with Ascend's DFlash ACLGraph/metadata machinery from
+    `AscendDFlash2Speculator`. Only `_bind_commits()` is adapted to unwrap
+    Ascend's split / NHD 5D KV cache layout into 4D views for upstream
+    `PagedKVCommit`.
+    """
+
+    def _bind_commits(self) -> None:
+        caches = []
+        slot_mappings = []
+        for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
+            for name in group.layer_names:
+                layer = self.target_layers.get(name)
+                if layer is None:
+                    continue
+                spec = group.kv_cache_specs[name]
+                if isinstance(spec, AttentionSpec):
+                    if getattr(layer, "kv_sharing_target_layer_name", None):
+                        continue
+                    views = _normalize_ascend_kv_cache_views(
+                        layer.kv_cache,
+                        num_kv_heads=spec.num_kv_heads,
+                        block_size=spec.block_size,
+                    )
+                    slot_mapping = self.block_tables.slot_mappings[gid]
+                    for view in views:
+                        caches.append(view)
+                        slot_mappings.append(slot_mapping)
+                else:
+                    raise ValueError(
+                        f"DFlash2Tree has no tree commit for layer {name} ({type(spec).__name__})."
+                    )
+        self.kv_commit = PagedKVCommit(caches, slot_mappings, self.num_speculative_steps + 1)

@@ -17,7 +17,7 @@
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch_npu
@@ -83,6 +83,7 @@ def _uses_hnd_kv_cache(vllm_config: VllmConfig | None) -> bool:
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
+    supports_spec_tree_verify: ClassVar[bool] = True
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None so GQA (and its
     # fa_v1.AscendFlashAttentionBackend subclass) stays compatible with
@@ -292,6 +293,10 @@ class AscendMetadata:
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     pcp_partitioned: bool = False
+    # Optional speculative tree verification metadata (DFlash-2 Tree-16).
+    spec_tree_parents: torch.Tensor | None = None
+    spec_tree_depths: torch.Tensor | None = None
+    spec_tree_anc_masks: torch.Tensor | None = None
 
 
 class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
@@ -478,6 +483,9 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             num_decodes=num_decodes,
             causal=causal,
             model_runner_type=self.model_config.runner_type,
+            spec_tree_parents=common_attn_metadata.spec_tree_parents,
+            spec_tree_depths=common_attn_metadata.spec_tree_depths,
+            spec_tree_anc_masks=common_attn_metadata.spec_tree_anc_masks,
         )
         if common_attn_metadata.pcp_partitioned:
             self._finalize_pcp_metadata(attn_metadata, common_attn_metadata.slot_mapping)
@@ -615,6 +623,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
         self.hidden_size = self.num_heads * self.head_size
         self.sliding_window = sliding_window
+        self.logits_soft_cap = logits_soft_cap
         self._non_causal_swa_attn_mask: torch.Tensor | None = None
         if alibi_slopes is not None:
             alibi_slopes = torch.tensor(alibi_slopes, dtype=torch.float32, device="npu")
@@ -1386,6 +1395,70 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
         return query, cache_key, cache_value, output
 
+    def _forward_spec_tree_attention(
+        self,
+        query: torch.Tensor,
+        attn_metadata: AscendMetadata,
+        output: torch.Tensor,
+        kv_cache=None,
+    ) -> torch.Tensor:
+        if self.alibi_slopes is not None:
+            raise NotImplementedError("Speculative tree verification attention on Ascend does not support ALiBi.")
+        if self.key_cache is None and kv_cache is not None:
+            if (
+                isinstance(kv_cache, torch.Tensor)
+                and kv_cache.dim() > 0
+                and kv_cache.shape[0] == 2
+                or isinstance(kv_cache, (list, tuple))
+                and len(kv_cache) >= 2
+            ):
+                self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+        if self.key_cache is None or self.value_cache is None:
+            raise RuntimeError("Speculative tree verification attention requires initialized paged KV cache.")
+        if (
+            self.kv_cache_dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or self.key_cache.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            raise NotImplementedError(
+                f"Speculative tree verification attention on Ascend does not support quantized KV cache "
+                f"(dtype={self.key_cache.dtype})."
+            )
+        if attn_metadata.block_tables is None:
+            raise RuntimeError("Speculative tree verification attention requires paged block_tables.")
+        if attn_metadata.spec_tree_depths is None or attn_metadata.spec_tree_anc_masks is None:
+            raise RuntimeError("Speculative tree verification attention requires spec_tree_depths and anc_masks.")
+
+        from vllm_ascend.ops.triton.spec_decode.tree_attention import ascend_tree_verify_attention
+
+        block_size = self._get_kv_cache_block_size(self.key_cache)
+        query_start_loc = (
+            attn_metadata.query_start_loc_gpu
+            if attn_metadata.query_start_loc_gpu is not None
+            else attn_metadata.query_start_loc
+        )
+        seq_lens = attn_metadata.seq_lens_gpu if attn_metadata.seq_lens_gpu is not None else attn_metadata.seq_lens
+        max_query_len = (
+            attn_metadata.max_query_len if attn_metadata.max_query_len is not None else int(query.shape[0])
+        )
+        return ascend_tree_verify_attention(
+            query=query,
+            k_cache=self.key_cache,
+            v_cache=self.value_cache,
+            output=output,
+            block_tables=attn_metadata.block_tables,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
+            spec_tree_depths=attn_metadata.spec_tree_depths,
+            spec_tree_anc_masks=attn_metadata.spec_tree_anc_masks,
+            max_query_len=max_query_len,
+            scale=self.scale,
+            num_kv_heads=self.num_kv_heads,
+            block_size=block_size,
+            sliding_window=self.sliding_window,
+            logits_soft_cap=self.logits_soft_cap,
+            sinks=self.sinks,
+        )
+
     def forward_impl(
         self,
         query: torch.Tensor,
@@ -1417,6 +1490,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
             num_tokens = query.shape[0]
 
             if (
+                attn_metadata.spec_tree_anc_masks is not None
+                and attn_metadata.attn_state != AscendAttentionState.PrefillNoCache
+            ):
+                output = self._forward_spec_tree_attention(query, attn_metadata, output, kv_cache)
+            elif (
                 attn_metadata.attn_state == AscendAttentionState.DecodeOnly
                 and self.sliding_window is None
                 and using_paged_attention(num_tokens, self.vllm_config)
@@ -1534,6 +1612,10 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
         num_tokens = query.shape[0]
         if attn_metadata is None:
             return output.fill_(0)
+        if attn_metadata.spec_tree_anc_masks is not None:
+            raise NotImplementedError(
+                "Speculative tree verification attention is not supported with C8 INT8 KV cache."
+            )
 
         self._prepare_c8_scales(layer, query.device)
         # A KV-sharing consumer layer skips _reshape_and_cache, so initialize the

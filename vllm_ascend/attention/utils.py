@@ -646,6 +646,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             replay_start=_slice_reqs(self.replay_start),
             req_ids_tensor=_slice_reqs(self.req_ids_tensor),
             token_to_req=(self.token_to_req[:num_actual_tokens] if self.token_to_req is not None else None),
+            spec_tree_parents=_slice_reqs(self.spec_tree_parents),
+            spec_tree_depths=_slice_reqs(self.spec_tree_depths),
+            spec_tree_anc_masks=_slice_reqs(self.spec_tree_anc_masks),
         )
         # Preserve the scheduler's physical checkpoint pages for live rows.
         # Older vLLM versions derive the pages from the device block table.
