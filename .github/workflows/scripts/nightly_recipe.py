@@ -128,10 +128,14 @@ def render_single_node(config: dict[str, Any], render: dict[str, Any]) -> dict[s
             raise ValueError("Recipe checkpoint or service mode does not match the SIT case")
         if case.get("server_cmd_extra"):
             raise ValueError("server_cmd_extra must be empty for Recipe Nightly runs")
+        server_env = recipe_envs(env)
+        cache_root = case.get("envs", {}).get("VLLM_CACHE_ROOT")
+        if cache_root:
+            server_env["VLLM_CACHE_ROOT"] = cache_root
         cases.append(
             {
                 **case,
-                "envs": recipe_envs(env),
+                "envs": server_env,
                 "server_cmd": sit_server_args(argv[3:]),
             }
         )
