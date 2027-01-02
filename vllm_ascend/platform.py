@@ -597,30 +597,34 @@ class NPUPlatform(Platform):
             HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
             return
 
+        # Upstream update_block_size_for_backend() passes backend_classes[0] in
+        # layer construction order. Sparse MLA models (e.g. Kimi K3.1) construct
+        # their indexer before the main MLA layer, so backend_classes[0] can be
+        # an indexer backend. Resolve the main non-indexer backend so upstream's
+        # customize_spec(mla_spec) probe sees the main cache's packed geometry.
+        if vllm_config.model_config.use_mla and isinstance(backend_cls, type):
+            from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+            from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+
+            if issubclass(backend_cls, AscendSFAIndexerBackend):
+                non_ssm_backends = cls._find_non_ssm_backends(vllm_config)
+                backend_cls = next(
+                    (b for b in non_ssm_backends if isinstance(b, type) and issubclass(b, AscendSFABackend)),
+                    next(
+                        (
+                            b
+                            for b in non_ssm_backends
+                            if isinstance(b, type) and not issubclass(b, AscendSFAIndexerBackend)
+                        ),
+                        backend_cls,
+                    ),
+                )
+
         # TODO(vllm-project/vllm): [PATCH] Drop this copy once hybrid block sizing includes the full tree width.
         tree = get_tree_spec_config(vllm_config)
         if tree is not None:
             vllm_config = tree.target_config(vllm_config)
         super()._align_hybrid_block_size(vllm_config, backend_cls)
-
-        if vllm_config.model_config.use_mla and vllm_config.model_config.hf_config.model_type == "kimi_k31":
-            from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim, get_tq_fused_slot_bytes
-            from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
-
-            # Keep the upstream token/checkpoint block sizes. K3.1's packed
-            # main page includes RoPE and scale bytes that the generic MLA
-            # page calculation above does not account for.
-            # Recurrent states overlay this page; the indexer and draft keep
-            # their independently sized physical regions.
-            cache_config = vllm_config.cache_config
-            text_config = vllm_config.model_config.hf_text_config
-            if cache_config.cache_dtype in ("int8", "fp8"):
-                token_bytes = get_sfa_qsfa_packed_head_dim(text_config.kv_lora_rank, text_config.qk_rope_head_dim)
-            elif cache_config.cache_dtype == TURBOQUANT_CACHE_DTYPE:
-                token_bytes = get_tq_fused_slot_bytes(text_config.kv_lora_rank, text_config.qk_rope_head_dim)
-            else:
-                return
-            cache_config.mamba_page_size_padded = cache_config.block_size * token_bytes
 
     @classmethod
     def get_mla_prefill_backend_cls(cls, mla_selector_config: MLAPrefillSelectorConfig) -> type[MLAPrefillBackend]:

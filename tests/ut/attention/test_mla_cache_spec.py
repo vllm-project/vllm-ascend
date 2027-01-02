@@ -417,3 +417,63 @@ def test_mla_owner_and_backend_customize_hisparse_source_spec(monkeypatch, use_c
     dense_layer = _make_owner(dense_impl, AscendMLABackend)
     dense_layer.hisparse_cache = None
     assert isinstance(dense_layer.get_kv_cache_spec(config), AscendMLAAttentionSpec)
+
+
+@pytest.mark.parametrize(
+    ("cache_dtype", "dtype", "qk_rope_head_dim", "expected_token_bytes"),
+    [
+        ("int8", torch.int8, 64, 656),
+        ("fp8", torch.float8_e4m3fn, 64, 656),
+        ("int8", torch.int8, 0, 528),
+        ("turboquant_4bit_nc", torch.uint8, 64, 386),
+        ("auto", torch.bfloat16, 64, 1152),
+    ],
+)
+def test_sfa_customize_spec_sizes_packed_hybrid_probes(
+    monkeypatch, cache_dtype, dtype, qk_rope_head_dim, expected_token_bytes
+):
+    from vllm_ascend.attention import sfa_v1
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=qk_rope_head_dim),
+        ),
+    )
+    monkeypatch.setattr(sfa_v1, "get_current_vllm_config_or_none", lambda: config)
+    probe = MLAAttentionSpec(
+        block_size=1,
+        num_kv_heads=1,
+        head_size=512 + qk_rope_head_dim,
+        dtype=dtype,
+        cache_dtype_str=cache_dtype,
+    )
+
+    customized = AscendSFABackend.customize_spec(probe)
+    assert customized.page_size_bytes == expected_token_bytes
+
+    # Stage 1 AscendMLAAttentionSpec and other MLAAttentionSpec subclasses
+    # (e.g. indexer specs) already carry owner-resolved geometry and must pass through.
+    stage1_spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=dtype,
+        cache_dtype_str=cache_dtype,
+        kv_lora_rank=512,
+        qk_rope_head_dim=qk_rope_head_dim,
+    )
+    assert AscendSFABackend.customize_spec(stage1_spec) is stage1_spec
+
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+
+    indexer_spec = AscendSFAIndexerCacheSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=dtype,
+        cache_dtype_str=cache_dtype,
+    )
+    assert AscendSFABackend.customize_spec(indexer_spec) is indexer_spec
+
+    monkeypatch.setattr(sfa_v1, "get_current_vllm_config_or_none", lambda: None)
+    assert AscendSFABackend.customize_spec(probe) is probe

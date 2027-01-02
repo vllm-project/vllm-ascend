@@ -1,13 +1,13 @@
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 import torch
 import torch_npu
 import vllm.envs as envs_vllm
 from torch import nn
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size, get_tp_group
 from vllm.forward_context import get_forward_context
@@ -569,11 +569,28 @@ class AscendSFABackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        if type(spec) is MLAAttentionSpec and spec.cache_role is SparseCacheRole.SPARSE:
+        if type(spec) is not MLAAttentionSpec:
+            return spec
+        if spec.cache_role is SparseCacheRole.SPARSE:
             from vllm_ascend.hisparse.binding import customize_hisparse_source_spec
 
             return customize_hisparse_source_spec(spec)
-        return spec
+        if spec.cache_role is not None or spec.cache_dtype_str not in ("int8", "fp8", TURBOQUANT_CACHE_DTYPE):
+            return spec
+
+        vllm_config = get_current_vllm_config_or_none()
+        text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+        kv_lora_rank = getattr(text_config, "kv_lora_rank", None)
+        qk_rope_head_dim = getattr(text_config, "qk_rope_head_dim", None)
+        if kv_lora_rank is None or qk_rope_head_dim is None:
+            return spec
+
+        token_bytes = (
+            get_tq_fused_slot_bytes(kv_lora_rank, qk_rope_head_dim)
+            if spec.cache_dtype_str == TURBOQUANT_CACHE_DTYPE
+            else get_sfa_qsfa_packed_head_dim(kv_lora_rank, qk_rope_head_dim)
+        )
+        return replace(spec, state_content_bytes=token_bytes)
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:

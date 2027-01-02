@@ -26,6 +26,7 @@ from vllm.model_executor.models.config import (
 )
 from vllm.platforms.interface import Platform
 
+from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiK3ForConditionalGeneration
@@ -255,15 +256,20 @@ def test_backend_alignment_delegates_regular_cache_geometry(use_mla, cache_dtype
 @pytest.mark.parametrize("tp_size", [8, 16])
 @pytest.mark.parametrize("prefix_caching", [False, True])
 @pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "int8", "fp8", "turboquant_4bit_nc"])
-def test_kimi_k31_platform_alignment_preserves_native_pages(tp_size, prefix_caching, cache_dtype):
+@pytest.mark.parametrize("indexer_first", [True, False], ids=["indexer-first", "main-first"])
+def test_kimi_k31_platform_alignment_preserves_native_pages(tp_size, prefix_caching, cache_dtype, indexer_first):
     config = _config(prefix_caching=prefix_caching)
     config.parallel_config = SimpleNamespace(tensor_parallel_size=tp_size)
     config.cache_config.cache_dtype = cache_dtype
+    config.cache_config.user_specified_block_size = False
+    config.cache_config.kv_cache_dtype_skip_layers = None
+    config.cache_config.sliding_window_cache_dtype = None
     config.cache_config.mamba_block_size = 131072
     config.cache_config.mamba_page_size_padded = 66502656
     config.attention_config = SimpleNamespace(resolve_indexer_kv_dtype=lambda _default: "fp8")
     config.model_config = SimpleNamespace(
         architecture="KimiK3ForConditionalGeneration",
+        is_hybrid=True,
         use_mla=True,
         dtype=torch.bfloat16,
         hf_config=SimpleNamespace(model_type="kimi_k31"),
@@ -291,22 +297,31 @@ def test_kimi_k31_platform_alignment_preserves_native_pages(tp_size, prefix_cach
 
     model_cls = KimiGeometry
     if cache_dtype in ("int8", "fp8"):
-        expected_block_size, token_bytes = 12288 // tp_size, 656
+        expected_block_size, token_bytes = 10240 // tp_size, 656
     elif cache_dtype == "turboquant_4bit_nc":
-        # A large requested block covers the recurrent state even with TQ4.
-        expected_block_size, token_bytes = 4096, 386
+        expected_block_size, token_bytes = 2176 if tp_size == 8 else 1152, 386
     else:
         expected_block_size, token_bytes = 6144 // tp_size, 1152
 
+    indexer_layer = SimpleNamespace(get_attn_backend=lambda: AscendSFAIndexerBackend)
+    main_layer = SimpleNamespace(get_attn_backend=lambda: AscendSFABackend)
+    attn_layers = (
+        {"model.layers.4.self_attn.indexer.k_cache": indexer_layer, "model.layers.4.self_attn.mla_attn": main_layer}
+        if indexer_first
+        else {
+            "model.layers.4.self_attn.mla_attn": main_layer,
+            "model.layers.4.self_attn.indexer.k_cache": indexer_layer,
+        }
+    )
+
     with (
         patch("vllm.model_executor.models.ModelRegistry.resolve_model_cls", return_value=(model_cls, None)),
-        patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
         patch("vllm.model_executor.layers.mamba.abstract.get_mamba_prefill_checkpoint_alignment", return_value=128),
-        patch.object(NPUPlatform, "_find_non_ssm_backends", return_value=[AscendSFABackend]),
+        patch("vllm.config.vllm.get_layers_from_vllm_config", return_value=attn_layers),
     ):
         for _ in range(2):
-            config.cache_config.block_size = 4096 if cache_dtype == "turboquant_4bit_nc" else 128
-            NPUPlatform._align_hybrid_block_size(config, AscendSFABackend)
+            config.cache_config.block_size = 128
+            NPUPlatform.update_block_size_for_backend(config)
             assert config.cache_config.block_size == expected_block_size
             assert config.cache_config.mamba_page_size_padded == expected_block_size * token_bytes
             assert config.cache_config.mamba_block_size == (expected_block_size if prefix_caching else 131072)
