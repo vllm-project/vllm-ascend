@@ -809,6 +809,80 @@ class TestKVPoolScheduler(unittest.TestCase):
             mock_client_cls.assert_not_called()
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_embedding_only_prompt_without_token_ids(self, mock_client_cls):
+        """Embedding-only prompts have prompt_token_ids=None and must not raise TypeError."""
+        mock_client_cls.return_value.lookup.return_value = StoreLookupResult(32)
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        request = MagicMock(
+            prompt_token_ids=None,
+            num_prompt_tokens=64,
+            num_tokens=64,
+            all_token_ids=None,
+            request_id="emb-r1",
+            block_hashes=[b"h"] * 4,
+            num_computed_tokens=0,
+        )
+        need, is_async = scheduler.get_num_new_matched_tokens(request, 0)
+        self.assertEqual((need, is_async), (32, False))
+        self.assertIn("emb-r1", scheduler.load_specs)
+
+        scheduler._unfinished_requests["emb-r1"] = (request, 0)
+        new_req = MagicMock(
+            req_id="emb-r1",
+            prefill_token_ids=None,
+            prompt_token_ids=None,
+            num_prompt_tokens=64,
+            prompt_embeds=[0.0] * 64,
+            num_computed_tokens=0,
+            block_ids=[[1, 2, 3, 4]],
+        )
+        scheduler_output = MagicMock(num_scheduled_tokens={"emb-r1": 64})
+        meta = scheduler._process_new_request(new_req, scheduler_output, force_skip_save=False)
+        self.assertIsNotNone(meta)
+        self.assertEqual(scheduler._request_trackers["emb-r1"].num_prompt_tokens, 64)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_build_req_meta_embedding_prompt_falls_back_to_request_len(self, mock_client_cls):
+        """Unset tracker.num_prompt_tokens still yields an int prompt_len for embedding prompts."""
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        # Mimic a tracker created during lookup before num_prompt_tokens is filled in.
+        tracker = RequestTracker("emb-r1", 32, allocated_block_ids=[[1, 2]])
+        self.assertIsNone(tracker.num_prompt_tokens)
+        request = SimpleNamespace(
+            block_hashes=[b"h"] * 2,
+            all_token_ids=None,
+            prompt_token_ids=None,
+            num_prompt_tokens=64,
+            prompt_embeds=[0.0] * 64,
+        )
+        meta = scheduler._build_req_meta(tracker, request, None, None, False)
+        self.assertIsNotNone(meta)
+        self.assertFalse(meta.is_last_chunk)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_layerwise_build_req_meta_handles_none_all_token_ids(self, mock_client_cls):
+        """Layerwise offload must not call len(None) on embedding-only all_token_ids."""
+        config = self._make_config(extra_config={"backend": "mooncake", "use_layerwise": True})
+        scheduler = create_kv_pool_scheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=True
+        )
+        scheduler.layerwise_offload = True
+        request = MagicMock(
+            prompt_token_ids=None,
+            num_prompt_tokens=64,
+            prompt_embeds=[0.0] * 64,
+            all_token_ids=None,
+            block_hashes=[b"h"] * 4,
+        )
+        scheduler._unfinished_requests["emb-r1"] = (request, [[1, 2, 3, 4]])
+        tracker = RequestTracker("emb-r1", 100, allocated_block_ids=[[1, 2, 3, 4]], num_prompt_tokens=64)
+        meta = scheduler._build_req_meta(tracker, request, None, None, False)
+        self.assertIsNotNone(meta)
+        self.assertEqual(tracker.token_len, 64)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_retention_interval_does_not_skip_external_lookup(self, mock_client_cls):
         """A retained checkpoint can be reused before two retention intervals."""
         for use_eagle in (False, True):

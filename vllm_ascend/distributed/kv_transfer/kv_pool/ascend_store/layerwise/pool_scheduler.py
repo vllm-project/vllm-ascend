@@ -36,7 +36,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import (
+    BaseKVPoolScheduler,
+    _get_prompt_len,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import RequestTracker
 
 
@@ -275,13 +278,16 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         request_tracker: RequestTracker,
         request: Request,
         load_spec: LoadSpec | None,
-        prompt_token_ids: list[int],
+        prompt_token_ids: list[int] | None,
         skip_save: bool | None,
     ) -> ReqMeta | None:
         request_tuple = self._unfinished_requests.get(request_tracker.req_id)
         if self.layerwise_offload and request_tuple is not None:
             # Verifier rows have no corresponding input KV or state to snapshot.
-            request_tracker.token_len = min(request_tracker.token_len, len(request_tuple[0].all_token_ids))
+            # Embedding-only prompts may leave all_token_ids unset.
+            all_token_ids = request_tuple[0].all_token_ids
+            token_cap = len(all_token_ids) if all_token_ids is not None else _get_prompt_len(request_tuple[0])
+            request_tracker.token_len = min(request_tracker.token_len, token_cap)
         metadata = super()._build_req_meta(request_tracker, request, load_spec, prompt_token_ids, skip_save)
         if metadata is not None and request_tuple is not None:
             params = getattr(request_tuple[0], "kv_transfer_params", None)
@@ -291,7 +297,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:
         target_token_len = request.num_computed_tokens + num_new_tokens
-        if self.layerwise_offload:
+        if self.layerwise_offload or request.all_token_ids is None:
             return target_token_len
         return min(target_token_len, len(request.all_token_ids))
 
@@ -331,7 +337,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 return prefetched[1]
             if getattr(request, "skip_reading_external_kv", False):
                 return None
-        num_prompt_tokens = len(request.prompt_token_ids)
+        num_prompt_tokens = _get_prompt_len(request)
         prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, reuse_limit)
         params = getattr(request, "kv_transfer_params", None)
         if isinstance(params, dict) and params.get("do_remote_decode"):

@@ -72,11 +72,23 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state impo
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes, transfers_mtp_cache
 
 
-def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
+def _get_prompt_len(request: Request | NewRequestData) -> int:
+    """Return the prompt token count even for embedding-only prompts."""
+    if request.prompt_token_ids is not None:
+        return len(request.prompt_token_ids)
+    num_prompt_tokens = getattr(request, "num_prompt_tokens", None)
+    if isinstance(num_prompt_tokens, int):
+        return num_prompt_tokens
+    prompt_embeds = getattr(request, "prompt_embeds", None)
+    if prompt_embeds is not None:
+        return len(prompt_embeds)
+    return 0
+
+
+def _new_req_prefill_tokens(request: NewRequestData) -> list[int] | None:
     """Return the complete range re-prefilled by a scheduled-new request."""
     if request.prefill_token_ids is not None:
         return request.prefill_token_ids
-    assert request.prompt_token_ids is not None
     return request.prompt_token_ids
 
 
@@ -430,7 +442,10 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:
         """Choose the token length to record for a running request."""
-        return min(request.num_computed_tokens + num_new_tokens, len(request.all_token_ids))
+        target_token_len = request.num_computed_tokens + num_new_tokens
+        if request.all_token_ids is None:
+            return target_token_len
+        return min(target_token_len, len(request.all_token_ids))
 
     def _running_load_spec(self, request_tracker: RequestTracker, num_current_tokens: int) -> LoadSpec | None:
         """Describe a load required by the current running step."""
@@ -511,26 +526,41 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             [len(blocks) for blocks in local_block_ids],
         )
 
-    def _get_last_chunk_tokens_num(self, prompt_token_ids: list[int]) -> int:
+    def _get_last_chunk_tokens_num(
+        self,
+        prompt_token_ids: list[int] | None,
+        num_prompt_tokens: int | None = None,
+    ) -> int:
+        prompt_len = len(prompt_token_ids) if prompt_token_ids is not None else (num_prompt_tokens or 0)
         if self._discard_partial_chunks:
-            return self._floor_to_cache_transfer_granularity(len(prompt_token_ids))
-        return len(prompt_token_ids)
+            return self._floor_to_cache_transfer_granularity(prompt_len)
+        return prompt_len
 
     def _build_req_meta(
         self,
         request_tracker: RequestTracker,
         request: Request,
         load_spec: LoadSpec | None,
-        prompt_token_ids: list[int],
+        prompt_token_ids: list[int] | None,
         skip_save: bool | None,
     ):
         if self.shared_pool_enabled and load_spec and load_spec.can_load and not load_spec.layerwise_previous_step:
             request_tracker.shared_pool_prefix_end = load_spec.kvpool_cached_tokens
+        # Embedding-only prompts may leave both prompt_token_ids and an early
+        # tracker.num_prompt_tokens unset; always resolve an integer length.
+        prompt_len = (
+            len(prompt_token_ids)
+            if prompt_token_ids is not None
+            else (request_tracker.num_prompt_tokens or _get_prompt_len(request))
+        )
         if self.layerwise_offload:
             # A trailing partial chunk still needs the previous step's checkpoint.
-            last_chunk_tokens_num = request_tracker.prefill_end_tokens or len(prompt_token_ids)
-        else:
+            last_chunk_tokens_num = request_tracker.prefill_end_tokens or prompt_len
+        elif prompt_token_ids is not None:
+            # Keep the single-argument call for token-id prompts.
             last_chunk_tokens_num = self._get_last_chunk_tokens_num(prompt_token_ids)
+        else:
+            last_chunk_tokens_num = self._get_last_chunk_tokens_num(prompt_token_ids, prompt_len)
         meta = ReqMeta.from_request_tracker(
             request_tracker,
             self.cache_transfer_granularity,
@@ -545,7 +575,12 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             enable_partial_hash_hits=self.enable_partial_hash_hits,
             allow_save_with_load=bool(getattr(self, "use_layerwise", False) and not getattr(self, "load_async", True)),
         )
-        if self.num_hash_lookahead_tokens > 0 and meta is not None and meta.token_ids is not None:
+        if (
+            self.num_hash_lookahead_tokens > 0
+            and meta is not None
+            and meta.token_ids is not None
+            and request.all_token_ids is not None
+        ):
             start, end = meta.save_start_token, meta.save_end_token
             meta.token_ids = request.all_token_ids[start : end + self.num_hash_lookahead_tokens]
         return meta
@@ -573,6 +608,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         block_ids_by_group = normalize_block_ids_by_group(request.block_ids)
         previous_tracker = self._request_trackers.get(request.req_id)
         prefill_tokens = _new_req_prefill_tokens(request)
+        num_prompt_tokens = _get_prompt_len(request) or _get_prompt_len(request_real)
         request_tracker = RequestTracker(
             req_id=request.req_id,
             # `scheduled_new_reqs` carries NewRequestData, not the original
@@ -581,9 +617,13 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=block_ids_by_group,
             num_saved_tokens=self._floor_to_cache_transfer_granularity(writeback_start),
-            token_ids=(prefill_tokens[:num_tokens_to_compute].copy() if self.enable_kv_events else None),
-            num_prompt_tokens=len(request.prompt_token_ids),
-            prefill_end_tokens=len(prefill_tokens),
+            token_ids=(
+                prefill_tokens[:num_tokens_to_compute].copy()
+                if self.enable_kv_events and prefill_tokens is not None
+                else None
+            ),
+            num_prompt_tokens=num_prompt_tokens,
+            prefill_end_tokens=len(prefill_tokens) if prefill_tokens is not None else num_prompt_tokens,
             block_gvas=(previous_tracker.block_gvas.copy() if previous_tracker else []),
             gva_block_offset=(previous_tracker.gva_block_offset if previous_tracker else 0),
             num_mamba_speculative_blocks_by_group=self.num_mamba_speculative_blocks_by_group,
@@ -624,20 +664,33 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=new_block_ids_by_group,
             num_saved_tokens=0,
-            token_ids=(request_real.all_token_ids[:num_tokens_to_compute].copy() if self.enable_kv_events else None),
-            num_prompt_tokens=len(request_real.prompt_token_ids),
-            prefill_end_tokens=len(request_real.all_token_ids),
+            token_ids=(
+                request_real.all_token_ids[:num_tokens_to_compute].copy()
+                if self.enable_kv_events and request_real.all_token_ids is not None
+                else None
+            ),
+            num_prompt_tokens=_get_prompt_len(request_real),
+            prefill_end_tokens=(
+                len(request_real.all_token_ids)
+                if request_real.all_token_ids is not None
+                else _get_prompt_len(request_real)
+            ),
             block_gvas=(previous_tracker.block_gvas.copy() if previous_tracker else []),
             gva_block_offset=(previous_tracker.gva_block_offset if previous_tracker else 0),
             num_mamba_speculative_blocks_by_group=self.num_mamba_speculative_blocks_by_group,
             block_sizes=self.grouped_block_size,
         )
         self._request_trackers[req_id] = request_tracker
+        prompt_token_ids = (
+            list(request_real.all_token_ids)
+            if request_real.all_token_ids is not None
+            else request_real.prompt_token_ids
+        )
         return self._build_req_meta(
             request_tracker,
             request_real,
             load_spec,
-            list(request_real.all_token_ids),
+            prompt_token_ids,
             force_skip_save,
         )
 
@@ -667,7 +720,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             # The scheduler rolls this back when speculative tokens are rejected.
             num_current_tokens = request.num_computed_tokens
             target_token_len = self.get_running_target_token_len(request, num_new_tokens)
-            if request_tracker.token_ids is not None:
+            if request_tracker.token_ids is not None and request.all_token_ids is not None:
                 # Include any prefill tokens skipped by the no-allocation fast path.
                 start = num_current_tokens if is_decoding else len(request_tracker.token_ids)
                 request_tracker.token_ids.extend(request.all_token_ids[start:target_token_len])
@@ -711,11 +764,12 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         load_spec = self.load_specs.pop(request_id, None)
         if not load_spec:
             return None
+        num_prompt_tokens = _get_prompt_len(request)
         num_tokens_to_compute = load_spec.kvpool_cached_tokens
         if (
             not self._uses_bounded_lookup
             and (num_tokens_to_compute % self._block_size != 0)
-            and (num_tokens_to_compute == len(request.prompt_token_ids) - 1)
+            and (num_tokens_to_compute == num_prompt_tokens - 1)
         ):
             num_tokens_to_compute = num_tokens_to_compute + 1
         previous_tracker = self._request_trackers.get(request_id)
@@ -725,8 +779,8 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=block_ids,
             num_saved_tokens=0,
-            num_prompt_tokens=len(request.prompt_token_ids),
-            prefill_end_tokens=len(request.prompt_token_ids),
+            num_prompt_tokens=num_prompt_tokens,
+            prefill_end_tokens=num_prompt_tokens,
             block_gvas=(previous_tracker.block_gvas.copy() if previous_tracker else []),
             gva_block_offset=(previous_tracker.gva_block_offset if previous_tracker else 0),
             num_mamba_speculative_blocks_by_group=self.num_mamba_speculative_blocks_by_group,
@@ -1245,7 +1299,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         # import failure. A key can still be visible to lookup while GET fails.
         if request.request_id in self._failed_external_load_req_ids:
             return None
-        num_prompt_tokens = len(request.prompt_token_ids)
+        num_prompt_tokens = _get_prompt_len(request)
         if self.enable_partial_hash_hits:
             # The coordinator reserves lookahead from the original prompt length.
             token_len = num_prompt_tokens
