@@ -1,0 +1,15 @@
+pr: 26743
+entries:
+  - category: performance
+    text: >-
+      DeepSeek-V4 vision attention now passes a batched (4D) input to
+      `scaled_dot_product_attention`. The previous 3D input made torch_npu
+      fall back to the naive matmul + softmax + matmul decomposition, which
+      materializes the O(n^2) attention matrix in HBM. On A2 (910B) with
+      BF16 and 16 heads x 64 dim, a single image's attention drops from
+      164us to 33us (256 tokens), 434us to 80us (1024 tokens) and 9.46ms to
+      0.74ms (4096 tokens), a 5x-12.8x speedup, with results unchanged
+      within BF16 tolerance. The output is identical to the previous 3D
+      form on CPU.
+    model: deepseek_v4
+    hardware: [A2]

@@ -1,11 +1,14 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch import nn
 from vllm.model_executor.models.interfaces import supports_eagle3
 from vllm.models.deepseek_v4.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 
+from vllm_ascend.models.deepseek_v4 import vision as vision_mod
 from vllm_ascend.models.deepseek_v4.vl_model import (
     AscendDeepseekV4ForConditionalGeneration,
 )
@@ -96,3 +99,54 @@ def test_embed_input_ids_without_image_params_is_passthrough(vision_wrapper):
     out = vision_wrapper.embed_input_ids(ids)
     base = vision_wrapper.language_model.embed_input_ids.return_value
     assert torch.equal(out, base)
+
+
+def _make_vision_attention(n_tokens: int):
+    cfg = SimpleNamespace(vision_dim=64, vision_n_heads=4)
+    attn = vision_mod.DeepseekV4VisionAttention(cfg).eval()
+    torch.manual_seed(0)
+    x = torch.randn(n_tokens, cfg.vision_dim)
+    rope_dim = attn.head_dim // 2
+    # get_vision_cos_sin returns (n_tokens, 1, rope_dim): broadcast over heads.
+    cos = torch.randn(n_tokens, 1, rope_dim)
+    sin = torch.randn(n_tokens, 1, rope_dim)
+    return attn, x, cos, sin
+
+
+def test_vision_attention_passes_batched_input_to_sdpa(monkeypatch):
+    """SDPA must receive a 4D (batched) input.
+
+    torch_npu's fused SDPA path requires a batch dimension; a 3D
+    (heads, n, dim) input falls back to the naive matmul + softmax + matmul
+    decomposition, which is 5x-12.8x slower on A2 (910B) for 256-4096 tokens.
+    """
+    attn, x, cos, sin = _make_vision_attention(n_tokens=16)
+    real_sdpa = F.scaled_dot_product_attention
+    seen = {}
+
+    def spy(q, k, v, *args, **kwargs):
+        seen["q_ndim"] = q.ndim
+        return real_sdpa(q, k, v, *args, **kwargs)
+
+    monkeypatch.setattr(vision_mod.F, "scaled_dot_product_attention", spy)
+    with torch.no_grad():
+        out = attn(x, cos, sin)
+
+    assert seen["q_ndim"] == 4, "vision attention must call SDPA with a batched (4D) input"
+    assert out.shape == (16, 64)
+
+
+def test_vision_attention_output_unchanged_by_batching():
+    """Batching the SDPA input must not change the result vs. the 3D form."""
+    attn, x, cos, sin = _make_vision_attention(n_tokens=16)
+    n = x.size(0)
+    with torch.no_grad():
+        # Reference: the pre-batching 3D path on the module's own weights.
+        q, k, v = (t.view(n, attn.n_heads, attn.head_dim) for t in attn.wqkv(x).chunk(3, dim=-1))
+        q = vision_mod.apply_rotary(q, cos, sin)
+        k = vision_mod.apply_rotary(k, cos, sin)
+        ref_o = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1))
+        ref = attn.wo(ref_o.transpose(0, 1).reshape(n, -1))
+        out = attn(x, cos, sin)
+
+    torch.testing.assert_close(out, ref)
