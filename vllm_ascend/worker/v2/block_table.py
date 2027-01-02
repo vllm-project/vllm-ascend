@@ -24,6 +24,10 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm_ascend.ops.triton.block_table.compute_slot_mappings import (
     _compute_slot_mappings_kernel,
 )
+from vllm_ascend.worker.v2.slot_mapping_fallback import (
+    compute_slot_mappings_fallback,
+    triton_unavailable,
+)
 
 _SLOT_MAPPING_VIEW_CACHE_SIZE = 32
 
@@ -112,6 +116,24 @@ class AscendBlockTables(BlockTables):
         if num_groups == 0:
             return view
         slot_mapping_enabled = self.slot_mapping_enabled
+        if triton_unavailable():
+            # Triton-Ascend does not target this profile (e.g. Ascend 310P,
+            # RFC #15577): compute the mapping with a vectorized torch gather.
+            return compute_slot_mappings_fallback(
+                idx_mapping,
+                query_start_loc,
+                positions,
+                num_tokens_padded,
+                [bt.gpu for bt in self.block_tables],
+                [bt.block_table_stride for bt in self.block_tables],
+                [int(bs) for bs in self.block_sizes],
+                slot_mappings,
+                self.cp_rank,
+                self.cp_size,
+                self.cp_interleave,
+                PAD_SLOT_ID,
+                slot_mapping_enabled,
+            )
         _compute_slot_mappings_kernel[(num_groups, num_reqs + 1)](
             slot_mappings.shape[1],
             idx_mapping,
