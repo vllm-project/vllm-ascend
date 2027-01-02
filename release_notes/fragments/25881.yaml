@@ -1,0 +1,7 @@
+pr: 25881
+entries:
+  - category: bugfix
+    text: >-
+      On Ascend 310P with Model Runner V2, requests using `logprob_token_ids`
+      now return log probabilities for the specified tokens in the requested order,
+      including when other requests in the batch use top-k log probabilities.
