@@ -161,7 +161,7 @@ def assert_hit_tokens_at_least(
 
 
 def assert_no_hit(before: PoolSnapshot, after: PoolSnapshot, *, tag: str = "") -> None:
-    """R4: a disjoint prompt must not hit (key isolation)."""
+    """A disjoint prompt must not hit (key isolation)."""
     dh = before.delta_hits(after)
     assert dh == 0, (
         f"[{tag}] isolation failed: expected 0 external hits for a disjoint prompt, "
@@ -276,6 +276,16 @@ def build_pool_accuracy_prompt(
     return ids
 
 
+def build_pool_watch_prompts(
+    tokenizer: Any, target_tokens: int, max_model_len: int, secret: str = POOL_SECRET
+) -> tuple[list[int], list[int]]:
+    """Keep the measured hit prompt unchanged and give accuracy a distinct first block."""
+    prefix = tokenizer.encode("Accuracy check.\n", add_special_tokens=False)
+    hit_ids = build_pool_accuracy_prompt(tokenizer, target_tokens, max_model_len - len(prefix), secret)
+    assert prefix and prefix[0] != hit_ids[0], "Accuracy must not warm the first cache block of R1"
+    return prefix + hit_ids, hit_ids
+
+
 def extract_pool_answer(text: str) -> str:
     match = POOL_ANSWER_RE.search(text)
     if match is not None:
@@ -353,6 +363,7 @@ def run_pool_hit_sequence(
     expected_hit_tokens: int | None = None,
     min_hit_tokens: int | None = None,
     reset_local_cache: bool = False,
+    check_cold_miss: bool = False,
     check_output: bool = False,
     answer_secret: str | None = None,
     pressure_prompts: list[list[int]] | None = None,
@@ -362,6 +373,8 @@ def run_pool_hit_sequence(
     tag: str = "",
 ) -> dict[str, Any]:
     """Run R1 cold write -> R2/R3 hit -> R4 disjoint miss.
+
+    Set ``check_cold_miss`` to verify that R1 reused no external cache blocks.
 
     ``prompt_ids`` supplies a measured long natural-language prompt;
     ``answer_secret`` asserts the cold and hit answers. ``replicas`` scales with
@@ -432,8 +445,11 @@ def run_pool_hit_sequence(
     # R1: cold start writes the pool; writes are visible when generate() returns.
     if pressure_prompts:
         assert_distinct_prompts(prompt_a, pressure_prompts, tag=tag)
+    before_cold = snapshot_metrics(runner) if check_cold_miss else None
     cold, cold_texts = _generate(prompt_a)
     snap1 = snapshot_metrics(runner)
+    if before_cold is not None:
+        assert_no_hit(before_cold, snap1, tag=f"{tag} R1")
     if storage_probe is not None:
         storage_probe("after_r1")
 
@@ -608,6 +624,7 @@ def _collect_perf(
     prompt_tokens: int,
     *,
     reset_local_cache: bool = False,
+    wave_hits: bool = False,
     seed_concurrency: bool = False,
     shared_tokens: int | None = None,
     seed_block_tokens: int = 0,
@@ -628,6 +645,8 @@ def _collect_perf(
     claims cannot lift the mean.
     ``trim_waves=False`` discards the first three waves and aggregates the rest,
     which is the strict sample a case may still want.
+    ``wave_hits`` records the external pool hits of every wave on the pool leg
+    and gates on them, independent of whether a local cache reset is needed.
     ``shared_tokens`` turns the workload into a prefix-hit one: every request
     keeps the shared prefix and recomputes its own unique tail. ``probe_hits``
     is filled by one probe request issued before timing: the external hit delta
@@ -697,7 +716,9 @@ def _collect_perf(
             # Reset before every wave: the previous wave fills the local cache
             # with the shared prefix, so one pre-loop reset is not enough.
             _reset_local_prefix_cache(runner)
-        before_wave = snapshot_metrics(runner) if pool_leg and reset_local_cache else None
+        # A local-cache reset on the pool leg already implies per-wave hit
+        # checks; `wave_hits` adds the same checks to legs that need no reset.
+        before_wave = snapshot_metrics(runner) if pool_leg and (wave_hits or reset_local_cache) else None
         prompts = [timed_prompt(request_index + offset) for offset in range(AB_CONCURRENCY)]
         request_index += AB_CONCURRENCY
         wave_begin = time.perf_counter()
@@ -869,6 +890,7 @@ def run_pool_ab(
     # returns the right KV. Cases without speculative decoding pass True.
     token_identity: bool = False,
     perf_reset_local: bool = False,
+    wave_hits: bool = False,
     # Only for PD runners that reset decode without evicting the control's prefill prefix.
     reset_control_local: bool = False,
     perf_seed_concurrency: bool = False,
@@ -919,6 +941,7 @@ def run_pool_ab(
                     runner,
                     perf_tokens,
                     reset_local_cache=perf_reset_local if use_pool else reset_control_local,
+                    wave_hits=wave_hits,
                     seed_concurrency=perf_seed_concurrency,
                     shared_tokens=perf_shared_tokens,
                     seed_block_tokens=perf_seed_block_tokens,

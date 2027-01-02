@@ -50,23 +50,10 @@ set(
 # PUBLISH_DIR, PUBLISH_STATE_DIR, and ARTIFACT_INCLUDE define artifact ownership;
 # custom actions must keep private output and serialized shared publication.
 function(vllm_ascend_build_cache_command OUT_VAR)
-    set(options)
+    set(required_args DOMAIN UNIT OUTPUT_DIR ENVIRONMENT_PROFILE)
+    set(optional_args PUBLISH_DIR PUBLISH_STATE_DIR SOC OPERATOR ACTION OPERATOR_SOURCE REPO_ROOT)
     set(
-        oneValueArgs
-        DOMAIN
-        UNIT
-        SOC
-        OPERATOR
-        ACTION
-        OPERATOR_SOURCE
-        REPO_ROOT
-        OUTPUT_DIR
-        PUBLISH_DIR
-        PUBLISH_STATE_DIR
-        ENVIRONMENT_PROFILE
-    )
-    set(
-        multiValueArgs
+        repeated_args
         PREPARED_INPUT
         RECIPE_FILE
         RECIPE_VALUE
@@ -77,18 +64,15 @@ function(vllm_ascend_build_cache_command OUT_VAR)
         ARTIFACT_INCLUDE
         EXCLUDE
         SET_ENV
-        COMMAND
     )
-
     cmake_parse_arguments(
-        CACHE
-        "${options}"
-        "${oneValueArgs}"
-        "${multiValueArgs}"
+        CACHE ""
+        "${required_args};${optional_args}"
+        "${repeated_args};COMMAND"
         ${ARGN}
     )
 
-    foreach(required_arg DOMAIN UNIT OUTPUT_DIR ENVIRONMENT_PROFILE)
+    foreach(required_arg IN LISTS required_args)
         if(NOT CACHE_${required_arg})
             message(FATAL_ERROR "vllm_ascend_build_cache_command requires ${required_arg}")
         endif()
@@ -127,90 +111,30 @@ function(vllm_ascend_build_cache_command OUT_VAR)
         run
         --cache-root
         "${VLLM_ASCEND_BUILD_CACHE_DIR}"
-        --domain
-        "${CACHE_DOMAIN}"
-        --unit
-        "${CACHE_UNIT}"
-        --output-dir
-        "${CACHE_OUTPUT_DIR}"
-        --environment-profile
-        "${CACHE_ENVIRONMENT_PROFILE}"
     )
 
-    if(CACHE_PUBLISH_DIR)
-        list(APPEND _cache_command --publish-dir "${CACHE_PUBLISH_DIR}")
+    if(CACHE_DOMAIN STREQUAL "custom_operator" AND NOT CACHE_REPO_ROOT)
+        set(CACHE_REPO_ROOT "${CMAKE_SOURCE_DIR}")
     endif()
+    list(INSERT CACHE_NORMALIZE_PATH 0 "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}")
 
-    if(CACHE_PUBLISH_STATE_DIR)
-        list(APPEND _cache_command --publish-state-dir "${CACHE_PUBLISH_STATE_DIR}")
-    endif()
-
-    if(CACHE_SOC)
-        list(APPEND _cache_command --soc "${CACHE_SOC}")
-    endif()
-
-    if(CACHE_OPERATOR)
-        list(APPEND _cache_command --operator "${CACHE_OPERATOR}")
-    endif()
-
-    if(CACHE_ACTION)
-        list(APPEND _cache_command --action "${CACHE_ACTION}")
-    endif()
-
-    if(CACHE_OPERATOR_SOURCE)
-        list(APPEND _cache_command --operator-source "${CACHE_OPERATOR_SOURCE}")
-    endif()
-
-    if(CACHE_REPO_ROOT)
-        list(APPEND _cache_command --repo-root "${CACHE_REPO_ROOT}")
-    elseif(CACHE_DOMAIN STREQUAL "custom_operator")
-        list(APPEND _cache_command --repo-root "${CMAKE_SOURCE_DIR}")
-    endif()
-
-    foreach(value IN LISTS CACHE_PREPARED_INPUT)
-        list(APPEND _cache_command --prepared-input "${value}")
+    # Optional scalars follow CMake truth rules. Repeated values must also forward OFF and 0.
+    foreach(arg IN LISTS required_args optional_args)
+        if(CACHE_${arg})
+            string(TOLOWER "${arg}" flag)
+            string(REPLACE "_" "-" flag "${flag}")
+            list(APPEND _cache_command "--${flag}" "${CACHE_${arg}}")
+        endif()
     endforeach()
 
-    foreach(value IN LISTS CACHE_RECIPE_FILE)
-        list(APPEND _cache_command --recipe-file "${value}")
+    foreach(arg IN LISTS repeated_args)
+        string(TOLOWER "${arg}" flag)
+        string(REPLACE "_" "-" flag "${flag}")
+        foreach(value IN LISTS CACHE_${arg})
+            list(APPEND _cache_command "--${flag}" "${value}")
+        endforeach()
     endforeach()
 
-    foreach(value IN LISTS CACHE_RECIPE_VALUE)
-        list(APPEND _cache_command --recipe-value "${value}")
-    endforeach()
-
-    foreach(value IN LISTS CACHE_ENVIRONMENT_FILE)
-        list(APPEND _cache_command --environment-file "${value}")
-    endforeach()
-
-    foreach(value IN LISTS CACHE_ENVIRONMENT_VALUE)
-        list(APPEND _cache_command --environment-value "${value}")
-    endforeach()
-
-    foreach(value IN LISTS CACHE_ENVIRONMENT_TOOL)
-        list(APPEND _cache_command --environment-tool "${value}")
-    endforeach()
-
-    list(APPEND _cache_command --normalize-path "${CMAKE_SOURCE_DIR}")
-    list(APPEND _cache_command --normalize-path "${CMAKE_BINARY_DIR}")
-    foreach(value IN LISTS CACHE_NORMALIZE_PATH)
-        list(APPEND _cache_command --normalize-path "${value}")
-    endforeach()
-
-    foreach(value IN LISTS CACHE_ARTIFACT_INCLUDE)
-        list(APPEND _cache_command --artifact-include "${value}")
-    endforeach()
-
-    foreach(value IN LISTS CACHE_EXCLUDE)
-        list(APPEND _cache_command --exclude "${value}")
-    endforeach()
-
-    foreach(value IN LISTS CACHE_SET_ENV)
-        list(APPEND _cache_command --set-env "${value}")
-    endforeach()
-
-    list(APPEND _cache_command --)
-    list(APPEND _cache_command ${CACHE_COMMAND})
-
+    list(APPEND _cache_command -- ${CACHE_COMMAND})
     set(${OUT_VAR} ${_cache_command} PARENT_SCOPE)
 endfunction()

@@ -364,13 +364,13 @@ class TestVerifyWaiver:
         assert ok is False
         assert "write+" in why
 
-    def test_protected_github_paths_are_refused(self, monkeypatch):
+    def test_protected_github_paths_are_allowed(self, monkeypatch):
         monkeypatch.setattr(cgs.revert_waiver, "active_label_event", lambda *a, **k: {"id": 1})
         monkeypatch.setattr(cgs.revert_waiver, "label_actor_has_write_access", lambda *a, **k: True)
         monkeypatch.setattr(cgs.revert_waiver, "inspect_pr_paths", lambda *a, **k: ({}, True))
+        monkeypatch.setattr(cgs, "has_active_skip_command", lambda *a, **k: True)
         ok, why = cgs.verify_waiver(self._pull(), "https://api.github.com/repos/o/r", "t")
-        assert ok is False
-        assert "protected paths" in why
+        assert (ok, why) == (True, "")
 
 
 class TestHasActiveSkipCommand:

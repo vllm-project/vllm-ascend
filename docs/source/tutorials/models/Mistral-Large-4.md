@@ -474,9 +474,9 @@ Follow [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md) to 
 
 ### 7.2 Accuracy Results
 
-The [original Ascend validation](https://github.com/vllm-project/vllm-ascend/pull/21014) reported the following results for the ModelSlim W8A8C8 checkpoint.
+The [original Ascend validation](https://github.com/vllm-project/vllm-ascend/pull/21014) reported the following results for the msModelSlim W8A8C8 checkpoint.
 
-| Benchmark | Hardware | ModelSlim W8A8C8 (MXFP8) | generation_kwargs |
+| Benchmark | Hardware | msModelSlim W8A8C8 (MXFP8) | generation_kwargs |
 | --- | --- | ---: | --- |
 | GPQA | 950DT products | 88.89% | `temperature=1, top_p=0.95, reasoning_effort=medium, max_tokens=96000` |
 | MMMU-Pro (standard, 10 choices per question) | 950DT products | 77.34% | `temperature=1, top_p=0.95, reasoning_effort=medium, max_tokens=131072` |
@@ -510,7 +510,7 @@ The table summarizes the launch settings for [PD colocation](#51-pd-colocated-de
 | Prefix caching | Enabled | Enabled | Enabled |
 | Graph mode | FULL_DECODE_ONLY | NONE | FULL_DECODE_ONLY |
 | DSpark speculative tokens | 3 | 3 | 3 |
-| DSpark `enforce_eager` | `true` | `true` | `true` |
+| DSpark enforce_eager | `true` | `true` | `true` |
 | FlashComm1 | Disabled | Enabled | Disabled |
 | Shared-expert overlap | Enabled | Enabled | Enabled |
 

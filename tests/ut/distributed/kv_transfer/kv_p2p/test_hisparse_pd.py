@@ -42,6 +42,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _HiSparsePushWorker,
     _MemFabricPushWorker,
     _MLAComponent,
+    _PushDcpStripe,
     _QSAHiSparsePullThread,
     _resolve_hisparse_cache_kind,
     validate_hisparse_pd_config,
@@ -114,13 +115,17 @@ def test_layerwise_push_prefill_pipeline_to_tp8(monkeypatch, stage_layers):
     pp = NS(hisparse_host_layers=("layer0", "layer1"), layer_names=("layer0", "layer1"))
     remote = NS(tp_size=8, pcp_size=1, pp_size=1, dcp_size=1, metadata_by_pp_rank={0: pp})
     monkeypatch.setattr(MooncakePushConnectorWorker, "_get_remote_metadata", lambda self, params: remote)
+    worker.dcp_size = 2
     assert worker._get_remote_metadata({}) is remote
+    worker.dcp_size = 1
     worker._layer_indices = {"unknown": 0}
     with pytest.raises(ValueError, match="transfer layers differ"):
         worker._get_remote_metadata({})
-    remote.dcp_size = 2
-    with pytest.raises(ValueError, match="DCP=1"):
-        worker._get_remote_metadata({})
+    for field in ("dcp_size", "pcp_size", "pp_size"):
+        setattr(remote, field, 2)
+        with pytest.raises(ValueError, match="on Decode"):
+            worker._get_remote_metadata({})
+        setattr(remote, field, 1)
 
 
 def make_consumer_worker(config, context, *, qsa=False, rank=0, tp_size=1):
@@ -288,10 +293,16 @@ def test_hisparse_token_major_attention_bytes(heads, mode):
         worker.kv_cache_config = NS(kv_cache_groups=[make_group(spec)])
         worker.tp_size = worker.pcp_size = worker.dcp_size = 1
         worker.tp_rank = worker.pcp_rank = worker.dcp_rank = 0
-        assert worker._compute_transfer_partition(
-            "attention", make_metadata_groups(pp_metadata=dest_meta), (0, 0, 0)
-        ) == (0, 0, heads)
-        batch = NS(layer_name="attention", partition=(0, 0, heads), requests=[_push_request((2, 0), (1, 3), 0, 8)])
+        remote_meta = make_metadata_groups(pp_metadata=dest_meta)
+        assert worker._compute_transfer_partition("attention", remote_meta, (0, 0, 0)) == (0, 0, heads)
+        batch = LayerTransferBatch(
+            layer_name="attention",
+            remote_rank=(0, 0, 0),
+            remote_metadata=remote_meta,
+            requests=(_push_request((2, 0), (1, 3), 0, 8),),
+            event=None,
+            partition=(0, 0, heads),
+        )
         src, dst, lengths = worker._build_attention_transfer_arrays(
             batch, 0, 0, dest_meta, NS(kv_caches_base_addr=[[plane.data_ptr() for plane in target]]), spec
         )
@@ -354,6 +365,7 @@ def pull_layout(cls=_HiSparsePullThread):
         nhd_layers=(),
         block_lens=[[4, 2]],
         block_strides=[[4, 2]],
+        kv_transforms={},
         metadata_by_pcp_rank={0: NS(metadata_by_tp_rank={0: peer})},
     )
     return thread, remote
@@ -560,7 +572,7 @@ def test_pull_reorders_split_page_before_bucket_completes(
     peer = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
     peer.kv_caches_base_addr = [[first.ctypes.data, second.ctypes.data]]
     peer.local_ip, peer.te_rpc_port = "127.0.0.1", 9000
-    thread.local_metadata = NS(local_ip="127.0.0.1")
+    thread.local_metadata = NS(local_ip="127.0.0.1", kv_transforms={})
     thread.tp_rank = 0
     blocks = [0, 1, 0] if duplicate_page else [0, 1]
     fail_read = bool(qsa_heads and duplicate_page)
@@ -1044,7 +1056,7 @@ def _push_request(p_ids, d_ids, start, end):
 def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p, strides_d, *, scales=None, nhd=False):
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     worker.tp_size = worker.pcp_size = worker.dcp_size = 1
-    worker.tp_rank = worker.pcp_rank = 0
+    worker.tp_rank = worker.pcp_rank = worker.dcp_rank = 0
     worker.kvpp_layer_owners = {}
     worker._layer_indices = {layer: 0}
     worker.layer_name_to_spec_index = {layer: 0}
@@ -1055,6 +1067,7 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
         layer_names=[layer],
         nhd_layers=(layer,) if nhd else (),
         group_indices=[0],
+        cp_kv_cache_interleave_size=spec.block_size,
         kv_caches_base_addr=[[ctypes.addressof(buf) for buf in src]],
         block_lens=[sizes_p],
         block_shapes=[[(spec.block_size, size // spec.block_size) for size in sizes_p]],
@@ -1354,6 +1367,7 @@ def test_push_keeps_adjacent_requests_separate(push_layer):
         [_MLAComponent(_BlockRegion(base, 8), bytes_per_token=2, host_row_offset_bytes=0)],
         2,
         _BlockRegion(base_addr=base + 32, block_stride_bytes=8),
+        _PushDcpStripe(),
     )
     assert all(
         isinstance(value, int)
@@ -1413,7 +1427,9 @@ def test_push_writes_k_and_scale_across_expanded_indexer_pages(dtype, scale_dtyp
     )
     peer = NS(block_lens=[sizes], block_strides=[[5 * page_bytes] * 2], block_size_scales=[[2, 2]])
     request = _push_request((0, 1, 2), (0, 1, 2), 127, 257)
-    writes = worker._indexer_write_addresses((request,), tokens, spec, 0, peer, 0, [base, base + sizes[0]])
+    writes = worker._indexer_write_addresses(
+        (request,), tokens, spec, 0, peer, 0, [base, base + sizes[0]], _PushDcpStripe()
+    )
     for src, dst, moved in zip(writes.src_addrs, writes.dst_addrs, writes.lengths, strict=True):
         ctypes.memmove(int(dst), int(src), int(moved))
     expected = bytearray([255]) * (7 * page_bytes)

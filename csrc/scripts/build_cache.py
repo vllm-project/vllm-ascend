@@ -40,10 +40,11 @@ EVENT_LOG_ENV = "VLLM_ASCEND_BUILD_CACHE_EVENT_LOG"
 UPDATED_MARKER = ".updated"
 LOCK_POLL_SECONDS = 0.05
 LOCK_WAIT_EVENT_SECONDS = 1.0
-DEFAULT_ENTRY_LOCK_TIMEOUT_SECONDS = 60.0
-DEFAULT_ACTION_LOCK_TIMEOUT_SECONDS = 120.0
-DEFAULT_PUBLISH_LOCK_TIMEOUT_SECONDS = 120.0
-DEFAULT_GENERIC_LOCK_TIMEOUT_SECONDS = 120.0
+LOCK_TIMEOUTS = {
+    "entry": ("VLLM_ASCEND_BUILD_CACHE_ENTRY_LOCK_TIMEOUT_SECONDS", 60.0),
+    "action": ("VLLM_ASCEND_BUILD_CACHE_ACTION_LOCK_TIMEOUT_SECONDS", 120.0),
+    "publish": ("VLLM_ASCEND_BUILD_CACHE_PUBLISH_LOCK_TIMEOUT_SECONDS", 120.0),
+}
 DEFAULT_MAX_OPERATOR_VERSIONS = 2
 DEFAULT_EXCLUDES = (
     ".git",
@@ -144,43 +145,11 @@ def _emit_event(event: str, **fields) -> None:
         pass
 
 
-def _lock_kind(path: Path) -> str:
-    if path.name == ".publish.lock":
-        return "publish"
-    if path.parent.name == ".action_locks":
-        return "action"
-    return "generic"
+def _acquire_timed_lock(stream, path: Path, kind: str) -> None:
+    def report(event: str, waited: float) -> None:
+        _emit_event(event, lock=kind, path=str(path), waited_seconds=round(waited, 6))
 
-
-def _lock_timeout_seconds(kind: str) -> float:
-    if kind == "entry":
-        return _env_float(
-            "VLLM_ASCEND_BUILD_CACHE_ENTRY_LOCK_TIMEOUT_SECONDS",
-            DEFAULT_ENTRY_LOCK_TIMEOUT_SECONDS,
-        )
-    if kind == "action":
-        return _env_float(
-            "VLLM_ASCEND_BUILD_CACHE_ACTION_LOCK_TIMEOUT_SECONDS",
-            DEFAULT_ACTION_LOCK_TIMEOUT_SECONDS,
-        )
-    if kind == "publish":
-        return _env_float(
-            "VLLM_ASCEND_BUILD_CACHE_PUBLISH_LOCK_TIMEOUT_SECONDS",
-            DEFAULT_PUBLISH_LOCK_TIMEOUT_SECONDS,
-        )
-    return _env_float(
-        "VLLM_ASCEND_BUILD_CACHE_LOCK_TIMEOUT_SECONDS",
-        DEFAULT_GENERIC_LOCK_TIMEOUT_SECONDS,
-    )
-
-
-def _acquire_timed_lock(
-    stream,
-    path: Path,
-    *,
-    kind: str,
-    timeout_seconds: float,
-) -> float:
+    timeout_seconds = _env_float(*LOCK_TIMEOUTS[kind])
     start = time.monotonic()
     next_wait_event = LOCK_WAIT_EVENT_SECONDS
 
@@ -189,46 +158,22 @@ def _acquire_timed_lock(
             fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             waited = time.monotonic() - start
             if waited >= LOCK_WAIT_EVENT_SECONDS:
-                _emit_event(
-                    "lock_acquired",
-                    lock=kind,
-                    path=str(path),
-                    waited_seconds=round(waited, 6),
-                )
-            return waited
+                report("lock_acquired", waited)
+            return
         except OSError as exc:
             if exc.errno not in (errno.EACCES, errno.EAGAIN):
                 raise
 
         waited = time.monotonic() - start
         if waited >= timeout_seconds:
-            _emit_event(
-                "lock_timeout",
-                lock=kind,
-                path=str(path),
-                waited_seconds=round(waited, 6),
-            )
-            raise _LockTimeoutError(
-                kind=kind,
-                path=path,
-                waited_seconds=waited,
-            )
+            report("lock_timeout", waited)
+            raise _LockTimeoutError(kind=kind, path=path, waited_seconds=waited)
 
         if waited >= next_wait_event:
-            _emit_event(
-                "lock_wait",
-                lock=kind,
-                path=str(path),
-                waited_seconds=round(waited, 6),
-            )
+            report("lock_wait", waited)
             next_wait_event += 5.0
 
-        time.sleep(
-            min(
-                LOCK_POLL_SECONDS,
-                max(0.0, timeout_seconds - waited),
-            )
-        )
+        time.sleep(min(LOCK_POLL_SECONDS, timeout_seconds - waited))
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -726,23 +671,18 @@ def _hash_compiler_environment(
         ("system", platform.system()),
         ("machine", platform.machine()),
     ]
-    manifest: list[dict] = [
-        {"name": "profile", "value": profile},
-        {"name": "system", "value": platform.system()},
-        {"name": "machine", "value": platform.machine()},
-    ]
+    manifest: list[dict] = [{"name": name, "value": value} for name, value in records]
 
-    default_tools: list[str] = []
     if profile == "host-cxx":
-        default_tools = [] if environment_tools else ["cc", "c++", "cmake"]
+        tools = environment_tools or ["cc", "c++", "cmake"]
     elif profile == "ascendc":
-        default_tools = [] if environment_tools else ["bisheng", "ccec"]
+        tools = environment_tools or ["bisheng", "ccec"]
         environment_files = list(environment_files) + _candidate_cann_metadata_files()
     else:
         raise ValueError(f"unknown environment profile: {profile}")
 
     seen_tools: set[str] = set()
-    for index, tool in enumerate(list(environment_tools) + default_tools):
+    for index, tool in enumerate(tools):
         resolved = _resolve_tool(tool)
         if resolved is None:
             continue
@@ -821,26 +761,17 @@ def _snapshot(root: Path) -> dict[str, tuple]:
     if not root.exists():
         return snapshot
 
-    for path in sorted(root.rglob("*")):
+    for path in root.rglob("*"):
         if path.is_symlink() or path.is_file():
             snapshot[path.relative_to(root).as_posix()] = _artifact_signature(path)
     return snapshot
 
 
-def _internal_symlink_target(root: Path, link: Path) -> Path | None:
-    target = Path(os.readlink(link))
-    if target.is_absolute():
-        candidate = target
-    else:
-        candidate = link.parent / target
-
-    root_abs = Path(os.path.abspath(root))
-    candidate_abs = Path(os.path.abspath(os.path.normpath(candidate)))
-    try:
-        relative = candidate_abs.relative_to(root_abs)
-    except ValueError:
-        return None
-    return root_abs / relative
+def _internal_symlink_target(root: Path, link: Path, target: str) -> Path | None:
+    # The caller supplies an absolute root. Keep intermediary symlinks
+    # in the target chain instead of resolving directly to the final file.
+    candidate = Path(os.path.abspath(link.parent / target))
+    return candidate if candidate.is_relative_to(root) else None
 
 
 def _expand_internal_symlink_targets(
@@ -860,7 +791,7 @@ def _expand_internal_symlink_targets(
         if not path.is_symlink():
             continue
 
-        target = _internal_symlink_target(root, path)
+        target = _internal_symlink_target(root, path, os.readlink(path))
         if target is None:
             # External links belong to the environment. Preserve the link
             # itself but do not import external files into this cache entry.
@@ -892,10 +823,8 @@ def _collect_artifacts(
             relative = path.relative_to(root).as_posix()
             if any(fnmatch.fnmatch(relative, pattern) for pattern in include_patterns):
                 selected.add(relative)
-        return sorted(_expand_internal_symlink_targets(root, selected))
-
-    after = _snapshot(root)
-    selected = {relative for relative, signature in after.items() if before.get(relative) != signature}
+    else:
+        selected = {path for path, signature in _snapshot(root).items() if before.get(path) != signature}
     return sorted(_expand_internal_symlink_targets(root, selected))
 
 
@@ -968,16 +897,10 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
 
 
 @contextlib.contextmanager
-def _file_lock(path: Path):
+def _file_lock(path: Path, *, kind: str):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+") as stream:
-        kind = _lock_kind(path)
-        _acquire_timed_lock(
-            stream,
-            path,
-            kind=kind,
-            timeout_seconds=_lock_timeout_seconds(kind),
-        )
+        _acquire_timed_lock(stream, path, kind)
         try:
             yield
         finally:
@@ -985,29 +908,15 @@ def _file_lock(path: Path):
 
 
 @contextlib.contextmanager
-def _file_lock_or_error(path: Path):
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        stream = path.open("a+")
-    except OSError as exc:
-        yield exc
-        return
-
-    with stream:
+def _entry_lock(path: Path):
+    # Only acquisition can fall back to BYPASS. Errors from the build must propagate.
+    with contextlib.ExitStack() as stack:
         try:
-            _acquire_timed_lock(
-                stream,
-                path,
-                kind="entry",
-                timeout_seconds=_lock_timeout_seconds("entry"),
-            )
+            stack.enter_context(_file_lock(path, kind="entry"))
         except (OSError, _LockTimeoutError) as exc:
             yield exc
             return
-        try:
-            yield None
-        finally:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        yield None
 
 
 def prune(cache_root: str | Path, max_versions: int = DEFAULT_MAX_OPERATOR_VERSIONS) -> int:
@@ -1072,7 +981,7 @@ def _artifact_path(root: Path, artifact: object) -> Path | None:
     path = root.joinpath(*relative.parts)
     try:
         path.resolve(strict=False).relative_to(root)
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):  # Older pathlib raises RuntimeError for symlink loops.
         return None
     return path
 
@@ -1103,7 +1012,7 @@ def _validate_artifact(root: Path, artifact: object) -> bool:
 
 def _describe_artifacts(root: Path, artifact_paths: Sequence[str]) -> list[dict]:
     artifacts: list[dict] = []
-    for relative in sorted(set(artifact_paths)):
+    for relative in artifact_paths:
         source = root / relative
         if source.is_symlink():
             artifacts.append(
@@ -1127,14 +1036,34 @@ def _describe_artifacts(root: Path, artifact_paths: Sequence[str]) -> list[dict]
     return artifacts
 
 
+def _validate_artifacts(root: Path, artifacts: Sequence[dict]) -> bool:
+    # Restore copies only listed paths. Check every hop, even if an unlisted
+    # target still exists in the cache and the link resolves there.
+    root = Path(os.path.abspath(root))
+    required = set()
+    for artifact in artifacts:
+        if not _validate_artifact(root, artifact):
+            return False
+        if artifact.get("kind") == "symlink":
+            target = _internal_symlink_target(root, root / artifact["path"], artifact["target"])
+            if target is not None:
+                if not target.is_file():
+                    return False
+                required.add(target.relative_to(root).as_posix())
+    return not required or required <= {artifact["path"] for artifact in artifacts}
+
+
 def _validate_entry(entry: Path, final_key: str, domain: str) -> dict | None:
     manifest_path = entry / "manifest.json"
     artifact_root = entry / "artifacts"
     if not manifest_path.is_file() or not artifact_root.is_dir():
         return None
 
-    manifest = _load_json(manifest_path, {})
-    if manifest.get("schema") != SCHEMA_VERSION:
+    try:
+        manifest = _load_json(manifest_path, {})
+    except UnicodeDecodeError:
+        return None
+    if not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA_VERSION:
         return None
     if manifest.get("final_key") != final_key:
         return None
@@ -1152,47 +1081,9 @@ def _validate_entry(entry: Path, final_key: str, domain: str) -> dict | None:
     if not isinstance(artifacts, list) or not artifacts:
         return None
     try:
-        valid = all(_validate_artifact(artifact_root, artifact) for artifact in artifacts)
+        return manifest if _validate_artifacts(artifact_root, artifacts) else None
     except (OSError, TypeError, ValueError):
         return None
-    if not valid:
-        return None
-    return manifest
-
-
-def _atomic_copy_file(source: Path, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(
-        prefix=f".{destination.name}.build-cache-",
-        suffix=".tmp",
-        dir=str(destination.parent),
-    )
-    os.close(fd)
-    temp_path = Path(temp_name)
-    try:
-        shutil.copy2(source, temp_path)
-        os.replace(temp_path, destination)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            temp_path.unlink()
-
-
-def _atomic_create_symlink(target: str, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(
-        prefix=f".{destination.name}.build-cache-",
-        suffix=".tmp",
-        dir=str(destination.parent),
-    )
-    os.close(fd)
-    temp_path = Path(temp_name)
-    temp_path.unlink()
-    try:
-        temp_path.symlink_to(target)
-        os.replace(temp_path, destination)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            temp_path.unlink()
 
 
 def _atomic_publish_artifact(
@@ -1206,28 +1097,32 @@ def _atomic_publish_artifact(
         raise RuntimeError("unsafe artifact record")
     kind = artifact.get("kind", "file")
 
-    if kind == "file":
-        _atomic_copy_file(source, destination)
-        return
-    if kind == "symlink":
-        target = artifact.get("target")
-        if not isinstance(target, str):
-            raise RuntimeError("invalid symlink artifact target")
-        _atomic_create_symlink(target, destination)
-        return
-    raise RuntimeError(f"unsupported artifact kind: {kind!r}")
+    if kind not in ("file", "symlink"):
+        raise RuntimeError(f"unsupported artifact kind: {kind!r}")
+    if kind == "symlink" and not isinstance(artifact.get("target"), str):
+        raise RuntimeError("invalid symlink artifact target")
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{destination.name}.build-cache-", suffix=".tmp", dir=destination.parent)
+    os.close(fd)
+    temp = Path(name)
+    try:
+        if kind == "symlink":
+            temp.unlink()
+            temp.symlink_to(artifact["target"])
+        else:
+            shutil.copy2(source, temp)
+        os.replace(temp, destination)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _restore_entry(entry: Path, output_dir: Path, manifest: dict) -> None:
-    artifact_root = entry / "artifacts"
-
-    # Files first, then symlinks, so relative symlinks are valid immediately.
-    for artifact in manifest["artifacts"]:
-        if artifact.get("kind", "file") == "file":
-            _atomic_publish_artifact(artifact_root, output_dir, artifact)
-    for artifact in manifest["artifacts"]:
-        if artifact.get("kind") == "symlink":
-            _atomic_publish_artifact(artifact_root, output_dir, artifact)
+    # Preserve manifest order within each kind, with files restored before links.
+    for kind in ("file", "symlink"):
+        for artifact in manifest["artifacts"]:
+            if artifact.get("kind", "file") == kind:
+                _atomic_publish_artifact(entry / "artifacts", output_dir, artifact)
 
 
 def _save_entry(
@@ -1242,7 +1137,6 @@ def _save_entry(
         artifact_root = temp_dir / "artifacts"
         artifact_root.mkdir(parents=True, exist_ok=True)
 
-        serialized: list[dict] = []
         for artifact in artifacts:
             source = output_dir / artifact["path"]
             destination = artifact_root / artifact["path"]
@@ -1252,15 +1146,14 @@ def _save_entry(
                 destination.symlink_to(artifact["target"])
             else:
                 shutil.copy2(source, destination)
-            serialized.append(dict(artifact))
 
         manifest = dict(manifest_base)
         manifest["schema"] = SCHEMA_VERSION
-        manifest["artifacts"] = serialized
+        manifest["artifacts"] = artifacts
         manifest["created_at"] = int(time.time())
         _atomic_write_json(temp_dir / "manifest.json", manifest)
 
-        if not all(_validate_artifact(artifact_root, artifact) for artifact in serialized):
+        if not _validate_artifacts(artifact_root, artifacts):
             raise RuntimeError("artifact verification failed before cache publish")
 
         old_entry: Path | None = None
@@ -1324,7 +1217,7 @@ def _publish_action_artifacts(
         action_identity,
     )
 
-    with _file_lock(lock_path):
+    with _file_lock(lock_path, kind="publish"):
         owners = _load_publish_state(
             owners_path,
             {
@@ -1379,11 +1272,7 @@ def _publish_action_artifacts(
         # Publish each action's exact private outputs into the shared directory.
         # The publish lock serializes this short operation while compilation
         # itself remains fully parallel in private stage directories.
-        ordered = sorted(
-            artifacts,
-            key=lambda item: (item.get("kind") == "symlink", item["path"]),
-        )
-        for artifact in ordered:
+        for artifact in sorted(artifacts, key=lambda item: (item.get("kind") == "symlink", item["path"])):
             relative = artifact["path"]
             owner = owner_map.get(relative)
             if owner and owner.get("action") != action_identity:
@@ -1395,14 +1284,14 @@ def _publish_action_artifacts(
             _atomic_publish_artifact(source_root, publish_dir, artifact)
             owner_map[relative] = {
                 "action": action_identity,
-                "artifact": dict(artifact),
+                "artifact": artifact,
             }
 
         owners["schema"] = PUBLISH_STATE_SCHEMA
         action_state = {
             "schema": PUBLISH_STATE_SCHEMA,
             "action": action_identity,
-            "artifacts": [dict(item) for item in artifacts],
+            "artifacts": artifacts,
         }
         _atomic_write_json(owners_path, owners)
         _atomic_write_json(action_state_path, action_state)
@@ -1443,15 +1332,13 @@ def run(args: argparse.Namespace) -> int:
     The surrounding code handles the two things that make that simple flow
     safe in production: concurrent access and custom-operator publication.
     """
-    # ------------------------------------------------------------------
-    # 1. Normalize runtime paths and validate domain-specific requirements.
-    # ------------------------------------------------------------------
+    custom = args.domain == "custom_operator"
     cache_root = Path(args.cache_root).expanduser().resolve()
     output_dir = Path(args.output_dir).resolve()
     publish_dir: Path | None = None
     publish_state_dir: Path | None = None
 
-    if args.domain == "custom_operator":
+    if custom:
         if not args.operator_source:
             raise ValueError("custom_operator cache requires --operator-source")
         if not args.publish_dir or not args.publish_state_dir:
@@ -1473,15 +1360,12 @@ def run(args: argparse.Namespace) -> int:
     normalize_paths = [Path(value) for value in args.normalize_path]
     excludes = tuple(DEFAULT_EXCLUDES) + tuple(args.exclude)
 
-    # ------------------------------------------------------------------
-    # 2. Build the semantic identity of this action.
-    #    final_key = WHAT(prepared) + HOW(recipe) + WITH WHAT(environment)
-    # ------------------------------------------------------------------
+    # The key covers the prepared inputs, build recipe and compiler environment.
     prepared_input_hash, prepared_manifest = _hash_prepared_inputs(prepared_inputs, excludes, normalize_paths)
 
     operator_text_hash: str | None = None
     operator_text_manifest: list[dict] = []
-    if args.domain == "custom_operator":
+    if custom:
         repo_root = Path(args.repo_root) if args.repo_root else None
         operator_text_hash, operator_text_manifest = _hash_operator_text(
             Path(args.operator_source), repo_root, excludes
@@ -1494,13 +1378,12 @@ def run(args: argparse.Namespace) -> int:
         args.environment_value,
         args.environment_tool,
     )
-    final_key = _canonical_hash(
-        [
-            ("prepared_input_hash", prepared_input_hash),
-            ("recipe_hash", recipe_hash),
-            ("compiler_environment_hash", environment_hash),
-        ]
-    )
+    hashes = {
+        "prepared_input_hash": prepared_input_hash,
+        "recipe_hash": recipe_hash,
+        "compiler_environment_hash": environment_hash,
+    }
+    final_key = _canonical_hash(hashes.items())
 
     # For custom operators, final_key lives inside an operator/action namespace.
     entry = _entry_path(
@@ -1516,39 +1399,33 @@ def run(args: argparse.Namespace) -> int:
     entry_lock_name = _sha256_bytes(str(entry).encode("utf-8"))
     entry_lock = cache_root / args.domain / ".locks" / f"{entry_lock_name}.lock"
 
+    event_fields = {"domain": args.domain, "unit": args.unit, "action": args.action, "soc": args.soc}
+    label = f"domain={args.domain} unit={args.unit}"
     manifest_base = {
-        "domain": args.domain,
-        "unit": args.unit,
-        "soc": args.soc,
+        **event_fields,
+        **hashes,
         "operator": args.operator,
-        "action": args.action,
         "final_key": final_key,
         "artifact_model": _expected_artifact_model(args.domain),
         "operator_text_hash": operator_text_hash,
-        "prepared_input_hash": prepared_input_hash,
-        "recipe_hash": recipe_hash,
-        "compiler_environment_hash": environment_hash,
         "operator_text_inputs": operator_text_manifest,
         "prepared_inputs": prepared_manifest,
         "recipe": recipe_manifest,
         "compiler_environment": environment_manifest,
     }
-    event_fields = {
-        "domain": args.domain,
-        "unit": args.unit,
-        "action": args.action,
-        "soc": args.soc,
-    }
 
-    def build_outputs() -> tuple[int, float, list[Path]]:
-        if args.domain == "custom_operator":
+    def build_outputs() -> tuple[int, float, list[str]]:
+        before: dict[str, tuple] = {}
+        if custom:
             _reset_private_output(output_dir)
-            before: dict[str, tuple] = {}
-        else:
+        elif not args.artifact_include:
+            # Explicit product filters (e.g. protoc and *.a) never use a diff.
             before = _snapshot(output_dir)
         returncode, elapsed = _run_build_command(args, command)
         paths = _collect_artifacts(output_dir, before, args.artifact_include) if returncode == 0 else []
         return returncode, elapsed, paths
+
+    action_identity = f"{args.unit}/{args.action}"
 
     def publish_custom(artifacts: Sequence[dict]) -> None:
         """Publish one custom action's private stage into shared op output."""
@@ -1558,117 +1435,70 @@ def run(args: argparse.Namespace) -> int:
             source_root=output_dir,
             publish_dir=publish_dir,
             publish_state_dir=publish_state_dir,
-            action_identity=f"{args.unit}/{args.action}",
+            action_identity=action_identity,
             artifacts=artifacts,
         )
 
-    # ------------------------------------------------------------------
-    # 3. Lock order: action lock (custom only) -> entry.
-    #    Entry-lock failure is fail-open; action/publish failures remain hard.
-    # ------------------------------------------------------------------
-    action_lock: Path | None = None
-    if args.domain == "custom_operator":
+    def touch_operator_version() -> None:
+        if custom:
+            with contextlib.suppress(OSError):
+                os.utime(entry.parent.parent, None)
+
+    # Lock order: action (custom only) -> entry -> publish (custom only).
+    action_scope: contextlib.AbstractContextManager = contextlib.nullcontext()
+    if custom:
         assert publish_state_dir is not None
-        action_identity = f"{args.unit}/{args.action}"
         action_lock_name = _sha256_bytes(action_identity.encode("utf-8"))
         action_lock = publish_state_dir / ".action_locks" / f"{action_lock_name}.lock"
+        action_scope = _file_lock(action_lock, kind="action")
 
-    action_scope = _file_lock(action_lock) if action_lock is not None else contextlib.nullcontext()
-    operator_version = entry.parent.parent if args.domain == "custom_operator" else None
-    with (
-        action_scope,
-        _file_lock_or_error(entry_lock) as lock_error,
-    ):
-        # --------------------------------------------------------------
-        # 4A. BYPASS: cache entry cannot be safely locked.
-        #     Build normally, but do not read/write this cache entry.
-        # --------------------------------------------------------------
+    with action_scope, _entry_lock(entry_lock) as lock_error:
         if lock_error is not None:
             reason = f"cache lock unavailable: {lock_error}"
-            print(
-                f"[build-cache] BYPASS domain={args.domain} unit={args.unit} reason={reason}",
-                flush=True,
-            )
+            print(f"[build-cache] BYPASS {label} reason={reason}", flush=True)
             _emit_event("cache_result", status="BYPASS", reason=reason, **event_fields)
 
             returncode, _, paths = build_outputs()
-            if returncode == 0 and args.domain == "custom_operator":
+            if returncode == 0 and custom:
                 publish_custom(_describe_artifacts(output_dir, paths))
             return returncode
 
-        # --------------------------------------------------------------
-        # 4B. HIT: validate the exact entry, restore it, then publish custom
-        #     outputs into the current build tree.
-        # --------------------------------------------------------------
         manifest = _validate_entry(entry, final_key, args.domain)
         if manifest is not None:
             try:
-                if args.domain == "custom_operator":
+                if custom:
                     _reset_private_output(output_dir)
                 _restore_entry(entry, output_dir, manifest)
-                if args.domain == "custom_operator":
+                if custom:
                     publish_custom(manifest["artifacts"])
-                print(
-                    f"[build-cache] HIT domain={args.domain} unit={args.unit} key={final_key}",
-                    flush=True,
-                )
+                print(f"[build-cache] HIT {label} key={final_key}", flush=True)
                 _emit_event("cache_result", status="HIT", key=final_key, **event_fields)
-                if operator_version is not None:
-                    with contextlib.suppress(OSError):
-                        os.utime(operator_version, None)
+                touch_operator_version()
                 return 0
             except (OSError, RuntimeError) as exc:
-                print(
-                    f"[build-cache] WARNING restore failed; rebuilding "
-                    f"domain={args.domain} unit={args.unit} key={final_key}: {exc}",
-                    flush=True,
-                )
-                _emit_event(
-                    "warning",
-                    component="restore",
-                    key=final_key,
-                    message=str(exc),
-                    **event_fields,
-                )
-        # --------------------------------------------------------------
-        # 4C. MISS: authoritative source build -> collect artifacts ->
-        #     publish custom outputs -> best-effort persist a new entry.
-        # --------------------------------------------------------------
-        print(
-            f"[build-cache] MISS domain={args.domain} unit={args.unit} key={final_key}",
-            flush=True,
-        )
-        _emit_event("cache_result", status="MISS", key=final_key, **event_fields)
+                print(f"[build-cache] WARNING restore failed; rebuilding {label} key={final_key}: {exc}", flush=True)
+                _emit_event("warning", component="restore", key=final_key, message=str(exc), **event_fields)
 
+        print(f"[build-cache] MISS {label} key={final_key}", flush=True)
+        _emit_event("cache_result", status="MISS", key=final_key, **event_fields)
         returncode, elapsed, paths = build_outputs()
         if returncode != 0:
             return returncode
 
         artifacts = _describe_artifacts(output_dir, paths)
-        if args.domain == "custom_operator":
+        if custom:
             # Publication affects build correctness; cache persistence below does not.
             publish_custom(artifacts)
 
         try:
-            _save_entry(
-                entry,
-                output_dir,
-                artifacts,
-                {**manifest_base, "build_seconds": elapsed},
-            )
+            _save_entry(entry, output_dir, artifacts, {**manifest_base, "build_seconds": elapsed})
             try:
                 (cache_root / UPDATED_MARKER).touch()
             except OSError as exc:
-                _emit_event(
-                    "warning",
-                    component="snapshot_marker",
-                    message=str(exc),
-                    **event_fields,
-                )
+                _emit_event("warning", component="snapshot_marker", message=str(exc), **event_fields)
 
             print(
-                f"[build-cache] SAVED domain={args.domain} unit={args.unit} "
-                f"key={final_key} artifacts={len(artifacts)} build_seconds={elapsed:.3f}",
+                f"[build-cache] SAVED {label} key={final_key} artifacts={len(artifacts)} build_seconds={elapsed:.3f}",
                 flush=True,
             )
             _emit_event(
@@ -1679,22 +1509,10 @@ def run(args: argparse.Namespace) -> int:
                 build_seconds=round(elapsed, 6),
                 **event_fields,
             )
-            if operator_version is not None:
-                with contextlib.suppress(OSError):
-                    os.utime(operator_version, None)
+            touch_operator_version()
         except (OSError, RuntimeError) as exc:
-            print(
-                f"[build-cache] WARNING save failed; build result kept "
-                f"domain={args.domain} unit={args.unit} key={final_key}: {exc}",
-                flush=True,
-            )
-            _emit_event(
-                "warning",
-                component="save",
-                key=final_key,
-                message=str(exc),
-                **event_fields,
-            )
+            print(f"[build-cache] WARNING save failed; build result kept {label} key={final_key}: {exc}", flush=True)
+            _emit_event("warning", component="save", key=final_key, message=str(exc), **event_fields)
 
         return 0
 
