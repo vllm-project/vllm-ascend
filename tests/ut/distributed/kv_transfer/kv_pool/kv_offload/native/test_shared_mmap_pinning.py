@@ -134,6 +134,64 @@ def test_missing_capability_keeps_pageable_mmap(pin_ops, support):
     pin_ops.register_pinned_host_mmap.assert_not_called()
 
 
+@pytest.mark.parametrize("support", [False, AttributeError("old extension"), RuntimeError("unavailable")])
+def test_required_pinning_raises_when_capability_missing(pin_ops, support):
+    if isinstance(support, Exception):
+        pin_ops.supports_eccpu_offload.side_effect = support
+    else:
+        pin_ops.supports_eccpu_offload.return_value = support
+    region = SimpleNamespace(
+        base_tensor=torch.empty(8, dtype=torch.int8),
+        create_next_worker_view=lambda size: torch.empty((2, size), dtype=torch.int8),
+        cleanup=Mock(),
+        _created_for_peers=False,
+    )
+    kv_caches = SimpleNamespace(
+        tensors=[SimpleNamespace(tensor=torch.empty((4, 4), dtype=torch.int8), page_size_bytes=4)],
+        group_data_refs=[],
+    )
+    with pytest.raises(RuntimeError, match="disable pin_shared_mmap"):
+        cpu_npu_mod.NPUOffloadingWorker(
+            kv_caches=kv_caches,
+            blocks_per_chunk=2,
+            num_cpu_blocks=2,
+            mmap_region=region,
+            pin_shared_mmap=True,
+            worker_slot_only=False,
+            require_pinned_mmap=True,
+        )
+    pin_ops.register_pinned_host_mmap.assert_not_called()
+    region.cleanup.assert_called_once()
+
+
+def test_required_pinning_rolls_back_and_cleans_region_on_registration_failure(pin_ops, monkeypatch):
+    marked = []
+    monkeypatch.setattr(cpu_npu_mod, "register_pinned_host_memory", lambda: marked.append(True))
+    pin_ops.register_pinned_host_mmap.side_effect = RuntimeError("acl host register failed")
+    region = SimpleNamespace(
+        base_tensor=torch.empty(8, dtype=torch.int8),
+        create_next_worker_view=lambda size: torch.empty((2, size), dtype=torch.int8),
+        cleanup=Mock(),
+        _created_for_peers=False,
+    )
+    kv_caches = SimpleNamespace(
+        tensors=[SimpleNamespace(tensor=torch.empty((4, 4), dtype=torch.int8), page_size_bytes=4)],
+        group_data_refs=[],
+    )
+    with pytest.raises(RuntimeError, match="single-copy CPU offloading"):
+        cpu_npu_mod.NPUOffloadingWorker(
+            kv_caches=kv_caches,
+            blocks_per_chunk=2,
+            num_cpu_blocks=2,
+            mmap_region=region,
+            pin_shared_mmap=True,
+            worker_slot_only=False,
+            require_pinned_mmap=True,
+        )
+    assert marked == []
+    region.cleanup.assert_called_once()
+
+
 @pytest.mark.parametrize("missing_ranges", [False, True])
 def test_slot_api_failure_falls_back_to_whole_region(pin_ops, missing_ranges):
     region = SimpleNamespace(base_tensor=torch.empty(32, dtype=torch.int8), rank=0)

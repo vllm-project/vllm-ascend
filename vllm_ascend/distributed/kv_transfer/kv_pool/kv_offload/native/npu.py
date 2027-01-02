@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from threading import Lock
 from typing import Any
 
@@ -24,6 +25,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu impor
     NPUOffloadingWorker,
 )
 from vllm_ascend.utils import vllm_version_is
+
+
+def _is_pin_shared_mmap_enabled(extra_config: Mapping[str, Any]) -> bool:
+    pin_shared_mmap = extra_config.get("pin_shared_mmap", False)
+    if isinstance(pin_shared_mmap, str):
+        return pin_shared_mmap.lower() not in ("0", "false", "no")
+    return bool(pin_shared_mmap)
 
 
 class _NPUWorkerMixin:
@@ -47,7 +55,52 @@ class _NPUWorkerMixin:
 
 
 class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
-    """Single CPU-tier offloading with pinned host tensors and NPU DMA."""
+    """Single CPU-tier offloading with pinned host tensors and NPU DMA.
+
+    Non-replicated layouts and default configurations keep PyTorch's private
+    pinned tensor allocator. When ``pin_shared_mmap`` is enabled on a
+    replicated MLA topology certified by upstream ``OffloadingConfig``, workers
+    share a single pinned ``SharedOffloadRegion`` copy across TP ranks on each
+    host.
+    """
+
+    extra_config_keys = _CPUOffloadingSpec.extra_config_keys | {"pin_shared_mmap"}
+
+    @override
+    def _uses_shared_region(self) -> bool:
+        # Only opt into the shared mmap region when the caller explicitly
+        # enables pinned shared-memory offloading and upstream certified a
+        # byte-replicated layout (single-node / local TP pure MLA). Keeping
+        # this False for non-replicated layouts preserves private PyTorch
+        # pinned tensors and avoids per-rank /dev/shm alignment overhead.
+        return bool(self.config.replicated_layout and _is_pin_shared_mmap_enabled(self.extra_config))
+
+    def _create_replicated_shared_region(self) -> SharedOffloadRegion:
+        parallel = self.config.parallel
+        local_size = min(
+            getattr(parallel, "local_world_size", parallel.world_size),
+            parallel.world_size,
+        )
+        prefault_shard = (parallel.rank % local_size, local_size) if local_size > 1 else None
+        region_kwargs: dict[str, Any] = dict(
+            engine_id=self.config.engine_id,
+            num_chunks=self.num_chunks,
+            rank=0,
+            kv_bytes_per_chunk=self.kv_bytes_per_chunk,
+            cpu_page_size=self.cpu_page_size_per_worker,
+            barrier=cpu_spec._all_workers_barrier,
+        )
+        num_segments = getattr(cpu_spec, "REGION_SEGMENTS", getattr(cpu_spec, "_REGION_SEGMENTS", None))
+        if num_segments is not None:
+            region_kwargs.update(
+                num_segments=num_segments,
+                populate_shard=prefault_shard,
+            )
+        if not vllm_version_is("0.36.0"):
+            # CPU-only offloading has no scheduler-side mmap opener, so the
+            # first local worker can unlink backing files once all peers map.
+            region_kwargs["unlink_owner"] = prefault_shard is None or prefault_shard[0] == 0
+        return SharedOffloadRegion(**region_kwargs)
 
     # The NPU worker transfers whole local pages and does not use per-group CPU slots.
     supports_per_group_layout = False
@@ -57,9 +110,17 @@ class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
         self,
         kv_caches: CanonicalKVCaches,
     ) -> NPUOffloadingWorker:
-        # Keep the single-tier path on PyTorch's pinned allocator. This spec
-        # does not use a shared mmap, so upstream's _uses_shared_region() gate
-        # keeps replicated_layout disabled.
+        if getattr(self, "replicated_layout", False) and self.num_chunks > 0:
+            worker_mmap = self._create_replicated_shared_region()
+            return NPUOffloadingWorker(
+                kv_caches=kv_caches,
+                blocks_per_chunk=self.blocks_per_chunk,
+                num_cpu_blocks=self.num_chunks,
+                mmap_region=worker_mmap,
+                pin_shared_mmap=True,
+                worker_slot_only=False,
+                require_pinned_mmap=True,
+            )
         return NPUOffloadingWorker(
             kv_caches=kv_caches,
             blocks_per_chunk=self.blocks_per_chunk,
@@ -193,12 +254,7 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
     ) -> NPUOffloadingWorker:
         # Match the scheduler's rank-based layout, regardless of device selection.
         rank = 0 if self.replicated_layout else self.config.parallel.rank
-
-        pin_shared_mmap = self.extra_config.get("pin_shared_mmap", False)
-        if isinstance(pin_shared_mmap, str):
-            pin_shared_mmap = pin_shared_mmap.lower() not in ("0", "false", "no")
-        else:
-            pin_shared_mmap = bool(pin_shared_mmap)
+        pin_shared_mmap = _is_pin_shared_mmap_enabled(self.extra_config)
 
         try:
             worker_mmap = self._create_shared_region(rank)
