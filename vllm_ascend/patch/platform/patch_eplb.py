@@ -651,6 +651,7 @@ def _wrap_async_worker(original_worker):
                     communicator = model_state.communicator
                     if isinstance(communicator, AscendHixlEplbCommunicator):
                         communicator.set_consumed_event(previous_consumed_event)
+                    model_state.worker_progress = 2 * layer_idx
                     try:
                         metadata = _async_worker.transfer_layer(**transfer_kwargs)
                     finally:
@@ -668,6 +669,7 @@ def _wrap_async_worker(original_worker):
                         consumed_event=consumed_event,
                         is_last_result=index == len(changed_layers) - 1,
                     )
+                    model_state.worker_progress = 2 * layer_idx + 1
                     consumed_event.wait(stream=stream)
                     assert model_state.pending_result is None
                     if isinstance(communicator, AscendHixlEplbCommunicator):
@@ -786,6 +788,7 @@ def _move_changed_layer_to_workspace(model_state, ep_rank: int) -> None:
             result.new_logical_replica_count,
             result.layer_idx,
         )
+        model_state.num_committed_layers = getattr(model_state, "num_committed_layers", 0) + 1
     if result.is_last_result:
         model_state.rebalanced = False
     model_state.pending_result = None

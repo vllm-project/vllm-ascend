@@ -1,0 +1,7 @@
+pr: 29042
+entries:
+  - category: bugfix
+    text: >-
+      Async EPLB progress logs and slow-rearrangement warnings now accurately
+      report committed layer counts and per-layer worker progress instead of
+      staying at zero throughout a rearrangement cycle.

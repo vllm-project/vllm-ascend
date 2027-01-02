@@ -857,6 +857,8 @@ class AscendEplbState(_eplb_state.EplbState):
                 num_gpus=num_gpus,
             )
         for model_state in self.model_states.values():
+            model_state.num_committed_layers = 0
+            model_state.worker_progress = -1
             model_state.rebalanced = True
         self.rearrange_event.record()
 
