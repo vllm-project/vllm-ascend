@@ -4,9 +4,9 @@
 
 from __future__ import annotations
 
-# Bump when the mapping from verification capacity to RoPE table rows changes
-# in a way that can alter the tensor shapes captured by a compiled graph.
-VERIFICATION_ROPE_CACHE_VERSION = 1
+# Bump whenever the mapping from model/verification state to RoPE table rows
+# changes in a way that can alter tensor shapes captured by a compiled graph.
+ROPE_CACHE_COMPILE_VERSION = 2
 
 
 def rope_cache_extra_rows(vllm_config=None) -> int:
@@ -40,20 +40,25 @@ def rope_cache_extra_rows(vllm_config=None) -> int:
     return 2 * num_speculative_tokens
 
 
-def verification_rope_cache_compile_factors(vllm_config=None) -> dict[str, object]:
-    """Return compile-cache factors for the verification headroom.
+def rope_cache_compile_factors(vllm_config=None) -> dict[str, object]:
+    """Return compile-cache factors for the RoPE table shape.
 
     vLLM's AOT and torch.compile cache hashes (and therefore ``npugraph_ex``
     cache paths) include ``VllmConfig.compile_factors()``.  The derived RoPE
     table size is not otherwise represented there, so a cache built for one
-    headroom value could be loaded for another and fail its static shape
-    guard.  Only active verification configurations contribute a factor;
-    inactive configurations keep their historical cache key.
+    shape could be loaded for another and fail its static shape guard.
+
+    The cache version is always present.  A version bump therefore invalidates
+    every cached graph whose RoPE shape was derived by an older implementation,
+    including graphs produced by intermediate builds that changed the shape
+    without changing a vLLM config field.  The row count is added only when
+    verification capacity is active, since inactive configurations use the
+    model's declared table length.
     """
-    extra_rows = rope_cache_extra_rows(vllm_config)
-    if extra_rows <= 0:
-        return {}
-    return {
-        "vllm_ascend_verification_rope_rows": extra_rows,
-        "vllm_ascend_verification_rope_cache_version": VERIFICATION_ROPE_CACHE_VERSION,
+    factors: dict[str, object] = {
+        "vllm_ascend_rope_cache_version": ROPE_CACHE_COMPILE_VERSION,
     }
+    extra_rows = rope_cache_extra_rows(vllm_config)
+    if extra_rows > 0:
+        factors["vllm_ascend_verification_rope_rows"] = extra_rows
+    return factors

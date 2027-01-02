@@ -505,15 +505,44 @@
 #       Before workers and KV sizing, give the engine-private copy a decode
 #       verification capacity large enough for a full step, including one
 #       in-flight async step. The scheduler keeps the public stopping limit and
-#       uses the private capacity only for decode caps/padding. Model RoPE
-#       tables and declared position limits are not extended; unusable tail
-#       rows are clamped there and never delivered. The public renderer is
+#       uses the private capacity only for decode caps/padding. On that active
+#       path, RoPE tables get two speculative steps of extra rows; inactive
+#       paths keep the declared table length (see 17c for the compile cache
+#       key). There is no per-token position clamp. The public renderer is
 #       deliberately left untouched so full-context requests are not rejected.
 #    Related PR:
 #       https://github.com/vllm-project/vllm-ascend/pull/29044
+#       https://github.com/vllm-project/vllm-ascend/pull/29117
+#       https://github.com/vllm-project/vllm-ascend/pull/29211
 #    Future Plan:
 #       Keep only on the release branch until the native scheduler can express
 #       a verification-only capacity separately from the public context.
+#
+# ** 17c. File: platform/patch_verification_compile.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.config.VllmConfig.compile_factors`
+#    Why:
+#       RoPE table extents are derived from model and verification state, but
+#       vLLM's AOT and torch.compile cache hashes include only config/environment
+#       factors and the model forward source. A cached graph can therefore be
+#       reused with a different table extent and fail its static shape guard.
+#       This happened when the capacity-gated headroom changed the historical
+#       cache shape without changing a vLLM config field.
+#    How:
+#       Wrap VllmConfig.compile_factors to always add
+#       vllm_ascend_rope_cache_version, and add
+#       vllm_ascend_verification_rope_rows only when the private verification
+#       capacity is active. Bump the version when the RoPE shape mapping changes.
+#       Both the AOT cache hash and torch.compile/npugraph_ex cache directory use
+#       the resulting config factors.
+#    Related PR:
+#       https://github.com/vllm-project/vllm-ascend/pull/29117
+#       https://github.com/vllm-project/vllm-ascend/pull/29211
+#       https://github.com/vllm-project/vllm-ascend/pull/29299
+#    Future Plan:
+#       Remove this patch when upstream exposes a compile-factor hook for
+#       plugin-derived tensor shapes; keep the version bump as the cache
+#       generation marker until then.
 #
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
