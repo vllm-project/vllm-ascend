@@ -457,6 +457,39 @@ def read_readme() -> str:
         return ""
 
 
+def get_vllm_pin() -> str | None:
+    """Return the vLLM dependency pin for the package metadata, or None.
+
+    The pin declares the vLLM version paired with this vllm-ascend build,
+    so built wheels/sdists carry "Requires-Dist: vllm==<version>" and pip
+    can pull and build the matching vLLM sdist automatically when users run
+    `pip install vllm-ascend`.
+
+    .github/vllm-release-tag.commit has two states:
+
+    - In the repository it holds a bare tag. This is a pairing record only:
+      source installs then declare no vllm pin, and developers/CI manage
+      the installed vLLM version themselves. That keeps the pip resolver
+      from replacing a deliberately installed vLLM (e.g. a main build in
+      CI) with the pinned release.
+    - Release/nightly CI rewrites it to a full requirement string
+      ("vllm==<version>") before building, so the published wheels and
+      sdists pin the exact vLLM they were paired with. The file is
+      git-tracked, so the rewritten state is also part of the published
+      sdist via the setuptools-scm file finder.
+    """
+    tag_file = get_path(".github", "vllm-release-tag.commit")
+    if not os.path.exists(tag_file):
+        # Sdists may exclude the .github directory, so building from a
+        # published sdist must not crash here; treat it as no pin.
+        return None
+    with open(tag_file, encoding="utf-8") as f:
+        content = f.read().strip()
+    if "==" not in content:
+        return None
+    return content
+
+
 def get_requirements() -> list[str]:
     """Get Python package dependencies from requirements.txt."""
 
@@ -477,6 +510,14 @@ def get_requirements() -> list[str]:
         requirements = _read_requirements("requirements.txt")
     except ValueError:
         print("Failed to read requirements.txt in vllm_ascend.")
+    # Append the vLLM pin when activated so built wheels/sdists declare
+    # the matched vLLM version and pip can pull and build the vLLM sdist
+    # automatically on `pip install vllm-ascend`. Kept out of
+    # requirements.txt so build containers that pip-install that file do
+    # not build vLLM from source.
+    pin = get_vllm_pin()
+    if pin:
+        requirements.append(pin)
     return requirements
 
 
