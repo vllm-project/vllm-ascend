@@ -1,0 +1,213 @@
+# Single-node 2P1D PD disaggregation on one Ascend A5 host.
+# Three instances, one NPU each: prefill #1 -> NPU 0, prefill #2 -> NPU 1,
+# decode -> NPU 2 (RemotePDServer slices ASCEND_RT_VISIBLE_DEVICES in order).
+# Ports / device / master-port are the only differences from the multi-node
+# 3-host variant; all serve args and the perf baseline are unchanged.
+test_cases:
+  - name: "Qwen3.8-27B-w8a8c8-A5-PD"
+    model: &model "Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8"
+    service_mode: "pd"
+    envs:
+      ASCEND_RT_VISIBLE_DEVICES: "0,1,2"
+      # Fixed ports instead of "DEFAULT_PORT": the loader resolves each
+      # DEFAULT_PORT key with its own get_open_port() call, and consecutive
+      # calls can hand back the same ephemeral port. A CI run did exactly that
+      # (prefill #1 and prefill #2 both got 36993), so pin them explicitly.
+      # PD mode never uses SERVER_PORT (proxy listens on PROXY_PORT), so
+      # prefill #2 borrows it instead of introducing a new framework key.
+      SERVER_PORT: "9091"      # prefill #2 HTTP port
+      PREFILL_PORT: "9090"     # prefill #1 HTTP port
+      DECODE_PORT: "10000"     # decode HTTP port
+      PROXY_PORT: "10001"      # PD routing proxy port (benchmarks hit this)
+      VLLM_USE_MODELSCOPE: "true"
+      # {"version":"1.3"} lets the A5 single-node harness pre-discover the
+      # reciprocal UB CTP endpoints and inject ascend_local_comm_res_path
+      # into every kv_connector_extra_config.
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+      OMP_PROC_BIND: "false"
+      OMP_NUM_THREADS: "1"
+      TASK_QUEUE_ENABLE: "1"
+      ASCEND_BUFFER_POOL: "0:0"
+      # A5 950-series knobs from docs/source/tutorials/models/Qwen3.8-27B.md
+      # section 5.3 (validated W8A8C8 + mxfp8 PD recipe) plus the known-good A5
+      # single-node sample. AI_CPU routes the small HCCL collectives to the AI
+      # CPU cores on 950PR&950DT.
+      HCCL_IF_IP: "127.0.0.1"
+      HCCL_OP_EXPANSION_MODE: "AI_CPU"
+      HCCL_BUFFSIZE: "1024"
+      OPENBLAS_NUM_THREADS: "1"
+    # One entry per pd_server_cmds item, in the same order. The engine warm-up
+    # budget is per instance: decode captures the full ACL graph, so it gets a
+    # longer timeout than the eager prefill instances.
+    pd_server_envs:
+      - VLLM_ENGINE_READY_TIMEOUT_S: "2400"
+      - VLLM_ENGINE_READY_TIMEOUT_S: "2400"
+      - VLLM_ENGINE_READY_TIMEOUT_S: "4800"
+    pd_server_cmds:
+      # Prefill #1 -> Mooncake producer engine_id 3 (NPU 0)
+      - - *model
+        - --host
+        - "0.0.0.0"
+        - --port
+        - $PREFILL_PORT
+        # All instances share one host: give each `vllm serve` its own
+        # torch.distributed master port, otherwise the default 29500 collides.
+        - --master-port
+        - "29601"
+        - --tensor-parallel-size
+        - "1"
+        - --kv-cache-dtype
+        - "mxfp8"
+        - --max-model-len
+        - "262144"
+        - --max-num-batched-tokens
+        - "16384"
+        - --max-num-seqs
+        - "32"
+        - --gpu-memory-utilization
+        - "0.90"
+        - --enforce-eager
+        - --enable-prefix-caching
+        - --speculative-config
+        - '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}'
+        - --trust-remote-code
+        - --async-scheduling
+        - --quantization
+        - "ascend"
+        - --allowed-local-media-path
+        - "/"
+        - --mm-processor-cache-gb
+        - "3"
+        - --mm-encoder-tp-mode
+        - "data"
+        - --mm-processor-cache-type
+        - "shm"
+        - --additional-config
+        - '{"enable_cpu_binding": true, "enable_flashcomm1": true}'
+        - --distributed-executor-backend
+        - "mp"
+        - --no-disable-hybrid-kv-cache-manager
+        - --kv-transfer-config
+        - '{"kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "58010", "engine_id": "3", "kv_connector_extra_config": {"prefill": {"dp_size": 1, "tp_size": 1}, "decode": {"dp_size": 1, "tp_size": 1}}}'
+
+      # Prefill #2 -> Mooncake producer engine_id 4 (NPU 1)
+      # SERVER_PORT is unused in PD mode, so it doubles as prefill #2's HTTP port
+      # without touching the framework's port-key whitelist.
+      - - *model
+        - --host
+        - "0.0.0.0"
+        - --port
+        - $SERVER_PORT
+        - --master-port
+        - "29602"
+        - --tensor-parallel-size
+        - "1"
+        - --kv-cache-dtype
+        - "mxfp8"
+        - --max-model-len
+        - "262144"
+        - --max-num-batched-tokens
+        - "16384"
+        - --max-num-seqs
+        - "32"
+        - --gpu-memory-utilization
+        - "0.90"
+        - --enforce-eager
+        - --enable-prefix-caching
+        - --speculative-config
+        - '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}'
+        - --trust-remote-code
+        - --async-scheduling
+        - --quantization
+        - "ascend"
+        - --allowed-local-media-path
+        - "/"
+        - --mm-processor-cache-gb
+        - "3"
+        - --mm-encoder-tp-mode
+        - "data"
+        - --mm-processor-cache-type
+        - "shm"
+        - --additional-config
+        - '{"enable_cpu_binding": true, "enable_flashcomm1": true}'
+        - --distributed-executor-backend
+        - "mp"
+        - --no-disable-hybrid-kv-cache-manager
+        - --kv-transfer-config
+        - '{"kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "58011", "engine_id": "4", "kv_connector_extra_config": {"prefill": {"dp_size": 1, "tp_size": 1}, "decode": {"dp_size": 1, "tp_size": 1}}}'
+
+      # Decode -> Mooncake consumer engine_id 2 (NPU 2)
+      - - *model
+        - --host
+        - "0.0.0.0"
+        - --port
+        - $DECODE_PORT
+        - --master-port
+        - "29603"
+        - --tensor-parallel-size
+        - "1"
+        - --kv-cache-dtype
+        - "mxfp8"
+        - --max-model-len
+        - "262144"
+        - --max-num-batched-tokens
+        - "512"
+        - --max-num-seqs
+        - "32"
+        - --enable-prefix-caching
+        - --gpu-memory-utilization
+        - "0.90"
+        - --speculative-config
+        - '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}'
+        - --trust-remote-code
+        - --async-scheduling
+        - --api-server-count
+        - "1"
+        - --quantization
+        - "ascend"
+        - --allowed-local-media-path
+        - "/"
+        - --mm-processor-cache-gb
+        - "3"
+        - --mm-encoder-tp-mode
+        - "data"
+        - --mm-processor-cache-type
+        - "shm"
+        # No explicit cudagraph_capture_sizes: the default list already satisfies
+        # the MTP rule (with num_speculative_tokens=N every capture size must be a
+        # multiple of N+1). A hand-written list that misses that rule silently
+        # falls back to eager and loses the throughput the baseline was measured at.
+        - --compilation-config
+        - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+        - --additional-config
+        - '{"enable_cpu_binding": true, "scheduler_config": {"recompute_scheduler_enable": true}}'
+        - --distributed-executor-backend
+        - "mp"
+        - --no-disable-hybrid-kv-cache-manager
+        - --kv-transfer-config
+        - '{"kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_consumer", "kv_port": "58080", "engine_id": "2", "kv_connector_extra_config": {"prefill": {"dp_size": 1, "tp_size": 1}, "decode": {"dp_size": 1, "tp_size": 1}}}'
+    benchmarks:
+      perf_warm_up:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 4
+        max_out_len: 1024
+        batch_size: 1
+        request_rate: 0
+        baseline: 0
+        threshold: 0.97
+
+      perf_128k_1k_prefix90:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 160
+        max_out_len: 1024
+        batch_size: 16
+        request_rate: 0
+        baseline: 709.269
+        threshold: 0.97
