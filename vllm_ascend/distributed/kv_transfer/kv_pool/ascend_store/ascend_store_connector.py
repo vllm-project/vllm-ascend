@@ -107,17 +107,16 @@ def create_kv_pool_worker(
 class AscendStoreKVEvents(KVConnectorKVEvents):
     """Publish a logical block once every rank that writes it has reported.
 
-    ``group_tp_replication_factors[group_idx]`` is the number of aggregated
-    workers that own other blocks of that group. A block is ready when
-    ``count * factor >= num_workers``. The required count is the number of
-    ranks that write its keys. Reports that arrive on later steps stay in
-    the counter.
+    A block is ready when its report count times the replication factor
+    covers all workers on the PP stages that own its group. Partial counts
+    persist across scheduler steps.
     """
 
     def __init__(
         self,
         num_workers: int,
         group_tp_replication_factors: Sequence[int] = (1,),
+        group_worker_counts: dict[int, int] | None = None,
     ) -> None:
         if num_workers <= 0:
             raise ValueError("num_workers must be greater than zero.")
@@ -125,6 +124,7 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
             raise ValueError("TP replication factors must be positive.")
         self._event_counter: Counter[KVCacheEvent] = Counter()
         self._num_workers = num_workers
+        self._group_worker_counts = group_worker_counts or {}
         self._group_tp_replication_factors = tuple(group_tp_replication_factors)
 
     def add_events(self, events: list[KVCacheEvent]) -> None:
@@ -132,15 +132,12 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
             raise TypeError("events must be a list of KVCacheEvent.")
         self._event_counter.update(events)
 
-    def _replication_factor(self, event: KVCacheEvent) -> int:
-        if not isinstance(event, BlockStored) or event.group_idx is None:
-            return 1
-        if event.group_idx < 0 or event.group_idx >= len(self._group_tp_replication_factors):
-            return 1
-        return self._group_tp_replication_factors[event.group_idx]
-
     def _is_ready(self, event: KVCacheEvent, count: int) -> bool:
-        return count * self._replication_factor(event) >= self._num_workers
+        group = event.group_idx if isinstance(event, BlockStored) else None
+        if group is None or not 0 <= group < len(self._group_tp_replication_factors):
+            return count >= self._num_workers
+        workers = self._group_worker_counts.get(group, self._num_workers)
+        return count * self._group_tp_replication_factors[group] >= workers
 
     def aggregate(self) -> "AscendStoreKVEvents":
         """Keep partial quorums. Callers publish through pop_common_events."""
@@ -669,7 +666,11 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         factors = getattr(worker, "group_tp_replication_factors", (1,))
         if not isinstance(factors, tuple) or not factors:
             factors = (1,)
-        events = AscendStoreKVEvents(num_workers=1, group_tp_replication_factors=factors)
+        events = AscendStoreKVEvents(
+            num_workers=1,
+            group_tp_replication_factors=factors,
+            group_worker_counts=worker.group_event_worker_counts,
+        )
         events.add_events(list(worker.get_kv_events()))
         return events
 

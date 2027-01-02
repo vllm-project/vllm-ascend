@@ -19,6 +19,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import native_pp_group_owners
 
 
 def make_block_key(
@@ -109,12 +110,7 @@ def get_pp_group_owner_stages(kv_cache_config: KVCacheConfig, pp_size: int) -> d
     if pp_size == 1:
         return {}
 
-    owners: dict[int, list[int]] = {}
-    for stage_id, stage in enumerate(kv_cache_config.pipeline_stages):
-        for group_id, group in enumerate(kv_cache_config.stage_groups(stage.layers)):
-            if group.layer_names:
-                owners.setdefault(group_id, []).append(stage_id)
-    return {group_id: tuple(stages) for group_id, stages in owners.items()}
+    return native_pp_group_owners(kv_cache_config)
 
 
 def validate_pp_groups(
