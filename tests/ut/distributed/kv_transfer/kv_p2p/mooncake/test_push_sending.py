@@ -825,13 +825,16 @@ def test_metadata_query_and_done_real_sockets(worker, monkeypatch, write_fails, 
 
 
 @pytest.mark.parametrize("write_error", [None, "shared WRITE failed"])
-def test_done_batch_does_not_wait_for_unrelated_writes(worker, write_error):
+def test_done_batch_does_not_wait_for_unrelated_writes(worker, monkeypatch, write_error):
+    monkeypatch.setattr(push_worker, "_DONE_MAX_WORKERS", 1)
     shared: Future = Future()
     slow: Future = Future()
+    ready: Future = Future()
+    ready.set_result(None)
     ids = np.array([1], dtype=np.uint64)
     worker._reqs_send_state = {}
     worker._pending_sends = []
-    for names, future in [(("a", "b"), shared), (("slow",), slow)]:
+    for names, future in [(("slow",), slow), (("a", "b"), shared), (("ready",), ready)]:
         requests = []
         for name in names:
             params = dict(destination_message(), request_id=name)
@@ -845,20 +848,35 @@ def test_done_batch_does_not_wait_for_unrelated_writes(worker, write_error):
         worker._pending_sends.append((batch, future))
     try:
         worker._send_completions()
-        a, b, slow_dest = [worker._reqs_send_state[name].destinations[(0, 0, 0)] for name in ("a", "b", "slow")]
+        a, b, slow_dest, ready_dest = [
+            worker._reqs_send_state[name].destinations[(0, 0, 0)] for name in ("a", "b", "slow", "ready")
+        ]
         assert a.completion is not None and slow_dest.completion is not None
         assert a.completion is b.completion and a.completion is not slow_dest.completion
+        assert ready_dest.completion is not None and ready_dest.completion.result(timeout=3)
+        assert not a.completion.done() and not slow_dest.completion.done()
+        worker._send_done.assert_called_once_with(ready_dest.transfer_params, None)
         worker._send_done_batch.assert_not_called()
         shared.set_result(write_error)
         assert a.completion.result(timeout=3)
         assert not slow_dest.completion.done()
         worker._send_done_batch.assert_called_once()
-        outcomes = {params["request_id"]: error for params, error in worker._send_done_batch.call_args.args[0]}
+        batch_args = worker._send_done_batch.call_args.args[0]
+        assert len(batch_args) == 2
+        outcomes = {params["request_id"]: error for params, error in batch_args}
         assert outcomes == {"a": "request aborted", "b": write_error}
         worker._send_completions()
         assert a.completion is b.completion
-    finally:
+        worker._send_done.reset_mock()
+        worker.shutdown()
+        assert slow_dest.completion.cancelled()
         slow.set_result(None)
+        worker._send_done.assert_not_called()
+    finally:
+        if not shared.done():
+            shared.set_result(write_error)
+        if not slow.done():
+            slow.set_result(None)
         worker._pending_sends.clear()
 
 

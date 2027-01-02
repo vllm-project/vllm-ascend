@@ -1,0 +1,8 @@
+pr: 27303
+entries:
+  - category: bugfix
+    text: >-
+      In MooncakeConnectorV2 layerwise push mode, defer submitting DONE
+      notifications to per-decoder executors until their RDMA WRITE futures
+      complete so ready requests and prefill KV block releases no longer
+      stall behind unrelated in-flight writes to the same decoder.
