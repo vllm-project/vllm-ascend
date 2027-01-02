@@ -4254,9 +4254,17 @@ docker volume create --driver local --opt type=tmpfs --opt device=tmpfs \
 ```
 
 Pass `-v engram-shm:/dev/shm` to `docker run`. Check coverage on each rank
-because the kernel can fall back to smaller pages under memory pressure.
+because the kernel can fall back to smaller pages under memory pressure. Note
+that the `/dev/shm/$shm` `awk` check above applies only to legacy POSIX
+`SharedMemory` names (`psm_*`), not `memfd:` descriptors. To reduce the risk of
+THP compaction stalls and base-page fallback, reserve HugeTLB pages using the
+model-specific sizes in [Section 10.5](#engram-hugetlb-faq) and the general
+setup guide in [Public FAQs — Engram HugeTLB configuration](../../faqs.md#faq-engram-hugetlb).
 
-For common environment, installation, and parameter issues, refer to the
+If registration fails with CANN errors such as `207001`, `507899`, `107000`, or
+`207000`, or stalls for several minutes, see
+[Public FAQs — Engram registration troubleshooting](../../faqs.md#faq-engram-registration-errors).
+For other environment, installation, and parameter issues, refer to the
 [Public FAQs](../../faqs.md).
 
 ### 10.3 Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
@@ -4269,6 +4277,56 @@ An `unrecognized arguments` error can occur when the installed vLLM version
 predates these flags. Run `vllm serve --help=all` in the same environment.
 If neither flag is listed, use the launch commands from the documentation
 for your vLLM Ascend release. For example, the v0.30.0 commands omit both flags.
+
+### 10.5 How much HugeTLB memory should I reserve for DeepSeek-V4.1-Flash Engram? {: #engram-hugetlb-faq }
+
+All three official/quantized DeepSeek-V4.1-Flash checkpoints share the same
+Engram table geometry (`layers [1, 14]`, `384,006,168 + 384,016,682` rows ×
+width `256`). On disk, the A2/A3 W4A8 and W8A8 checkpoints store INT8 codes
+with E8M0 scales, which vLLM Ascend converts into **INT8 codes + FP32
+group-32 scales** (~206.0 GiB) in host memory at load time—~17 GiB larger than
+950DT&950PR's native MXFP8 codes + E8M0 `uint8` scales (~188.8 GiB).
+
+Reserve the recommended pool on **every node** that holds a local copy of the
+Engram tables (for example, each Prefill/Decode node and each server in
+multi-node A2 deployments; shared DP × PCP ranks on one node share a single
+copy):
+
+| Hardware & topology | Checkpoint | Runtime host Engram format | Raw host footprint (per node) | Recommended 2 MiB HugeTLB (`nr_hugepages`) | Recommended 1 GiB HugeTLB (`nr_hugepages`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **950DT&950PR (A5), TP1–8** (DeepEP or UVA) | `DeepSeek-V4.1-Flash-1214` (official MXFP) | Native MXFP8 codes (~183.1 GiB) + E8M0 scales (~5.7 GiB; scales stay on HBM with DeepEP CPU offload) | ~183.1 GiB (DeepEP) / ~188.8 GiB (UVA) | **196 GiB** (`100352`) | **208 GiB** (`208`) |
+| **A3 / A2, TP1–4** (`DP4/TP4`, `DP8/TP2`, `DP4/TP1/PCP2`, `DP8/TP1`, etc.) | `DeepSeek-V4.1-Flash-1214-w4a8` (W4A8) or `1017-w8a8` (W8A8) | INT8 codes (~183.1 GiB) + FP32 group-32 scales (~22.9 GiB) | ~206.0 GiB | **212 GiB** (`108544`) | **224 GiB** (`224`) |
+| **A3 / A2, TP8** (e.g. private `DP1/PCP1/TP8`) | `DeepSeek-V4.1-Flash-1214-w4a8` (W4A8) or `1017-w8a8` (W8A8) | INT8 codes (~183.1 GiB) + FP32 group-32 scales (~22.9 GiB) | ~206.0 GiB | **212 GiB** (`108544`) | **256 GiB** (`256`) |
+| **Any hardware, TP1–8** | Unquantized **BF16** Engram checkpoint | BF16 codes (~366.2 GiB, no scales) | ~366.2 GiB | **376 GiB** (`192512`) | **384 GiB** (`384`) |
+
+!!! note "Model-specific sizing caveats"
+    - **Mixed pool on 950DT&950PR (A5) TP4/TP8:** Individual E8M0 scale shards
+      are smaller than 1 GiB (~0.72 GiB on TP4, ~0.36 GiB on TP8) and skip the
+      1 GiB HugeTLB tier. When using a 1 GiB pool on A5 TP4/TP8, also reserve
+      **6 GiB (`3072`) of 2 MiB HugeTLB pages** so scale shards stay on HugeTLB
+      instead of falling back to THP.
+    - **NUMA rounding headroom:** The 1 GiB numbers above already include
+      conservative rounding headroom for per-table 1 GiB alignment across TP
+      shards and up to four evenly provisioned, allowed NUMA nodes (for
+      example, A2/A3 TP8 needs 224 × 1 GiB globally and up to 256 × 1 GiB
+      conservatively across 4 NUMA nodes).
+    - **DeepEP startup staging peak (950DT&950PR):** With DeepEP CPU offload,
+      vLLM Ascend allocates ~188.8 GiB of pageable CPU staging tensors before
+      `EngramEpdBuffer` copies codes into the ~183.1 GiB shared host table.
+      Both coexist briefly during startup (~372–373 GiB combined host RAM for
+      Engram alone, before workers and page cache).
+    - **Shared pools (Memcache / Mooncake / multi-instance):** The counts above
+      cover **one DeepSeek-V4.1-Flash Engram copy only**. Add separate page
+      counts if Memcache, Mooncake Store, or additional instances share the
+      host HugeTLB pool.
+
+For step-by-step host/container/Kubernetes configuration, tight-RAM and
+runtime 1 GiB caveats (`drop_caches`, partial pools, GRUB boot args), and
+verification commands, see
+[Public FAQs — Engram HugeTLB configuration](../../faqs.md#faq-engram-hugetlb).
+For `aclrtHostRegisterV2` errors (`207001`, `507899`, `107000`, `207000`) or
+startup stalls, see
+[Public FAQs — Engram registration troubleshooting](../../faqs.md#faq-engram-registration-errors).
 
 ## 11 Limitations
 
