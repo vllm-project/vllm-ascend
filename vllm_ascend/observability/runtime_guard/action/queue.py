@@ -63,7 +63,8 @@ class ActionQueue:
 
     @property
     def started(self) -> bool:
-        return self._started
+        with self._lock:
+            return self._started
 
     def start(self) -> None:
         with self._lock:
@@ -72,7 +73,8 @@ class ActionQueue:
     def _start_unlocked(self) -> None:
         if self._started or self._stopping:
             return
-        self._thread = threading.Thread(target=self._loop, name=self._name, daemon=True)
+        worker_queue = self._queue
+        self._thread = threading.Thread(target=self._loop, args=(worker_queue,), name=self._name, daemon=True)
         self._thread.start()
         self._started = True
         logger.info(
@@ -106,13 +108,18 @@ class ActionQueue:
             # Holding the lock: no concurrent submit can refill between drain
             # and this put, so the sentinel cannot be blocked by Full.
             self._queue.put_nowait(_STOP)
+            # Rotate to a fresh queue so a restarted worker cannot consume a
+            # stale _STOP left behind if the previous worker timed out on join.
+            self._queue = queue.Queue(maxsize=self._queue.maxsize)
             thread = self._thread
             self._thread = None
             self._started = False
-        if thread is not None:
-            thread.join(timeout=timeout)
-        with self._lock:
-            self._stopping = False
+        try:
+            if thread is not None:
+                thread.join(timeout=timeout)
+        finally:
+            with self._lock:
+                self._stopping = False
 
     def submit(
         self,
@@ -169,9 +176,9 @@ class ActionQueue:
                 self._queue.put_nowait(_wrapped)
                 return True
             except queue.Full:
-                if dedupe_key is not None:
-                    self._pending_keys.discard(dedupe_key)
                 if drop:
+                    if dedupe_key is not None:
+                        self._pending_keys.discard(dedupe_key)
                     logger.warning(
                         "[runtime_guard] action queue full (maxsize=%d); dropping job (never inline)",
                         self._queue.maxsize,
@@ -187,12 +194,16 @@ class ActionQueue:
                 job()
             except Exception:
                 logger.exception("[runtime_guard] inline sink job failed")
+            finally:
+                if dedupe_key is not None:
+                    with self._lock:
+                        self._pending_keys.discard(dedupe_key)
             return True
         return False
 
-    def _loop(self) -> None:
+    def _loop(self, worker_queue: queue.Queue[Any]) -> None:
         while True:
-            item = self._queue.get()
+            item = worker_queue.get()
             try:
                 if item is _STOP:
                     return
@@ -200,4 +211,4 @@ class ActionQueue:
             except Exception:
                 logger.exception("[runtime_guard] async sink job failed")
             finally:
-                self._queue.task_done()
+                worker_queue.task_done()
