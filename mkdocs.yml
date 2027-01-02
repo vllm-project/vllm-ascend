@@ -284,6 +284,7 @@ nav:
             - tutorials/models/LLaVA-OneVision-Qwen2-0.5B-OV.md
             - tutorials/models/gpt-oss-120b.md
             - tutorials/models/Mixtral-8x7B-Instruct-v0.1.md
+        - tutorials/models/Llama-3.2-3B-Instruct.md
             - tutorials/models/Cohere-Transcribe.md
             - tutorials/models/InternVL3.5.md
             - tutorials/models/Dots3-Note.md
