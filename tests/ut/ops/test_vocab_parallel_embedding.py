@@ -400,7 +400,10 @@ def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0
     ],
 )
 def test_embedding_exchange_batch_lifecycle(monkeypatch, mode, tp_size):
-    def run_batch(layer, weight, ids, span, tp_rank, rank):
+    # Explicitly simulate eager execution, independent of the shared CPU NPU mock.
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False, raising=False)
+
+    def run_batch(layer, weight, ids, span, tp_rank, rank, in_forward, expect_reuse=True):
         padded_ids = torch.zeros(2, span, dtype=torch.long)
         for peer in range(2):
             padded_ids[peer, : ids[peer].numel()] = ids[peer]
@@ -421,6 +424,9 @@ def test_embedding_exchange_batch_lifecycle(monkeypatch, mode, tp_size):
             events.append("gather")
             assert dim == 0
             torch.testing.assert_close(input_, padded_ids[rank])
+            assert input_.is_contiguous()
+            if mode is VocabParallelMode.PCP_X_TP and in_forward and ids[rank].is_contiguous():
+                assert (input_.data_ptr() == ids[rank].data_ptr()) == expect_reuse
             return gathered.clone()
 
         def reduce_scatter(input_, dim):
@@ -459,11 +465,20 @@ def test_embedding_exchange_batch_lifecycle(monkeypatch, mode, tp_size):
             layer, weight = _exchange_embedding(monkeypatch, mode, tp_rank, tp_size, rank)
             for first_ids, second_ids, published_span, in_forward, pcp_span in batches:
                 ids = [torch.tensor(first_ids, dtype=torch.long), torch.tensor(second_ids, dtype=torch.long)]
+                if in_forward:
+                    # Rank 0 can reuse its buffer. Rank 1 must materialize a dense input.
+                    ids[1] = torch.stack((ids[1], ids[1]), dim=1)[:, 0]
                 span = pcp_span if mode is VocabParallelMode.PCP_X_TP else 8
                 if published_span is not None:
                     layer.set_embedding_num_tokens_padded(published_span)
                 with override_forward_context(ForwardContext({}, {}, {}) if in_forward else None):
-                    run_batch(layer, weight, ids, span, tp_rank, rank)
+                    run_batch(layer, weight, ids, span, tp_rank, rank, in_forward)
+                    if mode is VocabParallelMode.PCP_X_TP and in_forward and rank == 0:
+                        with patch.object(torch.npu, "is_current_stream_capturing", return_value=True):
+                            run_batch(layer, weight, ids, span, tp_rank, rank, in_forward, expect_reuse=False)
+                        with monkeypatch.context() as legacy:
+                            legacy.delattr(torch.npu, "is_current_stream_capturing")
+                            run_batch(layer, weight, ids, span, tp_rank, rank, in_forward, expect_reuse=False)
 
 
 @pytest.mark.parametrize("num_tokens,padded_tokens", [(3, 2), (1, 9)])
@@ -476,6 +491,19 @@ def test_embedding_exchange_rejects_invalid_batch_before_communication(monkeypat
         pytest.raises(ValueError, match="must cover .* tokens and fit the static capacity"),
     ):
         layer(torch.ones(num_tokens, dtype=torch.long))
+    gather.assert_not_called()
+
+
+def test_embedding_exchange_rejects_short_gather_input(monkeypatch):
+    layer, _ = _exchange_embedding(monkeypatch, VocabParallelMode.PCP_X_TP)
+    layer.set_embedding_num_tokens_padded(3)
+    with (
+        override_forward_context(None),
+        patch.object(torch.nn.functional, "pad", side_effect=lambda x, padding: x),
+        patch.object(layer.token_exchange_group, "all_gather", create=True) as gather,
+        pytest.raises(AssertionError, match="agreed exchange span"),
+    ):
+        layer(torch.tensor([1, 5]))
     gather.assert_not_called()
 
 

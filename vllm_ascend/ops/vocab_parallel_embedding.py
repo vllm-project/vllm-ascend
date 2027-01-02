@@ -378,6 +378,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         capacity = self.embedding_tp_capacity
         assert capacity is not None
         exchange_tokens = capacity
+        reuse_input = False
         # PCP ranks share one batch's padded length. Fine-grained embedding
         # TP spans DP ranks with independent batches, so it uses the capacity.
         if self.parallel_mode == VocabParallelMode.PCP_X_TP:
@@ -386,6 +387,14 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 # the common PCP padding or graph bucket. Their shape gives the
                 # current communication length without reading saved MM state.
                 exchange_tokens = num_tokens
+                # Zero-width padding costs an eager copy but can improve collective
+                # replay latency. Keep the original graph and compilation paths.
+                # Without a capture query, keep the original padding path.
+                reuse_input = (
+                    not torch.compiler.is_compiling()
+                    and hasattr(torch.npu, "is_current_stream_capturing")
+                    and not torch.npu.is_current_stream_capturing()
+                )
             else:
                 # MRV2 MM preparation runs before ForwardContext and passes only
                 # valid local rows. For example, ranks with 98 and 130 rows must
@@ -400,7 +409,12 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 f"and fit the static capacity {capacity}."
             )
 
-        all_gather_input = torch.nn.functional.pad(input_, (0, exchange_tokens - num_tokens))
+        all_gather_input = (
+            input_.contiguous()
+            if reuse_input and exchange_tokens == num_tokens
+            else torch.nn.functional.pad(input_, (0, exchange_tokens - num_tokens))
+        )
+        assert all_gather_input.shape[0] == exchange_tokens, "Embedding input must match the agreed exchange span"
         all_gather_output = exchange_group.all_gather(all_gather_input, dim=0)
 
         # Out-of-vocabulary rows are masked below. The DP exchange padding and
