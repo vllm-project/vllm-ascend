@@ -1,0 +1,76 @@
+name: Prepare nightly PR source
+description: Preserve the image L1 for PR Nightly or prepare the OBS restore keys.
+inputs:
+  ref:
+    required: true
+    description: Commit of the source under test
+  soc:
+    required: true
+    description: Target SoC
+  request-id:
+    required: true
+    description: Request ID supplied by the calling workflow
+outputs:
+  obs-key:
+    description: Empty when using the image cache or when no OBS key is available
+    value: ${{ steps.key.outputs.primary_key }}
+  restore-keys:
+    description: Prefer the same source, then a compatible runtime
+    value: |
+      ${{ steps.key.outputs.same_csrc_prefix }}
+      ${{ steps.key.outputs.compat_prefix }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+        ref: ${{ inputs.ref }}
+        path: temp-vllm-ascend
+        fetch-depth: 1
+        submodules: recursive
+
+    # Weekly shares these workflows. Daily dispatches Nightly with a daily ID.
+    - name: Stage incremental cache from the Nightly image
+      id: image-l1
+      if: >-
+        startsWith(github.workflow, 'Nightly-') && inputs.request-id != '' &&
+        inputs.request-id != 'daily' && !startsWith(inputs.request-id, 'daily-')
+      shell: bash
+      continue-on-error: true
+      run: |
+        image=/vllm-workspace/vllm-ascend/csrc/build_cache
+        [[ -d "$image" && ! -L "$image" ]] || exit 0
+        [[ -n "$(find "$image" -type f -name manifest.json -print -quit)" ]] || exit 0
+
+        # Keep protoc on an executable filesystem. /tmp can be mounted noexec.
+        cache=$(mktemp -d /vllm-workspace/nightly-l1.XXXXXX)
+        mv -- "$image" "$cache/"
+        rm -f "$cache/build_cache/.updated" "$cache/build_cache/events.jsonl"
+        echo "VLLM_ASCEND_BUILD_CACHE_DIR=$cache/build_cache" >> "$GITHUB_ENV"
+        echo "VLLM_ASCEND_BUILD_CACHE_EVENT_LOG=$cache/events.jsonl" >> "$GITHUB_ENV"
+        echo "staged=true" >> "$GITHUB_OUTPUT"
+        echo "Nightly L1 source: image (entries validated at build time)"
+
+    - name: Prepare OBS restore keys
+      id: key
+      if: steps.image-l1.outputs.staged != 'true'
+      shell: bash
+      env:
+        ARCH: ${{ runner.arch }}
+        SOC: ${{ inputs.soc }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/../../workflows/scripts/prepare_csrc_l1_restore.py" \
+          --cache-dir csrc/build_cache --architecture "$ARCH" --soc-version "$SOC" --source-root temp-vllm-ascend
+
+    - name: Prepare zstd for the OBS snapshot
+      if: steps.image-l1.outcome != 'skipped' && steps.key.outputs.primary_key != ''
+      shell: bash
+      continue-on-error: true
+      run: |
+        command -v zstd && exit 0
+        if command -v apt-get >/dev/null; then
+          timeout 60 apt-get update -qq && timeout 60 apt-get install -y --no-install-recommends zstd
+        else
+          timeout 60 yum install -y zstd
+        fi

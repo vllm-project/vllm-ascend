@@ -1,0 +1,72 @@
+name: Install nightly PR source
+description: Install the prepared PR checkout and report per-unit L1 results
+inputs:
+  obs-result:
+    description: Whether OBS restored a snapshot or the outcome of the restore step
+    default: ''
+  backup-benchmark:
+    default: 'false'
+    description: Preserve the benchmark checkout for AISBench
+runs:
+  using: composite
+  steps:
+    - name: Install the requested checkout
+      shell: bash -el {0}
+      env:
+        OBS_RESULT: ${{ inputs.obs-result }}
+        BACKUP: ${{ inputs.backup-benchmark }}
+        PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://triton-ascend.osinfra.cn/pypi/simple https://download.pytorch.org/whl/cpu/"
+      run: |
+        src=$(realpath -e temp-vllm-ascend)
+        dest=/vllm-workspace/vllm-ascend
+        # Never clear the runner workspace or follow a redirected image path.
+        if [[ ! -f "$src/setup.py" || "$(realpath -m "$dest")" != "$dest" ||
+              "$src/" == "$dest/"* || "$dest/" == "$src/"* || "$PWD" -ef "$dest" ]]; then
+          echo "::error::Expected separate PR and nightly image checkouts"
+          exit 1
+        fi
+        case "$OBS_RESULT" in
+          restored) echo "Nightly L1 source: OBS"; rm -f csrc/build_cache/.updated ;;
+          failure) echo "::warning::Nightly L1 restore from OBS failed" ;;
+          success) echo "::notice::No matching Nightly L1 snapshot in OBS" ;;
+        esac
+        pip uninstall -y vllm-ascend || true
+        if [[ "$BACKUP" == true ]]; then
+          cp -r "$dest/benchmark" /tmp/aisbench-backup || true
+        fi
+        # Keep the directory itself in place, including on a mount point.
+        mkdir -p "$dest"
+        shopt -s dotglob nullglob
+        rm -rf -- "$dest"/*
+        mv -- "$src"/* "$dest"/
+        rmdir "$src"
+        cd "$dest"
+        git config --global --add safe.directory "$PWD"
+        pip install uc-manager
+        uv pip install -r requirements-nightly.txt
+        # Keep the packages shipped by the image (torch/torch-npu/
+        # torchvision/torchaudio, triton-ascend, memfabric/memcache) while still
+        # installing the other runtime dependencies declared by requirements.txt.
+        # Resolve nested -r and -c paths relative to the original file.
+        runtime=$(mktemp ./.requirements-runtime.XXXXXX)
+        trap 'rm -f -- "$runtime"' EXIT
+        sed -E '/^(torch|torch-npu|torchvision|torchaudio|triton-ascend|memfabric_hybrid|memcache_hybrid)[=<>!]/d' \
+          requirements.txt > "$runtime"
+        uv pip install -r "$runtime"
+        uv pip install -e . --no-deps
+
+    - name: Report Nightly L1 reuse
+      if: always()
+      shell: bash
+      continue-on-error: true
+      run: |
+        [[ -f "$VLLM_ASCEND_BUILD_CACHE_EVENT_LOG" ]] || { echo "No Nightly L1 events recorded"; exit 0; }
+        python3 - <<'PY'
+        import json, os
+        from collections import Counter
+        with open(os.environ["VLLM_ASCEND_BUILD_CACHE_EVENT_LOG"]) as events:
+            counts = Counter((e["domain"], e["status"]) for e in map(json.loads, events)
+                             if e.get("event") == "cache_result")
+        for domain in ("custom_operator", "third_party"):
+            print("Nightly L1", domain, *(f"{s}={counts[domain, s]}" for s in ("HIT", "MISS", "BYPASS")))
+        PY

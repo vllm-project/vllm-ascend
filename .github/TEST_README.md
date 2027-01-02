@@ -58,6 +58,21 @@ Run staging after checkout and use the same `if` condition as the action call.
 For a subdirectory checkout, set staging `working-directory` to that directory
 and pass `.` to the script; adjust the action's `source-root` accordingly.
 
+## PR Nightly incremental builds
+
+Before replacing the checkout, single-node PR Nightly jobs move the image's
+`csrc/build_cache` outside the source tree. The editable install always builds
+from the requested checkout. The existing L1 engine validates Ascend C and
+Protobuf entries individually and rebuilds missing or changed units.
+
+If no image cache is staged, the job tries a read-only OBS restore. Keep
+`runs-on/cache/restore@v5` directly in each job so the runner stages its
+JavaScript before starting the container. Daily and Weekly requests use OBS
+directly. Scheduled runs and multi-node jobs skip image reuse.
+
+Check the install log for per-domain `HIT`, `MISS` and `BYPASS` counts. A
+restored snapshot alone does not prove that the build reused any entry.
+
 ## Lint Images
 
 Pre-commit and its cache builder pull from the SWR Hong Kong mirror at
