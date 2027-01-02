@@ -247,6 +247,141 @@ class TestNightlyPDRecipe(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "decode.*ASCEND_LOCAL_COMM_RES"):
             nightly_recipe.apply_render(self.config, self.render)
 
+    def _multi_node_pd_fixture(
+        self, prefill_nodes: int = 4, decode_nodes: int = 4
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """A 4P+4D preset render paired with a matching eight-node SIT skeleton."""
+        num_nodes = prefill_nodes + decode_nodes
+        config: dict[str, Any] = {
+            "test_name": "multi",
+            "model": "org/checkpoint",
+            "num_nodes": num_nodes,
+            "npu_per_node": 8,
+            "dp_load_balancing": "external",
+            "routing": {
+                "type": "disaggregated_prefill",
+                "groups": {
+                    "prefiller": list(range(prefill_nodes)),
+                    "decoder": list(range(prefill_nodes, num_nodes)),
+                },
+            },
+            "config": [{"node_index": index} for index in range(num_nodes)],
+            "templates": [{"node_index": index, "envs": {}} for index in range(num_nodes)],
+            "benchmarks": {"warmup": {"baseline": 0}},
+            "recipe": {
+                "hf_id": "org/model",
+                "hardware": "ascend_910b",
+                "variant": "ascend_w8a8c8",
+                "deploy_type": "pd_cluster",
+                "preset": "a2_pd",
+                "point": "standard",
+            },
+        }
+        render: dict[str, Any] = {
+            "hardware": "ascend_910b",
+            "variant": "ascend_w8a8c8",
+            "deploy_type": "pd_cluster",
+            "strategy": "pd_cluster",
+            "preset": "a2_pd",
+            "node_count": num_nodes,
+            "docker_image": "quay.io/ascend/vllm-ascend:v0.34.0rc1",
+        }
+        for role, dp_size, dp_local, extra_args, role_nodes in (
+            (
+                "prefill",
+                None,
+                None,
+                [
+                    "--nnodes",
+                    str(prefill_nodes),
+                    "--master-addr",
+                    "$PREFILL_NODE_1",
+                    "--master-port",
+                    "29501",
+                    "--distributed-executor-backend",
+                    "mp",
+                ],
+                prefill_nodes,
+            ),
+            (
+                "decode",
+                "16",
+                "4",
+                ["--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY"}'],
+                decode_nodes,
+            ),
+        ):
+            commands = []
+            for rank in range(role_nodes):
+                argv = [
+                    "vllm",
+                    "serve",
+                    "org/checkpoint",
+                    "--data-parallel-multi-port-external-lb",
+                    "--data-parallel-address",
+                    f"${role.upper()}_NODE_1",
+                    "--port",
+                    "7100",
+                    "--data-parallel-rpc-port",
+                    "12321",
+                    "--served-model-name",
+                    "glm",
+                    "--node-rank",
+                    str(rank),
+                ]
+                if dp_size:
+                    argv += [
+                        "--data-parallel-size",
+                        dp_size,
+                        "--data-parallel-size-local",
+                        dp_local,
+                        "--data-parallel-start-rank",
+                        str(rank * int(dp_local)),
+                    ]
+                argv += extra_args
+                if role == "prefill" and rank > 0:
+                    argv.append("--headless")
+                env = {
+                    "HCCL_BUFFSIZE": "2048",
+                    "VLLM_HOST_IP": f"${role.upper()}_NODE_{rank + 1}",
+                    "HCCL_IF_IP": f"${role.upper()}_NODE_{rank + 1}",
+                }
+                commands.append({"node_rank": rank, "argv": argv, "env": env})
+            render[role] = {"nodes": len(commands), "node_commands": commands}
+        return config, render
+
+    def test_multi_node_pd_recipe_fills_every_routed_node(self) -> None:
+        config, render = self._multi_node_pd_fixture()
+        result = nightly_recipe.apply_render(config, render)
+        self.assertTrue(result["data_parallel_multi_port"])
+        self.assertEqual(result["test_name"], "multi-Recipe")
+        # Every routed node is rewritten with a complete external DP entry.
+        self.assertEqual([node["node_index"] for node in result["config"]], list(range(8)))
+        self.assertTrue(all("port_start" in node and "dp_address" in node for node in result["config"]))
+        prefill = result["config"][:4]
+        self.assertEqual([node["nnodes"] for node in prefill], [4] * 4)
+        self.assertEqual([node["node_rank"] for node in prefill], [0, 1, 2, 3])
+        self.assertEqual([node["is_headless"] for node in prefill], [False, True, True, True])
+        self.assertEqual(prefill[0]["master_addr"], "${NODE_0_IP}")
+        decode = result["config"][4:]
+        self.assertEqual([node["dp_rank_start"] for node in decode], [0, 4, 8, 12])
+        self.assertEqual([node["dp_size_local"] for node in decode], [4] * 4)
+        # Per-node IP placeholders map onto the routed SIT node indices.
+        self.assertEqual(result["templates"][1]["envs"]["VLLM_HOST_IP"], "${NODE_1_IP}")
+        self.assertEqual(result["templates"][4]["envs"]["VLLM_HOST_IP"], "${NODE_4_IP}")
+        self.assertEqual(result["templates"][0]["envs"]["ASCEND_RT_VISIBLE_DEVICES"], "${VISIBLE_DEVICES}")
+        # The recipe alias is rewritten to the SIT checkpoint so client requests match.
+        args = result["templates"][0]["server_cmd_template"]
+        served = args[args.index("--served-model-name") + 1]
+        self.assertEqual(served, "org/checkpoint")
+        self.assertNotIn("$PREFILL_NODE_2", result["templates"][1]["server_cmd_template"])
+
+    def test_multi_node_pd_recipe_rejects_command_count_mismatch(self) -> None:
+        config, render = self._multi_node_pd_fixture()
+        render["prefill"]["nodes"] = 3
+        with self.assertRaisesRegex(ValueError, "one node command per prefill node"):
+            nightly_recipe.apply_render(config, render)
+
     def test_single_node_pd_recipe_renders_pd_server_cmds_and_envs(self) -> None:
         single_node_pd_config: dict[str, Any] = {
             "recipe": {
