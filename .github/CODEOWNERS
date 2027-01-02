@@ -318,7 +318,7 @@
 /vllm_ascend/models/step5/mtp.py @realliujiaxu @earthmanylf @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/clef_flash.py @do420
 /vllm_ascend/models/d3.py @do420
-# /vllm_ascend/models/gemma4_mm.py
+/vllm_ascend/models/gemma4_mm.py @yuzhouhang123
 /vllm_ascend/models/lfm2_vl.py @do420
 /vllm_ascend/models/llama_eagle3.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/llama_eagle3_vwn.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
