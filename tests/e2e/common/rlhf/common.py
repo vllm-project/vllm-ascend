@@ -196,7 +196,7 @@ def server(
     cmd = [
         sys.executable,
         "-m",
-        "vllm.entrypoints.openai.api_server",
+        "vllm.entrypoints.launchers.api_server.entry",
         "--model",
         MODEL_NAME,
         "--port",
