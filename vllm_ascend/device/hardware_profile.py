@@ -154,8 +154,6 @@ class HardwareCapability(Enum):
     # Select the compatibility grouped-top-k router used by the fused-MoE path.
     FUSED_MOE_COMPATIBILITY = auto()
     # Use the single-kernel categorical sampler when its vocabulary bound passes.
-    # TODO: A5 performance is pending validation because A5 hardware is unavailable;
-    # add A5 performance results and enable this capability once hardware is available.
     FUSED_CATEGORICAL_SAMPLING = auto()
     # Use npu_rotary_mul with adjacent pairs (rotary_mode="interleave").
     FUSED_ROTARY_MUL_INTERLEAVE = auto()
@@ -647,6 +645,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
                     HardwareCapability.FLA_KDA_PREFILL_CHUNK32,
                     HardwareCapability.FP8_ATTENTION,
+                    HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
                     HardwareCapability.HISPARSE_C8_OVERLAP,
                     HardwareCapability.HISPARSE_FAST_RESIDENCY,
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,
