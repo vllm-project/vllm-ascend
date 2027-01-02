@@ -272,3 +272,13 @@ def test_custom_max_depth_and_duplicate_cand_ids():
             [[(0.9, 10, 1, 0), (0.8, 11, 1, 0), (0.7, 12, 2, 1)]],
             m_budget=4,
         )
+
+def test_planner_skips_over_depth_candidates_and_reallocates():
+    # Request 0 has a 6-node chain (cand_id=6 is at depth 6 >= max_depth=6).
+    # Request 1 has a depth-1 branch that should receive the remaining budget.
+    cands_r0 = [(0.95 - 0.05 * i, 10 + i, i + 1, i) for i in range(6)]
+    cands_r1 = [(0.50, 200, 1, 0)]
+    plan = plan_batch_trees([100, 101], [cands_r0, cands_r1], m_budget=8, max_depth=6)
+    assert plan.depth.max().item() < 6
+    assert plan.query_start_loc.tolist() == [0, 6, 8]
+    assert 200 in plan.draft_tokens[6:8].tolist()
