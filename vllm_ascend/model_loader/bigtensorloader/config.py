@@ -39,13 +39,6 @@ class BigTensorConfigurationError(Exception):
     """
 
 
-def unknown_extra_config_keys(raw_config: object) -> list[str]:
-    """Return extra-config keys this loader version does not read, such as typos."""
-    if not isinstance(raw_config, dict):
-        return []
-    return sorted(str(key) for key in raw_config if key not in KNOWN_EXTRA_CONFIG_KEYS)
-
-
 def _bool_value(config: dict[str, Any], key: str, default: bool) -> bool:
     value = config.get(key, default)
     if isinstance(value, bool):
