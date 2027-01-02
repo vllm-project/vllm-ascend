@@ -1,0 +1,10 @@
+pr: 26964
+entries:
+  - category: performance
+    text: >-
+      Enabled speculative_config.use_local_argmax_reduction for Qwen4Exp MTP
+      greedy drafting by delegating AscendQwen4ExpMTP.get_top_tokens to
+      vocab-parallel local argmax reduction, with startup validation rejecting
+      unsupported PCP_X_TP and FINE_GRAINED LM-head sharding modes.
+    model: qwen4-exp
+    hardware: [A2, A3]
