@@ -119,19 +119,16 @@ def generate_and_test(llm, llama32_lora_files, tensorizer_config_dict: dict | No
         tensorizer_config_dict=tensorizer_config_dict,
         lora_id=0,
     )
-    # Prompt 1 can emit bare SQL after a first-token tie (#15021).
-    bare_sql = EXPECTED_BASE_MODEL_OUTPUT.copy()
-    bare_sql[1] = "SELECT COUNT(*) FROM candidate"
-    expected_batches = [EXPECTED_BASE_MODEL_OUTPUT, bare_sql]
-    if llm.llm_engine.vllm_config.parallel_config.tensor_parallel_size == 2:
-        # A3 TP2 also produced this exact batch with both LoRA sharding modes.
-        # Keep the variants separate so an unseen combination still fails.
-        grouped_poll = EXPECTED_BASE_MODEL_OUTPUT.copy()
-        grouped_poll[3] = (
-            "SELECT Poll_Source FROM candidate GROUP BY Poll_Source ORDER BY COUNT(Candidate_ID) DESC LIMIT 1"
-        )
-        expected_batches.append(grouped_poll)
-    assert base_outputs in expected_batches, f"Unexpected base model outputs: {base_outputs!r}"
+    # Prompt 1 ("Count the number of candidates.") emitted bare SQL in the 800I
+    # CI failure (#15021) and an A2 TP1 eager probe, and sat on a 5-decimal
+    # top-2 first-token logprob tie in A2 TP2 runs; accept only that measured
+    # alternate at index 1 while keeping other base prompts and LoRA checks exact.
+    expected_base_outputs = EXPECTED_BASE_MODEL_OUTPUT
+    alternate_base_outputs = list(EXPECTED_BASE_MODEL_OUTPUT)
+    alternate_base_outputs[1] = "SELECT COUNT(*) FROM candidate"
+    assert base_outputs in (expected_base_outputs, alternate_base_outputs), (
+        f"Unexpected base model outputs: {base_outputs!r}"
+    )
 
     print("removing lora")
 

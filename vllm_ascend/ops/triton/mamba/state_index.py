@@ -40,6 +40,7 @@ def _gather_ssm_states_kernel(
         )
         tl.store(output_ptr + batch_idx * row_size + offsets, values, mask=mask)
     else:
+        # The store casts zero to the output dtype exactly.
         tl.store(output_ptr + batch_idx * row_size + offsets, tl.full((BLOCK_SIZE,), 0, tl.float32), mask=mask)
 
 

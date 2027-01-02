@@ -17,7 +17,7 @@
   the physical row stride, and a mask protects the final partial tile.
   Gather branches on the request flag before loading the state row. Cold
   requests write zeros without reading the cache. The hot path uses a static
-  offset mask to avoid scalarizing the vector load on Ascend.
+  offset mask to reduce scalar work in the load path on Ascend.
 - **Supported modes**: Ascend NPU execution through the installed Triton
   backend. Hardware and graph support depend on that backend. The numerical
   test below runs directly on NPU; it does not independently certify graph
@@ -80,8 +80,9 @@ number of selected rows.
 
 ## Test Cases
 
-The nightly test covers 12 combinations of storage layout, index dtype,
-and state shape, plus two invalid-layout checks. It exercises rows of
+The single-card PR test covers 12 combinations of storage layout, index dtype,
+and state shape, plus two invalid-layout checks. The two-card PR test covers
+16 combinations and two invalid-layout checks. It exercises rows of
 `STATE_IO_BLOCK_SIZE - 1`, `STATE_IO_BLOCK_SIZE`, and
 `STATE_IO_BLOCK_SIZE + 1` elements and a GDN state shape of `[8, 128, 128]`.
 
