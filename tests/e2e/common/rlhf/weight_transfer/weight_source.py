@@ -536,12 +536,14 @@ class MXFPWeightSource(WeightSource):
         *,
         seed: int = FIXED_WEIGHT_SEED,
         scheme: MXQuantScheme = MXFP8_SCHEME,
+        bf16_source: WeightSource | None = None,
     ) -> None:
         self._case = case
         self.case_id = case.id
+        self._device = device
         self.seed = seed
         self._scheme = scheme
-        self._bf16 = FixedRandomWeightSource(case, device, seed=seed)
+        self._bf16 = bf16_source if bf16_source is not None else FixedRandomWeightSource(case, device, seed=seed)
         self.quantized_weights: set[str] = set()
         if not case.quantized_modules:
             raise ValueError(f"{case.id}: specify the checkpoint modules to quantize")
@@ -612,6 +614,10 @@ class MXFPWeightSource(WeightSource):
 
         target = Path(directory)
         self.write_model_config(target)
+        if self._case.checkpoint_shard_size_bytes is not None:
+            _write_sharded_safetensors(target, self.iter_full(), self._case.checkpoint_shard_size_bytes)
+            _release_device_cache(self._device, synchronize=True)
+            return
         state = {name: tensor.detach().cpu().contiguous() for name, tensor in self}
         save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
 
