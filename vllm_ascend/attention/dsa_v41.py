@@ -62,6 +62,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     SUPPORTED_KV_CACHE_LAYOUTS,
     uses_a5_packed_cache,
 )
+from vllm_ascend.models.deepseek_v41.operator_backend import resolve_packed_cache_ops_cls
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -220,6 +221,11 @@ class AscendDSAV41Metadata(AttentionMetadata):
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
     qli_metadata: torch.Tensor | None = None
+    # Source and consumers look up the same index K metadata within a forward.
+    # Keep token counts separate from the CANN candidate block counts.
+    indexer_compact_lens: torch.Tensor | None = None
+    indexer_cann_candidates: torch.Tensor | None = None
+    indexer_graph_mode: bool = False
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
     c2_complete_mask: torch.Tensor | None = None
@@ -802,6 +808,10 @@ class AscendDSAV41Impl:
             return shared.topk_indices[:num_tokens]
 
         source_cache, read_metadata = self._read_index_cache(attn, metadata.indexer.cache)
+        if self.role.is_candidate_source:
+            # Invalidate before any early return (including DeepSelect or an empty cache).
+            read_metadata.indexer_compact_lens = None
+            read_metadata.indexer_cann_candidates = None
         assert prepared_indexer is not None
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
@@ -866,6 +876,7 @@ class AscendDSAV41Impl:
             positions,
             source_cache,
             read_metadata,
+            operator_backend=getattr(attn, "packed_cache_ops", None),
             quantized_query=prepared_indexer.quantized_query,
             query_scale=prepared_indexer.query_scale,
             is_candidate_source=self.role.is_candidate_source,
@@ -898,7 +909,7 @@ class AscendDSAV41Impl:
             compressed_lengths = None
             if self.role.has_long_context and attn.shared_state.topk_lengths is not None:
                 compressed_lengths = attn.shared_state.topk_lengths[: q.shape[0]]
-            return backend.qsmla(
+            return backend.run_sparse_mla(
                 q,
                 attn.dsa_attn.swa_cache_layer.kv_cache,
                 source_cache,
@@ -1126,11 +1137,15 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
+        packed_ops_cls = resolve_packed_cache_ops_cls(vllm_config)
+        uses_a5_smla_metadata = bool(getattr(packed_ops_cls, "uses_a5_smla_metadata", True))
+        needs_replay_window_buffer = bool(getattr(packed_ops_cls, "needs_graph_replay_window_buffer", False))
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(get_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
         spec = getattr(vllm_config, "speculative_config", None)
         self._dspark_num_query_per_req = get_dspark_num_query_per_req(spec) if spec is not None else None
+        has_bounded_replay = False
         if self._cache_kind == "swa" and layer is not None:
             params = layer.layer_config.manager_config.params
             if isinstance(params, SlidingWindowManager.Params):
@@ -1140,6 +1155,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                     "SWA bounded replay pads the layer's sliding_window "
                     f"({spec_window}) while the mask floors on the text config's ({window_size})."
                 )
+                has_bounded_replay = bool(params.bounded_replay)
         query_metadata_size = V41_METADATA_BUFFER_SIZE if build_query_metadata else 0
         compressor_tokens = max_tokens if build_compressor_metadata else 0
         compressor_reqs = max_reqs if build_compressor_metadata else 0
@@ -1163,7 +1179,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._cmp_residual = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._smla_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
         self._qli_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
-        if self._supports_device_ops and self._uses_a5_packed_cache and self._cache_kind == "swa":
+        # Backends that consume sequence lengths and block tables directly skip
+        # A5 SMLA plan buffers while keeping device slot mapping and QLI plans.
+        if (
+            self._supports_device_ops
+            and self._uses_a5_packed_cache
+            and self._cache_kind == "swa"
+            and uses_a5_smla_metadata
+        ):
             self._a5_causal_swa_indices = torch.empty((max_tokens, 1, window_size), dtype=torch.int32, device=device)
             self._a5_causal_swa_lengths = torch.empty((max_tokens, 1), dtype=torch.int32, device=device)
             self._a5_smla_metadata = torch.empty(V41_METADATA_BUFFER_SIZE, dtype=torch.int32, device=device)
@@ -1173,6 +1196,16 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             self._a5_causal_swa_lengths = None
             self._a5_smla_metadata = None
             self._a5_smla_length_rows = None
+        if self._cache_kind == "swa" and has_bounded_replay and needs_replay_window_buffer:
+            self._replay_window_lengths: torch.Tensor | None = torch.full(
+                (max_tokens, 1),
+                max(window_size, 1),
+                dtype=torch.int32,
+                device=device,
+            )
+        else:
+            self._replay_window_lengths = None
+        self._replay_window_views = DecodeReplayPrefixViews()
         self._a5_smla_plans: dict[int, torch.Tensor] = {}
         self._a5_smla_plan_lengths: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._c2_ring_metadata = torch.zeros(5 * compressor_reqs, dtype=torch.int32, device=device)
@@ -1643,7 +1676,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             # distinct masks and therefore distinct A5 execution plans.
             replay_key = (
                 window_size,
-                req.num_reqs,
+                req.num_actual_reqs,
                 req.num_actual_tokens,
                 common.query_start_loc.data_ptr(),
                 req.seq_lens.data_ptr(),
@@ -1652,9 +1685,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             replay_masks = self.common_v41_batch_metadata.setdefault("replay_swa_visible_lens", {})
             cached_replay = replay_masks.get(replay_key)
             if cached_replay is None:
+                # FIA appends dummy query spans for FULL replay. Only the live
+                # spans sum to num_actual_tokens. A5 masks the remaining rows.
                 replay_visible_lens = build_replay_swa_visible_lens(
                     window_size,
-                    common.query_start_loc[: req.num_reqs + 1],
+                    common.query_start_loc[: req.num_actual_reqs + 1],
                     req.seq_lens,
                     replay_start,
                     req.num_actual_tokens,
@@ -1669,6 +1704,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 # planner's own cache keys (row-only or per-ratio FD plans).
                 replay_plans = self.common_v41_batch_metadata.setdefault("replay_smla_plans", {})
                 self.common_v41_smla_metadata = replay_plans.setdefault(replay_key, {})
+        replay_window_lengths = getattr(self, "_replay_window_lengths", None)
         if (
             not noncausal
             and req.ori_sparse_indices is None
@@ -1696,6 +1732,22 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 if replay_visible_lens is None:
                     self.common_v41_batch_metadata[cache_key] = cached_window
             req.ori_sparse_indices, req.ori_topk_length = cached_window
+        elif (
+            not noncausal
+            and req.ori_sparse_indices is None
+            and replay_window_lengths is not None
+            and bool(kwargs.get("full_graph_mode", False))
+        ):
+            # FULL ACLGraphs bind input addresses at capture time. Refresh the
+            # persistent per-token window lengths in place on every graph step
+            # so short bounded-replay floors stay on the captured decode graph.
+            (window_lengths,) = self._replay_window_views.get((replay_window_lengths,), req.num_input_tokens)
+            window_lengths.fill_(max(window_size, 1))
+            if replay_visible_lens is not None:
+                valid_tokens = min(req.num_actual_tokens, replay_visible_lens.shape[0], req.num_input_tokens)
+                if valid_tokens > 0:
+                    window_lengths[:valid_tokens].copy_(replay_visible_lens[:valid_tokens])
+            req.ori_topk_length = window_lengths
         elif replay_visible_lens is not None:
             # Scalar-band backends consume a count from the right edge of the window.
             req.ori_topk_length = replay_visible_lens
@@ -1888,7 +1940,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             and self._a5_smla_length_rows is not None
         ):
             # One plan per distinct visibility contract, in first-use order.
-            # Produce on DeviceMetadataExecutor's stream, never inside qsmla.
+            # Produce on DeviceMetadataExecutor's stream, never inside run_sparse_mla.
             # Index identities are score-dependent; their cardinality is not
             # for dense causal TopK (or a candidate pool with enough coverage).
             ratios = kwargs.get("smla_plan_ratios")
@@ -2128,6 +2180,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
         self._build_qli_metadata(common, req, **kwargs)
 
     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
+        # Both the warmup and capture forwards can run with runtime mode NONE.
+        req.indexer_graph_mode = bool(kwargs.get("full_graph_mode", False))
         text_config = self.vllm_config.model_config.hf_text_config
         index_topk = int(get_config_value(text_config, "index_topk"))
         if self._supports_device_ops and req.cache_kind == "index_k":

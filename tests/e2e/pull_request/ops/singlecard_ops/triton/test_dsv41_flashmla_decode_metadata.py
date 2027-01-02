@@ -143,7 +143,7 @@ def test_dspark_flashmla_graph_reads_refreshed_swa_rows():
         num_kv_heads=1,
         head_size=528,
         dtype=torch.uint8,
-        cache_dtype_str="dsv41_flashmla_swa_fp8_e8m0",
+        cache_dtype_str="a5_mxfp8_e8m0_scale",
         model_version="deepseek_v41",
     )
     layer_name = "draft.layers.0.self_attn.swa_cache"
