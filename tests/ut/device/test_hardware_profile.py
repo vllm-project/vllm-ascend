@@ -40,6 +40,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.GRAPH_QKV_NORM_ROPE_FUSION,
         HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN,
         HardwareCapability.IRQ_CPU_RESERVATION,
+        HardwareCapability.LM_HEAD_BF16_FP32_OUTPUT,
         HardwareCapability.LORA_CUSTOM_OPS,
         HardwareCapability.MC2_HIERARCHY_COMM,
         HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,

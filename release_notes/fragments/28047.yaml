@@ -1,0 +1,9 @@
+pr: 28047
+entries:
+  - category: performance
+    text: >-
+      On Ascend A2 and A3, FP32 output projection for eligible unquantized BF16
+      LM heads uses less temporary memory per step. On A3 with Qwen3.5-397B-A17B
+      W4A8, TP8, EP8, MTP3, eager execution and `head_dtype=float32`, this freed
+      190 MiB per rank for automatic KV caching in a cold-start comparison.
+      FP32 logits may differ slightly due to rounding.
