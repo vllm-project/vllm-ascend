@@ -663,3 +663,117 @@ def test_flash_attn_pcp_selection(select_flash_attn, dflash2_config):
     )
     assert select(dflash2_config, selector)
     assert AscendFlashAttentionBackend.supports_pcp()
+
+
+def _fa_metadata_common(num_reqs=2, table_rows=3):
+    return SimpleNamespace(
+        pcp_partitioned=False,
+        num_reqs=num_reqs,
+        num_actual_tokens=12,
+        query_start_loc=torch.tensor([0, 6, 12, 18], dtype=torch.int32),
+        block_table_tensor=torch.arange(table_rows * 2, dtype=torch.int32).reshape(table_rows, 2),
+        seq_lens=torch.tensor([256, 254, 252], dtype=torch.int32),
+        max_seq_len=256,
+        slot_mapping=torch.arange(24),
+        causal=True,
+        max_query_len=6,
+        attn_state=None,
+    )
+
+
+def _fa_builder_for_metadata(monkeypatch):
+    builder = make_builder(monkeypatch, make_impl(torch.empty(12, 8, 128)))
+    builder.model_config = SimpleNamespace(runner_type="draft")
+    builder.attn_mask_builder = SimpleNamespace(get_splitfuse_attn_mask=Mock(return_value=None))
+    return builder
+
+
+def test_metadata_reuses_trimmed_views(monkeypatch):
+    builder = _fa_builder_for_metadata(monkeypatch)
+    common = _fa_metadata_common()
+
+    first = builder._build_metadata(common)
+    assert first.block_tables.shape == (2, 2)
+    torch.testing.assert_close(first.block_tables, common.block_table_tensor[:2])
+    torch.testing.assert_close(first.query_start_loc, common.query_start_loc[:3])
+    torch.testing.assert_close(first.seq_lens, common.seq_lens[:2])
+    torch.testing.assert_close(first.slot_mapping, common.slot_mapping[:12])
+
+    second = builder._build_metadata(common)
+    assert second.block_tables is first.block_tables
+    assert second.query_start_loc is first.query_start_loc
+    assert second.seq_lens is first.seq_lens
+    assert second.slot_mapping is first.slot_mapping
+
+    # The cached views share storage, so in-place updates stay visible.
+    common.block_table_tensor[0, 0] = 999
+    assert second.block_tables[0, 0].item() == 999
+    common.slot_mapping[0] = 999
+    assert second.slot_mapping[0].item() == 999
+
+    common.num_reqs = 1
+    third = builder._build_metadata(common)
+    assert third.block_tables is not first.block_tables
+    assert third.query_start_loc is not first.query_start_loc
+    assert third.seq_lens is not first.seq_lens
+    torch.testing.assert_close(third.block_tables, common.block_table_tensor[:1])
+    torch.testing.assert_close(third.query_start_loc, common.query_start_loc[:2])
+    torch.testing.assert_close(third.seq_lens, common.seq_lens[:1])
+
+
+def test_metadata_slot_mapping_view_invalidates_on_token_count(monkeypatch):
+    builder = _fa_builder_for_metadata(monkeypatch)
+    common = _fa_metadata_common()
+    first = builder._build_metadata(common)
+    common.num_actual_tokens = 6
+    second = builder._build_metadata(common)
+    assert second.slot_mapping is not first.slot_mapping
+    torch.testing.assert_close(second.slot_mapping, common.slot_mapping[:6])
+    # The request-level views are unaffected by the token-count change.
+    assert second.block_tables is first.block_tables
+
+
+def test_metadata_view_cache_invalidates_on_layout_change(monkeypatch):
+    builder = _fa_builder_for_metadata(monkeypatch)
+    base = torch.arange(12, dtype=torch.int32).reshape(6, 2)
+    common = _fa_metadata_common()
+    common.block_table_tensor = base[:3]
+    first = builder._build_metadata(common)
+    torch.testing.assert_close(first.block_tables, base[:2])
+
+    # Same storage address and shape but a different stride must miss.
+    strided = base.view(3, 4)[:, :2]
+    assert strided.data_ptr() == base.data_ptr()
+    common.block_table_tensor = strided
+    second = builder._build_metadata(common)
+    assert second.block_tables is not first.block_tables
+    torch.testing.assert_close(second.block_tables, strided[:2])
+
+    # A different block table tensor must miss as well.
+    replacement = torch.arange(6, dtype=torch.int32).reshape(3, 2) + 100
+    common.block_table_tensor = replacement
+    third = builder._build_metadata(common)
+    torch.testing.assert_close(third.block_tables, replacement[:2])
+
+
+def test_metadata_exact_size_buffers_are_passed_through(monkeypatch):
+    builder = _fa_builder_for_metadata(monkeypatch)
+    common = _fa_metadata_common(table_rows=2)
+    common.query_start_loc = common.query_start_loc[:3]
+    common.seq_lens = common.seq_lens[:2]
+    common.slot_mapping = common.slot_mapping[:12]
+    metadata = builder._build_metadata(common)
+    assert metadata.block_tables is common.block_table_tensor
+    assert metadata.query_start_loc is common.query_start_loc
+    assert metadata.seq_lens is common.seq_lens
+    assert metadata.slot_mapping is common.slot_mapping
+
+
+def test_metadata_builder_without_init_lazily_creates_view_cache():
+    # Builders constructed via __new__ (graph-capture / test paths) skip
+    # __init__; the trim cache must still be created on first use.
+    builder = AscendFlashAttentionMetadataBuilder.__new__(AscendFlashAttentionMetadataBuilder)
+    table = torch.arange(12, dtype=torch.int32).reshape(6, 2)
+    first = builder._trim_rows(table, 2, builder._BLOCK_TABLE)
+    assert builder._trim_rows(table, 2, builder._BLOCK_TABLE) is first
+    torch.testing.assert_close(first, table[:2])
