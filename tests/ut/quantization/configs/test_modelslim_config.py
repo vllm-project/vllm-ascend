@@ -14,10 +14,12 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.model_loader.reload import layerwise
+from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.model_executor.models.utils import WeightsMapper
 
 from tests.ut.base import TestBase
 from vllm_ascend.device.hardware_profile import HardwareCapability
+from vllm_ascend.models.glm5next.model import Glm5NextForCausalLM
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.configs.modelslim_config import (
     MODELSLIM_CONFIG_FILENAME,
@@ -1200,6 +1202,45 @@ class TestQuantPrefixMapper(TestBase):
                 config.packed_modules_mapping,
             )
         )
+
+    def test_glm5_kda_projection_recipes(self):
+        prefix = "model.layers.0.self_attn"
+        checkpoint = f"language_model.{prefix}"
+        leaves = ("q_proj", "k_proj", "v_proj", "b_proj", "forget_gate.f_a_proj", "g_a_proj")
+
+        def resolve_projections(recipe, mixed_shard=None):
+            description = {f"{checkpoint}.{leaf}.weight": recipe for leaf in leaves}
+            if mixed_shard is not None:
+                description[f"{checkpoint}.{mixed_shard}.weight"] = "W8A8_HIF8_CAST"
+            description[f"{checkpoint}.forget_gate.f_b_proj.weight"] = "W8A8_HIF8_CAST"
+            description[f"{checkpoint}.g_b_proj.weight"] = "FLOAT"
+            config = AscendModelSlimConfig(description)
+            configure_quant_config(config, Glm5NextForCausalLM)
+            config._update_packed_modules_mapping("glm5_next_text")
+            return tuple(
+                get_quant_type_for_layer(
+                    config.quant_description,
+                    f"{prefix}.{name}",
+                    config.packed_modules_mapping,
+                    prefix_mapper=lambda key: config.quant_prefix_mapper("glm5_next_text", key),
+                )
+                for name in ("in_proj_qkvbfg_a", "f_b_proj", "g_b_proj")
+            )
+
+        for recipe, expected in (
+            ("W8A8_HIF8_CAST", "W8A8_HIF8_CAST"),
+            ("W8A8_HIF8_DYNAMIC", "W8A8_HIF8_DYNAMIC"),
+            ("W8A8_DYNAMIC", "W8A8_DYNAMIC"),
+            ("FLOAT", None),
+        ):
+            with self.subTest(recipe=recipe):
+                self.assertEqual(resolve_projections(recipe), (expected, "W8A8_HIF8_CAST", None))
+
+        # A different recipe on any one of the six shards must invalidate the pack.
+        for recipe in ("FLOAT", "W8A8_HIF8_DYNAMIC"):
+            for leaf in leaves:
+                with self.subTest(recipe=recipe, leaf=leaf), self.assertRaisesRegex(ValueError, "in_proj_qkvbfg_a"):
+                    resolve_projections(recipe, mixed_shard=leaf)
 
     def test_glm5_quant_prefix_matches_modelslim_checkpoint(self):
         runtime_prefix = "language_model.model.layers.0.mlp.gate_up_proj"

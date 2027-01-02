@@ -1,0 +1,10 @@
+pr: 28988
+entries:
+  - category: feature
+    text: >-
+      You can now serve ModelSlim W8A8 HiFloat8 checkpoints on Ascend 950PR
+      and 950DT with `--quantization ascend`.
+      In `quant_model_description.json`, use `W8A8_HIF8_CAST` for direct
+      activation casting or `W8A8_HIF8_DYNAMIC` for dynamic per-tensor
+      activation quantization.
+    hardware: [A5]

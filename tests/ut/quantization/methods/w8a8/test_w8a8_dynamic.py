@@ -251,6 +251,8 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
             num_experts=self.num_experts, hidden_size=self.hidden_size, intermediate_size=self.intermediate_size
         )
         self.quant_method.process_weights_after_loading(layer)
+        self.assertEqual(layer.w13_weight_offset.shape, (self.num_experts, 2 * self.intermediate_size))
+        self.assertEqual(layer.w2_weight_offset.shape, (self.num_experts, self.hidden_size))
         self.assertTrue(hasattr(layer, "w13_weight_list"))
         self.assertFalse(hasattr(layer, "w13_weight_scale_fp32"))
         self.assertEqual(len(layer.w13_weight_list), self.num_experts)

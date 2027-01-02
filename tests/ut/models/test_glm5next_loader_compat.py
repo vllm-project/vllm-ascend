@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from vllm_ascend.models.glm5next.model import Glm5NextForConditionalGeneration
+from vllm_ascend.models.glm5next.model import Glm5NextForCausalLM, Glm5NextForConditionalGeneration
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 
 
@@ -17,6 +17,20 @@ def _add_parameter(module, name):
             module.add_module(part, nn.Module())
         module = module._modules[part]
     module.register_parameter(parts[-1], nn.Parameter(torch.zeros(2), requires_grad=False))
+
+
+def test_text_only_loader_maps_forget_gate_weight():
+    model = Glm5NextForCausalLM.__new__(Glm5NextForCausalLM)
+    nn.Module.__init__(model)
+    checkpoint_name = "model.layers.0.self_attn.forget_gate.f_b_proj.weight"
+    target_name = "model.layers.0.self_attn.f_b_proj.weight"
+    _add_parameter(model, target_name)
+    weight = torch.tensor([1.0, -2.0])
+
+    loaded = model.load_weights([(checkpoint_name, weight)])
+
+    assert loaded == {target_name}
+    torch.testing.assert_close(model.get_parameter(target_name), weight)
 
 
 @pytest.mark.parametrize("quantized", [False, True])
