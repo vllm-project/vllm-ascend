@@ -241,6 +241,44 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.assertEqual(kwargs["x_dtype"], torch.float8_e4m3fn)
         self.assertEqual(kwargs["weight_dtype"], mock_npu.float4_e2m1fn_x2)
 
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
+    def test_eplb_gmm_reads_only_its_projection(self, mock_npu):
+        self.scheme.use_expert_weight_list = True
+        projected = torch.empty(1, 8, dtype=torch.bfloat16)
+        scale = torch.empty(1, 2, 2, dtype=torch.uint8)
+        mock_npu.npu_grouped_matmul.return_value = [projected]
+        for stage in ("apply_gmm1", "apply_gmm1_act_quant", "apply_gmm2"):
+            with self.subTest(stage=stage):
+                weight = torch.empty(8, 4, dtype=torch.uint8)
+                weight_scale = torch.empty(8, 2, 2, dtype=torch.uint8)
+                # Omit the unused projection so even iterating its expert lists fails.
+                if stage == "apply_gmm2":
+                    layer = SimpleNamespace(w2_weight_list=[weight], w2_weight_scale_list=[weight_scale])
+                else:
+                    layer = SimpleNamespace(w13_weight_list=[weight], w13_weight_scale_list=[weight_scale])
+                inputs = SimpleNamespace(
+                    layer=layer,
+                    hidden_states=torch.empty(1, 8, dtype=torch.float8_e4m3fn),
+                    dynamic_scale=scale,
+                    activation=MoEActivation.SILU,
+                    group_list=torch.tensor([1], dtype=torch.int32),
+                    group_list_type=0,
+                    swiglu_limit=None,
+                )
+                if stage == "apply_gmm2":
+                    self.scheme.apply_gmm2(inputs, inputs.hidden_states, scale)
+                elif stage == "apply_gmm1_act_quant":
+                    with patch.object(torch.ops._C_ascend, "npu_swiglu_group_quant", create=True) as swiglu:
+                        swiglu.return_value = (projected, scale, None)
+                        self.scheme.apply_gmm1_act_quant(inputs)
+                else:
+                    self.scheme.apply_gmm1(inputs)
+                kwargs = mock_npu.npu_grouped_matmul.call_args.kwargs
+                for key, source in (("weight", weight), ("antiquant_scale", weight_scale)):
+                    (view,) = kwargs[key]
+                    self.assertEqual(view.data_ptr(), source.data_ptr())
+                    self.assertEqual(view.stride(), source.transpose(0, 1).stride())
+
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
@@ -335,6 +373,20 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.assertEqual(w2_scale[0].shape, (4, 128, 2))
         self.assertEqual(w1[0].data_ptr(), layer.w13_weight_list[0].data_ptr())
         self.assertEqual(w2[0].data_ptr(), layer.w2_weight_list[0].data_ptr())
+
+        # The fused MC2 path still needs both projections, including replaced slots.
+        layer.w2_weight_list[0] = layer.w2_weight_list[0].clone()
+        with patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4._EXTRA_CTX") as context:
+            context.use_mega_moe = False
+            fused = self.scheme.get_fused_mc2_weights(layer)
+        for views, source in (
+            (fused.w1, layer.w13_weight_list),
+            (fused.w1_scale, layer.w13_weight_scale_list),
+            (fused.w2, layer.w2_weight_list),
+            (fused.w2_scale, layer.w2_weight_scale_list),
+        ):
+            self.assertEqual(views[0].data_ptr(), source[0].data_ptr())
+            self.assertEqual(views[0].stride(), source[0].transpose(0, 1).stride())
 
         with self.assertRaisesRegex(RuntimeError, "RL weight reload"):
             self.scheme.restore_weights_for_rl_loading(layer)

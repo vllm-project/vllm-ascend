@@ -456,20 +456,24 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         layer.w2_weight_scale.data = w2_scale[..., : orig_w2_scale_shape[-1]].contiguous()
         layer._mxfp4_transformed = False
 
-    def _get_mlp_weights(self, layer):
+    def _get_gmm1_weights(self, layer):
         if self.use_expert_weight_list:
             return (
                 [weight.transpose(0, 1) for weight in layer.w13_weight_list],
                 [scale.transpose(0, 1) for scale in layer.w13_weight_scale_list],
+            )
+        return [layer.w13_weight], [layer.w13_weight_scale]
+
+    def _get_gmm2_weights(self, layer):
+        if self.use_expert_weight_list:
+            return (
                 [weight.transpose(0, 1) for weight in layer.w2_weight_list],
                 [scale.transpose(0, 1) for scale in layer.w2_weight_scale_list],
             )
-        return (
-            [layer.w13_weight],
-            [layer.w13_weight_scale],
-            [layer.w2_weight],
-            [layer.w2_weight_scale],
-        )
+        return [layer.w2_weight], [layer.w2_weight_scale]
+
+    def _get_mlp_weights(self, layer):
+        return (*self._get_gmm1_weights(layer), *self._get_gmm2_weights(layer))
 
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
         hidden_states = mlp_compute_input.hidden_states
@@ -503,7 +507,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             )
             dispose_tensor(mlp_compute_input.hidden_states)
             return hidden_states, maybe_normalize_mxfp_scale_layout(out_scale)
-        w1, w1_scale, _, _ = self._get_mlp_weights(layer)
+        w1, w1_scale = self._get_gmm1_weights(layer)
         hidden_states = torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=w1,
@@ -559,7 +563,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
         layer = mlp_compute_input.layer
         assert layer is not None
-        w1, w1_scale, _, _ = self._get_mlp_weights(layer)
+        w1, w1_scale = self._get_gmm1_weights(layer)
         hidden_states = torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=w1,
@@ -587,7 +591,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
     def apply_gmm2(self, mlp_compute_input: MoEMlpComputeInput, hidden_states, act_out_scale):
         layer = mlp_compute_input.layer
         assert layer is not None
-        _, _, w2, w2_scale = self._get_mlp_weights(layer)
+        w2, w2_scale = self._get_gmm2_weights(layer)
         input_dtype = mlp_compute_input.hidden_states.dtype
         use_bf16 = input_dtype in [torch.bfloat16, torch.float8_e4m3fn]
         output_dtype = (
