@@ -311,7 +311,7 @@ jobs:
       run_on_recipe: ${{ matrix.test_config['run-on-recipe'] == true }}
       name: ${{ format('{0}{1}', matrix.test_config.name, matrix.test_config['run-on-recipe'] == true && '-Recipe' || '') }}
       vllm_ascend_ref: ${{ inputs.vllm_ascend_ref || needs.parse-trigger.outputs.ref }}
-      vllm_ref: ${{ inputs.vllm_ref || '' }}
+      vllm_ref: ${{ inputs.vllm_ref || (matrix.test_config.vllm_ref == 'main' && 'main') || '' }}
       aop_multi_enabled: ${{ inputs.aop_enabled && matrix.test_config['run-on-recipe'] != true }}
       testcase_timeout: 120
       job_timeout: 360

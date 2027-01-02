@@ -13,6 +13,26 @@ from vllm_ascend.models.hy_v4_flash import ihc
 from vllm_ascend.models.hy_v4_flash import native_model as model
 
 
+def test_ihc_eager_without_upstream_hpc_op():
+    x = torch.ones(1, 2, 4)
+    layer = SimpleNamespace(
+        hc_mult=2,
+        hc_eps=0.0,
+        magnitude=2.0,
+        hc_fn=lambda x: (torch.zeros(1, 4),),
+        hc_scale=torch.ones(2),
+        hc_base=torch.zeros(4),
+        hc_head_fn=lambda x: (torch.zeros(1, 2),),
+        hc_head_scale=torch.ones(1),
+        hc_head_base=torch.zeros(2),
+        _inverse_rms=lambda x: torch.ones(1, 1),
+    )
+    reduced, gates = ihc.FlashHCPreLayer._eager_forward(layer, x)
+    torch.testing.assert_close(reduced, x[:, 0])
+    torch.testing.assert_close(gates, torch.ones(1, 2))
+    torch.testing.assert_close(ihc.FlashHCHeadLayer._eager_forward(layer, x), x[:, 0])
+
+
 def test_ihc_tail_cpu_preserves_fallback():
     pre = object.__new__(ihc.FlashHCPreLayer)
     pre.fuse_decode_tail = True

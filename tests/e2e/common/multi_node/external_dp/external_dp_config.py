@@ -93,6 +93,8 @@ class NodeTemplate:
 
     envs: dict[str, Any]
     server_cmd_template: list[str]
+    # Optional node checkpoint. The top-level model remains the shared API name.
+    model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -410,6 +412,7 @@ class ExternalDPConfigLoader:
                 raise TypeError(f"templates[{index}].server_cmd_template must be a list")
             templates.append(
                 NodeTemplate(
+                    model=raw_template.get("model"),
                     envs=dict(envs),
                     server_cmd_template=[str(arg) for arg in server_cmd_template],
                 )

@@ -258,6 +258,11 @@ a3-560t:
 a5:
   multi_node:
     test_config:
+      - name: HY4.1-Flash-A5-PD-MemCache
+        config_file_path: HY4.1-Flash-A5-PD-MemCache.yaml
+        config_base_path: tests/SIT/cases/models/configs/Hunyuan
+        size: 2
+        vllm_ref: main
       - name: DeepSeek-V4.1-Flash-A5-PD
         config_file_path: DeepSeek-V4.1-Flash-A5-PD.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek

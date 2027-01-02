@@ -8,7 +8,7 @@ import sys
 import time
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -427,7 +427,7 @@ class ServerCommandBuilder:
             )
             for arg in template.server_cmd_template
         ]
-        cmd = ["vllm", "serve", self.config.model, *rendered_args]
+        cmd = ["vllm", "serve", template.model or self.config.model, *rendered_args]
         spec = ProfileSpec.from_env()
         if spec.enabled:
             cmd = configure_profiler_command(cmd, profile_instance_for_rank(rank), spec)
@@ -587,10 +587,7 @@ class ExternalDPServerManager:
         try:
             for rank in launch_ranks:
                 template = self.config.launch_templates[rank.node_index]
-                template = type(template)(
-                    envs={**template.envs, **self.dist_envs, **self.extra_envs},
-                    server_cmd_template=template.server_cmd_template,
-                )
+                template = replace(template, envs={**template.envs, **self.dist_envs, **self.extra_envs})
                 server_cmd = self.command_builder.build(rank, template)
                 log_file = self._rank_log_file(rank)
                 logger.info(
