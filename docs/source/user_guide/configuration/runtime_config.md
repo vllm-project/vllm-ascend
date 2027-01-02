@@ -63,6 +63,8 @@ NPU `block_ids` are always included in report detail. Decoding token ids to text
 | `debug` | list[str] | `[]` | Module path prefixes forced to DEBUG under `vllm_ascend` |
 | `modules` | object | `{}` | Per-logger overrides, e.g. `{"vllm.worker": "WARNING"}` |
 
+`debug` and `modules` set levels by logger name, so they only reach modules that log through `init_logger_ascend(__name__)` (all of `vllm_ascend.observability`). Modules that use vLLM's shared `logger` object are controlled by `level` / `VLLM_LOGGING_LEVEL` only.
+
 ## metrics
 
 | Key | Type | Default | Description |
