@@ -1,0 +1,384 @@
+# =====================================================================
+# GLM-5.3-Flash W8A8 · Ascend 910B (A2) · 4 nodes PD 1024K · 纯P 4K+1
+#
+# 来源 recipe（用户入口 URL）:
+#   https://recipes.vllm.ai/zai-org/GLM-5.3-Flash?hardware=ascend_910b&variant=ascend_w8a8
+#     &frontend=python&pd_router=ascend&pd_connector=mooncake_ascend&strategy=pd_cluster
+#   -> preset: ascend_a2_w8a8_pd  ("4 nodes PD 1024K", default)
+#      镜像: quay.io/ascend/vllm-ascend:v0.34.0rc1 · 权重: Eco-Tech/GLM-5.3-Flash-w8a8
+#      Prefill: 2 hosts, DP2 x PCP8 x TP1 (1 rank per host, port 9081)
+#      Decode : 2 hosts, DP8 x TP2 (4 ranks per host, ports 9900-9903)
+#      Router : ascend load_balance_proxy (8081, SIT routing 接管)
+#
+# 不使用 recipe: 块的原因:
+#   .github/workflows/scripts/nightly_recipe.py 的 render_pd_cluster 仅支持
+#   num_nodes == 2（1P1D 单机 PD），4 节点多机 PD 走独立 SIT 模板。
+#
+# 性能基线来源: 《vLLM-Ascend 0.34 RP4 版本总表1.2.xlsx》A2 sheet 第 38 行
+#   （GLM5.3-Flash 纯P / PD分离-1P1D / 32卡 = 16P+16D / 4K+1 / PrefixCache 0 / 卡TTFT 目标 1s）:
+#   输入 4096 / 输出 1 / 1400 请求 / request_rate 6 req/s / 最大并发 350 / 上下文 1048576
+#   TTFT avg 1736.1ms, TTFT P90 2171ms, E2E 235.68s
+#   输入吞吐 24402.9371 tps（单卡 1525.1836）, 输出吞吐 5.9404 tps（单卡 0.3713）
+#   E2E 吞吐 24408.88 tps（单卡 762.78）, QPS 5.94 / QPM 356.42
+#   达成情况列另有一轮: TTFT 969.60ms, 单卡输入 3571.22 tps, 单卡输出 0.87 tps, QPS 6.95
+#
+# 与 recipe 渲染的已知差异（以实测归档脚本为准，保证基线可复现）:
+#   - 归档脚本未加 --enable-chunked-prefill（recipe P/D 均有），随归档
+#   - kv-transfer-config 保持归档的嵌套 connectors 形式（MooncakeConnectorV2 + use_ascend_direct）
+#   - 归档未设 VLLM_USE_RUST_FRONTEND=0；按 URL frontend=python 显式固定 python 前端
+#   - 超时类 env（HCCL_EXEC_TIMEOUT / VLLM_RPC_TIMEOUT / VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS / OMP_*）
+#     取自 recipe 渲染，归档未含，属冷启动/长稳保护，不影响性能语义
+#   - 归档脚本中的 Memcache 池化路径段与 --profiler-config 属 Memcache 变体/取数残留，不适用本用例
+#
+# 前置条件:
+#   ModelScope vllm-ascend 组织需发布 4K 输入 prefix0 压测集:
+#   GSM8K_prefix0_in4096_bs500_GLM5_3_flash_w8a8
+#   （现有仅 GSM8K_prefix100_in16384_bs500_GLM5_3_flash_w8a8 与 1M 版，命名沿用组织规范）
+#
+# 注册: .github/workflows/configs/nightly_config.yaml -> a2.multi_node.test_config
+#   - name: GLM-5.3-Flash-W8A8-A2-PD-4k-1
+#     config_file_path: GLM-5.3-Flash-W8A8-A2-PD-4k-1.yaml
+#     config_base_path: tests/SIT/cases/models/configs/GLM
+#     size: 4
+# =====================================================================
+
+test_name: "GLM-5.3-Flash-W8A8-A2-PD-4k-1"
+model: "Eco-Tech/GLM-5.3-Flash-w8a8"
+num_nodes: 4
+npu_per_node: 8
+dp_load_balancing: external
+
+routing:
+  type: "disaggregated_prefill"
+  groups:
+    prefiller: [ 0, 1 ]
+    decoder: [ 2, 3 ]
+
+config:
+  # ---- Prefill nodes 0-1: DP2 x PCP8 x TP1 (1 rank per host) ----
+  - node_index: 0
+    port_start: 9081
+    dp_rpc_port: 12321
+    dp_size: 2
+    dp_size_local: 1
+    dp_rank_start: 0
+    tp_size: 1
+    cp_size: 8
+    dp_address: "${NODE_0_IP}"
+
+  - node_index: 1
+    port_start: 9081
+    dp_rpc_port: 12321
+    dp_size: 2
+    dp_size_local: 1
+    dp_rank_start: 1
+    tp_size: 1
+    cp_size: 8
+    dp_address: "${NODE_0_IP}"
+
+  # ---- Decode nodes 2-3: DP8 x TP2 (4 ranks per host) ----
+  - node_index: 2
+    port_start: 9900
+    dp_rpc_port: 12325
+    dp_size: 8
+    dp_size_local: 4
+    dp_rank_start: 0
+    tp_size: 2
+    dp_address: "${NODE_2_IP}"
+
+  - node_index: 3
+    port_start: 9900
+    dp_rpc_port: 12325
+    dp_size: 8
+    dp_size_local: 4
+    dp_rank_start: 4
+    tp_size: 2
+    dp_address: "${NODE_2_IP}"
+
+env_common: &env_common
+  # Keep CANN/Torch JIT builds off the shared /root/.cache PVC.
+  TORCH_EXTENSIONS_DIR: "/tmp/torch_extensions/glm53flash"
+  VLLM_USE_MODELSCOPE: "true"
+  SERVER_PORT: "${PORT}"
+  ASCEND_RT_VISIBLE_DEVICES: "${VISIBLE_DEVICES}"
+  VLLM_USE_RUST_FRONTEND: "0"
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  HCCL_OP_EXPANSION_MODE: "AIV"
+  HCCL_INTRA_ROCE_ENABLE: "1"
+  VLLM_USE_V2_MODEL_RUNNER: "1"
+  HCCL_BUFFSIZE: "1024"
+  ASCEND_LOCAL_COMM_RES: '{"version":"1.2"}'
+  HCCL_CONNECT_TIMEOUT: "3000"
+  HCCL_EXEC_TIMEOUT: "3600"
+  VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "30000"
+  VLLM_RPC_TIMEOUT: "3600000"
+  PYTHONHASHSEED: "0"
+  ACL_OP_INIT_MODE: "1"
+  OMP_PROC_BIND: "false"
+  OMP_NUM_THREADS: "10"
+
+templates:
+  # ---- Prefill nodes 0-1 ----
+  - node_index: 0
+    envs:
+      <<: *env_common
+    server_cmd_template:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - $SERVER_PORT
+      - --data-parallel-size
+      - ${DP_SIZE}
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
+      - --tensor-parallel-size
+      - ${TP_SIZE}
+      - --prefill-context-parallel-size
+      - ${CP_SIZE}
+      - --enable-expert-parallel
+      - --seed
+      - "1024"
+      - --served-model-name
+      - "glm"
+      - --safetensors-load-strategy
+      - "prefetch"
+      - --max-model-len
+      - "1048576"
+      - --max-num-seqs
+      - "32"
+      - --max-num-batched-tokens
+      - "8192"
+      - --trust-remote-code
+      - --quantization
+      - "ascend"
+      - --kv-cache-dtype
+      - "int8"
+      - --attention-config.indexer_kv_dtype
+      - "int8"
+      - --prefix-cache-retention-interval
+      - "None"
+      - --enforce-eager
+      - --enable-prefix-caching
+      - --limit-mm-per-prompt
+      - '{"image": 7, "video": 0}'
+      - --gpu-memory-utilization
+      - "0.9"
+      - --async-scheduling
+      - --tool-call-parser
+      - "glm47"
+      - --reasoning-parser
+      - "glm47"
+      - --enable-auto-tool-choice
+      - --speculative-config
+      - '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": false}'
+      - --additional-config
+      - '{"enable_flashcomm1": false, "enable_shared_expert_dp": true}'
+      - --kv-transfer-config
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "engine_id": "0", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "kv_connector_extra_config": {"use_ascend_direct": true, "prefill": {"dp_size": 2, "tp_size": 1, "pcp_size": 8}, "decode": {"dp_size": 8, "tp_size": 2}}}]}}'
+
+  - node_index: 1
+    envs:
+      <<: *env_common
+    server_cmd_template:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - $SERVER_PORT
+      - --data-parallel-size
+      - ${DP_SIZE}
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
+      - --tensor-parallel-size
+      - ${TP_SIZE}
+      - --prefill-context-parallel-size
+      - ${CP_SIZE}
+      - --enable-expert-parallel
+      - --seed
+      - "1024"
+      - --served-model-name
+      - "glm"
+      - --safetensors-load-strategy
+      - "prefetch"
+      - --max-model-len
+      - "1048576"
+      - --max-num-seqs
+      - "32"
+      - --max-num-batched-tokens
+      - "8192"
+      - --trust-remote-code
+      - --quantization
+      - "ascend"
+      - --kv-cache-dtype
+      - "int8"
+      - --attention-config.indexer_kv_dtype
+      - "int8"
+      - --prefix-cache-retention-interval
+      - "None"
+      - --enforce-eager
+      - --enable-prefix-caching
+      - --limit-mm-per-prompt
+      - '{"image": 7, "video": 0}'
+      - --gpu-memory-utilization
+      - "0.9"
+      - --async-scheduling
+      - --tool-call-parser
+      - "glm47"
+      - --reasoning-parser
+      - "glm47"
+      - --enable-auto-tool-choice
+      - --speculative-config
+      - '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": false}'
+      - --additional-config
+      - '{"enable_flashcomm1": false, "enable_shared_expert_dp": true}'
+      - --kv-transfer-config
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "engine_id": "0", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "kv_connector_extra_config": {"use_ascend_direct": true, "prefill": {"dp_size": 2, "tp_size": 1, "pcp_size": 8}, "decode": {"dp_size": 8, "tp_size": 2}}}]}}'
+
+  # ---- Decode nodes 2-3 ----
+  - node_index: 2
+    envs:
+      <<: *env_common
+    server_cmd_template:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - $SERVER_PORT
+      - --data-parallel-size
+      - ${DP_SIZE}
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
+      - --tensor-parallel-size
+      - ${TP_SIZE}
+      - --enable-expert-parallel
+      - --seed
+      - "1024"
+      - --served-model-name
+      - "glm"
+      - --safetensors-load-strategy
+      - "prefetch"
+      - --max-model-len
+      - "1048576"
+      - --max-num-seqs
+      - "40"
+      - --max-num-batched-tokens
+      - "240"
+      - --trust-remote-code
+      - --quantization
+      - "ascend"
+      - --kv-cache-dtype
+      - "int8"
+      - --attention-config.indexer_kv_dtype
+      - "int8"
+      - --enable-prefix-caching
+      - --limit-mm-per-prompt
+      - '{"image": 7, "video": 0}'
+      - --gpu-memory-utilization
+      - "0.9"
+      - --compilation-config
+      - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+      - --tool-call-parser
+      - "glm47"
+      - --reasoning-parser
+      - "glm47"
+      - --enable-auto-tool-choice
+      - --speculative-config
+      - '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": false}'
+      - --additional-config
+      - '{"enable_shared_expert_dp": true, "recompute_scheduler_enable": true, "enable_flashcomm1": false, "ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": false, "enable_super_kernel": false}}'
+      - --kv-transfer-config
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200", "engine_id": "0", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200", "kv_connector_extra_config": {"use_ascend_direct": true, "prefill": {"dp_size": 2, "tp_size": 1, "pcp_size": 8}, "decode": {"dp_size": 8, "tp_size": 2}}}]}}'
+
+  - node_index: 3
+    envs:
+      <<: *env_common
+    server_cmd_template:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - $SERVER_PORT
+      - --data-parallel-size
+      - ${DP_SIZE}
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
+      - --tensor-parallel-size
+      - ${TP_SIZE}
+      - --enable-expert-parallel
+      - --seed
+      - "1024"
+      - --served-model-name
+      - "glm"
+      - --safetensors-load-strategy
+      - "prefetch"
+      - --max-model-len
+      - "1048576"
+      - --max-num-seqs
+      - "40"
+      - --max-num-batched-tokens
+      - "240"
+      - --trust-remote-code
+      - --quantization
+      - "ascend"
+      - --kv-cache-dtype
+      - "int8"
+      - --attention-config.indexer_kv_dtype
+      - "int8"
+      - --enable-prefix-caching
+      - --limit-mm-per-prompt
+      - '{"image": 7, "video": 0}'
+      - --gpu-memory-utilization
+      - "0.9"
+      - --compilation-config
+      - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+      - --tool-call-parser
+      - "glm47"
+      - --reasoning-parser
+      - "glm47"
+      - --enable-auto-tool-choice
+      - --speculative-config
+      - '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": false}'
+      - --additional-config
+      - '{"enable_shared_expert_dp": true, "recompute_scheduler_enable": true, "enable_flashcomm1": false, "ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": false, "enable_super_kernel": false}}'
+      - --kv-transfer-config
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200", "engine_id": "0", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200", "kv_connector_extra_config": {"use_ascend_direct": true, "prefill": {"dp_size": 2, "tp_size": 1, "pcp_size": 8}, "decode": {"dp_size": 8, "tp_size": 2}}}]}}'
+
+benchmarks:
+  perf_warmup:
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K_prefix0_in4096_bs500_GLM5_3_flash_w8a8
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 4
+    max_out_len: 1
+    batch_size: 1
+    request_rate: 0
+    baseline: 0
+    threshold: 0.97
+  perf:
+    # 场景 = 总表 A2 sheet 第 38 行: 纯P 4K+1, prefix 0, 1400 请求, open-loop 6 req/s, 最大并发 350
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K_prefix0_in4096_bs500_GLM5_3_flash_w8a8
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 1400
+    max_out_len: 1
+    batch_size: 350
+    request_rate: 6
+    # 基线 = 总表 A2 sheet 第 38 行 输出吞吐(tps)（纯P out=1, 数值上等价 QPS 5.94）
+    # 参考非门禁指标: TTFT avg 1736.1ms / P90 2171ms, 输入吞吐 24402.9371 tps, E2E 235.68s
+    baseline: 5.9404
+    threshold: 0.97
