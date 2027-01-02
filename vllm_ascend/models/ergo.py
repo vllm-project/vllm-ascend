@@ -18,7 +18,7 @@ from vllm.models.ergo.nvidia.specialized_decode import specialized_decode_config
 from vllm_ascend.quantization.configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
-from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
+from vllm_ascend.quantization.mx_scale_policy import DynamicMXQuantScaleAlg, MXQuantScalePolicy
 
 
 class AscendErgoAttention(ErgoAttention):
@@ -176,6 +176,10 @@ class AscendErgoModel(ergo_model.ErgoModel):
 
 
 class AscendErgoForCausalLM(ergo_model.ErgoForCausalLM):
+    mx_quant_scale_policy = MXQuantScalePolicy(
+        fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+        mc2_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+    )
     # Each expert's projected rows are normalized before the router-weighted combine.
     requires_per_route_post_gemm2 = True
 

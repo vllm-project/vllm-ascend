@@ -61,10 +61,12 @@ from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
 )
+from vllm_ascend.quantization.mx_scale_policy import DynamicMXQuantScaleAlg, MXQuantScalePolicy
 
 # Marker stored in the mm_kwargs dicts produced by select_encoder_cudagraph_items
 # once device-side preprocessing has been applied. The graph manager re-packs
@@ -406,6 +408,13 @@ class _AscendVLPreprocessMixin:
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class AscendQwen3_5ForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5ForConditionalGeneration):
+    mx_quant_scale_policy = MXQuantScalePolicy(
+        fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+        fp4_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+        mc2_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+        required_capability=HardwareCapability.QWEN3_5_MXFP8_CEIL_SCALE,
+    )
+
     @classmethod
     def get_mamba_state_shape_from_config(cls, config):
         return gdn_mamba_state_shape_from_config(config)
@@ -421,6 +430,8 @@ class AscendQwen3_5ForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5For
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5MoeForConditionalGeneration):
+    mx_quant_scale_policy = AscendQwen3_5ForConditionalGeneration.mx_quant_scale_policy
+
     def process_weights_after_loading(self) -> None:
         # vLLM finalizes the model after W4A8 packing and before the first profile.
         parent_hook = getattr(super(), "process_weights_after_loading", None)

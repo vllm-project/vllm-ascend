@@ -55,6 +55,10 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import (
     TokenDispatcherWithMC2,
 )
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.quantization.utils import (
+    get_dynamic_mx_quant_scale_alg,
+    get_mc2_dynamic_mx_quant_scale_alg,
+)
 
 _MoECommMethods: dict[tuple[MoECommType | None, tuple[int, ...]], MoECommMethod] = {}
 
@@ -63,7 +67,13 @@ def _moe_config_key(
     moe_comm_type: MoECommType | None, moe_config: FusedMoEConfig | None
 ) -> tuple[MoECommType | None, tuple[int, ...]]:
     """Return the execution shape that owns mutable MoE comm state."""
-    _CONFIG_KEY_FIELDS = ("num_experts", "num_local_experts", "deepgemm_mega_moe")
+    _CONFIG_KEY_FIELDS = (
+        "num_experts",
+        "num_local_experts",
+        "deepgemm_mega_moe",
+        "dynamic_mx_quant_scale_alg",
+        "mc2_dynamic_mx_quant_scale_alg",
+    )
     return (moe_comm_type, tuple(int(getattr(moe_config, field, 0) or 0) for field in _CONFIG_KEY_FIELDS))
 
 
@@ -88,6 +98,19 @@ def setup_moe_comm_method(
         and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
         and deepgemm_device_supported(moe_config.ep_group)
     )
+    try:
+        fp8_scale_alg = get_dynamic_mx_quant_scale_alg()
+    except AssertionError:
+        fp8_scale_alg = 0
+    moe_config.dynamic_mx_quant_scale_alg = fp8_scale_alg
+    if moe_config.ep_size > 1:
+        try:
+            mc2_scale_alg = get_mc2_dynamic_mx_quant_scale_alg()
+        except AssertionError:
+            mc2_scale_alg = 0
+    else:
+        mc2_scale_alg = 0
+    moe_config.mc2_dynamic_mx_quant_scale_alg = mc2_scale_alg
     if moe_config.ep_size > 1:
         _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
