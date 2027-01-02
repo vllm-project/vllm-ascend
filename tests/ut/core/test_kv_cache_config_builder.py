@@ -320,17 +320,16 @@ def test_pooled_hisparse_layout_and_fine_grained_hits(
     from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
-    from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
+    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 
     config, main, index, state = _make_pooled_hisparse_fixture(monkeypatch, dtype_mode=dtype_mode, tp_size=tp_size)
-    tail = AscendIndexerKPoolTailSpec(
-        block_size=4,
+    tail = CircularBufferSpec(
+        block_size=9,
         num_kv_heads=1,
-        head_size=128,
+        head_size=256,
+        head_size_v=0,
         dtype=torch.float32,
-        sliding_window=4,
-        ring_capacity=9,
-        compress_ratio=4,
+        dcp_sharded=False,
     )
     layers = {}
     for i in range(45):
@@ -348,7 +347,7 @@ def test_pooled_hisparse_layout_and_fine_grained_hits(
             layer_configs[name] = MambaManager.layer_config(
                 lc.spec, enable_prefix_caching=True, num_speculative_blocks=5
             )
-        elif isinstance(lc.spec, AscendIndexerKPoolTailSpec):
+        elif isinstance(lc.spec, CircularBufferSpec):
             layer_configs[name] = CircularBufferManager.layer_config(lc.spec)
 
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, layer_configs)

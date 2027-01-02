@@ -75,24 +75,26 @@ def shared_draft_names(cache_config, modules=None):
     as draft. Use the same main/indexer name relation as that runner instead
     of assuming the indexer flag is populated, or guessing from layer numbers.
     """
-    from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendSFAIndexerCacheSpec
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 
     all_specs = {name: spec for group in cache_config.kv_cache_groups for name, spec in group.kv_cache_specs.items()}
     draft = {name for name, spec in all_specs.items() if getattr(spec, "is_draft", False)}
     if modules:
         # Current Core keeps ownership on the layer config, which grouping drops.
         draft.update(name for name in all_specs if getattr(modules.get(name), "is_draft_layer", False))
-    for name, spec in all_specs.items():
-        if isinstance(spec, AscendSFAIndexerCacheSpec):
-            suffix = ".indexer.k_cache"
-        elif isinstance(spec, AscendIndexerKPoolTailSpec):
-            suffix = ".indexer.tail_cache"
-        else:
-            continue
-        if name.endswith(suffix):
-            main_name = name.removesuffix(suffix) + ".attn"
-            if main_name in draft:
-                draft.add(name)
+    for group in cache_config.kv_cache_groups:
+        is_circular = issubclass(group.manager_cls, CircularBufferManager)
+        for name, spec in group.kv_cache_specs.items():
+            if isinstance(spec, AscendSFAIndexerCacheSpec):
+                suffix = ".indexer.k_cache"
+            elif is_circular:
+                suffix = ".indexer.tail_cache"
+            else:
+                continue
+            if name.endswith(suffix):
+                main_name = name.removesuffix(suffix) + ".attn"
+                if main_name in draft:
+                    draft.add(name)
     return draft
 
 

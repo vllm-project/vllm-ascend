@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -24,7 +24,6 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_interface import (
     AlignedKVCacheTensor,
-    AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
@@ -177,8 +176,8 @@ def align_hisparse_indexer_specs(
                 alignment = math.lcm(alignment, spec.head_size, torch.float32.itemsize)
             else:
                 alignment = math.lcm(alignment, spec.page_size_bytes)
-        elif isinstance(spec, AscendIndexerKPoolTailSpec):
-            alignment = math.lcm(alignment, spec.unpadded_page_size_bytes // spec.ring_capacity)
+        elif isinstance(spec, AttentionSpec) and name.endswith(".indexer.tail_cache"):
+            alignment = math.lcm(alignment, spec.state_content_size_bytes)
         elif packed_row_bytes is not None and isinstance(spec, HISPARSE_PAGE_TYPES):
             # Core derives these synthetic specs without the source row alignment.
             # Declare it before shared-slab sizing, never round runtime addresses.
@@ -237,7 +236,9 @@ def _get_indexer_view_specs(kv_cache_config: KVCacheConfig) -> dict[str, KVCache
         name: spec
         for group in kv_cache_config.kv_cache_groups
         for name, spec in group.kv_cache_specs.items()
-        if isinstance(spec, (AscendSFAIndexerCacheSpec, AscendIndexerKPoolTailSpec)) or is_pooled_hisparse_indexer(spec)
+        if isinstance(spec, AscendSFAIndexerCacheSpec)
+        or is_pooled_hisparse_indexer(spec)
+        or (issubclass(group.manager_cls, CircularBufferManager) and name.endswith(".indexer.tail_cache"))
     }
 
 
@@ -471,8 +472,8 @@ def _bind_indexer_views(
         if is_pooled_hisparse_indexer(spec):
             kv_caches[name] = _quantized_indexer_views(cache, spec)
             continue
-        if isinstance(spec, AscendIndexerKPoolTailSpec):
-            kv_caches[name] = (cache.squeeze(1),)
+        if name.endswith(".indexer.tail_cache"):
+            kv_caches[name] = cache.squeeze(1)
             continue
         assert isinstance(spec, AscendSFAIndexerCacheSpec)
         # The indexer kernels address dense pages. Expand the view over the

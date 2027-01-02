@@ -273,12 +273,8 @@ def legacy_manager_config(spec: kvi.KVCacheSpec) -> kvi.ManagerConfig:
         SlidingWindowManager,
     )
 
-    from vllm_ascend.core.kv_cache_interface import AscendCircularBufferSpec, AscendIndexerKPoolTailSpec
+    from vllm_ascend.core.kv_cache_interface import AscendCircularBufferSpec
 
-    if isinstance(spec, AscendIndexerKPoolTailSpec):
-        from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
-
-        return KpoolTailManager.config()
     if isinstance(spec, AscendCircularBufferSpec):
         from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 
@@ -407,7 +403,6 @@ def create_legacy_cache_groups(
 
 def _merge_legacy_layouts(layouts: list[kvi.KVCacheSpec]) -> kvi.KVCacheSpec:
     from vllm_ascend.core.kv_cache_interface import (
-        AscendIndexerKPoolTailSpec,
         AscendMLAAttentionSpec,
         AscendSFAIndexerCacheSpec,
         AscendSlidingWindowMLASpec,
@@ -417,7 +412,6 @@ def _merge_legacy_layouts(layouts: list[kvi.KVCacheSpec]) -> kvi.KVCacheSpec:
     if isinstance(
         first,
         (
-            AscendIndexerKPoolTailSpec,
             AscendMLAAttentionSpec,
             AscendSFAIndexerCacheSpec,
             AscendSlidingWindowMLASpec,

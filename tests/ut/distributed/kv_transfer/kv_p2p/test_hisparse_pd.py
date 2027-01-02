@@ -28,7 +28,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolSpec,
-    AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
@@ -1466,18 +1465,7 @@ def _pooled_pd_cache():
     groups = [
         KVCacheGroupSpec(["source"], make_full_spec(block_size=128), host_resident=True, role="hisparse_source"),
         KVCacheGroupSpec(["indexer"], _pooled_kpool_spec(2048), role="hisparse_indexer"),
-        KVCacheGroupSpec(
-            ["tail"],
-            AscendIndexerKPoolTailSpec(
-                block_size=4,
-                ring_capacity=9,
-                num_kv_heads=1,
-                head_size=128,
-                dtype=torch.float32,
-                sliding_window=4,
-                compress_ratio=4,
-            ),
-        ),
+        KVCacheGroupSpec(["tail"], make_circular_spec(block_size=16)),
         KVCacheGroupSpec(["kda"], make_mamba_spec()),
     ]
     return NS(kv_cache_groups=groups, host_group_ids=(0,), hisparse_host_num_blocks=4, hisparse_shared_host_pool=False)

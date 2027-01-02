@@ -29,7 +29,6 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolSpec,
-    AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
@@ -1378,7 +1377,7 @@ def _validate_pooled_state_transfer(kv_cache_config: KVCacheConfig) -> None:
         if group.host_resident or group.role == "hisparse_indexer":
             continue
         for name, spec in group.kv_cache_specs.items():
-            if isinstance(spec, (AscendIndexerKPoolTailSpec, MambaSpec)):
+            if issubclass(group.manager_cls, CircularBufferManager) or isinstance(spec, MambaSpec):
                 if not group.enable_kv_transfer:
                     raise ValueError(f"Pooled HiSparse P/D requires state transfer for layer {name!r}")
             elif group.enable_kv_transfer:
