@@ -20,8 +20,10 @@
 import importlib.util
 import logging
 import os
+import shutil
 import subprocess
 import sys
+from pathlib import Path
 from sysconfig import get_paths
 
 from setuptools import Command, Extension, find_packages, setup
@@ -279,10 +281,10 @@ class cmake_build_ext(build_ext):
             # else specify pybind11 path installed from source code on CI container
             raise RuntimeError(f"CMake configuration failed: {e}")
 
-        install_path = os.path.join(ROOT_DIR, self.build_lib)
+        install_path = os.path.join(ROOT_DIR, self.build_lib, "vllm_ascend")
         if isinstance(self.distribution.get_command_obj("develop"), develop):
             install_path = os.path.join(ROOT_DIR, "vllm_ascend")
-        # add CMAKE_INSTALL_PATH
+        self.cmake_install_dir = Path(install_path)
         cmake_args += [f"-DCMAKE_INSTALL_PREFIX={install_path}"]
 
         cmake_args += [f"-DCMAKE_PREFIX_PATH={pybind11_cmake_path}"]
@@ -392,24 +394,32 @@ class cmake_build_ext(build_ext):
         except OSError as e:
             raise RuntimeError(f"Install library failed: {e}")
 
-        # copy back to build folder for editable build
-        if isinstance(self.distribution.get_command_obj("develop"), develop):
-            import shutil
+        # Stage only the libraries installed by this build. Preserve CMake's
+        # layout so the MoonEP extension can load its SHMEM libraries via $ORIGIN/lib.
+        package_dir = Path(self.build_lib) / "vllm_ascend"
+        manifest = Path(self.build_temp) / "install_manifest.txt"
+        installed = set()
+        for entry in manifest.read_text(encoding="utf-8").splitlines():
+            library = Path(entry)
+            if not library.is_relative_to(self.cmake_install_dir) or ".so" not in library.suffixes:
+                continue
+            target = package_dir / library.relative_to(self.cmake_install_dir)
+            installed.add(target)
+            if library.resolve() != target.resolve():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(library, target)
 
-            for root, _, files in os.walk(self.build_temp):
-                for file in files:
-                    if file.endswith(".so"):
-                        src_path = os.path.join(root, file)
-                        dst_path = os.path.join(self.build_lib, "vllm_ascend", file)
-                        shutil.copy(src_path, dst_path)
-                        print(f"Copy: {src_path} -> {dst_path}")
+        # A reused wheel staging directory can already contain binaries from
+        # a different build. Never silently ship them or delete user files.
+        for directory in (package_dir, package_dir / "distributed" / "moonep", package_dir / "distributed" / "moonep" / "lib"):
+            for library in directory.glob("*.so*"):
+                if ".so" in library.suffixes and library not in installed:
+                    raise RuntimeError(f"Found untracked native library {library}. Use a clean build directory.")
 
         # copy back _cann_ops_custom directory
         src_cann_ops_custom = os.path.join(ROOT_DIR, "vllm_ascend", "_cann_ops_custom")
         dst_cann_ops_custom = os.path.join(self.build_lib, "vllm_ascend", "_cann_ops_custom")
         if os.path.exists(src_cann_ops_custom):
-            import shutil
-
             if os.path.exists(dst_cann_ops_custom):
                 shutil.rmtree(dst_cann_ops_custom)
             shutil.copytree(src_cann_ops_custom, dst_cann_ops_custom)
