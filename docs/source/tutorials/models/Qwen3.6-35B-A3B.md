@@ -28,12 +28,12 @@ Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get feature
 
 |  Weight Version  | Hardware Requirements (compatible node types) | Download Links |
 |------------------|------------------------------------------------|----------------|
-| `Qwen3.6-35B-A3B` (BF16 version) | 1 950DT Products (96GB x 8) node, 1 A3 Series (64GB x 16) node, 1 A2 Series (64GB x 8) node, or Atlas 300I Duo | [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3.6-35B-A3B) |
-| `Qwen3.6-35B-A3B-w8a8` (quantized version) | 1 A3 Series (64GB x 16) node, 1 A2 Series (64GB x 8) node, or Atlas 300I Duo | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8) |
-| `Qwen3.6-35B-A3B-w4a8c8` (quantized version) | 1 A3 Series (64GB x 16) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8c8) |
-| `Qwen3.6-35B-A3B-w8a8-mxfp8` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8) |
-| `Qwen3.6-35B-A3B-w8a8c8-mxfp8` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8) |
-| `Qwen3.6-35B-A3B-w4a8-mxfp` (quantized version) | 1 950DT Products (96GB x 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8-mxfp) |
+| `Qwen3.6-35B-A3B` (BF16 version) | 1 950DT Products (96GB x 8) node, 1 A3 Series (64GB x 16) node, 1 A2 Series (64GB x 8) node, or Atlas 300I Duo | [AtomGit](https://ai.atomgit.com/hf_mirrors/Qwen/Qwen3.6-35B-A3B) / [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3.6-35B-A3B) |
+| `Qwen3.6-35B-A3B-w8a8` (quantized version) | 1 A3 Series (64GB x 16) node, 1 A2 Series (64GB x 8) node, or Atlas 300I Duo | [AtomGit](https://ai.atomgit.com/Eco-Tech/Qwen3.6-35B-A3B-w8a8) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8) |
+| `Qwen3.6-35B-A3B-w4a8c8` (quantized version) | 1 A3 Series (64GB x 16) node | [AtomGit](https://ai.atomgit.com/Eco-Tech/Qwen3.6-35B-A3B-w4a8c8) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8c8) |
+| `Qwen3.6-35B-A3B-w8a8-mxfp8` (quantized version) | 1 950DT Products (96GB x 8) node | [AtomGit](https://ai.atomgit.com/Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8) |
+| `Qwen3.6-35B-A3B-w8a8c8-mxfp8` (quantized version) | 1 950DT Products (96GB x 8) node | [AtomGit](https://ai.atomgit.com/Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8) |
+| `Qwen3.6-35B-A3B-w4a8-mxfp` (quantized version) | 1 950DT Products (96GB x 8) node | [AtomGit](https://ai.atomgit.com/Eco-Tech/Qwen3.6-35B-A3B-w4a8-mxfp) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8-mxfp) |
 
 !!! note
 

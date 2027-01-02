@@ -24,10 +24,10 @@ Download the Gemma4 model weight to a local or shared directory, such as `/root/
 
 | Weight version | Description | Recommended hardware | Download |
 | -------------- | ----------- | -------------------- | -------- |
-| `google/gemma-4-31B-it` | BF16 dense model. | Atlas A2, Atlas A3, or 950PR&950DT Products. Adjust the number of visible NPUs according to the available memory. | [ModelScope](https://www.modelscope.cn/models/google/gemma-4-31B-it) |
-| `Eco-Tech/gemma-4-31B-it-w4a4-mxfp4` | MXFP4 quantized dense model. | one 950DT Products node (96GB × 8). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/gemma-4-31B-it-w4a4-mxfp4) |
-| `google/gemma-4-26B-A4B-it` | BF16 MoE model with approximately 26 billion total and 4 billion active parameters. | Atlas A2, Atlas A3, or 950PR&950DT Products. Use tensor parallelism or expert parallelism according to the deployment plan. | [ModelScope](https://www.modelscope.cn/models/google/gemma-4-26B-A4B-it) |
-| `Eco-Tech/gemma-4-26B-A4B-it-w4a4-mxfp4` | MXFP4 quantized MoE model. | one 950DT Products node (96GB × 8). | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/gemma-4-26B-A4B-it-w4a4-mxfp4) |
+| `google/gemma-4-31B-it` | BF16 dense model. | Atlas A2, Atlas A3, or 950PR&950DT Products. Adjust the number of visible NPUs according to the available memory. | [AtomGit](https://ai.atomgit.com/hf_mirrors/google/gemma-4-31B-it) / [ModelScope](https://www.modelscope.cn/models/google/gemma-4-31B-it) |
+| `Eco-Tech/gemma-4-31B-it-w4a4-mxfp4` | MXFP4 quantized dense model. | one 950DT Products node (96GB × 8). | [AtomGit](https://ai.atomgit.com/Eco-Tech/gemma-4-31B-it-w4a4-mxfp4) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/gemma-4-31B-it-w4a4-mxfp4) |
+| `google/gemma-4-26B-A4B-it` | BF16 MoE model with approximately 26 billion total and 4 billion active parameters. | Atlas A2, Atlas A3, or 950PR&950DT Products. Use tensor parallelism or expert parallelism according to the deployment plan. | [AtomGit](https://ai.atomgit.com/hf_mirrors/google/gemma-4-26B-A4B-it) / [ModelScope](https://www.modelscope.cn/models/google/gemma-4-26B-A4B-it) |
+| `Eco-Tech/gemma-4-26B-A4B-it-w4a4-mxfp4` | MXFP4 quantized MoE model. | one 950DT Products node (96GB × 8). | [AtomGit](https://ai.atomgit.com/Eco-Tech/gemma-4-26B-A4B-it-w4a4-mxfp4) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/gemma-4-26B-A4B-it-w4a4-mxfp4) |
 
 Both MXFP4 checkpoints contain a `quant_model_description.json` file and require `--quantization ascend` when served. For information about preparing quantized weights, refer to the [Quantization Guide](../../user_guide/feature_guide/quantization.md).
 

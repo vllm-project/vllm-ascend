@@ -38,9 +38,9 @@ The following model weights are available:
 
 |  Weight Version                 | Hardware Requirements                               | Download Links |
 |---------------------------------|-----------------------------------------------------|----------------|
-| `Qwen3.8-2.4T-A95B` (FP16/BF16) | approximately 4.45 TiB of storage and weight memory | [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3.8-2.4T-A95B) |
+| `Qwen3.8-2.4T-A95B` (FP16/BF16) | approximately 4.45 TiB of storage and weight memory | [AtomGit](https://ai.atomgit.com/hf_mirrors/Qwen/Qwen3.8-2.4T-A95B) / [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3.8-2.4T-A95B) |
 | `Qwen3.8-2.4T-A95B-w8a8`        | approximately 2.33 TiB of storage and weight memory | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-2.4T-A95B-w8a8) |
-| `Qwen3.8-2.4T-A95B-w4a8`        | approximately 1.21 TiB of storage and weight memory | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-2.4T-A95B-w4a8) |
+| `Qwen3.8-2.4T-A95B-w4a8`        | approximately 1.21 TiB of storage and weight memory | [AtomGit](https://ai.atomgit.com/Eco-Tech/Qwen3.8-2.4T-A95B-w4a8) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-2.4T-A95B-w4a8) |
 
 This guide includes the following validated deployment configurations:
 

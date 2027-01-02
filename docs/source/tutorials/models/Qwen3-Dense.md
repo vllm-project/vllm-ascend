@@ -26,27 +26,27 @@ The following model variants are available. It is recommended to download the mo
 
 | Model | Hardware Requirement | Download |
 |-------|---------------------|----------|
-| Qwen3-0.6B | 1 Atlas A3 inference products (64GB × 16), 1 Atlas A2 inference products (64GB × 8) | [Hugging Face](https://huggingface.co/Qwen/Qwen3-0.6B) \| [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-0.6B) \| [Modelers](https://modelers.cn/models/Modelers_Park/Qwen3-0.6B) |
-| Qwen3-1.7B | 1 Atlas A3 inference products (64GB × 16), 1 Atlas A2 inference products (64GB × 8) | [Hugging Face](https://huggingface.co/Qwen/Qwen3-1.7B) \| [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-1.7B) \| [Modelers](https://modelers.cn/models/Modelers_Park/Qwen3-1.7B) |
-| Qwen3-4B | 1 Atlas A3 inference products (64GB × 16), 1 Atlas A2 inference products (64GB × 8) | [Hugging Face](https://huggingface.co/Qwen/Qwen3-4B) \| [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-4B) \| [Modelers](https://modelers.cn/models/Modelers_Park/Qwen3-4B) |
-| Qwen3-8B | 1 Atlas A3 inference products (64GB × 16), 1 Atlas A2 inference products (64GB × 8) | [Hugging Face](https://huggingface.co/Qwen/Qwen3-8B) \| [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-8B) \| [Modelers](https://modelers.cn/models/Modelers_Park/Qwen3-8B) |
-| Qwen3-14B | 1 Atlas A3 inference products (64GB × 16), 1 Atlas A2 inference products (64GB × 8) | [Hugging Face](https://huggingface.co/Qwen/Qwen3-14B) \| [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-14B) \| [Modelers](https://modelers.cn/models/Modelers_Park/Qwen3-14B) |
-| Qwen3-32B | 1 Atlas A3 inference products (64GB × 16), 1 Atlas A2 inference products (64GB × 8) | [Hugging Face](https://huggingface.co/Qwen/Qwen3-32B) \| [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-32B) \| [Modelers](https://modelers.cn/models/Modelers_Park/Qwen3-32B) |
+| Qwen3-0.6B | 1 Atlas A3 inference products (64GB × 16), 1 Atlas A2 inference products (64GB × 8) | [Hugging Face](https://huggingface.co/Qwen/Qwen3-0.6B) \| [AtomGit](https://ai.atomgit.com/hf_mirrors/Qwen/Qwen3-0.6B) / [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-0.6B) \| [Modelers](https://modelers.cn/models/Modelers_Park/Qwen3-0.6B) |
+| Qwen3-1.7B | 1 Atlas A3 inference products (64GB × 16), 1 Atlas A2 inference products (64GB × 8) | [Hugging Face](https://huggingface.co/Qwen/Qwen3-1.7B) \| [AtomGit](https://ai.atomgit.com/hf_mirrors/Qwen/Qwen3-1.7B) / [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-1.7B) \| [Modelers](https://modelers.cn/models/Modelers_Park/Qwen3-1.7B) |
+| Qwen3-4B | 1 Atlas A3 inference products (64GB × 16), 1 Atlas A2 inference products (64GB × 8) | [Hugging Face](https://huggingface.co/Qwen/Qwen3-4B) \| [AtomGit](https://ai.atomgit.com/hf_mirrors/Qwen/Qwen3-4B) / [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-4B) \| [Modelers](https://modelers.cn/models/Modelers_Park/Qwen3-4B) |
+| Qwen3-8B | 1 Atlas A3 inference products (64GB × 16), 1 Atlas A2 inference products (64GB × 8) | [Hugging Face](https://huggingface.co/Qwen/Qwen3-8B) \| [AtomGit](https://ai.atomgit.com/hf_mirrors/Qwen/Qwen3-8B) / [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-8B) \| [Modelers](https://modelers.cn/models/Modelers_Park/Qwen3-8B) |
+| Qwen3-14B | 1 Atlas A3 inference products (64GB × 16), 1 Atlas A2 inference products (64GB × 8) | [Hugging Face](https://huggingface.co/Qwen/Qwen3-14B) \| [AtomGit](https://ai.atomgit.com/hf_mirrors/Qwen/Qwen3-14B) / [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-14B) \| [Modelers](https://modelers.cn/models/Modelers_Park/Qwen3-14B) |
+| Qwen3-32B | 1 Atlas A3 inference products (64GB × 16), 1 Atlas A2 inference products (64GB × 8) | [Hugging Face](https://huggingface.co/Qwen/Qwen3-32B) \| [AtomGit](https://ai.atomgit.com/hf_mirrors/Qwen/Qwen3-32B) / [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-32B) \| [Modelers](https://modelers.cn/models/Modelers_Park/Qwen3-32B) |
 
 **Quantized Versions for Atlas A2/A3 inference products:**
 
 | Model | Quantization | Hardware Requirement | Download |
 |-------|-------------|---------------------|----------|
-| Qwen3-32B-W4A4 | W4A4 | 1 Atlas A3 inference products (64GB × 16) or 1 Atlas A2 inference products (64GB × 8) | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/Qwen3-32B-W4A4) |
-| Qwen3-32B-W8A8 | W8A8 | 1 Atlas A3 inference products (64GB × 16) or 1 Atlas A2 inference products (64GB × 8) | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/Qwen3-32B-W8A8) |
+| Qwen3-32B-W4A4 | W4A4 | 1 Atlas A3 inference products (64GB × 16) or 1 Atlas A2 inference products (64GB × 8) | [AtomGit](https://ai.atomgit.com/hf_mirrors/vllm-ascend/Qwen3-32B-W4A4) / [ModelScope](https://www.modelscope.cn/models/vllm-ascend/Qwen3-32B-W4A4) |
+| Qwen3-32B-W8A8 | W8A8 | 1 Atlas A3 inference products (64GB × 16) or 1 Atlas A2 inference products (64GB × 8) | [AtomGit](https://ai.atomgit.com/hf_mirrors/vllm-ascend/Qwen3-32B-W8A8) / [ModelScope](https://www.modelscope.cn/models/vllm-ascend/Qwen3-32B-W8A8) |
 
 **Quantized Versions for Atlas 300I Duo:**
 
 | Model | Quantization | Hardware Requirement | Download |
 |-------|-------------|---------------------|----------|
-| Qwen3-8B-W8A8SC | W8A8SC | Atlas 300I Duo (TP1) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3-8B-w8a8sc-310-vllm) |
-| Qwen3-14B-W8A8SC | W8A8SC | Atlas 300I Duo (TP1) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3-14B-w8a8sc-310-vllm) |
-| Qwen3-32B-W8A8SC | W8A8SC | Atlas 300I Duo (TP4) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3-32B-w8a8sc-310-vllm) |
+| Qwen3-8B-W8A8SC | W8A8SC | Atlas 300I Duo (TP1) | [AtomGit](https://ai.atomgit.com/Eco-Tech/Qwen3-8B-w8a8sc-310-vllm) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3-8B-w8a8sc-310-vllm) |
+| Qwen3-14B-W8A8SC | W8A8SC | Atlas 300I Duo (TP1) | [AtomGit](https://ai.atomgit.com/Eco-Tech/Qwen3-14B-w8a8sc-310-vllm) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3-14B-w8a8sc-310-vllm) |
+| Qwen3-32B-W8A8SC | W8A8SC | Atlas 300I Duo (TP4) | [AtomGit](https://ai.atomgit.com/Eco-Tech/Qwen3-32B-w8a8sc-310-vllm) / [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3-32B-w8a8sc-310-vllm) |
 
 These are the recommended numbers of cards, which can be adjusted according to the actual situation.
 

@@ -43,8 +43,8 @@ Download the complete checkpoint for each role, including the tokenizer, process
 
 | Checkpoint | Deployment | Download |
 | --- | --- | --- |
-| W4A8 | Single node (5.1) and Decode (5.2) | [Hy4-flash-w4a8c8-mxfp](https://modelscope.cn/models/Eco-Tech/Hy4-flash-w4a8c8-mxfp) |
-| W4A4 | Prefill (5.2) | [Hy4-flash-w4a4c8-mxfp4](https://modelscope.cn/models/Eco-Tech/Hy4-flash-w4a4c8-mxfp4) |
+| W4A8 | Single node (5.1) and Decode (5.2) | [AtomGit](https://ai.atomgit.com/Eco-Tech/Hy4-flash-w4a8c8-mxfp) / [Hy4-flash-w4a8c8-mxfp](https://modelscope.cn/models/Eco-Tech/Hy4-flash-w4a8c8-mxfp) |
+| W4A4 | Prefill (5.2) | [AtomGit](https://ai.atomgit.com/Eco-Tech/Hy4-flash-w4a4c8-mxfp4) / [Hy4-flash-w4a4c8-mxfp4](https://modelscope.cn/models/Eco-Tech/Hy4-flash-w4a4c8-mxfp4) |
 
 Set `MODEL_DIR` in Section 4.1 to the directory containing `config.json` on each host. The container mounts that directory read-only at `/models/hy4-flash`. Use a separate container for each role.
 
