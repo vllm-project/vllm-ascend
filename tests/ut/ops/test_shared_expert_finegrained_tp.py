@@ -65,6 +65,7 @@ def test_shared_size_is_independent_of_dense_mlp(size):
         ("model_config", "is_moe", False, "MOE models"),
         (None, "lora_config", object(), "LoRA"),
         (None, "additional_config", {"enable_shared_expert_dp": True}, "replicate"),
+        (None, "additional_config", {"enable_shared_expert_dp": "true"}, "replicate"),
     ],
 )
 def test_shared_tp_rejects_unsafe_config(section, key, value, error):
@@ -72,6 +73,13 @@ def test_shared_tp_rejects_unsafe_config(section, key, value, error):
     setattr(getattr(vc, section) if section else vc, key, value)
     with pytest.raises((ValueError, AssertionError), match=error):
         FinegrainedTPConfig(shared_expert_tensor_parallel_size=2)._validate_preconditions(vc)
+
+
+@pytest.mark.parametrize("switch", ["false", "0"])
+def test_shared_tp_accepts_disabled_shared_expert_dp(switch):
+    vc = valid_config()
+    vc.additional_config["enable_shared_expert_dp"] = switch
+    FinegrainedTPConfig(shared_expert_tensor_parallel_size=2)._validate_preconditions(vc)
 
 
 def test_shared_tp_rejects_negative_size():
