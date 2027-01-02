@@ -78,6 +78,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
+| `replayssm_config`                 | dict | `{}`    | Configuration options for GDN Fused Mode B ReplaySSM during speculative decoding (`--use-replayssm`). See <a href="#replayssm_config">replayssm_config</a>. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
@@ -527,6 +528,37 @@ llm = LLM(
 | `--attention-backend FLASH_ATTN` for FA3 consistency mode | `"rl_config": {"enabled": true, "enable_training_consistency": true}` |
 | top-level `"weight_nz_mode": 0` for RL | `"rl_config": {"enabled": true}` |
 | top-level `"enable_sleep_mode_extra_cleanup": true` | `"rl_config": {"enabled": true, "sleep_mode_extra_cleanup": true}` |
+
+<span id="replayssm_config"></span>**replayssm_config**
+
+Controls the Ascend C Fused Mode B ReplaySSM backend for Qwen Gated DeltaNet
+(GDN) speculative decoding on Ascend Atlas A2 and Atlas A3. It takes effect
+when `--use-replayssm` is enabled, `num_speculative_tokens >= 1`, and prefix
+caching is disabled (`--no-enable-prefix-caching`). See
+[Fused Mode B ReplaySSM](../feature_guide/speculative_decoding.md#fused-mode-b-replayssm-gdn-on-ascend-a2a3)
+for usage examples and architecture details.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `fused_modeb` | bool | `False` | Enable the Ascend C Fused Mode B ReplaySSM kernel (`1R + 1W` fused prev-commit and verify with deferred `O(1)` commit metadata) instead of the separate RecoverSSM verify and commit kernels. Ignored (falls back to standard RecoverSSM) when prefix caching is enabled. |
+| `max_compact_slots` | int or null | `None` | Optional cap on active compact 2-bank delta-window slots allocated per GDN layer. Must be `>= 1` when specified. When omitted (`null`), defaults to `min(num_kv_blocks - 1, max(max_num_seqs * 4 + 32, 256))`. |
+
+Example (online):
+
+```bash
+vllm serve Qwen/Qwen3.6-35B-A3B \
+  --dtype bfloat16 \
+  --no-enable-prefix-caching \
+  --mamba-ssm-cache-dtype float32 \
+  --use-replayssm \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --additional-config '{"replayssm_config":{"fused_modeb":true,"max_compact_slots":256}}'
+```
+
+Startup validation rejects `fused_modeb: true` when
+`num_speculative_tokens + 1 > 32`, key or value head dimensions exceed `512`,
+or a disaggregated P/D KV transfer connector (`--kv-transfer-config`) is
+configured.
 
 ### Example
 
