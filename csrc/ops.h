@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <torch/library.h>
 
@@ -87,5 +88,37 @@ namespace vllm_ascend {
         uint32_t output_hidden_dim,
         uint32_t slice_offset,
         uint32_t output_full_dim);
+
+
+  extern void ds_sample_impl(
+      AscendType type,
+      void* stream,
+      const void* logits,
+      const float* temperatures,
+      const float* top_p,
+      const float* uniform,
+      const int64_t* seeds,
+      const int64_t* positions,
+      const int32_t* expanded_idx_mapping,
+      const int32_t* top_k_per_row,
+      void* out_token_ids,
+      float* out_probs,
+      float* ws_values,
+      int32_t* ws_indices,
+      uint32_t batch_size,
+      uint32_t vocab_size,
+      uint32_t top_k,
+      uint32_t splits,
+      uint32_t filtered_cap,
+      uint64_t seed_count,
+      uint64_t temperature_count,
+      uint64_t top_p_count,
+      uint64_t top_k_count,
+      uint32_t rng_draw_index,
+      uint32_t rng_stream_id,
+      bool is_drafting,
+      bool use_internal_rng,
+      bool index_params_by_mapping,
+      bool out_int64);
 
 }
