@@ -57,7 +57,7 @@ def l2norm_fwd(
     use_tiled_kernel: bool = False,
 ):
     x_shape_og = x.shape
-    x = x.reshape(-1, x.shape[-1])
+    x = x.reshape(-1, x.shape[-1]).contiguous()
     # allocate output
     if output_dtype is None:
         y = torch.empty_like(x)
