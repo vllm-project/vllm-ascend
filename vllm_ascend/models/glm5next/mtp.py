@@ -259,6 +259,28 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         # vocab-parallel argmax, no full-vocab logits.
         return self.model.get_top_tokens(hidden_states, spec_step_idx)
 
+    def _get_spec_checkpoint_weight(self, name: str) -> tuple[str, int | None] | None:
+        """Return the normalized name and MTP layer, or None to skip this weight.
+
+        The shared embedding and optional input rotation have no layer index.
+        """
+        if "rotary_emb.inv_freq" in name:
+            return None
+        if name == "rot.weight":
+            return (name, None) if self.is_rot_weight_used else None
+        # Strip the multimodal text-tower prefix for the text-only MTP model.
+        if name.startswith("model.language_model."):
+            name = name.replace("model.language_model.", "model.", 1)
+        if name == "model.embed_tokens.weight":
+            return name, None
+        spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
+        if spec_layer is None:
+            return None
+        return name, spec_layer
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self._get_spec_checkpoint_weight(name) is None
+
     def _rewrite_spec_layer_name(self, spec_layer: int, name: str) -> str:
         spec_layer_weight_names = [
             "embed_tokens",
@@ -327,33 +349,20 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         _pending_wk_fp8 = getattr(self, "_pending_indexer_wk_fp8", {})
         self._pending_indexer_wk_fp8 = _pending_wk_fp8
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
+            spec_weight = self._get_spec_checkpoint_weight(name)
+            if spec_weight is None:
                 continue
-            # This is an MTP input transform, not a decoder-layer weight.
-            # Handle it before filtering out weights outside the MTP layers.
-            if name == "rot.weight":
-                if self.is_rot_weight_used:
+            name, spec_layer = spec_weight
+            if spec_layer is None:
+                if name == "rot.weight":
                     default_weight_loader(self.rot.weight, loaded_weight)
-                    loaded_params.add(name)
-                continue
-            # Multimodal (Glm5NextForConditionalGeneration) checkpoints prefix
-            # the text-tower weights with "model.language_model."; the MTP head
-            # is built as a text-only model (model.layers.*), so strip the
-            # prefix to match.
-            if name.startswith("model.language_model."):
-                name = name.replace("model.language_model.", "model.", 1)
-            # The target embedding is absent on the last PP stage. Load a
-            # local copy before filtering for MTP layers, while allowing an
-            # MTP-specific embedding to take precedence in either file order.
-            if name == "model.embed_tokens.weight":
-                if name not in loaded_params:
+                elif name not in loaded_params:
+                    # The last PP stage needs a local embedding. An MTP-specific
+                    # embedding takes precedence over the shared one in either order.
                     param = params_dict[name]
                     weight_loader = getattr(param, "weight_loader", default_weight_loader)
                     weight_loader(param, loaded_weight)
-                    loaded_params.add(name)
-                continue
-            spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
-            if spec_layer is None:
+                loaded_params.add(name)
                 continue
             name = self._rewrite_spec_layer_name(spec_layer, name)
 
