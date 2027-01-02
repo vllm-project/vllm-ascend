@@ -13,6 +13,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadataBuilder
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups, get_kv_cache_groups
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -29,8 +30,10 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
 from vllm.v1.worker.gpu import model_runner as upstream_model_runner
+from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.ops.test_gdn_attn_builder import _make_vllm_config
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.attention import attention_v1, dsa_attn_kv_plan, dsa_v1
 from vllm_ascend.attention import utils as attention_utils
@@ -2742,6 +2745,57 @@ def test_v41_capture_keeps_compressed_indexer_branches(monkeypatch, capture, ful
     )
     assert builder.extra_kwargs is not None
     assert builder.extra_kwargs["full_graph_mode"] is (capture or full_graph)
+
+
+@pytest.mark.parametrize("drafts", [0, 2])
+def test_padded_ple_replay_refreshes_captured_state_after_request_exit(drafts):
+    # Capture four rows with a query width below the configured maximum K+1.
+    width = drafts + 1
+    config = _make_vllm_config(max_num_seqs=4, num_speculative_tokens=3, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    config.cache_config.replayssm_buffer_len = 0
+    spec = MambaSpec(block_size=128, shapes=((6, 512),), dtypes=(torch.bfloat16,))
+    builder = PleShortConvAttentionMetadataBuilder(spec, ["ple"], config, torch.device("cpu"))
+    sibling = _CaptureStateBuilder()
+    offsets = torch.arange(5, dtype=torch.int32) * width
+
+    def step(slots, capture):
+        live = len(slots)
+        table = torch.zeros((4, 4), dtype=torch.int32)
+        table[:live, 0] = torch.tensor(slots, dtype=torch.int32)
+        lengths = torch.tensor([32] * live + [0] * (4 - live), dtype=torch.int32)
+        return attn_utils.build_attn_metadata(
+            attn_groups=[[_metadata_test_group(["ple"], builder), _metadata_test_group(["sibling"], sibling)]],
+            num_reqs=4,
+            num_actual_reqs=live,
+            num_tokens=4 * width,
+            num_actual_tokens=live * width,
+            query_start_loc_gpu=offsets.clone(),
+            query_start_loc_cpu=offsets,
+            max_query_len=width,
+            seq_lens=lengths,
+            seq_lens_np=lengths.numpy(),
+            max_seq_len=32,
+            block_tables=(table,),
+            slot_mappings=torch.zeros((1, 4 * width), dtype=torch.int32),
+            kv_cache_config=_empty_kv_cache_config(),
+            full_graph_mode=True,
+            for_cudagraph_capture=capture,
+            model_specific_attn_metadata=MambaHybridAttnMetadata(
+                is_prefilling=torch.zeros(4, dtype=torch.bool),
+                num_accepted_tokens=torch.tensor([1, 2, 3, 1], dtype=torch.int32),
+                num_decode_draft_tokens_cpu=torch.tensor([drafts] * live + [-1] * (4 - live), dtype=torch.int32),
+            ),
+        )["ple"]
+
+    captured = step([11, 12, 13, 14], True)
+    step([11, 13, 14], False)
+    # The graph still reads the tensors bound at capture, even if build returns new views.
+    assert captured.spec_state_indices_tensor.tolist() == [11, 13, 14, 0]
+    assert captured.num_accepted_tokens.tolist() == [1, 2, 3, 1]
+    assert captured.spec_query_start_loc.tolist() == [0, width, 2 * width, 3 * width, 3 * width]
+    assert captured.spec_sequence_masks.tolist() == [True, True, True, False]
+    assert sibling.common_attn_metadata is not None
+    assert sibling.common_attn_metadata.query_start_loc_cpu.tolist() == [i * width for i in range(5)]
 
 
 def test_build_attn_metadata_reuses_explicit_slot_mapping_rows():
