@@ -1,0 +1,7 @@
+pr: 26465
+entries:
+  - category: performance
+    text: >-
+      Mooncake V2 layerwise Push now distributes successive MLA KV transfers
+      across available Prefill replicas when requests target the same Decode
+      worker. No configuration change is required.
