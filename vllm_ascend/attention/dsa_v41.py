@@ -1675,8 +1675,20 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             and self._a5_causal_swa_indices is not None
             and req.positions is not None
         ):
-            cache_key = f"a5-causal-swa:w{window_size}"
-            cached_window = self.common_v41_batch_metadata.get(cache_key) if replay_visible_lens is None else None
+            cache_key: Hashable | None = None
+            if replay_visible_lens is None:
+                cache_key = f"a5-causal-swa:w{window_size}"
+            elif (
+                getattr(common, "pcp_context", None) is not None
+                and not kwargs.get("full_graph_mode", False)
+                and (self.common_v41_batch_metadata.get("batch") or {}).get("positions") is req.positions
+            ):
+                # These views borrow the producing builder's persistent buffers.
+                # Each local SWA builder writes at most once per metadata build.
+                # Reusing the same builder for a different key would overwrite them.
+                # Cut-layer replay has its own builder and batch cache.
+                cache_key = ("a5-pcp-replay-window", replay_key, req.num_input_tokens)
+            cached_window = self.common_v41_batch_metadata.get(cache_key) if cache_key is not None else None
             if cached_window is None:
                 assert self._device_backend is not None
                 indices, lengths = self._window_replay_views.get(
@@ -1693,7 +1705,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                     indices_output=indices,
                     lengths_output=lengths,
                 )
-                if replay_visible_lens is None:
+                if cache_key is not None:
                     self.common_v41_batch_metadata[cache_key] = cached_window
             req.ori_sparse_indices, req.ori_topk_length = cached_window
         elif replay_visible_lens is not None:
