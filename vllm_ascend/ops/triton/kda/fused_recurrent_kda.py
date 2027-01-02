@@ -124,7 +124,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
             b_g = tl.load(p_g).to(tl.float32)
             b_h *= tl.exp(b_g)
         else:
-            b_gk = tl.load(p_gk).to(tl.float32)
+            b_gk = tl.load(p_gk, mask=mask_k, other=0).to(tl.float32)
             b_h *= tl.exp(b_gk[None, :])
         b_v -= tl.sum(b_h * b_k[None, :], 1)
         if IS_BETA_HEADWISE:
