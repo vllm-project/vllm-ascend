@@ -309,6 +309,13 @@ def parse_args():
         default=Path.cwd(),
         help="Root directory that request-supplied file:// image URLs must resolve inside",
     )
+    parser.add_argument(
+        "--enable-docs",
+        action="store_true",
+        help="Expose the FastAPI docs endpoints (/docs, /redoc, /openapi.json). "
+        "Disabled by default because they also list internal management endpoints; "
+        "enable only on trusted networks.",
+    )
     args = parser.parse_args()
     if len(args.pd_hosts) != len(args.pd_ports):
         raise ValueError("Number of pd hosts must match number of pd ports")
@@ -372,7 +379,9 @@ def with_cancellation(handler_func):
     return wrapper
 
 
-app = FastAPI(lifespan=lifespan)
+# Keep the interactive docs opt-in: the OpenAPI schema also exposes the
+# internal management endpoints (/v1/metaserver, /start_profile, ...).
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 async def send_request_to_encode_service(
@@ -948,6 +957,11 @@ async def stop_profile(request: Request):
 if __name__ == "__main__":
     global global_args
     global_args = parse_args()
+    if global_args.enable_docs:
+        app.docs_url = "/docs"
+        app.redoc_url = "/redoc"
+        app.openapi_url = "/openapi.json"
+        app.setup()
     import uvicorn
 
     uvicorn.run(app, host=global_args.host, port=global_args.port)

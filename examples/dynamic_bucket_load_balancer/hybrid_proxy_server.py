@@ -228,6 +228,13 @@ def parse_args():
     parser.add_argument(
         "--enable-dynamic-bucket", action="store_true", default=False, help="Enable dynamic bucket load Balancer"
     )
+    parser.add_argument(
+        "--enable-docs",
+        action="store_true",
+        help="Expose the FastAPI docs endpoints (/docs, /redoc, /openapi.json). "
+        "Disabled by default because they also list internal management endpoints; "
+        "enable only on trusted networks.",
+    )
 
     args = parser.parse_args()
     if len(args.server_hosts) != len(args.server_ports):
@@ -270,7 +277,9 @@ def with_cancellation(handler_func):
     return wrapper
 
 
-app = FastAPI(lifespan=lifespan)
+# Keep the interactive docs opt-in: the OpenAPI schema lists every route of
+# the proxy, including any management endpoints added later.
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 async def stream_service_response_with_retry(
@@ -450,6 +459,11 @@ async def healthcheck():
 if __name__ == "__main__":
     global global_args
     global_args = parse_args()
+    if global_args.enable_docs:
+        app.docs_url = "/docs"
+        app.redoc_url = "/redoc"
+        app.openapi_url = "/openapi.json"
+        app.setup()
     import uvicorn
 
     uvicorn.run(app, host=global_args.host, port=global_args.port)
