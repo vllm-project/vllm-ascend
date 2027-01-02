@@ -123,16 +123,36 @@ class DeviceInfo:
     @staticmethod
     def get_npu_map_info() -> dict[str, dict[str, str]]:
         npu_map_info: dict[str, dict[str, str]] = {}
-        npu_info, _ = execute_command(["npu-smi", "info", "-m"])
+        npu_info, return_code = execute_command(["npu-smi", "info", "-m"])
         npu_map = [line.strip() for line in npu_info.splitlines() if line.strip()]
 
+        if return_code != 0 or not npu_map:
+            logger.warning(
+                "[cpu_bind] 'npu-smi info -m' failed or returned no output (return_code=%s). "
+                "action: skip NPU mapping and fall back to visible NPU list.",
+                return_code,
+            )
+            return npu_map_info
+
         header = DeviceInfo.split_npu_smi_header(npu_map[0])
+        if "NPU ID" not in header:
+            logger.warning(
+                "[cpu_bind] unexpected 'npu-smi info -m' header: %s. "
+                "action: skip NPU mapping and fall back to visible NPU list.",
+                npu_map[0],
+            )
+            return npu_map_info
+
         npu_id_idx = header.index("NPU ID")
         chip_id_idx = header.index("Chip ID") if "Chip ID" in header else None
         chip_logic_id_idx = header.index("Chip Logic ID") if "Chip Logic ID" in header else None
+        required_indices = [npu_id_idx] + [idx for idx in (chip_id_idx, chip_logic_id_idx) if idx is not None]
+        max_idx = max(required_indices)
 
         for line in npu_map[1:]:
             parts = line.split()
+            if len(parts) <= max_idx:
+                continue
             npu_id = parts[npu_id_idx]
 
             chip_id = "0"
@@ -165,7 +185,34 @@ class DeviceInfo:
             raise RuntimeError("Failed to get correct chip_logic_id from command 'npu-smi info -m'.")
         return int(chip_logic_id)
 
+    @staticmethod
+    def _visible_npu_fallback() -> list[int] | None:
+        """Return visible/runtime NPU IDs when the mapping table is unavailable."""
+        raw = str(ASCEND_RT_VISIBLE_DEVICES or "")
+        devices: list[int] = []
+        for item in raw.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if item.isdigit():
+                devices.append(int(item))
+            else:
+                logger.warning("[cpu_bind] ignoring non-integer ASCEND_RT_VISIBLE_DEVICES entry: %r", item)
+        return devices or None
+
     def get_running_npus(self) -> list[int]:
+        if not self.npu_map_info:
+            # 'npu-smi info -m' failed; resolve_logic_id() cannot map process
+            # table rows on an empty map. Fall back to the visible/runtime
+            # device list before resolving the process table so CPU affinity
+            # and NUMA binding can still proceed.
+            visible = self._visible_npu_fallback()
+            if visible:
+                logger.warning(
+                    "[cpu_bind] NPU mapping unavailable; using visible devices %s as the running NPU list.",
+                    visible,
+                )
+                return visible
         npu_message, _ = execute_command(["npu-smi", "info"])
         in_proc_section = False
         proc_npu_field = ""
