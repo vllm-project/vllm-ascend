@@ -125,7 +125,6 @@ variants:
   default:
     hardware_overrides:
       ascend_950dt: &pro_950dt_image
-        docker_ub: true
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_shm_size: "512g"
         docker_serve_command: "vllm serve"
@@ -1072,7 +1071,6 @@ presets:
         shm_size: 512g
         volumes:
           - ${MODEL_PATH}:${MODEL_PATH}:ro
-          - /lib/route.conf:/lib/route.conf:ro
           - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
           - /usr/bin/urma_admin:/usr/bin/urma_admin:ro
           - /etc/hccn.conf:/etc/hccn.conf:ro
@@ -1085,7 +1083,7 @@ presets:
         host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
         reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing existing Memcache config directory" >&2; exit 1; }
         note: >-
-          Prepare the 950DT host routes, HDK and kernel. Install memfabric-hybrid and memcache-hybrid in each container.
+          Prepare the 950DT HDK and kernel. Install memfabric-hybrid and memcache-hybrid in each container.
           Verify that npu-smi info lists eight NPUs and the checkpoint is readable at the mounted path. This example uses Device UB.
       pool_config:
         - id: meta
