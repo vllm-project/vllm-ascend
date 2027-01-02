@@ -632,6 +632,16 @@ def test_factory_builds_ascend_components_and_model_overrides(_oot_moe_config, m
         assert isinstance(runner.eplb_state, AscendEplbLayerState)
         assert runner.routed_experts.w13_weight.shape[0] == 10
 
+        # Positional grouping must reach the registered router. Global top-2
+        # would select experts 0 and 4 from different groups.
+        grouped = FusedMoEFactory(8, 2, 64, 128, None, None, True, True, 2, 1)
+        assert type(grouped.router) is AscendGroupedRouter
+        assert (grouped.router.num_expert_group, grouped.router.topk_group) == (2, 1)
+        monkeypatch.setattr(grouped.router, "is_fused_supported", lambda _: False)
+        logits = torch.tensor([[9, 6, 1, 0, 8, 2, 1, 0]], dtype=torch.float32)
+        _, ids = grouped.router.select_experts(torch.zeros(1, 64), logits)
+        assert sorted(ids[0].tolist()) == [0, 1]
+
         scaled_router_runner = make_moe(routed_scaling_factor=2.0, routed_scale_mode=RoutedScaleMode.ROUTER)
         assert type(scaled_router_runner.router) is AscendTopKRouter
         assert scaled_router_runner.router.routed_scaling_factor == 2.0
