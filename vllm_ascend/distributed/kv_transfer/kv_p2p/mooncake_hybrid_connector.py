@@ -253,7 +253,12 @@ class KVCacheTaskTracker:
         self.reqs_to_process: set[str] = set()
 
     def add_req_to_process(self, request_id: str):
-        self.reqs_to_process.add(request_id)
+        with self.done_task_lock:
+            self.reqs_to_process.add(request_id)
+
+    def has_req_to_process(self, request_id: str) -> bool:
+        with self.done_task_lock:
+            return request_id in self.reqs_to_process
 
     def add_not_transfer_request(self, request_id: str):
         with self.done_task_lock:
@@ -439,7 +444,7 @@ class KVCacheSendingThread(threading.Thread):
                     with self.recovery_lock:
                         request_id = msg[1]
                         remote_port_send_num = msg[2]
-                        if remote_port_send_num and request_id in self.task_tracker.reqs_to_process:
+                        if remote_port_send_num and self.task_tracker.has_req_to_process(request_id):
                             if request_id not in self.port_send_num:
                                 self.port_send_num[request_id] = 0
                             self.port_send_num[request_id] += 1
