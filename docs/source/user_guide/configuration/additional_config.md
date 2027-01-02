@@ -11,6 +11,14 @@ Starting from [PR #9064](https://github.com/vllm-project/vllm-ascend/pull/9064),
 - **Current Support**: The migration is complete. The legacy environment variables have been removed from the runtime and no longer take effect; only `--additional-config` is supported
 - **Recommendation**: Migrate existing environment variable configurations to the corresponding `--additional-config` keys
 
+### Removed additional-config keys
+
+Some `--additional-config` keys have been removed when their underlying feature was replaced. `AscendConfig` rejects unknown keys (`extra="forbid"`), so a removed key no longer takes effect and instead fails startup validation with a `ValidationError`. Drop the key from `--additional-config` and use its replacement:
+
+| Removed key | Removed in | Replacement |
+|-------------|------------|-------------|
+| `enable_dsa_cp` | v0.30.0.post1 ([#19493](https://github.com/vllm-project/vllm-ascend/pull/19493)) | `--prefill-context-parallel-size` (prefill context parallelism, PCP). The legacy TP-based DSA-CP implementation was removed; enable PCP instead. |
+
 ## How to use
 
 With either online mode or offline mode, users can use additional configuration. Take Qwen3 as an example:
