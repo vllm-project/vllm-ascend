@@ -66,6 +66,32 @@ _GDN_PD_CONNECTORS = frozenset({"MooncakeConnectorV2", "MooncakePullConnector"})
 _GDN_POOL_CONNECTORS = frozenset({"AscendStoreConnector"})
 
 
+def _is_qwen35_moe_35b_gdn(config: "VllmConfig") -> bool:
+    """Recognize the Qwen3.6-35B checkpoint by its Qwen3.5 MoE architecture and GDN layout."""
+    model = config.model_config
+    if model is getattr(config.speculative_config, "draft_model_config", None):
+        return False
+    hf = getattr(model, "hf_text_config", None)
+    architecture = getattr(model, "architecture", None)
+    if architecture is None:
+        architectures = getattr(getattr(model, "hf_config", None), "architectures", None)
+        architecture = architectures[0] if architectures else None
+    # The architecture is shared with other checkpoints. Only the TP1 35B
+    # layout has been verified to restore pooled GDN state across workers.
+    return (
+        architecture == "Qwen3_5MoeForConditionalGeneration"
+        and getattr(hf, "model_type", None) == "qwen3_5_moe_text"
+        and getattr(hf, "hidden_size", None) == 2048
+        and getattr(hf, "num_hidden_layers", None) == 40
+        and getattr(hf, "linear_num_key_heads", None) == 16
+        and getattr(hf, "linear_num_value_heads", None) == 32
+        and getattr(hf, "linear_key_head_dim", None) == 128
+        and getattr(hf, "linear_value_head_dim", None) == 128
+        and getattr(hf, "linear_conv_kernel_dim", None) == 4
+        and config.parallel_config.tensor_parallel_size == 1
+    )
+
+
 def _validate_gdn_multi_connector(transfer: "KVTransferConfig") -> None:
     """Check the composite P/D state-transfer contract; children own their own options."""
     role = getattr(transfer, "kv_role", None)
@@ -125,7 +151,11 @@ def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:
     ) != (1, 1, 1):
         raise ValueError("Qwen GDN RecoverSSM requires PP=PCP=DCP=1")
     transfer = config.kv_transfer_config
-    if transfer is not None and transfer.kv_connector == "MultiConnector" and is_qwen4_exp_gdn_model(config):
+    if (
+        transfer is not None
+        and transfer.kv_connector == "MultiConnector"
+        and (is_qwen4_exp_gdn_model(config) or _is_qwen35_moe_35b_gdn(config))
+    ):
         _validate_gdn_multi_connector(transfer)
     elif transfer is not None and transfer.kv_connector not in _GDN_PD_CONNECTORS:
         raise ValueError("Qwen GDN RecoverSSM KV transfer requires MooncakeConnectorV2 or MooncakePullConnector")

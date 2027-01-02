@@ -1596,6 +1596,8 @@ export PYTHONHASHSEED=0
 
     This wraps the original Mooncake configuration in `MultiConnector`, keeping the engine ID only on the outer config and preserving the KV port and TP/DP layout. Prefill uses layerwise Memcache access and prefetches three layers. Decode keeps `use_layerwise=false` and uses the Memcache defaults for `kv_consumer`. Keep the `PIECEWISE` Prefill and `FULL_DECODE_ONLY` Decode graph modes from Section 5.2. `lookup_rpc_port` is a local IPC identifier assigned here from each launcher's `die` value.
 
+    To enable ReplaySSM with this TP1 setup, add `--use-replayssm` to both the Prefill and Decode commands. Keep speculative decoding enabled on both sides and use matching state dtypes. Mooncake transfers the request state from Prefill to Decode, while AscendStore shares reusable prefixes across Prefill instances.
+
     ```bash
     memcache_config_dir="<MEMCACHE_CONFIG_DIR>"
     source "$memcache_config_dir/memcache-env.sh"
