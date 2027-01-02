@@ -1,0 +1,7 @@
+pr: 29677
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Qwen4-35B-A3B speculative decoding startup failures when DFlash2
+      auxiliary hidden states are enabled with torch.compile.
+    model: Qwen4-35B-A3B
