@@ -200,7 +200,7 @@ def plan_batch_trees(
     global_cands.sort(key=lambda x: (-x[0], x[1], x[2]))
 
     selected: list[list[tuple[int, int, int]]] = [[] for _ in range(num_reqs)]
-    selected_cids: list[set[int]] = [{0} for _ in range(num_reqs)]
+    selected_depth: list[dict[int, int]] = [{0: 0} for _ in range(num_reqs)]
     used = [0] * num_reqs
     picked = 0
 
@@ -209,10 +209,14 @@ def plan_batch_trees(
             break
         if used[r] >= t_max - 1:
             continue
-        if pcid not in selected_cids[r]:
+        parent_depth = selected_depth[r].get(pcid)
+        if parent_depth is None:
             continue  # enforce strict prefix-closure even on probability ties
+        node_depth = parent_depth + 1
+        if node_depth >= max_depth:
+            continue  # enforce depth < max_depth before validate_tree
         selected[r].append((cid, pcid, tok_id))
-        selected_cids[r].add(cid)
+        selected_depth[r][cid] = node_depth
         used[r] += 1
         picked += 1
 
