@@ -1,0 +1,7 @@
+pr: 26214
+entries:
+  - category: bugfix
+    text: >-
+      Switching to a different model revision with BigTensorLoader fast restore
+      no longer reuses weights from the previous revision in the same checkpoint
+      directory. The first restart loads the requested weights and refreshes the snapshot.
