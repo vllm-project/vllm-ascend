@@ -203,6 +203,12 @@ runner_mapping:
     default: a2-1
   tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_layerwise_tier3_a2\.py$:
     default: a2-1
+  # A2 1P1D mooncake KV-pool cases run one prefill and one decode instance on
+  # two cards, so they use the two-card a2-2 pool.
+  tests/e2e/pull_request/two_card/kv_pool/test_qwen38_mooncake_1p1d_bulk_tier2_a2\.py$:
+    default: a2-2
+  tests/e2e/pull_request/two_card/kv_pool/test_qwen38_mooncake_1p1d_layerwise_tier3_a2\.py$:
+    default: a2-2
   # Exercise the 12-head concatenated Q/K FIA path that leaves empty KV rows unwritten on A5.
   tests/e2e/pull_request/one_card/test_mla_empty_context\.py$:
     default: a5-1
@@ -276,6 +282,9 @@ partition:
   a2-1:
     runner_label: linux-aarch64-a2-1
     count: 7
+  a2-2:
+    runner_label: linux-aarch64-a2-2
+    count: 1
   a3-2:
     runner_label: linux-aarch64-a3-800i-2
     count: 5

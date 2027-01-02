@@ -122,6 +122,8 @@ estimated_times:
   tests/e2e/pull_request/two_card/aclgraph/test_aclgraph_capture_replay.py: 20
   tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_bulk_tier2_a2.py: 850
   tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_layerwise_tier3_a2.py: 850
+  tests/e2e/pull_request/two_card/kv_pool/test_qwen38_mooncake_1p1d_bulk_tier2_a2.py: 1200
+  tests/e2e/pull_request/two_card/kv_pool/test_qwen38_mooncake_1p1d_layerwise_tier3_a2.py: 1800
   tests/e2e/pull_request/two_card/lora/test_ilama_lora_tp2.py: 170
   tests/e2e/pull_request/two_card/lora/test_llama32_lora_tp2.py: 430
   tests/e2e/pull_request/two_card/lora/test_qwen3moe_lora.py: 570
