@@ -61,7 +61,7 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import M
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.attention.backend import AttentionMetadata
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -342,6 +342,22 @@ class MooncakePushConnector(MooncakeBaseConnector):
             self.connector_worker = self._create_worker(vllm_config, kv_cache_config)
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
+
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if self.connector_scheduler is None:
+            return
+
+        assert isinstance(self.connector_scheduler, MooncakePushConnectorScheduler)
+        if hasattr(kv_cache_manager, "is_block_unmaterialized"):
+            self.connector_scheduler.is_block_unmaterialized = kv_cache_manager.is_block_unmaterialized
+        else:
+            # TODO: Remove this v0.36.0 adapter once both vLLM pins include
+            # vllm-project/vllm#75614, which exposes the lookup by block ID.
+            pool = kv_cache_manager.block_pool
+            self.connector_scheduler.is_block_unmaterialized = lambda block_id: pool.is_block_unmaterialized(
+                pool.blocks[block_id]
+            )
 
     def _create_worker(self, vllm_config: VllmConfig, kv_cache_config: "KVCacheConfig") -> MooncakePushConnectorWorker:
         transfer = vllm_config.kv_transfer_config

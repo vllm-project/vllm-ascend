@@ -124,7 +124,9 @@ def target_params(message=None):
 
 def source_meta(computed=0, scheduled=4, prompt=8, target=None):
     meta = MooncakeConnectorMetadata()
-    meta.add_new_push_send_req("p-request", ([1, 2],), prompt, computed, scheduled, target_params(target))
+    meta.add_new_push_send_req(
+        "p-request", ([1, 2],), prompt, computed, scheduled, target_params(target), ready_prefix_tokens=computed
+    )
     return meta
 
 
@@ -1099,7 +1101,9 @@ def test_layer_batch_groups_valid_requests_and_isolates_invalid_blocks(worker, i
     computed, scheduled = (8, 0) if prefix_hit else (0, 8)
     meta = source_meta(computed, scheduled)
     local_blocks = ([0, 4],) if invalid_second else ([3, 4],)
-    meta.add_new_push_send_req("p-request-2", local_blocks, 8, computed, scheduled, target_params(second))
+    meta.add_new_push_send_req(
+        "p-request-2", local_blocks, 8, computed, scheduled, target_params(second), ready_prefix_tokens=computed
+    )
     worker.start_load_kv(meta)
     if prefix_hit:
         layer = "model.layers.0.attn"
@@ -1122,6 +1126,23 @@ def test_layer_batch_groups_valid_requests_and_isolates_invalid_blocks(worker, i
         "d-request": None,
         "d-request-2": "Required Push block is not resident" if invalid_second else None,
     }
+
+
+def test_same_step_prefix_waits_for_layer_write_and_includes_scheduled_tail(worker):
+    meta = source_meta(4, 4)
+    meta.push_send_requests["p-request"] = replace(meta.push_send_requests["p-request"], ready_prefix_tokens=0)
+    worker.start_load_kv(meta)
+    dest = worker._reqs_send_state["d-request"].destinations[(0, 0, 0)]
+    drive(worker, lambda: dest.required_layers is not None)
+    assert not worker._pending_sends
+    worker.engine.batch_transfer_sync_write.assert_not_called()
+
+    worker.save_kv_layer("model.layers.0.attn")
+    worker.wait_for_save()
+    wait_for_completions(worker)
+    assert worker.engine.batch_transfer_sync_write.call_count == 1
+    assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1032], [10320], [64])
+    assert worker._send_done.call_count == 1
 
 
 def test_cached_destination_prefix_is_not_written(worker):

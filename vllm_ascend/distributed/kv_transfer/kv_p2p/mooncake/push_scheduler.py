@@ -4,7 +4,7 @@
 
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
@@ -15,7 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandsha
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.core.single_type_kv_cache_manager import HiSparsePushWindowManager
@@ -62,6 +62,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Publish D allocations through the layerwise proxy; track P sends."""
 
     delay_free = True
+    is_block_unmaterialized: Callable[[int], bool] | None = None
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: "KVCacheConfig") -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
@@ -279,6 +280,31 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
             )
             self.metaserver_client.submit(request.request_id, params.get("metaserver"), message)
 
+    def _ready_prefix_tokens(self, block_ids: BlockIds, computed: int) -> int:
+        """Limit early WRITEs to the prefix already populated before this step."""
+        is_unmaterialized = self.is_block_unmaterialized
+        assert is_unmaterialized is not None, "KV cache manager must be bound before checking prefix readiness"
+        ready = computed
+        for group, ids in zip(self.kv_cache_groups, block_ids, strict=True):
+            if not group.enable_kv_transfer or not issubclass(group.manager_cls, FullAttentionManager):
+                # Window and recurrent states already wait for the final layer event.
+                continue
+            if group.host_resident:
+                # The lookup only accepts device block IDs.
+                return 0
+            # Check scheduler pages, including a partial page that may contain
+            # complete kernel blocks. DCP multiplies the logical token span.
+            span = group.block_size * (self.dcp_size if group.dcp_sharded else 1)
+            for i, block_id in enumerate(ids):
+                if i * span >= ready:
+                    break
+                if is_unmaterialized(block_id):
+                    ready = i * span
+                    if not ready:
+                        return 0
+                    break
+        return ready
+
     def build_connector_meta(self, scheduler_output: "SchedulerOutput") -> MooncakeConnectorMetadata:
         meta = MooncakeConnectorMetadata()
         if self.kv_transfer_config.is_kv_producer:
@@ -305,6 +331,9 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 local_num_computed_tokens = num_computed_tokens[req_id]
                 if local_num_computed_tokens >= request.num_prompt_tokens:
                     continue
+                ready_prefix_tokens = 0
+                if local_num_computed_tokens and not num_external_tokens and req_id not in self._reqs_sent_to_worker:
+                    ready_prefix_tokens = self._ready_prefix_tokens(block_ids, local_num_computed_tokens)
                 local_blocks = self._get_transfer_block_ids(block_ids, request.num_prompt_tokens)
                 if request.kv_transfer_params.get("retained_window_start") is not None:
                     # Keep absolute indices for chunked Window sends. Other groups
@@ -319,6 +348,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                     local_block_ids=local_blocks,
                     num_prompt_tokens=request.num_prompt_tokens,
                     num_computed_tokens=local_num_computed_tokens,
+                    ready_prefix_tokens=ready_prefix_tokens,
                     num_scheduled_tokens=min(
                         num_scheduled_tokens, request.num_prompt_tokens - local_num_computed_tokens
                     ),

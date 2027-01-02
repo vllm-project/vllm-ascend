@@ -399,15 +399,14 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     not self._shared_layer_indices
                     and not request.num_external_tokens
                     and not state.available_layers
-                    and request.num_computed_tokens
+                    and request.ready_prefix_tokens
                 ):
-                    # Local prefixes are already ready before this step; share
-                    # their fence so requests can join the same layer batch.
+                    # Same-step hits wait for save_kv_layer alongside new tokens.
                     if prefix_event is None:
                         prefix_event = torch.npu.Event()
                         prefix_event.record()
                     state.available_layers = {
-                        name: (request.num_computed_tokens, prefix_event) for name in self._layer_indices
+                        name: (request.ready_prefix_tokens, prefix_event) for name in self._layer_indices
                     }
                     state.layers_to_send.update(dict.fromkeys(state.available_layers))
             for state in self._reqs_send_state.values():

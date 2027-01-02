@@ -470,14 +470,31 @@ def test_producer_mamba_excludes_speculative_tail(producer_scheduler, num_specul
     assert producer_scheduler._reqs_need_send_layerwise[request.request_id][1] == blocks
 
 
-def test_prefix_hit_publishes_cached_prefix_and_new_token_range(producer_scheduler):
+@pytest.mark.parametrize("new_block, ready", [(1, 0), (12, 16), (3, 32)])
+def test_prefix_hit_publishes_cached_prefix_and_new_token_range(producer_scheduler, new_block, ready):
+    producer_scheduler.is_block_unmaterialized = lambda block_id: block_id == new_block
     request = prefill_request()
     allocate(producer_scheduler, request, ([1, 2, 3], [11, 12, 13]))
     output = step(request, ([1, 2, 3], [11, 12, 13]))
     output.scheduled_new_reqs[0].num_computed_tokens = 32
     chunk = producer_scheduler.build_connector_meta(output).push_send_requests[request.request_id]
     assert (chunk.num_computed_tokens, chunk.num_scheduled_tokens) == (32, 16)
+    assert chunk.ready_prefix_tokens == ready
     assert chunk.local_block_ids == ((1, 2, 3), (11, 12, 13))
+
+
+def test_ready_prefix_requires_bound_cache_manager(producer_scheduler):
+    producer_scheduler.is_block_unmaterialized = None
+    with pytest.raises(AssertionError, match="KV cache manager must be bound"):
+        producer_scheduler._ready_prefix_tokens(([1], [11]), 16)
+
+
+def test_ready_prefix_uses_logical_dcp_page_span(producer_scheduler):
+    producer_scheduler.dcp_size = 2
+    producer_scheduler.kv_cache_groups = [replace(producer_scheduler.kv_cache_groups[0], dcp_sharded=True)]
+    producer_scheduler.is_block_unmaterialized = lambda block_id: block_id == 2
+    # The second scheduler page contains a kernel block within the hit range.
+    assert producer_scheduler._ready_prefix_tokens(([1, 2],), 48) == 32
 
 
 @pytest.mark.parametrize("delay_free", [False, True])

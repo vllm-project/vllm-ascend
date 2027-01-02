@@ -188,6 +188,7 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, range_load, num_ex
     scheduler._reqs_pending_send = {}
     scheduler._reqs_aborted = {}
     scheduler._get_transfer_block_ids = lambda ids, _: ids
+    scheduler._ready_prefix_tokens = lambda ids, computed: computed
     cached = SimpleNamespace(req_ids=[], num_computed_tokens=[], new_block_ids=[], resumed_req_ids=set())
     output = SimpleNamespace(
         scheduled_cached_reqs=cached,
@@ -197,11 +198,13 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, range_load, num_ex
     meta = scope["build_connector_meta"](scheduler, output).push_send_requests["p"]
     assert meta.num_external_tokens == num_external_tokens
     assert meta.remote_num_external_tokens == 64
+    assert meta.ready_prefix_tokens == (0 if num_external_tokens else 32)
     # A later chunk appends allocations without losing the prefix's origin.
     output.scheduled_new_reqs = []
     cached.req_ids, cached.num_computed_tokens, cached.new_block_ids = ["p"], [48], [([4], [10])]
     meta = scope["build_connector_meta"](scheduler, output).push_send_requests["p"]
     assert meta.local_block_ids == ((2, 3, 4), (8, 9, 10))
+    assert meta.ready_prefix_tokens == 0
     assert meta.num_external_tokens == num_external_tokens
 
 

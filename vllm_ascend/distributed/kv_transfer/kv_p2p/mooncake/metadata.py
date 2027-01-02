@@ -198,8 +198,8 @@ class PushReqMeta:
 class PushSendReqMeta:
     """P source blocks and the prefill range scheduled for this step.
 
-    num_computed_tokens includes the cached prefix. Locally resident prefixes
-    are ready immediately; external prefixes and new tokens need layer events.
+    num_computed_tokens includes hits on blocks written by this step's forward.
+    Only ready_prefix_tokens can be sent before the layer events.
     """
 
     # Full D request ID, also used by completion messages.
@@ -219,6 +219,7 @@ class PushSendReqMeta:
     num_external_tokens: int = 0
     retained_window_start: int | None = None
     retained_window_groups: tuple[int, ...] = ()
+    ready_prefix_tokens: int = 0
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -284,6 +285,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         num_scheduled_tokens: int,
         kv_transfer_params: dict[str, Any],
         num_external_tokens: int = 0,
+        ready_prefix_tokens: int = 0,
     ) -> None:
         """Snapshot one scheduled P chunk for the layerwise worker."""
         self.push_send_requests[request_id] = PushSendReqMeta(
@@ -292,6 +294,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             num_prompt_tokens=num_prompt_tokens,
             num_computed_tokens=num_computed_tokens,
             num_scheduled_tokens=num_scheduled_tokens,
+            ready_prefix_tokens=ready_prefix_tokens,
             num_external_tokens=num_external_tokens,
             remote_engine_id=kv_transfer_params["remote_engine_id"],
             remote_host=kv_transfer_params["remote_host"],

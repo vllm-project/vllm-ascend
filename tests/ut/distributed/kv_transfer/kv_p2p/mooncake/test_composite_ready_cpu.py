@@ -85,7 +85,11 @@ def test_hbm_prefix_is_ready_while_external_prefix_waits_in_same_batch(num_exter
     meta = SimpleNamespace(
         push_send_requests={
             name: SimpleNamespace(
-                request_id=name, num_computed_tokens=16, num_external_tokens=external, num_scheduled_tokens=16
+                request_id=name,
+                num_computed_tokens=16,
+                ready_prefix_tokens=0 if external else 16,
+                num_external_tokens=external,
+                num_scheduled_tokens=16,
             )
             for name, external in (("hbm", 0), ("pool", num_external_tokens))
         },
