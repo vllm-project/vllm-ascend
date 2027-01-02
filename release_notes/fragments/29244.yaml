@@ -1,0 +1,6 @@
+pr: 29244
+entries:
+  - category: performance
+    text: >-
+      MXFP8 shared KV pages now skip redundant V-scale writes to identical views and expand
+      small refill index lists before asynchronous transfer.

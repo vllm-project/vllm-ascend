@@ -7,7 +7,6 @@ from weakref import proxy
 
 import torch
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import async_tensor_h2d
 
 _MAX_REFILL_GRID_PROGRAMS = 65535
 
@@ -249,6 +248,15 @@ def refresh_mxfp_v_scales(layers: Iterable[Any], *, kv_resident: bool) -> None:
         scale.refresh(kv_resident=kv_resident)
 
 
+def _last_page_writers(states: list[MXFPVScale]) -> list[MXFPVScale]:
+    """Keep the last full write to each exact view in original order."""
+    last = {}
+    for ordinal, state in enumerate(states):
+        view = state.value_scale_cache
+        last[view.data_ptr(), view.dtype, view.shape, view.stride()] = ordinal
+    return [states[j] for j in sorted(last.values())] if len(last) < len(states) else states
+
+
 class MXFPScalePages:
     """Shared packet layouts that need static V scales restored on block reuse."""
 
@@ -272,8 +280,27 @@ class MXFPScalePages:
 
     def refill(self, block_ids: list[int]) -> None:
         for (device, ratio), states in self.layouts.items():
-            indices = async_tensor_h2d(block_ids, device=device, dtype=torch.long)
-            if ratio != 1:
+            expand = ratio != 1
+            if device.type == "npu":
+                from vllm.utils.torch_utils import async_tensor_h2d
+
+                # Keep large refills asynchronous, but expand large ID lists on device.
+                ids = block_ids
+                if expand and len(block_ids) * ratio <= 4096:
+                    ids = [page for block in block_ids for page in range(block * ratio, (block + 1) * ratio)]
+                    expand = False
+                indices = async_tensor_h2d(ids, device=device, dtype=torch.long)
+            else:
+                indices = torch.tensor(block_ids, dtype=torch.long, device=device)
+            if expand:
                 indices = (indices[:, None] * ratio + torch.arange(ratio, device=device)).flatten()
+            # Each call writes the complete page. For aliasing layers only the
+            # final write survives. Keep the original order for distinct views.
+            if (
+                len(states) > 1
+                and device.type == "npu"
+                and all(type(s) is MXFPVScale and s.is_bound and s._page_template is not None for s in states)
+            ):
+                states = _last_page_writers(states)
             for state in states:
                 state.refill_pages(indices)
