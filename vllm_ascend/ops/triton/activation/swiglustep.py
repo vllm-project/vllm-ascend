@@ -35,19 +35,24 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.triton_utils import (
-    extract_slice,
     get_vectorcore_num,
     init_device_properties_triton,
 )
 
+# Cap per-tile column width N so multibuffered gate/up loads and FP32 intermediates
+# fit within 192 KB (A2/A3) and 248 KB (A5) Vector Core UB while keeping typical
+# MoE intermediate sizes (e.g. Step-3.7 N=1280, N=2048) in a single unmasked pass.
+MAX_SWIGLUSTEP_BLOCK_COLS = 2048
 
-@triton.jit
+
+@triton.jit(do_not_specialize=["M"])
 def _swiglustep_kernel(
     x_ptr,
     out_ptr,
-    M,  # total rows (runtime value, not constexpr)
+    M,  # total rows (runtime value, not specialized)
     TOTAL_COLS: tl.constexpr,  # 2N
     HALF_COLS: tl.constexpr,  # N
+    BLOCK_COLS: tl.constexpr,
     LIMIT: tl.constexpr,
     NUM_CORES: tl.constexpr,
 ):
@@ -59,27 +64,34 @@ def _swiglustep_kernel(
         return
     row_end = tl.minimum((pid + 1) * block_size, M)
 
-    col_offsets = tl.arange(0, TOTAL_COLS)
-    out_offsets = tl.arange(0, HALF_COLS)
+    tile_offsets = tl.arange(0, BLOCK_COLS)
 
     for row_idx in range(row_begin, row_end):
-        # load one full row [2N], split gate/up via extract_slice, compute in fp32
-        x_row = tl.load(x_ptr + row_idx * TOTAL_COLS + col_offsets)
-        gate = extract_slice(x_row, offsets=(0,), sizes=(HALF_COLS,), strides=(1,)).to(tl.float32)
-        up = extract_slice(x_row, offsets=(HALF_COLS,), sizes=(HALF_COLS,), strides=(1,)).to(tl.float32)
+        row_idx64 = tl.cast(row_idx, tl.int64)
+        row_in_base = row_idx64 * TOTAL_COLS
+        row_out_base = row_idx64 * HALF_COLS
+        for col_start in range(0, HALF_COLS, BLOCK_COLS):
+            cols = col_start + tile_offsets
+            if HALF_COLS > BLOCK_COLS:
+                col_mask = cols < HALF_COLS
+                gate = tl.load(x_ptr + row_in_base + cols, mask=col_mask, other=0.0).to(tl.float32)
+                up = tl.load(x_ptr + row_in_base + HALF_COLS + cols, mask=col_mask, other=0.0).to(tl.float32)
+            else:
+                gate = tl.load(x_ptr + row_in_base + cols).to(tl.float32)
+                up = tl.load(x_ptr + row_in_base + HALF_COLS + cols).to(tl.float32)
 
-        # silu(gate) then clamp upper bound only
-        s = gate * tl.sigmoid(gate)
-        s = tl.minimum(s, LIMIT)
-        # up clamp both sides
-        up = tl.minimum(up, LIMIT)
-        up = tl.maximum(-LIMIT, up)
-        out = s * up
+            # silu(gate) then clamp upper bound only
+            s = gate * tl.sigmoid(gate)
+            s = tl.minimum(s, LIMIT)
+            # up clamp both sides
+            up = tl.minimum(up, LIMIT)
+            up = tl.maximum(-LIMIT, up)
+            out = (s * up).to(x_ptr.dtype.element_ty)
 
-        tl.store(
-            out_ptr + row_idx * HALF_COLS + out_offsets,
-            out.to(x_ptr.dtype.element_ty),
-        )
+            if HALF_COLS > BLOCK_COLS:
+                tl.store(out_ptr + row_out_base + cols, out, mask=col_mask)
+            else:
+                tl.store(out_ptr + row_out_base + cols, out)
 
 
 def swiglustep_forward_triton(x: torch.Tensor, limit: float = 7.0) -> torch.Tensor:
@@ -96,8 +108,7 @@ def swiglustep_forward_triton(x: torch.Tensor, limit: float = 7.0) -> torch.Tens
         x = x.contiguous()
 
     orig_shape = x.shape
-    x_2d = x.view(-1, orig_shape[-1])
-    M, total_cols = x_2d.shape
+    total_cols = orig_shape[-1]
     half_cols = total_cols // 2
 
     # NPU vector core requires UB load/store to be 32-byte aligned. The store
@@ -109,6 +120,10 @@ def swiglustep_forward_triton(x: torch.Tensor, limit: float = 7.0) -> torch.Tens
     assert half_cols % align_elems == 0, (
         f"swiglustep: N (={half_cols}) must be a multiple of {align_elems} for 32-byte UB alignment on NPU vector core"
     )
+    if x.numel() == 0:
+        return torch.empty((*orig_shape[:-1], half_cols), dtype=x.dtype, device=x.device)
+    x_2d = x.view(-1, total_cols)
+    M, _ = x_2d.shape
 
     out_2d = torch.empty(M, half_cols, dtype=x.dtype, device=x.device)
 
@@ -116,12 +131,14 @@ def swiglustep_forward_triton(x: torch.Tensor, limit: float = 7.0) -> torch.Tens
     init_device_properties_triton()
     num_vectorcore = get_vectorcore_num()
 
+    block_cols = min(half_cols, MAX_SWIGLUSTEP_BLOCK_COLS)
     _swiglustep_kernel[(num_vectorcore,)](
         x_2d,
         out_2d,
         M,
         TOTAL_COLS=total_cols,
         HALF_COLS=half_cols,
+        BLOCK_COLS=block_cols,
         LIMIT=limit,
         NUM_CORES=num_vectorcore,
         multibuffer=True,

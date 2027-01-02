@@ -1,0 +1,9 @@
+pr: 29270
+entries:
+  - category: bugfix
+    text: >-
+      Fixed SwigluStep MoE activation crashes when serving models with wide
+      expert intermediate dimensions (>= 8192 on A2/A3 or >= 22528 on A5) or
+      large prefill batches where routed expert activations reach 2^31
+      elements.
+    hardware: [A2, A3, A5]
