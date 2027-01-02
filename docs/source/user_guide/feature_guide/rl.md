@@ -171,6 +171,24 @@ Weight updates require `weight_nz_mode=0`. RL mode applies this setting
 automatically. For direct reload of MoE models, set `enable_fused_mc2=0`.
 Use layerwise reload with fused MC2 or MegaMoE.
 
+#### Multi-source HCCL broadcast
+
+The dense `hccl` backend supports multi-source broadcast when parameters are
+owned by disjoint groups of trainer ranks (for example, pipeline stages).
+Declare each parameter's `owners` in `WeightSource.metadata` and pass each
+trainer rank's `rank` to `HCCLTrainerInitInfo`:
+
+- Rank 0 always joins the transfer group even when it owns no parameters. Let
+  `first_owners = {0 if m.owners is None else m.owners[0] for m in metadata}` and
+  `group_ranks = sorted({0, *first_owners})`.
+- Set `rank_offset = len(group_ranks)` and `world_size = rank_offset + num_workers`.
+  Other trainer ranks stay outside the transfer group and only participate in
+  trainer-side gathering.
+- Inference workers receive each broadcaster's slice by `src` (its index in
+  sorted `group_ranks`) and cache metadata per `(model, src)`.
+- Multi-source broadcast applies to dense `hccl` only; `sparse_hccl` remains
+  single-source (`rank_offset=1`).
+
 #### Direct weight reload
 
 Use the vLLM main revision in `.github/vllm-main-verified.commit` and set
@@ -239,12 +257,15 @@ HCCLTrainerInitInfo(
 )
 ```
 
-Rank 0 broadcasts the full checkpoint in both packed and unpacked modes. The
-trainer sends tensor names, dtypes and shapes at initialization. Each worker
-traces the target model's loader during the first update, so allow extra time
-for that request. Reuse the same engine for later updates. The worker copies
-weights directly to the planned destinations and calls the regular loader for
-weights that vLLM cannot plan. Draft updates always use the regular loader.
+Single-source rank 0 and multi-source (`ParamMeta.owners`) broadcasters both
+support `use_load_plan=True` in packed and unpacked modes. The trainer sends
+the full checkpoint tensor names, dtypes and shapes at initialization. Each
+worker traces the target model's loader during the first update, so allow
+extra time for that request. Reuse the same engine for later updates; in
+multi-source setups, all broadcasters share the same worker `LoadPlan`. The
+worker copies weights directly to the planned destinations and calls the
+regular loader for weights that vLLM cannot plan. Draft updates always use the
+regular loader.
 
 Use direct reload without EPLB or online quantization. Reinitialize the engine
 if the checkpoint names, dtypes or shapes change.

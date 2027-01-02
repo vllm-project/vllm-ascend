@@ -78,7 +78,11 @@ def stateless_init_process_group(
 
 
 def trainer_init(init_info: Any, rank: int = 0) -> "PyHcclCommunicator":
-    """Open the trainer-side endpoint as ``rank``, defaulting to the sender."""
+    """Open the trainer-side endpoint as ``rank`` in the HCCL transfer group.
+
+    Trainer ranks occupy ``[0, num_trainer_ranks)`` and inference workers start
+    after them.
+    """
     fields = ("master_address", "master_port", "world_size")
     address, port, world_size = (
         init_info[name] if isinstance(init_info, dict) else getattr(init_info, name) for name in fields
