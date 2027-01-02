@@ -537,6 +537,80 @@ def test_abort_before_dispatch_preserves_routing_without_pinning_blocks(producer
     )
 
 
+def test_producer_routes_each_prompt_of_a_batch_to_its_own_decode_request(producer_scheduler):
+    # The layerwise proxy sends a completion with several prompts to P once. Every
+    # P child gets the first prompt's metadata plus all prompts' metadata, keyed
+    # by the external request ID that the P and D requests of a prompt share.
+    scheduler = producer_scheduler
+    scheduler.need_truncate = False
+    batch = {
+        f"cmpl-batch-{index}": prefill_request().kv_transfer_params
+        | {"remote_request_id": f"cmpl-batch-{index}-d000000{index}", "remote_block_ids": [[10 + index], [20 + index]]}
+        for index in range(2)
+    }
+    requests = [prefill_request(f"cmpl-batch-{index}-p000000{index}") for index in range(2)]
+    for index, request in enumerate(requests):
+        request.kv_transfer_params = batch["cmpl-batch-0"] | {"batch_kv_transfer_params": batch}
+        scheduler.on_new_request(request)
+        allocate(scheduler, request, ([index + 1], [index + 11]))
+    output = step(requests[0], ([1], [11]))
+    output.scheduled_new_reqs.append(SimpleNamespace(req_id=requests[1].request_id, num_computed_tokens=0))
+    output.num_scheduled_tokens[requests[1].request_id] = 16
+
+    sends = scheduler.build_connector_meta(output).push_send_requests
+
+    assert [(sends[r.request_id].request_id, sends[r.request_id].remote_block_ids) for r in requests] == [
+        ("cmpl-batch-0-d0000000", ((10,), (20,))),
+        ("cmpl-batch-1-d0000001", ((11,), (21,))),
+    ]
+    requests[1].status = RequestStatus.FINISHED_ABORTED
+    scheduler.request_finished(requests[1], ([2], [12]))
+    aborted = scheduler.build_connector_meta(step(requests[1], scheduled=0)).push_aborted_requests
+    assert aborted[requests[1].request_id]["remote_request_id"] == "cmpl-batch-1-d0000001"
+
+    single = prefill_request("cmpl-single-0-p0000000")
+    params = single.kv_transfer_params
+    scheduler.on_new_request(single)
+    assert single.kv_transfer_params is params
+    unknown = prefill_request("cmpl-other-0-p0000000")
+    unknown.kv_transfer_params = batch["cmpl-batch-0"] | {"batch_kv_transfer_params": batch}
+    with pytest.raises(RuntimeError, match="cmpl-other-0"):
+        scheduler.on_new_request(unknown)
+
+
+def test_producer_batch_selection_precedes_skip_and_early_abort(producer_scheduler):
+    # A later prompt can need no push while the first prompt pushes, or be cancelled
+    # before allocation. Both early paths must read that prompt's own metadata.
+    scheduler = producer_scheduler
+    scheduler.need_truncate = False
+    batch = {
+        f"cmpl-batch-{index}": prefill_request().kv_transfer_params
+        | {"remote_request_id": f"cmpl-batch-{index}-d000000{index}"}
+        for index in range(3)
+    }
+    batch["cmpl-batch-1"]["remote_num_external_tokens"] = 0
+    batch["cmpl-batch-2"]["remote_engine_id"] = "d-other"
+    requests = [prefill_request(f"cmpl-batch-{index}-p000000{index}") for index in range(3)]
+    for request in requests:
+        request.kv_transfer_params = batch["cmpl-batch-0"] | {"batch_kv_transfer_params": batch}
+        scheduler.on_new_request(request)
+    allocate(scheduler, requests[0])
+    allocate(scheduler, requests[1], ([2], [12]))
+    assert list(scheduler._reqs_need_send_layerwise) == [requests[0].request_id]
+
+    requests[2].status = RequestStatus.FINISHED_ABORTED
+    assert scheduler.request_finished(requests[2], ([], [])) == (False, None)
+    meta = scheduler.build_connector_meta(step(requests[0], ([1], [11])))
+    assert list(meta.push_send_requests) == [requests[0].request_id]
+    assert meta.push_aborted_requests == {
+        requests[2].request_id: dict(
+            remote_request_id="cmpl-batch-2-d0000002",
+            remote_engine_id="d-other",
+            remote_worker_addresses=((0, 0, 0, "tcp://127.0.0.1:9001"),),
+        )
+    }
+
+
 @pytest.mark.parametrize("external_tokens", [0, 16])
 @pytest.mark.parametrize("num_requests", [2, 512])
 def test_metaserver_dispatch_is_concurrent_and_snapshots_blocks(scheduler, external_tokens, num_requests, metaserver):

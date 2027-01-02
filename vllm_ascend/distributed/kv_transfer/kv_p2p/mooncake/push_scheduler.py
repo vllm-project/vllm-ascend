@@ -29,6 +29,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMetaserverClient
+from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import (
+    BATCH_KV_TRANSFER_PARAMS,
+    get_external_request_id,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
 )
@@ -89,6 +93,8 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                     self._metadata_thread = None
 
     def on_new_request(self, request: "Request") -> None:
+        if self.kv_transfer_config.is_kv_producer:
+            self._select_prompt_kv_transfer_params(request)
         super().on_new_request(request)
         params = request.kv_transfer_params
         if not params or not params.get("do_remote_decode"):
@@ -107,6 +113,27 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
         # scheduler for the whole prefill engine.
         limit = request.prefix_cache_hit_limit
         request.prefix_cache_hit_limit = start if limit is None else min(start, limit)
+
+    @staticmethod
+    def _select_prompt_kv_transfer_params(request: "Request") -> None:
+        """Keep only this prompt's D metadata from a batched P dispatch.
+
+        The layerwise proxy sends a completion request with several prompts to
+        P once, with every prompt's D metadata under BATCH_KV_TRANSFER_PARAMS,
+        keyed by the external request ID that the P and D requests of a prompt
+        share. vLLM gives every prompt of the request the same
+        kv_transfer_params, so without this selection every P child would push
+        into the first prompt's D request.
+        """
+        params = request.kv_transfer_params
+        batch_params = params.get(BATCH_KV_TRANSFER_PARAMS) if params else None
+        if batch_params is None:
+            return
+        external_request_id = get_external_request_id(request.request_id)
+        prompt_params = batch_params.get(external_request_id)
+        if prompt_params is None:
+            raise RuntimeError(f"Mooncake push batch metadata does not contain request {external_request_id!r}")
+        request.kv_transfer_params = prompt_params
 
     def _resolve_retained_window_groups(self) -> tuple[int, tuple[tuple[int, int], ...]]:
         """Identify HiSparse Window groups expanded across a coarser prefix alignment."""

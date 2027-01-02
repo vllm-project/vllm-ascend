@@ -1,0 +1,7 @@
+pr: 29222
+entries:
+  - category: bugfix
+    text: >-
+      Fixed wrong output, decode timeouts and prefill KV blocks that were never freed for
+      `/v1/completions` requests with a list of prompts under Mooncake layerwise push P/D
+      (`MooncakeConnectorV2` with `use_layerwise=true`).
