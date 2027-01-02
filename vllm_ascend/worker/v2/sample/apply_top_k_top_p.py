@@ -4,6 +4,7 @@ import torch
 import torch_npu
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING or not vllm_version_is("0.36.0"):
@@ -87,6 +88,14 @@ def apply_top_k_top_p(
         masked = torch.isneginf(out)
         out = torch.where(masked, mask_value, out)
         return torch.where(input_neginf & ~masked, float("-inf"), out)
+    # The dedicated operator only owns the pure top-p path. Top-k-only and
+    # combined calls keep their existing implementations.
+    if k is None and p is not None and HAS_TILELANG:
+        from vllm_ascend.ops.tilelang.top_p_only_sampler import try_apply_top_p_only
+
+        filtered = try_apply_top_p_only(logits, p)
+        if filtered is not None:
+            return filtered
     if _USE_NPU_TOP_K_TOP_P:
         return _apply_top_k_top_p_npu(logits, k, p, has_topp_only_rows=has_topp_only_rows)
     return _apply_top_k_top_p_pytorch(logits, k, p, has_topp_only_rows=has_topp_only_rows)
