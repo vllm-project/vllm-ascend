@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+from vllm.config.model import LogprobsMode
 from vllm.sampling_params import SamplingParams
 
 from vllm_ascend._310p.worker.v2.rejection_sampler import RejectionSampler310V2
@@ -165,8 +166,39 @@ def _init_packed_copy_buffers(
     rejection._pending_num_reqs = 0
 
 
-def test_rejection_sampler_uses_processed_logits_and_raw_logprobs() -> None:
-    sampler = Ascend310PSampler(max_num_reqs=1, device="cpu", vocab_size=3)
+@pytest.mark.parametrize(
+    "mode,restrict",
+    [
+        ("raw_logprobs", False),
+        ("raw_logits", False),
+        ("raw_logprobs", True),
+        ("processed_logprobs", True),
+        ("raw_logits", True),
+        ("processed_logits", True),
+    ],
+)
+def test_sampler_logprobs_mode(mode: LogprobsMode, restrict: bool) -> None:
+    sampler = Ascend310PSampler(max_num_reqs=1, device="cpu", vocab_size=3, logprobs_mode=mode)
+    params = SamplingParams(temperature=0, allowed_token_ids=[2] if restrict else None, logprobs=1)
+    _add_request(sampler, 0, 1, params)
+    sampler.apply_staged_writes()
+    logits = torch.tensor([[0.0, 5.0, 1.0]], dtype=torch.float16)
+    out = sampler(logits.clone(), _make_sampler_batch())
+    selected = 2 if restrict else 1
+    top = 2 if restrict and mode.startswith("processed") else 1
+    assert out.sampled_token_ids.item() == selected
+    assert out.logprobs_tensors.logprob_token_ids.tolist() == [[selected, top]]
+    scores = logits.float()
+    if restrict and mode.startswith("processed"):
+        scores[:, :2] = -torch.inf
+    if mode.endswith("logprobs"):
+        scores = scores.log_softmax(-1)
+    torch.testing.assert_close(out.logprobs_tensors.logprobs, scores[:, [selected, top]])
+
+
+@pytest.mark.parametrize("mode", ["raw_logprobs", "processed_logprobs", "raw_logits", "processed_logits"])
+def test_rejection_sampler_logprobs_mode(mode: LogprobsMode) -> None:
+    sampler = Ascend310PSampler(max_num_reqs=1, device="cpu", vocab_size=3, logprobs_mode=mode)
     _add_request(sampler, 0, 1, SamplingParams(temperature=0, allowed_token_ids=[2], logprobs=1))
     sampler.apply_staged_writes()
     rejection = RejectionSampler310V2.__new__(RejectionSampler310V2)
@@ -199,7 +231,12 @@ def test_rejection_sampler_uses_processed_logits_and_raw_logprobs() -> None:
     assert out.num_rejected.tolist() == [0]
     assert out.logprobs_tensors is not None
     assert out.logprobs_tensors.logprob_token_ids[:, 0].tolist() == [2, 2]
-    torch.testing.assert_close(out.logprobs_tensors.logprobs[:, 0], logits.log_softmax(-1)[:, 2])
+    scores = logits.clone()
+    if mode.startswith("processed"):
+        scores[:, :2] = -torch.inf
+    if mode.endswith("logprobs"):
+        scores = scores.log_softmax(-1)
+    torch.testing.assert_close(out.logprobs_tensors.logprobs[:, 0], scores[:, 2])
 
 
 @pytest.mark.parametrize("num_sampled", [[2, 1], [0, 1], [2, 0], [3, 1], [0, 0]])

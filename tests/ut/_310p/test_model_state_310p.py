@@ -79,6 +79,14 @@ def test_model_state_uses_greedy_sampler() -> None:
     assert model_inputs == {}
     assert isinstance(sampler, Ascend310PSampler)
     assert speculator is None
+    assert sampler.logprobs_mode == "raw_logprobs"
+
+
+def test_model_state_forwards_logprobs_mode() -> None:
+    state = object.__new__(Ascend310PModelState)
+    state.device = torch.device("cpu")
+    sampler, _ = state.custom_sampler(SimpleNamespace(logprobs_mode="processed_logits"))
+    assert sampler.logprobs_mode == "processed_logits"
 
 
 def test_model_state_refreshes_full_graph_seq_lens_buffers() -> None:
