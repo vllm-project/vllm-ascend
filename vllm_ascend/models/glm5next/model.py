@@ -420,6 +420,9 @@ class Glm5NextDecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
         post: torch.Tensor | None = None,
         comb: torch.Tensor | None = None,
+        *,
+        skip_post_attn: bool = False,
+        post_attn_sample_rows: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | None,
@@ -429,6 +432,17 @@ class Glm5NextDecoderLayer(nn.Module):
         # 70B or MTP layers: KDA + MoE without HC.
         if not self.mhc or self.is_mtp_layer:
             mtp_sequence_parallel = self.is_mtp_layer and self.is_sequence_parallel
+            compact_rows = (
+                post_attn_sample_rows
+                if (
+                    self.is_mtp_layer
+                    and not skip_post_attn
+                    and post_attn_sample_rows is not None
+                    and post_attn_sample_rows.numel() < hidden_states.shape[0]
+                )
+                else None
+            )
+            full_residual = hidden_states if compact_rows is not None else None
             if mtp_sequence_parallel:
                 hidden_states = sp_shard(pad_sequence_parallel_tokens(hidden_states))
             residual = hidden_states
@@ -441,6 +455,16 @@ class Glm5NextDecoderLayer(nn.Module):
                 hidden_states=hidden_states,
                 positions=positions,
             )
+            if self.is_mtp_layer and skip_post_attn:
+                # KV/indexer caches are already populated by self_attn; skip
+                # dead post-attention collectives, norm, and MoE work.
+                return attn_output, None, None, None
+            if compact_rows is not None:
+                assert full_residual is not None
+                attn_output = attn_output.index_select(0, compact_rows)
+                residual = full_residual.index_select(0, compact_rows)
+                if mtp_sequence_parallel:
+                    residual = sp_shard(pad_sequence_parallel_tokens(residual))
             if mtp_sequence_parallel:
                 attn_output = sp_reduce_scatter(pad_sequence_parallel_tokens(attn_output))
             hidden_states, residual = self.post_attention_layernorm(attn_output, residual=residual)
@@ -452,8 +476,9 @@ class Glm5NextDecoderLayer(nn.Module):
                 if mtp_sequence_parallel:
                     # Restore MTP's full-token output contract, gathering both
                     # inputs to shared_head's fused add + RMSNorm together.
+                    num_out_rows = compact_rows.numel() if compact_rows is not None else positions.shape[0]
                     combined_states = torch.cat([hidden_states, residual], dim=-1)
-                    combined_states = sp_all_gather(combined_states)[: positions.shape[0]]
+                    combined_states = sp_all_gather(combined_states)[:num_out_rows]
                     hidden_states, residual = combined_states.split(self.hidden_size, dim=-1)
                     residual = residual.contiguous()
                 # Return the unsummed pair: the MTP caller feeds it straight

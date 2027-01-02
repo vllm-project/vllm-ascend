@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import typing
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 
 import torch
 import torch.nn as nn
@@ -79,6 +80,21 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             topk_indices_buffer=topk_indices_buffer,
             is_mtp_layer=True,
         )
+        self._post_attn_prune: tuple[bool, torch.Tensor | None] | None = None
+
+    @contextmanager
+    def post_attn_prune_context(
+        self,
+        *,
+        skip_sample: bool,
+        sample_rows: torch.Tensor | None,
+    ):
+        prev = getattr(self, "_post_attn_prune", None)
+        self._post_attn_prune = (skip_sample, sample_rows)
+        try:
+            yield
+        finally:
+            self._post_attn_prune = prev
 
     def forward(
         self,
@@ -99,11 +115,38 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             self.enorm.variance_epsilon,
         )
         hidden_states = self.eh_proj(eh_input)
+        num_tokens = hidden_states.shape[0]
+        prune = getattr(self, "_post_attn_prune", None)
+        skip_post_attn = False
+        sample_rows = None
+        if prune is not None:
+            skip_post_attn, sample_rows = prune
+            if not skip_post_attn and sample_rows is not None and sample_rows.numel() >= num_tokens:
+                sample_rows = None
         # Fuse the residual add and final RMSNorm. Glm5NextMoE already performs
         # its all-reduce, so no collective is needed here. The post-norm result
         # feeds both draft logits and the next recycled hidden state.
-        hidden_states, residual, _, _ = self.mtp_block(positions=positions, hidden_states=hidden_states, residual=None)
+        if skip_post_attn or sample_rows is not None:
+            hidden_states, residual, _, _ = self.mtp_block(
+                positions=positions,
+                hidden_states=hidden_states,
+                residual=None,
+                skip_post_attn=skip_post_attn,
+                post_attn_sample_rows=sample_rows,
+            )
+        else:
+            hidden_states, residual, _, _ = self.mtp_block(
+                positions=positions,
+                hidden_states=hidden_states,
+                residual=None,
+            )
+        if skip_post_attn and residual is None:
+            return hidden_states, hidden_states
         hidden_states, _ = self.shared_head.norm(hidden_states, residual=residual)
+        if sample_rows is not None and hidden_states.shape[0] != num_tokens:
+            full_hidden = hidden_states.new_zeros((num_tokens, hidden_states.shape[-1]))
+            full_hidden.index_copy_(0, sample_rows, hidden_states)
+            hidden_states = full_hidden
         return hidden_states, hidden_states
 
 

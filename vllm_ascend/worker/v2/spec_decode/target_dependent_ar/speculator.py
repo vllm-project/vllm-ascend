@@ -18,7 +18,7 @@
 #
 import logging
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from typing import TYPE_CHECKING, Any
 
@@ -630,6 +630,24 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             attn_metadata = self._get_draft_prefill_metadata(draft_metadata)
         return attn_metadata, slot_mappings
 
+    def _get_single_layer_glm5next_mtp(self):
+        if (
+            getattr(self, "method", None) != "mtp"
+            or getattr(self, "pcp_manager", None) is not None
+            or getattr(self, "dp_size", 1) != 1
+            or getattr(self, "_eplb_dummy_run", False)
+        ):
+            return None
+        raw_model = getattr(self, "model", None)
+        raw_model = getattr(raw_model, "original_model", raw_model)
+        predictor = getattr(raw_model, "model", None)
+        if type(predictor).__name__ != "Glm5NextMultiTokenPredictor" or getattr(predictor, "num_mtp_layers", 0) != 1:
+            return None
+        layers = getattr(predictor, "_mtp_layers", None)
+        if not layers or not hasattr(layers[0], "post_attn_prune_context"):
+            return None
+        return layers[0]
+
     def _prefill(
         self,
         num_reqs: int,
@@ -653,7 +671,13 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         pad_size = getattr(self, "_lmhead_pad_size", None)
         if pad_size is not None and self._eplb_dummy_run:
             num_reqs = min(num_reqs, pad_size)
-        with self._lmhead_pad_size_context(capture_num_reqs=num_reqs):
+        prune_ctx = nullcontext()
+        if cudagraph_runtime_mode == CUDAGraphMode.NONE and num_reqs > 0 and num_tokens > 0:
+            mtp_layer = self._get_single_layer_glm5next_mtp()
+            if mtp_layer is not None and (skip_sample or num_tokens > num_reqs):
+                sample_rows = None if skip_sample else self.last_token_indices[:num_reqs].to(torch.long)
+                prune_ctx = mtp_layer.post_attn_prune_context(skip_sample=skip_sample, sample_rows=sample_rows)
+        with self._lmhead_pad_size_context(capture_num_reqs=num_reqs), prune_ctx:
             # vLLM main forwards `skip_sample` so the drafter KV stays in sync
             # without sampling when num_speculative_tokens == 0.
             super()._prefill(
