@@ -10,7 +10,7 @@ from typing import Any
 
 import torch
 import torch_npu
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_fp8,
@@ -20,6 +20,7 @@ from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
 )
 from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla, sparse_flash_mla_metadata
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.block_table.format_dsa_slots import DSA_SLOT_BLOCK_SIZES, format_dsa_slots
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
 
@@ -184,6 +185,17 @@ class DsaAttnKvPlan:
     def format_dsa_slot_mapping(self, slot_mapping: torch.Tensor, block_size: int | torch.Tensor) -> torch.Tensor:
         if not self.requires_block_offset_slots:
             return slot_mapping
+        if (
+            HAS_TRITON
+            and slot_mapping.device.type == "npu"
+            and slot_mapping.ndim == 1
+            and slot_mapping.is_contiguous()
+            and slot_mapping.dtype in (torch.int32, torch.int64)
+            and isinstance(block_size, int)
+            and block_size in DSA_SLOT_BLOCK_SIZES
+            and get_current_hardware_profile().supports(HardwareCapability.DSA_FUSED_SLOT_FORMAT)
+        ):
+            return format_dsa_slots(slot_mapping, block_size)
         valid = slot_mapping >= 0
         invalid = torch.full_like(slot_mapping, -1)
         block_idx = torch.where(valid, torch.div(slot_mapping, block_size, rounding_mode="floor"), invalid)
