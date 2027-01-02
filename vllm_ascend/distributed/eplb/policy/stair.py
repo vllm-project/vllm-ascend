@@ -18,6 +18,7 @@ from typing import NamedTuple
 import numpy as np
 import numpy.typing as npt
 import torch
+from scipy.optimize import linear_sum_assignment  # type: ignore[import-untyped]
 from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
 
@@ -26,6 +27,7 @@ from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy._stair_process import receive_planner_response, send_planner_request
 
 _MEAN_RATIO_TIE_TOLERANCE = 1e-9
+_RISK_TIE_TOLERANCE = 1e-12
 _PLANNER_THREAD_ENV = {
     "OMP_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
@@ -1091,6 +1093,64 @@ class StairEplbPolicy(AbstractEplbPolicy):
         return None
 
     @staticmethod
+    def _match_placement_ranks(
+        current_has_expert: np.ndarray,
+        placement: np.ndarray,
+        placed_has_expert: np.ndarray,
+        compact_node_ids: np.ndarray,
+        num_nodes: int,
+        cross_node_transfer_limit: int,
+        node_has_expert: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Permute homogeneous ranks to maximize expert overlap with current placement.
+
+        Preserves every rank's exact planned expert set and ``(mean, variance,
+        risk)`` profile. When ``cross_node_transfer_limit`` is finite, ranks are
+        matched independently within each node so cross-node transfer budgets
+        remain invariant. When unlimited, ranks are matched globally to minimize
+        cross-node transfers first, then total remote transfers, preferring the
+        identity permutation on exact ties.
+        """
+        num_ranks, slots_per_rank = placement.shape
+        if num_ranks <= 1:
+            return placement
+
+        current_int: npt.NDArray[np.int64] = current_has_expert.astype(np.int64)
+        placed_int: npt.NDArray[np.int64] = placed_has_expert.astype(np.int64)
+
+        if cross_node_transfer_limit != -1:
+            matched = placement.copy()
+            for node_id in range(num_nodes):
+                node_ranks = np.flatnonzero(compact_node_ids == node_id)
+                if node_ranks.size <= 1:
+                    continue
+                local_overlap = current_int[node_ranks] @ placed_int[node_ranks].T
+                remote_transfers = slots_per_rank - local_overlap
+                n_local = node_ranks.size
+                not_identity = (np.arange(n_local)[:, None] != np.arange(n_local)[None, :]).astype(np.int64)
+                cost = (n_local + 1) * remote_transfers + not_identity
+                _, col_ind = linear_sum_assignment(cost)
+                matched[node_ranks] = placement[node_ranks[col_ind]]
+            return matched
+
+        local_overlap = current_int @ placed_int.T
+        remote_transfers = slots_per_rank - local_overlap
+        not_identity = (np.arange(num_ranks)[:, None] != np.arange(num_ranks)[None, :]).astype(np.int64)
+        w_remote = num_ranks + 1
+        if num_nodes > 1:
+            if node_has_expert is None:
+                node_has_expert = np.zeros((num_nodes, current_has_expert.shape[1]), dtype=bool)
+                np.logical_or.at(node_has_expert, compact_node_ids, current_has_expert)
+            same_node_overlap = (node_has_expert.astype(np.int64) @ placed_int.T)[compact_node_ids]
+            cross_transfers = slots_per_rank - same_node_overlap
+            w_cross = (num_ranks * slots_per_rank + 1) * w_remote
+            cost = w_cross * cross_transfers + w_remote * remote_transfers + not_identity
+        else:
+            cost = w_remote * remote_transfers + not_identity
+        _, col_ind = linear_sum_assignment(cost)
+        return placement[col_ind]
+
+    @staticmethod
     def _align_target_slots(current_placement: np.ndarray, target_placement: np.ndarray) -> np.ndarray:
         """Keep retained experts in their slots and fill gaps by expert ID."""
         aligned = np.full_like(target_placement, -1)
@@ -1220,7 +1280,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
         Mean, variance, and replica counts are ``[experts]``; covariance is
         ``[experts, experts]``. Experts are processed by descending per-replica
         risk. Each replica chooses the legal rank with the lowest updated risk,
-        breaking ties by rank ID. Each partial placement must have a source
+        breaking ties by rank ID (or, when ``rank_transfer_limit == -1``, by
+        preferring ranks and nodes that already hold that expert before rank ID,
+        followed by maximum-overlap bipartite rank matching against the current
+        placement). Each partial placement must have a source
         assignment within the per-rank and cross-node limits. ``None`` means bounded
         backtracking found no legal placement. The first source-feasible choice
         is free; each accepted alternative choice consumes one backtrack.
@@ -1250,6 +1313,23 @@ class StairEplbPolicy(AbstractEplbPolicy):
             constraints = _MigrationConstraints(
                 current_placement, node_ids, expert_sources, migration_feasibility_cache
             )
+        current_has_expert: npt.NDArray[np.bool_] | None = None
+        compact_node_ids: npt.NDArray[np.intp] | None = None
+        num_nodes = 1
+        node_has_expert: npt.NDArray[np.bool_] | None = None
+        if rank_transfer_limit == -1:
+            if constraints is not None:
+                current_has_expert = constraints.current_has_expert
+                compact_node_ids = constraints.compact_node_ids
+                num_nodes = constraints.num_nodes
+            else:
+                current_has_expert = np.zeros((num_ranks, num_experts), dtype=bool)
+                current_has_expert[np.arange(num_ranks)[:, None], current_placement] = True
+                _, compact_node_ids = np.unique(node_ids, return_inverse=True)
+                num_nodes = int(compact_node_ids.max()) + 1
+            if num_nodes > 1:
+                node_has_expert = np.zeros((num_nodes, num_experts), dtype=bool)
+                np.logical_or.at(node_has_expert, compact_node_ids, current_has_expert)
 
         placed_has_expert: npt.NDArray[np.bool_] = np.zeros((num_ranks, num_experts), dtype=bool)
         placement: npt.NDArray[np.int64] = np.full((num_ranks, slots_per_rank), -1, dtype=np.int64)
@@ -1306,18 +1386,46 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 updated_variances = np.maximum(updated_variances, 0.0)
                 updated_means = rank_means[rank_ids] + means[expert] / replicas[expert]
                 updated_risks = updated_means + z_score * np.sqrt(updated_variances)
-                rank_choices = sorted(
-                    (
-                        float(risk),
-                        int(rank_id),
-                        float(updated_mean),
-                        float(updated_variance),
-                        float(updated_scale),
+                if current_has_expert is not None and updated_risks.size:
+                    min_risk = float(updated_risks.min())
+                    risk_tie_limit = min_risk + _RISK_TIE_TOLERANCE * max(1.0, abs(min_risk))
+                    rank_choices = sorted(
+                        (
+                            (
+                                float(risk),
+                                int(rank_id),
+                                float(updated_mean),
+                                float(updated_variance),
+                                float(updated_scale),
+                            )
+                            for risk, rank_id, updated_mean, updated_variance, updated_scale in zip(
+                                updated_risks, rank_ids, updated_means, updated_variances, updated_scales
+                            )
+                        ),
+                        key=lambda choice: (
+                            0 if choice[0] <= risk_tie_limit else 1,
+                            0.0 if choice[0] <= risk_tie_limit else choice[0],
+                            not current_has_expert[choice[1], expert],
+                            False
+                            if node_has_expert is None or compact_node_ids is None
+                            else not node_has_expert[compact_node_ids[choice[1]], expert],
+                            choice[0],
+                            choice[1],
+                        ),
                     )
-                    for risk, rank_id, updated_mean, updated_variance, updated_scale in zip(
-                        updated_risks, rank_ids, updated_means, updated_variances, updated_scales
+                else:
+                    rank_choices = sorted(
+                        (
+                            float(risk),
+                            int(rank_id),
+                            float(updated_mean),
+                            float(updated_variance),
+                            float(updated_scale),
+                        )
+                        for risk, rank_id, updated_mean, updated_variance, updated_scale in zip(
+                            updated_risks, rank_ids, updated_means, updated_variances, updated_scales
+                        )
                     )
-                )
                 decisions.append(_PlacementDecision(rank_choices))
 
             decision = decisions[replica_index]
@@ -1365,6 +1473,16 @@ class StairEplbPolicy(AbstractEplbPolicy):
             rank_id, slot, previous_state = undo_state
             undo_placement(rank_id, slot, previous_state)
 
+        if current_has_expert is not None and compact_node_ids is not None:
+            placement = cls._match_placement_ranks(
+                current_has_expert,
+                placement,
+                placed_has_expert,
+                compact_node_ids,
+                num_nodes,
+                cross_node_transfer_limit,
+                node_has_expert=node_has_expert,
+            )
         aligned_ids = cls._align_target_slots(current_placement, placement)
         return cls._resolve_placement_sources(
             current_placement, aligned_ids, rank_transfer_limit, cross_node_transfer_limit, expert_sources, node_ids
@@ -1381,6 +1499,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
         z_score: float,
         *,
         slots_per_rank: int,
+        current_rank_expert_ids: np.ndarray | None = None,
+        rank_node_ids: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray] | None:
         """Batch greedy LPT placement across replica candidates with unlimited budgets.
 
@@ -1409,6 +1529,24 @@ class StairEplbPolicy(AbstractEplbPolicy):
         base_risks = cls.expert_risk(means, variances, z_score)
         per_replica_risks = base_risks[None, :] / replicas
         expert_orders = np.argsort(-per_replica_risks, axis=1, kind="stable")
+        current_has_expert: npt.NDArray[np.bool_] | None = None
+        compact_node_ids: npt.NDArray[np.intp] | None = None
+        num_nodes = 1
+        node_has_expert: npt.NDArray[np.bool_] | None = None
+        rank_node_has_expert: npt.NDArray[np.bool_] | None = None
+        if current_rank_expert_ids is not None:
+            current_placement = np.asarray(current_rank_expert_ids, dtype=np.int64)
+            current_has_expert = np.zeros((num_ranks, num_experts), dtype=bool)
+            current_has_expert[np.arange(num_ranks)[:, None], current_placement] = True
+            if rank_node_ids is not None:
+                _, compact_node_ids = np.unique(np.asarray(rank_node_ids), return_inverse=True)
+                num_nodes = int(compact_node_ids.max()) + 1
+                if num_nodes > 1:
+                    node_has_expert = np.zeros((num_nodes, num_experts), dtype=bool)
+                    np.logical_or.at(node_has_expert, compact_node_ids, current_has_expert)
+                    rank_node_has_expert = node_has_expert[compact_node_ids]
+            else:
+                compact_node_ids = np.zeros(num_ranks, dtype=np.intp)
         ordered_replicas = np.take_along_axis(replicas, expert_orders, axis=1)
         replica_order: np.ndarray = np.repeat(expert_orders.ravel(), ordered_replicas.ravel()).reshape(
             num_candidates, total_slots
@@ -1462,7 +1600,25 @@ class StairEplbPolicy(AbstractEplbPolicy):
             updated_risks = np.where(valid, updated_means + z_score * np.sqrt(updated_variances), np.inf)
             if np.any(valid & ~dead_end[:, None] & ~np.isfinite(updated_risks)):
                 return None
-            chosen_ranks = np.argmin(updated_risks, axis=1)
+            if current_has_expert is not None:
+                min_risks = np.where(dead_end[:, None], 0.0, updated_risks.min(axis=1, keepdims=True))
+                risk_tie_limits = min_risks + _RISK_TIE_TOLERANCE * np.maximum(1.0, np.abs(min_risks))
+                in_tie = valid & (updated_risks <= risk_tie_limits)
+                owns_expert = current_has_expert[:, experts].T
+                has_local = (in_tie & owns_expert).any(axis=1, keepdims=True)
+                if rank_node_has_expert is not None:
+                    node_owns_expert = rank_node_has_expert[:, experts].T
+                    has_same_node = (in_tie & node_owns_expert).any(axis=1, keepdims=True)
+                    eligible = np.where(
+                        has_local,
+                        in_tie & owns_expert,
+                        np.where(has_same_node, in_tie & node_owns_expert, in_tie),
+                    )
+                else:
+                    eligible = np.where(has_local, in_tie & owns_expert, in_tie)
+                chosen_ranks = np.argmin(np.where(eligible, updated_risks, np.inf), axis=1)
+            else:
+                chosen_ranks = np.argmin(updated_risks, axis=1)
 
             if dead_end.any():
                 active = ~dead_end
@@ -1481,6 +1637,19 @@ class StairEplbPolicy(AbstractEplbPolicy):
             rank_means[active_pairs] = updated_means[active_pairs]
             rank_variances[active_pairs] = updated_variances[active_pairs]
             rank_variance_scales[active_pairs] = updated_scales[active_pairs]
+
+        if current_has_expert is not None and compact_node_ids is not None and num_ranks > 1:
+            for candidate_idx in range(num_candidates):
+                if not dead_end[candidate_idx]:
+                    placement[candidate_idx] = cls._match_placement_ranks(
+                        current_has_expert,
+                        placement[candidate_idx],
+                        placed_has_expert[candidate_idx],
+                        compact_node_ids,
+                        num_nodes,
+                        -1,
+                        node_has_expert=node_has_expert,
+                    )
 
         return placement, dead_end
 
@@ -1814,6 +1983,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 num_ranks,
                 z_score,
                 slots_per_rank=slots_per_rank,
+                current_rank_expert_ids=current_placement,
+                rank_node_ids=node_ids,
             )
             if batched_result is not None:
                 batched_placements, dead_end = batched_result
