@@ -1,0 +1,111 @@
+# Two colocated TP8 ranks. Nightly replaces deployment from the published
+# preset. The commands below also support direct internal-DP SIT runs.
+recipe:
+  hf_id: zai-org/GLM-5.3-Flash
+  hardware: ascend_910b
+  variant: ascend_w8a8
+  deploy_type: multi_node
+  preset: ascend_a2_w8a8_colocated
+
+test_name: GLM-5.3-Flash-W8A8-A2-2N
+model: Eco-Tech/GLM-5.3-Flash-w8a8
+num_nodes: 2
+npu_per_node: 8
+dp_load_balancing: internal
+
+deployment:
+  - envs: &envs
+      SERVER_PORT: "8000"
+      VLLM_SERVER_DEV_MODE: "1"
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      NCCL_SOCKET_IFNAME: "$IFACE_NAME"
+      PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+      HCCL_OP_EXPANSION_MODE: "AIV"
+      HCCL_BUFFSIZE: "1024"
+      VLLM_RPC_TIMEOUT: "3600000"
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "3000"
+      HCCL_EXEC_TIMEOUT: "3600"
+      HCCL_CONNECT_TIMEOUT: "1200"
+      ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+      VLLM_USE_MODELSCOPE: "True"
+    server_cmd: >-
+      vllm serve Eco-Tech/GLM-5.3-Flash-w8a8
+      --seed 1024
+      --safetensors-load-strategy prefetch
+      --trust-remote-code
+      --quantization ascend
+      --enable-expert-parallel
+      --data-parallel-size 2
+      --data-parallel-address $MASTER_IP
+      --host 0.0.0.0
+      --port $SERVER_PORT
+      --api-server-count 1
+      --data-parallel-rpc-port 12321
+      --tensor-parallel-size 8
+      --data-parallel-size-local 1
+      --max-model-len 133120
+      --max-num-seqs 32
+      --max-num-batched-tokens 8192
+      --limit-mm-per-prompt '{"image":1,"video":0}'
+      --gpu-memory-utilization 0.85
+      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,16,32,64,96,128]}'
+      --speculative-config '{"method":"deepseek_mtp","num_speculative_tokens":3,"enforce_eager":true}'
+  - envs: *envs
+    server_cmd: >-
+      vllm serve Eco-Tech/GLM-5.3-Flash-w8a8
+      --seed 1024
+      --safetensors-load-strategy prefetch
+      --trust-remote-code
+      --quantization ascend
+      --enable-expert-parallel
+      --data-parallel-size 2
+      --data-parallel-address $MASTER_IP
+      --data-parallel-start-rank 1
+      --host 0.0.0.0
+      --port $SERVER_PORT
+      --data-parallel-rpc-port 12321
+      --tensor-parallel-size 8
+      --data-parallel-size-local 1
+      --max-model-len 133120
+      --max-num-seqs 32
+      --max-num-batched-tokens 8192
+      --limit-mm-per-prompt '{"image":1,"video":0}'
+      --gpu-memory-utilization 0.85
+      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,16,32,64,96,128]}'
+      --speculative-config '{"method":"deepseek_mtp","num_speculative_tokens":3,"enforce_eager":true}'
+      --headless
+
+# Collect throughput on A2 before setting a regression baseline.
+benchmarks:
+  warmup: &warmup
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K_prefix100_in16384_bs500_GLM5_3_flash_w8a8
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 4
+    max_out_len: 128
+    batch_size: 2
+    request_rate: 0
+  reset_before_perf: &reset
+    case_type: curl_cmd
+    cmds:
+      - curl -fsS -X POST http://127.0.0.1:$SERVER_PORT/reset_prefix_cache
+  decode_16k:
+    <<: *warmup
+    num_prompts: 64
+    max_out_len: 1024
+    batch_size: 16
+  reset_before_accuracy: *reset
+  acc_aime2025:
+    case_type: accuracy
+    dataset_path: vllm-ascend/aime2025
+    request_conf: vllm_api_general_chat
+    dataset_conf: aime2025/aime2025_gen_0_shot_chat_prompt
+    max_out_len: 131072
+    batch_size: 32
+    temperature: 1.0
+    top_p: 0.95
+    # Reuse the GLM-5.3-Flash W8A8 full-model accuracy target.
+    baseline: 95
+    threshold: 10
