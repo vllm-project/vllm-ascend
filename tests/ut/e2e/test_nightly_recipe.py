@@ -78,6 +78,37 @@ class TestNightlyRecipe(unittest.TestCase):
         self.assertEqual(case["benchmarks"], {"perf": {"baseline": 90}})
         self.assertEqual(self.config["test_cases"][0]["server_cmd"], ["--old-arg"])
 
+    def test_single_node_recipe_applies_extra_env(self) -> None:
+        self.config["recipe"]["extra_env"] = {
+            "VLLM_CACHE_ROOT": "/tmp/vllm_cache",
+            "HCCL_BUFFSIZE": "2048",
+        }
+        config = nightly_recipe.apply_render(self.config, self.render)
+        self.assertEqual(
+            config["test_cases"][0]["envs"],
+            {
+                "HCCL_BUFFSIZE": "2048",
+                "OMP_PROC_BIND": "false",
+                "VLLM_CACHE_ROOT": "/tmp/vllm_cache",
+                "SERVER_PORT": "DEFAULT_PORT",
+            },
+        )
+        self.assertEqual(self.render["env"], {"HCCL_BUFFSIZE": "512", "OMP_PROC_BIND": "false"})
+        self.assertEqual(self.config["test_cases"][0]["envs"]["HCCL_BUFFSIZE"], "1024")
+        self.assertNotIn("VLLM_CACHE_ROOT", self.config["test_cases"][0]["envs"])
+
+    def test_single_node_recipe_empty_extra_env_preserves_defaults(self) -> None:
+        expected = nightly_recipe.apply_render(self.config, self.render)["test_cases"]
+        self.config["recipe"]["extra_env"] = {}
+        self.assertEqual(nightly_recipe.apply_render(self.config, self.render)["test_cases"], expected)
+
+    def test_single_node_recipe_rejects_invalid_extra_env(self) -> None:
+        for extra_env in (["A=B"], {"INVALID-KEY": "value"}, {1: "value"}, {"CACHE_PATH": 1}, None):
+            with self.subTest(extra_env=extra_env):
+                self.config["recipe"]["extra_env"] = extra_env
+                with self.assertRaisesRegex(ValueError, "extra_env"):
+                    nightly_recipe.apply_render(self.config, self.render)
+
     def test_renderer_fallback_is_rejected(self) -> None:
         self.render["selection"]["adjusted"] = [{"param": "hardware"}]
         with self.assertRaisesRegex(ValueError, "selection"):
