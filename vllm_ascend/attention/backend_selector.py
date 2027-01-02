@@ -53,7 +53,10 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
             model_tag == "dflash_head"
             and target_text_config is not None
             and target_text_config.model_type in ("glm_moe_dsa", "glm5_next_text", "qwen4_exp", "qwen4_exp_text")
-            and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+            and any(
+                arch in (spec.draft_model_config.architectures or ())
+                for arch in ("DFlash2DraftModel", "DFlash2Qwen4DMTPDraftModel")
+            )
         )
     if spec.method == "dspark":
         supported_target_architectures = _MINIMAX_M3_ARCHITECTURES | {"GlmMoeDsaForCausalLM"}
@@ -382,6 +385,10 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
         return False
     # DFlash keeps the target model config while loading the draft.
     spec = config.speculative_config
+    if getattr(spec, "custom_method", None) == "dmtp":
+        from vllm_ascend.models import is_dmtp_draft
+
+        return backends.model_tag in ("backbone", "dflash_head", "dmtp_native_mtp") and is_dmtp_draft(spec)
     draft_architectures = {"DFlash2DraftModel", "LiLiCorrDraftModel"}
     return (
         backends.model_tag in ("backbone", "dflash_head")

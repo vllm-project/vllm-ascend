@@ -313,12 +313,25 @@ def prepare_model_prerequisites(vllm_config: VllmConfig) -> None:
     _normalize_mistral_large4_kv_cache_dtype(vllm_config)
 
 
+def _validate_dmtp_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    from vllm_ascend.models import is_dmtp_draft
+
+    spec = vllm_config.speculative_config
+    if getattr(spec, "custom_method", None) == "dmtp" or is_dmtp_draft(spec):
+        from vllm_ascend.worker.v2.spec_decode.dmtp.config import validate_dmtp_engine_config
+
+        validate_dmtp_engine_config(vllm_config)
+        if ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
+            raise ValueError("DMTP requires the standard tensor-parallel LM head.")
+
+
 def validate_model_constraints(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
     """Validation hook: run read-only model-specific checks without mutating ``vllm_config``."""
     validate_model_config(vllm_config, ascend_config)
     _validate_indexer_pp_config(vllm_config)
     _validate_deepseek_v4_tp_config(vllm_config)
     _validate_engram_config(vllm_config)
+    _validate_dmtp_config(vllm_config, ascend_config)
 
 
 def apply_model_overrides(vllm_config: VllmConfig) -> None:

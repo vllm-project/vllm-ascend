@@ -237,7 +237,9 @@ def _install_qwen4_exp_speculative_patch() -> None:
         spec_config = getattr(vllm_config, "speculative_config", None)
         draft_model_config = getattr(spec_config, "draft_model_config", None)
         draft_architectures = getattr(draft_model_config, "architectures", None) or ()
-        is_dflash2 = getattr(spec_config, "method", None) == "dflash" and "DFlash2DraftModel" in draft_architectures
+        is_dflash2 = getattr(spec_config, "method", None) == "dflash" and any(
+            arch in draft_architectures for arch in ("DFlash2DraftModel", "DFlash2Qwen4DMTPDraftModel")
+        )
         if not is_dflash2:
             _upstream(vllm_config)
             return
@@ -287,3 +289,16 @@ def _install_draft_aux_hidden_state_forwarding() -> None:
 if vllm_version_is("0.36.0"):
     _install_qwen4_exp_speculative_patch()
     _install_draft_aux_hidden_state_forwarding()
+
+
+def _install_dmtp_config() -> None:
+    # TODO: Remove when vllm-project/vllm#71185 exposes a platform config
+    # hook. The public registration API rejects an existing method name.
+    # Replace only the upstream lazy entry, leaving other plugins untouched.
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import _CUSTOM_CONFIGS
+
+    if _CUSTOM_CONFIGS.get("dmtp") == "vllm.v1.worker.gpu.spec_decode.dmtp.config.DMTPSpeculatorConfig":
+        _CUSTOM_CONFIGS["dmtp"] = "vllm_ascend.worker.v2.spec_decode.dmtp.config.AscendDMTPSpeculatorConfig"
+
+
+_install_dmtp_config()

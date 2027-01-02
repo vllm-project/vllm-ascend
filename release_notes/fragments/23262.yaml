@@ -1,0 +1,10 @@
+pr: 23262
+entries:
+  - category: feature
+    hardware: [A2, A3, A5]
+    text: >-
+      Added experimental DMTP speculative decoding for Qwen3.6-27B,
+      Qwen3.8-27B and Qwen4-35B-A3B with a matching BF16 draft.
+      Use vLLM PR #71185 and set `method` to `dmtp` in
+      `--speculative-config`. Set `num_speculative_tokens` from 1 to 7
+      to select how many candidates the target verifies.

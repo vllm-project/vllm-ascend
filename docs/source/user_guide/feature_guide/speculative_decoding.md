@@ -22,6 +22,7 @@ vLLM Ascend follows upstream vLLM's **speculator-verifier** architecture for spe
 | [`eagle`](#eagle) | A matching EAGLE checkpoint |
 | [`eagle3`](#eagle-3) | A matching EAGLE-3 checkpoint |
 | [`mtp`](#mtp) | Multi-Token Prediction weights built into the target or supplied by a matching assistant checkpoint |
+| [`dmtp`](#dmtp-experimental) | A supported Qwen target with native MTP weights and a matching DMTP draft |
 | [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), [DSpine](#dspine), or [XPress](#xpress) checkpoint |
 | [`dspark`](#dspark) | A matching DSpark checkpoint |
 | [`draft_model`](#standalone-draft-model) | A compatible standalone draft LLM with the same vocabulary size |
@@ -329,6 +330,84 @@ For a target that uses an assistant, such as Gemma 4, set `model` in the
 
     DeepSeek checkpoints with one MTP prediction layer reuse it for longer
     drafts. Start with `K=1` and check accuracy and throughput before increasing it.
+
+#### DMTP (experimental)
+
+DMTP combines the target's native MTP layer with a separate DFlash2 draft.
+Use the matching model pair and the shared KV cache implementation from
+[vLLM PR #71185](https://github.com/vllm-project/vllm/pull/71185).
+Until that PR merges, apply its changes to the vLLM revision in
+`.github/vllm-main-verified.commit` before installing vLLM and vLLM Ascend.
+The following commands assume sibling source checkouts.
+
+```bash
+cd vllm
+git switch --detach "$(cat ../vllm-ascend/.github/vllm-main-verified.commit)"
+curl -fL https://github.com/vllm-project/vllm/pull/71185.diff -o ../dmtp.diff
+git apply --check ../dmtp.diff
+git apply ../dmtp.diff
+```
+
+| Target | DMTP checkpoint | Draft architecture |
+| --- | --- | --- |
+| Qwen3.6-27B | [Piggy12/Qwen3.6-27B-DMTP](https://huggingface.co/Piggy12/Qwen3.6-27B-DMTP) | T1 residual |
+| Qwen3.8-27B | [Piggy12/Qwen3.8-27B-DMTP](https://huggingface.co/Piggy12/Qwen3.8-27B-DMTP) | Low-rank T1 residual |
+| Qwen4-35B-A3B | [Piggy12/Qwen4-35B-A3B-dmtp](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) | Four hyper-connection streams and a low-rank T1 residual |
+
+The native layer predicts T1 from the target's hidden states. The block draft
+receives the last emitted token, T1 and six masks. It uses a learned residual
+from the native layer to condition T1. The target verifies the first
+`num_speculative_tokens` candidates. Choose a fixed value from 1 to 7.
+Smaller values still run the full eight-row draft forward because attention is
+bidirectional. The Qwen4 checkpoint counts the anchor in its block total,
+so it also offers seven candidates.
+
+Use BF16 compute and KV cache, matching target and draft TP sizes, and one
+rank each for PP, DP, PCP and DCP. The target checkpoint must contain its
+native `mtp.*` weights. The draft must be unquantized. Standard verification
+supports greedy and random target sampling. KV transfer and LoRA are unsupported.
+The requested context must fit the draft's effective position limit after
+vLLM applies the target's RoPE cache override.
+
+For Qwen3.6 or Qwen3.8, use eager execution or install a compatible
+`flash_attn_npu_3` on supported hardware for graph execution.
+
+```bash
+vllm serve Qwen/Qwen3.6-27B \
+  --tensor-parallel-size 2 --dtype bfloat16 --language-model-only \
+  --no-async-scheduling --no-enable-prefix-caching \
+  --max-model-len 3072 --max-num-seqs 4 --enforce-eager \
+  --speculative-config '{"method":"dmtp","model":"Piggy12/Qwen3.6-27B-DMTP","num_speculative_tokens":7}'
+```
+
+To try a Qwen3-family Ascend W8A8 target, use its local checkpoint, pass
+`--quantization ascend` and opt in through `speculator_options`. The main
+model and its native MTP layer must use compatible ModelSlim weights.
+Check greedy output and acceptance against the same quantized target with
+speculative decoding disabled. This path is experimental.
+
+```bash
+--speculative-config '{"method":"dmtp","model":"Piggy12/Qwen3.8-27B-DMTP","num_speculative_tokens":3,"speculator_options":{"allow_quantized_target":true}}'
+```
+
+For Qwen4-35B-A3B on Ascend 950, use text inputs and the original draft
+configuration. The plugin recognizes the dual-anchor residual and selects
+the `hc_mix` hidden states. The native predictor uses QSA. Use
+`--enforce-eager` or the following decode-only graph settings.
+
+```bash
+vllm serve /path/to/Qwen4-35B-A3B \
+  --tensor-parallel-size 2 --dtype bfloat16 --language-model-only --tokenizer-mode qwen4 \
+  --no-async-scheduling --no-enable-prefix-caching --mamba-ssm-cache-dtype bfloat16 \
+  --max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 2 \
+  --compilation-config '{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2]}' \
+  --speculative-config '{"method":"dmtp","model":"Piggy12/Qwen4-35B-A3B-dmtp","num_speculative_tokens":7}'
+```
+
+Check `vllm:spec_decode_num_accepted_tokens_per_pos` for acceptance beyond
+T1. For a throughput comparison, use the same requests, target, hardware,
+scheduling and graph settings after warmup. The mean acceptance length is
+`1 + accepted_tokens / num_drafts` over the measured requests.
 
 #### DFlash
 

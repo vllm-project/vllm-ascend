@@ -357,6 +357,18 @@
 #    Future Plan:
 #       Remove this wrapper when support for vLLM 0.36.0 ends.
 #
+#   5. `vllm.v1.worker.gpu.spec_decode.speculator_config._CUSTOM_CONFIGS["dmtp"]`
+#    Why:
+#       The native Qwen4 predictor, verification prefixes and an optional
+#       quantized Qwen3 target need model-specific validation before loading.
+#    How:
+#       Replace only the community DMTP lazy entry with an Ascend subclass.
+#       The public registry rejects re-registering an existing method.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/71185
+#    Future Plan:
+#       Remove the substitution once upstream provides a platform config hook.
+#
 # * Worker Patch:
 # ========#
 # Entries are listed in alphabetical order by file name.

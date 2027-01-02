@@ -317,6 +317,17 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=with_qwen_moe_quantization(vllm_config), prefix=prefix)
         self._head_parallel_group = head_parallel_group
+        if (
+            getattr(getattr(vllm_config, "speculative_config", None), "custom_method", None) == "dmtp"
+            and get_pp_group().is_last_rank
+        ):
+            # The upstream backbone allocates the pre-mixer feedback buffer only
+            # for method="mtp". DMTP needs the same four streams alongside its taps.
+            self._mtp_hidden_buffer = torch.empty(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                self.config.hc_count * self.config.hidden_size,
+                dtype=vllm_config.model_config.dtype,
+            )
         if vllm_version_is("0.36.0"):
             # v0.36.0 has no aux tap API; resolve the DFlash2/DSpark source so
             # the local forward can capture the requested HC state.

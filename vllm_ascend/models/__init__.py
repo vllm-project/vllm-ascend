@@ -1,4 +1,7 @@
+from functools import cache
 from importlib import import_module
+from importlib.util import find_spec
+from typing import TYPE_CHECKING
 
 # Keep scheduler-side layout selection independent of the model's device code.
 _KV_TRANSFER_ADAPTERS = {
@@ -18,6 +21,36 @@ def configure_kv_transfer(config) -> None:
             if module := _KV_TRANSFER_ADAPTERS.get(name):
                 import_module(module, __name__).configure(config)
                 return
+
+
+if TYPE_CHECKING:
+    from vllm.config import SpeculativeConfig
+
+
+@cache
+def _dmtp_architectures() -> tuple[str, ...]:
+    # Keep the plugin usable with vLLM revisions that predate DMTP.
+    if find_spec("vllm.v1.worker.gpu.spec_decode.dmtp") is None:
+        return ()
+    from vllm.v1.worker.gpu.spec_decode.dmtp import config
+
+    # Earlier DMTP revisions only had the singular DMTP_ARCHITECTURE and
+    # lacked the native predictor API required by this adapter.
+    return getattr(config, "DMTP_ARCHITECTURES", ())
+
+
+QWEN4_DMTP_ARCHITECTURE = "DFlash2Qwen4DMTPDraftModel"
+
+
+def is_dmtp_draft(spec: "SpeculativeConfig | None") -> bool:
+    draft = getattr(spec, "draft_model_config", None)
+    if draft is None or not _dmtp_architectures():
+        return False
+    architectures = draft.architectures or ()
+    if any(arch in architectures for arch in (*_dmtp_architectures(), QWEN4_DMTP_ARCHITECTURE)):
+        return True
+    layout = getattr(getattr(draft, "hf_config", None), "dflash_config", None) or {}
+    return "DFlash2DraftModel" in architectures and bool(layout.get("use_hc") and layout.get("mtp_t1_residual"))
 
 
 def register_model():
@@ -163,6 +196,10 @@ def register_model():
         "DFlash2DraftModel",
         "vllm_ascend.models.qwen3_dflash2:DFlash2Qwen3ForCausalLM",
     )
+    if _dmtp_architectures():
+        ModelRegistry.register_model(QWEN4_DMTP_ARCHITECTURE, "vllm_ascend.models.qwen4_exp.dmtp:Qwen4DMTPForCausalLM")
+    for architecture in _dmtp_architectures():
+        ModelRegistry.register_model(architecture, "vllm_ascend.models.qwen3_dmtp:Qwen3DMTPForCausalLM")
     ModelRegistry.register_model(
         "DSpineDraftModel",
         "vllm_ascend.models.qwen3_dspine:AscendDSpineQwen3ForCausalLM",

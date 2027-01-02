@@ -403,8 +403,9 @@ def _build_inputs(case, device):
 def _build_reference(data, case):
     sample_from_anchor = case.get("sample_from_anchor", False)
     sample_off = 0 if sample_from_anchor else 1
-    expected_steps = case["num_query_per_req"] - sample_off
-    assert case["num_speculative_steps"] == expected_steps
+    # DMTP may verify just a prefix of the full bidirectional block.
+    available_steps = case["num_query_per_req"] - sample_off
+    assert 0 < case["num_speculative_steps"] <= available_steps
 
     num_reqs = case.get("num_reqs_override", data.input_batch.num_reqs)
     max_num_reqs = case["max_num_reqs"]
@@ -594,6 +595,31 @@ def _run_case(case):
     prepare_dflash_inputs_triton(*_impl_args(data, case))
     _validate_outputs(data, case, _build_reference(data, case))
     _cleanup()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("k", [1, 3, 5, 7])
+def test_terminal_dmtp_block(k):
+    # The checkpoint always drafts eight input slots. Only k sample rows
+    # belong to each request, and positions past the limit must skip KV writes.
+    _run_case(
+        {
+            "name": "terminal_dmtp_block",
+            "req_lens": [1, 1],
+            "position_starts": [60, 13],
+            "idx_mapping": [1, 0],
+            "max_num_reqs": 3,
+            "max_num_tokens": 24,
+            "max_model_len": 64,
+            "block_size": 8,
+            "num_query_per_req": 8,
+            "num_speculative_steps": k,
+            "parallel_drafting_token_id": 248070,
+        }
+    )
 
 
 @pytest.mark.skipif(

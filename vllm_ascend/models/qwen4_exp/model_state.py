@@ -241,6 +241,10 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
         drafter = getattr(runner, "speculator", None) or getattr(runner, "drafter", None)
         draft_model = getattr(drafter, "model", None)
+        # DMTP keeps its native QSA predictor separate from the DFlash2 head.
+        native = getattr(drafter, "native_mtp", None)
+        if native is not None:
+            draft_model = native.model
         if isinstance(draft_model, nn.Module):
             from .qsa import AscendQwen4ExpQSAAttention
 
