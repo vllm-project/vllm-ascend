@@ -385,6 +385,47 @@ def test_registration_merges_live_ranges_without_bridging_holes(monkeypatch, ran
     assert communicator._storage_refs == []
 
 
+def test_registration_splits_merged_ranges_at_ipc_heap_boundary(monkeypatch):
+    session = _bare_session(monkeypatch)
+    mib = 1 << 20
+    boundary = 1 << 30
+    tensors = [
+        _Tensor(boundary - 2 * mib, session._device, nbytes=2 * mib),
+        _Tensor(boundary, session._device, nbytes=70 * mib),
+    ]
+    session._register_tensor_segments(tensors)
+    assert [(d.addr, d.len) for d in session._engine.registered] == [
+        (boundary - 2 * mib, 2 * mib),
+        (boundary, 70 * mib),
+    ]
+    session.close()
+
+
+def test_registration_checks_limit_after_heap_split(monkeypatch):
+    session = _bare_session(monkeypatch)
+    monkeypatch.setattr(eplb_communicator, "_HIXL_MAX_REGISTERED_REGIONS", 1)
+    with pytest.raises(ValueError, match="2.*maximum is 1"):
+        session._register_tensor_segments([_Tensor((1 << 30) - 16, session._device, nbytes=32)])
+    assert not session._engine.registered
+    session.close()
+
+
+def test_hixl_read_splits_at_both_ipc_heap_boundaries(monkeypatch):
+    session = _bare_session(monkeypatch)
+    session._remote_engines = {1: "peer"}
+    boundary = 1 << 30
+    local, remote = boundary - 512, 2 * boundary - 256
+    session._start_transfers({1: [(local, remote, 1024)]})
+    [(peer, operation, reads)] = session._engine.transfers
+    assert (peer, operation) == ("peer", session._hixl.TransferOp.READ)
+    assert [(d.local_addr, d.remote_addr, d.len) for d in reads] == [
+        (local, remote, 256),
+        (local + 256, remote + 256, 256),
+        (local + 512, remote + 512, 512),
+    ]
+    session.close()
+
+
 @pytest.mark.parametrize("region_count", [4000, 4001])
 def test_registration_region_limit_is_checked_before_any_backend_call(monkeypatch, region_count):
     session = _bare_session(monkeypatch)
