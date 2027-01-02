@@ -994,6 +994,14 @@ def _normalize_sleep_backend(model_config) -> None:
             "Only the in-tree camem backend is supported on Ascend; third-party backends are not supported yet."
         )
 
+    from vllm.device_allocator.alloc_conf import EXPANDABLE_SEGMENTS, conf_flag_enabled
+
+    if conf_flag_enabled(os.getenv("PYTORCH_NPU_ALLOC_CONF", ""), EXPANDABLE_SEGMENTS):
+        logger.info_once(
+            "Expandable segments are configured for the default NPU pool. "
+            "torch_npu automatically skips them for CaMem private pools."
+        )
+
 
 def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
     """

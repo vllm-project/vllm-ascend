@@ -35,9 +35,8 @@ vllm serve Qwen/Qwen3-0.6B \
     --additional-config '{"rl_config": {"enabled": true}}'
 ```
 
-The master switch applies the common RL defaults: it disables FRACTAL_NZ,
-enables the development endpoints, and removes `expandable_segments` from
-`PYTORCH_NPU_ALLOC_CONF`. The optional fields are:
+The master switch disables FRACTAL_NZ and enables the development endpoints.
+Use the following fields to customize RL mode.
 
 | Field | When to enable it |
 | --- | --- |
@@ -101,6 +100,23 @@ curl -X POST "http://127.0.0.1:8000/wake_up?tags=weights"
 curl -X POST "http://127.0.0.1:8000/wake_up?tags=kv_cache"
 ```
 
+To use expandable segments with sleep mode, set
+`PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` and leave
+`rl_config.sleep_mode_extra_cleanup` at its default value of `false`.
+Use comma-separated `key:value` pairs without spaces.
+
+This feature relies on [Ascend/pytorch !51189](https://gitcode.com/Ascend/pytorch/pull/51189).
+Use the torch-npu version pinned by vLLM Ascend.
+The default NPU pool can use expandable segments.
+CaMem private pools remain non-expandable.
+
+Without sleep mode, RL initialization still removes
+`expandable_segments` before the platform applies its allocator defaults.
+
+If RL mode is disabled, set `--additional-config '{"weight_nz_mode": 0}'`
+to wake up model weights. RL mode sets this automatically. KV-cache-only
+wake-ups do not require this setting.
+
 To release HCCL process groups and ACL graph workspaces as well, enable extra
 cleanup:
 
@@ -111,11 +127,11 @@ vllm serve Qwen/Qwen3-0.6B \
     --additional-config '{"rl_config": {"enabled": true, "sleep_mode_extra_cleanup": true}}'
 ```
 
-Extra cleanup reduces sleep-time NPU memory use, but HCCL groups must be
-restored and ACL graphs must be recaptured during wake-up. RL mode removes
-`expandable_segments` from `PYTORCH_NPU_ALLOC_CONF` because it is incompatible
-with the sleep-mode memory pool. The former top-level
-`enable_sleep_mode_extra_cleanup` option has been removed.
+Extra cleanup reduces sleep-time NPU memory use. On wake-up, vLLM must
+restore HCCL process groups and recapture ACL graphs. To avoid graph
+recapture failures, RL mode removes `expandable_segments` from
+`PYTORCH_NPU_ALLOC_CONF` when extra cleanup is enabled.
+The former top-level `enable_sleep_mode_extra_cleanup` option has been removed.
 
 ### Weight transfer
 
@@ -935,7 +951,7 @@ The output tokens will always be `[15, 284, 1026, 374]`. The logprobs reflect th
 
 | Setting | When to use it | Purpose |
 | --- | --- | --- |
-| `rl_config.enabled=true` | All RL deployments | Apply RL defaults: disable NZ, enable development endpoints, and remove `expandable_segments` |
+| `rl_config.enabled=true` | All RL deployments | Disable NZ and enable development endpoints |
 | `--enable-sleep-mode` | Trainer and rollout engine share NPUs | Enable the CaMemAllocator memory pool |
 | `VLLM_WORKER_MULTIPROC_METHOD=spawn` | Sleep mode | Use the supported worker start method |
 | `rl_config.sleep_mode_extra_cleanup=true` | Optional for sleep mode | Release HCCL and ACL graph resources at the cost of slower wake-up |

@@ -1,0 +1,8 @@
+pr: 27994
+entries:
+  - category: feature
+    text: >-
+      With `--enable-sleep-mode`, you can now set
+      `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` for the default NPU pool.
+      CaMem private pools remain non-expandable.
+      Leave `rl_config.sleep_mode_extra_cleanup` disabled to use this feature.
