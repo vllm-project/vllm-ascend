@@ -157,7 +157,7 @@ def drive(worker, predicate):
 
 def wait_for_writes(worker):
     while worker._pending_sends:
-        _, pending = wait([future for _, future in worker._pending_sends], timeout=3)
+        _, pending = wait(worker._pending_sends, timeout=3)
         assert not pending
         # The next step collects completed WRITEs and submits any deferred tail.
         worker.wait_for_save()
@@ -326,7 +326,7 @@ def test_save_uses_registered_cache_name_only_for_rotating_layers(worker, monkey
     if shared:
         worker.wait_for_layer_reuse(0)
         worker.engine.batch_transfer_sync_write.assert_called_once()
-        ((batch, _),) = worker._pending_sends
+        ((_, batch),) = worker._pending_sends.values()
         assert batch.layer_name == owner and batch.requests[0].end_token == 4
     else:
         worker.engine.batch_transfer_sync_write.assert_not_called()
@@ -721,7 +721,7 @@ def test_multi_connector_drains_write_and_only_reports_cancelled_requests(worker
     worker.start_load_kv(source_meta(0, 8))
     worker.save_kv_layer("model.layers.0.attn")
     drive(worker, lambda: bool(worker._pending_sends))
-    write = worker._pending_sends[0][1]
+    write = next(iter(worker._pending_sends))
     monkeypatch.setattr(push_worker, "wait_futures", observe_wait)
     with ThreadPoolExecutor(max_workers=1) as executor:
         save = executor.submit(worker.wait_for_save)
@@ -830,7 +830,7 @@ def test_done_batch_does_not_wait_for_unrelated_writes(worker, write_error):
     slow: Future = Future()
     ids = np.array([1], dtype=np.uint64)
     worker._reqs_send_state = {}
-    worker._pending_sends = []
+    worker._pending_sends = {}
     for names, future in [(("a", "b"), shared), (("slow",), slow)]:
         requests = []
         for name in names:
@@ -842,7 +842,7 @@ def test_done_batch_does_not_wait_for_unrelated_writes(worker, write_error):
             worker._reqs_send_state[name] = state
             requests.append(push_worker.LayerTransferRequest(name, ids, ids, 0, 8))
         batch = push_worker.LayerTransferBatch("layer", (0, 0, 0), remote_metadata(), tuple(requests), None, (0, 0, 1))
-        worker._pending_sends.append((batch, future))
+        worker._pending_sends[future] = "d", batch
     try:
         worker._send_completions()
         a, b, slow_dest = [worker._reqs_send_state[name].destinations[(0, 0, 0)] for name in ("a", "b", "slow")]
@@ -1529,8 +1529,8 @@ def test_last_layer_flushes_backlog_after_metadata_arrives(worker, monkeypatch):
     worker.get_transfer_results()
     assert not worker.engine.batch_transfer_sync_write.called
     worker.save_kv_layer(next_layer)
-    assert {batch.layer_name for batch, _ in worker._pending_sends} == {attention, indexer, next_layer}
-    for batch, future in worker._pending_sends:
+    assert {batch.layer_name for _, batch in worker._pending_sends.values()} == {attention, indexer, next_layer}
+    for future in worker._pending_sends:
         future.result(timeout=3)
     state.destinations[(0, 0, 0)].completion.result(timeout=3)
     assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
@@ -1644,11 +1644,18 @@ def test_busy_engine_defers_middle_layer_but_last_layer_submits(worker, monkeypa
     try:
         worker.save_kv_layer(first)
         assert entered.wait(3)
+        outstanding = next(iter(worker._pending_sends))
+        poll = Mock(wraps=outstanding.done)
+        monkeypatch.setattr(outstanding, "done", poll)
+        lookup = Mock(wraps=destination.metadata_future.result)
+        monkeypatch.setattr(destination.metadata_future, "result", lookup)
         worker.save_kv_layer(middle)
-        assert [batch.layer_name for batch, _ in worker._pending_sends] == [first]
+        poll.assert_not_called()
+        assert [batch.layer_name for _, batch in worker._pending_sends.values()] == [first]
         worker.save_kv_layer(last)
+        lookup.assert_not_called()
         assert last_written.wait(3)
-        assert {batch.layer_name for batch, _ in worker._pending_sends} == {first, middle, last}
+        assert {batch.layer_name for _, batch in worker._pending_sends.values()} == {first, middle, last}
         assert destination.completion is not None
         assert not destination.completion.done()
         worker._send_done.assert_not_called()
@@ -1662,7 +1669,7 @@ def test_busy_engine_defers_middle_layer_but_last_layer_submits(worker, monkeypa
     worker.wait_for_save()
     worker.wait_for_save()
     assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
-    assert not worker._sending_futures
+    assert not worker._inflight_writes
     worker._send_done.assert_called_once()
 
 
@@ -1692,13 +1699,12 @@ def test_busy_engine_does_not_block_another_engine(worker, monkeypatch):
         state.destinations[(0, 0, 0)].metadata_future.result(timeout=3)
     first, middle, _ = worker.transfer_metadata.layer_names
     try:
-        worker.save_kv_layer(first)
-        assert entered.wait(3)
-        for future in worker._sending_futures["other"]:
-            future.result(timeout=3)
-        worker.save_kv_layer(middle)
-        for future in worker._sending_futures["other"]:
-            future.result(timeout=3)
+        for layer in (first, middle):
+            worker.save_kv_layer(layer)
+            assert entered.wait(3)
+            for future, (engine_id, _) in worker._pending_sends.items():
+                if engine_id == "other":
+                    future.result(timeout=3)
         assert any(
             call.args[1:] == ([2224], [20640], [64]) for call in worker.engine.batch_transfer_sync_write.call_args_list
         )

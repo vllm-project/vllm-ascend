@@ -283,6 +283,8 @@ class SendReqInfo:
     report_finished_sending: bool = True
     error: str | None = None
     done_executor_address: str | None = None
+    # All ranks of one destination normally share the same discovery Future.
+    resolved_metadata: tuple[Future, MooncakeTransferMetadataGroups] | None = None
 
 
 @dataclass
@@ -307,8 +309,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self._pending_completions: SizedDict = SizedDict(max_size=16000)
         self._reqs_send_state: dict[str, SendReqInfo] = {}
         self._prefilling_request_ids: tuple[str, ...] = ()
-        self._pending_sends: list[tuple[LayerTransferBatch, Future]] = []
-        self._sending_futures: dict[str, list[Future]] = {}
+        self._pending_sends: dict[Future, tuple[str, LayerTransferBatch]] = {}
+        self._write_results: queue.SimpleQueue[Future] = queue.SimpleQueue()
+        self._shared_writes: dict[int, set[Future]] = {}
+        self._shared_writes_lock = threading.Lock()
+        self._inflight_writes: dict[str, int] = {}
         # Rotating cache entry name -> stage-local layer index.
         self._shared_layer_indices: dict[str, int] = {}
         layout = get_layerwise_reuse_layout(kv_cache_config) if self.kv_transfer_config.is_kv_producer else None
@@ -1110,11 +1115,29 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         wait_for_metadata: bool = False,
     ) -> None:
         """Collect WRITE results and submit ready layers; never send DONE here."""
-        pending = []
-        for batch, future in self._pending_sends:
-            if not future.done():
-                pending.append((batch, future))
+        # Future waiters can wake before callbacks run. Check all WRITEs at
+        # forced handoffs and at step boundaries before releasing buffers.
+        if (finish_step or force or wait_for_metadata) and self._pending_sends:
+            for future in self._pending_sends:
+                if future.done():
+                    self._write_results.put(future)
+        # Only this thread consumes results and mutates request state. A late
+        # callback may publish a WRITE already collected at a boundary.
+        while not self._write_results.empty():
+            future = self._write_results.get_nowait()
+            pending = self._pending_sends.pop(future, None)
+            if pending is None:
                 continue
+            engine_id, batch = pending
+            remaining = self._inflight_writes[engine_id] - 1
+            if remaining:
+                self._inflight_writes[engine_id] = remaining
+            else:
+                del self._inflight_writes[engine_id]
+            slot = self._shared_layer_indices.get(batch.layer_name)
+            if slot is not None:
+                with self._shared_writes_lock:
+                    self._shared_writes[slot].remove(future)
             try:
                 error = future.result()
             except Exception as exc:
@@ -1131,12 +1154,6 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     state.error = error
                 else:
                     destination.sent_tokens[batch.layer_name] = req.end_token
-        self._pending_sends = pending
-        self._sending_futures = {
-            engine_id: unfinished
-            for engine_id, futures in self._sending_futures.items()
-            if (unfinished := [future for future in futures if not future.done()])
-        }
         batches: dict[
             tuple[str, WorkerRank, str, int, int],
             tuple[MooncakeTransferMetadataGroups, Any, TransferPartition, list[LayerTransferRequest]],
@@ -1157,7 +1174,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             if state.error or state.metadata is None:
                 continue
             assert state.consumer_engine_id is not None
-            if not (finish_step or force) and state.consumer_engine_id in self._sending_futures:
+            if not (finish_step or force) and state.consumer_engine_id in self._inflight_writes:
                 continue
             deferred_layers: set[str] = set()
             for rank, destination in state.destinations.items():
@@ -1165,13 +1182,19 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     continue
                 if not state.layers_to_send and destination.required_layers is not None:
                     continue
-                assert destination.metadata_future is not None
-                # Shared sources wait for discovery while their slot is valid.
-                if not wait_for_metadata and not destination.metadata_future.done():
-                    deferred_layers.update(state.layers_to_send)
-                    continue
+                metadata = destination.metadata_future
+                assert metadata is not None
                 try:
-                    remote = destination.metadata_future.result()
+                    resolved = state.resolved_metadata
+                    if resolved is not None and resolved[0] is metadata:
+                        remote = resolved[1]
+                    else:
+                        # Shared sources wait for discovery while their slot is valid.
+                        if not wait_for_metadata and not metadata.done():
+                            deferred_layers.update(state.layers_to_send)
+                            continue
+                        remote = metadata.result()
+                        state.resolved_metadata = (metadata, remote)
                     if state.expected_ranks is None:
                         expected = {
                             (pp, pcp, tp)
@@ -1222,8 +1245,13 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 batch = LayerTransferBatch(layer_name, rank, remote, tuple(active), event, partition)
                 assert self._sender_executor is not None
                 future = self._sender_executor.submit(self._execute_layer_transfer, batch)
-                self._pending_sends.append((batch, future))
-                self._sending_futures.setdefault(engine_id, []).append(future)
+                self._pending_sends[future] = engine_id, batch
+                self._inflight_writes[engine_id] = self._inflight_writes.get(engine_id, 0) + 1
+                slot = self._shared_layer_indices.get(layer_name)
+                if slot is not None:
+                    with self._shared_writes_lock:
+                        self._shared_writes.setdefault(slot, set()).add(future)
+                future.add_done_callback(self._write_results.put)
 
     def _send_done_after_transfers(
         self, completions: list[tuple[dict[str, Any], str | None]], transfers: tuple[Future, ...]
@@ -1246,7 +1274,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         """Queue DONE after a request's complete set of submitted WRITEs."""
         transfers_by_request: dict[str, list[Future]] = {}
         pending_by_request: dict[str, dict[WorkerRank, dict[str, int]]] = {}
-        for batch, future in self._pending_sends:
+        for future, (_, batch) in self._pending_sends.items():
             for request in batch.requests:
                 transfers_by_request.setdefault(request.request_id, []).append(future)
                 pending_tokens = pending_by_request.setdefault(request.request_id, {})
@@ -1323,12 +1351,13 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
 
     def wait_for_layer_reuse(self, layer_idx: int) -> None:
         # The source layer submits its WRITEs before the store's save completion.
-        # Push removes them from the pending list only after they finish.
-        wait_futures(
-            future
-            for batch, future in self._pending_sends
-            if self._shared_layer_indices.get(batch.layer_name) == layer_idx
-        )
+        # The store waiter may run on a different thread. Snapshot only its slot.
+        with self._shared_writes_lock:
+            pending = self._shared_writes.get(layer_idx)
+            if not pending:
+                return
+            writes = pending.copy()
+        wait_futures(writes)
 
     def save_kv_layer(self, layer_name: str) -> None:
         if not self.kv_transfer_config.is_kv_producer or not self._prefilling_request_ids:
@@ -1401,7 +1430,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         if not self.delay_free:
             # Collect completed WRITEs and drain any tail they unblocked.
             while self._pending_sends:
-                wait_futures(future for _, future in self._pending_sends)
+                wait_futures(self._pending_sends)
                 self._process_sending_requests(finish_step=True)
         self._send_completions()
         self._prefilling_request_ids = ()
