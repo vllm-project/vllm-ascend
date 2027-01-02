@@ -43,6 +43,9 @@ def _load_adapter(monkeypatch):
 
 
 class AscendQwen4ExpQSAAttention:
+    qsa_kv_format: input_adapter.QSAKVCacheFormat
+    is_mtp_qsa: bool
+
     def __init__(self):
         self.layer_name = "model.layers.0.self_attn"
         self.hisparse_cache = None
@@ -663,3 +666,207 @@ def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatc
     with NoDerivedLengths():
         adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
     assert calls["li"] == 1
+
+
+@pytest.mark.parametrize("rows,prefix", [(512, 0), (1024, 1027), (2052, 0), (512, 4096)])
+def test_grouped_int8_prefill_reuses_only_this_steps_schedule(monkeypatch, rows, prefix):
+    from vllm_ascend.models.qwen4_exp import gbsa
+
+    adapter_cls, calls = _load_adapter(monkeypatch)
+    layers = [AscendQwen4ExpQSAAttention() for _ in range(3)]
+    for i, layer in enumerate(layers):
+        layer.layer_name = f"target.{i}"
+        layer.qsa_kv_format = input_adapter.QSAKVCacheFormat.INT8_C8
+    layers[-1].indexer.raw_key_cache.prefix = "independent"
+    adapter = adapter_cls(layers)
+    monkeypatch.setattr(adapter, "_prepare_lightning", lambda *args, **kwargs: None)
+    step = {
+        layer.layer_name: SimpleNamespace(
+            num_actual_tokens=rows,
+            max_query_len=rows,
+            block_table=torch.zeros((1, 64)),
+            c8_prefill_kv_length=rows + prefix,
+        )
+        for layer in layers
+    }
+    step["compressed"] = SimpleNamespace()
+    for name in ("raw", "independent"):
+        step[name] = SimpleNamespace(
+            seq_lens=torch.tensor([rows + prefix], dtype=torch.int32),
+            token_to_req=torch.zeros(rows, dtype=torch.int32),
+            logical_positions=torch.arange(rows) + prefix,
+        )
+    adapter.prepare_attention_metadata(step, full_graph=False)
+    first, second, other = (step[layer.layer_name] for layer in layers)
+    assert calls["gbsa"] == ["PA_BBND"] * 2
+    assert first.qsa_c8_gbsa_metadata is second.qsa_c8_gbsa_metadata
+    assert other.qsa_c8_gbsa_metadata is not first.qsa_c8_gbsa_metadata
+    assert first.qsa_c8_used_q is second.qsa_c8_used_q
+    assert first.qsa_c8_has_visible is second.qsa_c8_has_visible
+    assert first.qsa_c8_has_visible.all()
+    assert first.qsa_c8_used_q.tolist() == [rows]
+    assert first.qsa_request_cu_q.tolist() == [0, rows]
+    total = sum(min(i // 4, 512) for i in range(prefix + 1, prefix + rows + 1))
+    assert first.qsa_c8_gbsa_metadata.tolist() == [rows, 2 * total, rows + prefix]
+    previous = first.qsa_c8_gbsa_metadata
+    adapter.prepare_attention_metadata(step, full_graph=False)
+    assert calls["gbsa"] == ["PA_BBND"] * 4
+    assert first.qsa_c8_gbsa_metadata is not previous
+    assert not adapter._metadata_buffers
+
+    captured = []
+    monkeypatch.setattr(gbsa, "qsa_gbsa_attention", lambda *args, **kwargs: captured.append((args, kwargs)))
+    query = torch.empty(rows, 1, 1)
+    raw = step["raw"]
+    for mismatch in (False, True):
+        first.qsa_c8_gbsa_rows = rows - int(mismatch)
+        gbsa.qsa_int8_c8_attention(
+            query,
+            query,
+            query,
+            query,
+            first.block_table,
+            raw.token_to_req,
+            raw.logical_positions,
+            raw.seq_lens,
+            query,
+            query,
+            query,
+            key_scales=query,
+            prefill_kv_length=rows + prefix,
+            layer=layers[0],
+            attn_metadata=first,
+        )
+        args, kwargs = captured[-1]
+        assert args[9] is (None if mismatch else first.qsa_c8_gbsa_metadata)
+        assert kwargs["query_start_loc"].tolist() == [0, rows]
+        assert kwargs["max_query_len"] == rows
+        assert kwargs["used_q"] is (None if mismatch else first.qsa_c8_used_q)
+        if mismatch:
+            assert kwargs["has_visible"] is None
+        else:
+            assert kwargs["has_visible"].data_ptr() == first.qsa_c8_has_visible.data_ptr()
+
+
+@pytest.mark.parametrize(
+    "case", ["graph", "piecewise", "mtp", "saved", "pcp", "dcp", "hisparse", "union", "bf16", "padded", "idle"]
+)
+def test_grouped_c8_preserves_other_paths(monkeypatch, case):
+    adapter_cls, calls = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    if case != "bf16":
+        layer.qsa_kv_format = input_adapter.QSAKVCacheFormat.INT8_C8
+    layer.is_mtp_qsa = case == "mtp"
+    layer.indexer.skip_topk = case == "saved"
+    if case == "hisparse":
+        layer.hisparse_cache = object()
+    adapter = adapter_cls([layer])
+    monkeypatch.setattr(adapter, "_prepare_lightning", lambda *args, **kwargs: None)
+    main = SimpleNamespace(
+        num_actual_tokens=512,
+        max_query_len=511 if case == "padded" else 512,
+        c8_prefill_kv_length=512,
+        qsa_request_plan=object() if case == "union" else None,
+        qsa_dcp_batches=object() if case == "dcp" else None,
+        qsa_idle_eager=case == "idle",
+        block_table=torch.zeros((1, 64)),
+    )
+    raw = SimpleNamespace(pcp_context=object() if case == "pcp" else None, seq_lens=torch.tensor([512]))
+    adapter.prepare_attention_metadata(
+        {layer.layer_name: main, "raw": raw, "compressed": object()},
+        full_graph=case == "graph",
+        allow_grouped_prefill=case != "piecewise",
+    )
+    assert not calls["gbsa"]
+    assert not hasattr(main, "qsa_request_cu_q")
+
+
+@pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize(
+    "change",
+    ["none", "q_heads", "topk", "different_raw", "excluded", "draft", "saved", "missing_raw", "missing_compressed"],
+)
+def test_grouped_c8_shared_consumer_slot(monkeypatch, alias, change):
+    adapter_cls, calls = _load_adapter(monkeypatch)
+    layers = [AscendQwen4ExpQSAAttention() for _ in range(3)]
+    for i, layer in enumerate(layers):
+        layer.layer_name = f"target.{i}"
+        layer.qsa_kv_format = input_adapter.QSAKVCacheFormat.INT8_C8
+    middle = layers[1]
+    if change == "q_heads":
+        middle.num_heads *= 2
+    elif change == "topk":
+        middle.indexer.token_topk //= 2
+    elif change == "different_raw":
+        middle.indexer.raw_key_cache.prefix = "other"
+    elif change == "excluded":
+        middle.hisparse_cache = object()
+    elif change == "draft":
+        middle.is_mtp_qsa = True
+    elif change == "saved":
+        middle.indexer.skip_topk = True
+    elif change == "missing_raw":
+        middle.indexer.raw_key_cache.prefix = "absent"
+    elif change == "missing_compressed":
+        middle.indexer.compressed_key_cache.prefix = "absent"
+
+    def main():
+        return SimpleNamespace(
+            num_actual_tokens=512, max_query_len=512, block_table=torch.zeros((1, 64)), c8_prefill_kv_length=512
+        )
+
+    owner = main()
+    step = {layer.layer_name: owner for layer in layers}
+    if not alias:
+        step[middle.layer_name] = main()
+    for name in ("raw", "other"):
+        step[name] = SimpleNamespace(
+            seq_lens=torch.tensor([512], dtype=torch.int32),
+            token_to_req=torch.zeros(512, dtype=torch.int32),
+            logical_positions=torch.arange(512),
+        )
+    step["compressed"] = SimpleNamespace()
+    adapter = adapter_cls(layers)
+    monkeypatch.setattr(adapter, "_prepare_lightning", lambda *args, **kwargs: None)
+    adapter.prepare_attention_metadata(step, full_graph=False)
+    other = getattr(step[middle.layer_name], "qsa_c8_gbsa_metadata", None)
+    if alias and change not in ("none", "draft", "saved"):
+        from vllm_ascend.models.qwen4_exp import gbsa
+
+        # The final compatible layer must not override a previous veto.
+        assert owner.qsa_c8_gbsa_metadata is None
+        captured = []
+        monkeypatch.setattr(gbsa, "qsa_gbsa_attention", lambda *args, **kwargs: captured.append((args, kwargs)))
+        query = torch.empty(512, 1, 1)
+        raw = step["raw"]
+        gbsa.qsa_int8_c8_attention(
+            query,
+            query,
+            query,
+            query,
+            owner.block_table,
+            raw.token_to_req,
+            raw.logical_positions,
+            raw.seq_lens,
+            query,
+            query,
+            query,
+            key_scales=query,
+            prefill_kv_length=512,
+            layer=layers[0],
+            attn_metadata=owner,
+        )
+        args, kw = captured.pop()
+        assert args[9] is None and kw["used_q"] is None and kw["has_visible"] is None
+        assert kw["query_start_loc"].tolist() == [0, 512] and kw["max_query_len"] == 512
+        assert kw["query_start_loc"] is not owner.qsa_request_cu_q
+        return
+    assert owner.qsa_c8_gbsa_metadata is not None
+    if change == "none":
+        assert other is owner.qsa_c8_gbsa_metadata
+        assert len(calls["gbsa"]) == 1
+    elif not alias:
+        if change in ("excluded", "draft", "saved", "missing_raw", "missing_compressed"):
+            assert other is None
+        else:
+            assert other is not None and other is not owner.qsa_c8_gbsa_metadata
