@@ -253,25 +253,17 @@ def _prepare_dflash_inputs_kernel(
     # Graph-safety padding. Each range is balanced across the full launch grid.
     last_query_end = num_reqs * num_query_per_req
 
-    # query_start_loc: [num_reqs, max_num_reqs + 1)
-    qs_pad_count = max_num_reqs + 1 - num_reqs
-    qs_begin, qs_count = _partition_work(qs_pad_count, global_worker_idx, total_workers)
-    qs_begin += num_reqs
-    qs_end = qs_begin + qs_count
-
-    for i in range(qs_begin, qs_end, REQUEST_PADDING_BLOCK_SIZE):
-        qs_off = i + tl.arange(0, REQUEST_PADDING_BLOCK_SIZE)
-        tl.store(out_query_start_loc_ptr + qs_off, last_query_end, mask=qs_off < qs_end)
-
-    # seq_lens: [num_reqs, max_num_reqs)
-    seq_pad_count = max_num_reqs - num_reqs
-    seq_begin, seq_count = _partition_work(seq_pad_count, global_worker_idx, total_workers)
-    seq_begin += num_reqs
-    seq_end = seq_begin + seq_count
-
-    for i in range(seq_begin, seq_end, REQUEST_PADDING_BLOCK_SIZE):
-        seq_off = i + tl.arange(0, REQUEST_PADDING_BLOCK_SIZE)
-        tl.store(out_seq_lens_ptr + seq_off, 0, mask=seq_off < seq_end)
+    # Share one partition for both request tails. query_start_loc has
+    # one extra terminal offset even when all request slots are live.
+    tl.store(out_query_start_loc_ptr + max_num_reqs, last_query_end, mask=global_worker_idx == 0)
+    tail_begin, tail_count = _partition_work(max_num_reqs - num_reqs, global_worker_idx, total_workers)
+    tail_begin += num_reqs
+    tail_end = tail_begin + tail_count
+    for i in range(tail_begin, tail_end, REQUEST_PADDING_BLOCK_SIZE):
+        row = i + tl.arange(0, REQUEST_PADDING_BLOCK_SIZE)
+        in_tail = row < tail_end
+        tl.store(out_query_start_loc_ptr + row, last_query_end, mask=in_tail)
+        tl.store(out_seq_lens_ptr + row, 0, mask=in_tail)
 
     # Sample buffers: [num_reqs * steps, max_num_reqs * steps)
     sample_pad_start = num_reqs * num_speculative_steps

@@ -681,6 +681,29 @@ def test_worker_entry_point_uses_ascend_launcher(monkeypatch):
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
+def test_request_padding_preserves_seq_len_guard() -> None:
+    # Back seq_lens with one extra element to catch an accidental write of
+    # query_start_loc's terminal offset to the shorter buffer.
+    case = next(c for c in ACCURACY_CASES if c["name"] == "business_b64_t576")
+    data = _build_inputs(case, "npu")
+    buffers = data.outputs.input_buffers
+    guarded = buffers.seq_lens.new_full((buffers.seq_lens.numel() + 1,), -17)
+    buffers.seq_lens = guarded[:-1]
+
+    for count in (data.input_batch.num_reqs, 1):
+        current = {**case, "num_reqs_override": count}
+        buffers.query_start_loc.fill_(-1)
+        guarded.fill_(-17)
+        prepare_dflash_inputs_triton(*_impl_args(data, case), num_reqs_override=count)
+        _validate_outputs(data, current, _build_reference(data, current))
+        assert guarded[-1].item() == -17
+    _cleanup()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 def test_prepare_dflash_inputs_num_reqs_override() -> None:
     case = next(case for case in ACCURACY_CASES if case["name"] == "one_valid_context_after_another_request").copy()
     case["num_reqs_override"] = 1

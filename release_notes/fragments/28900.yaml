@@ -1,0 +1,6 @@
+pr: 28900
+entries:
+  - category: performance
+    text: >-
+      DFlash now pads request offsets and sequence lengths together during draft input
+      preparation. This avoids a second pass over unused request slots.
