@@ -108,6 +108,7 @@
 - `last_sampled`, `next_prefill_tokens`, `input_temperature`, and `input_seeds` contain at least `max_num_reqs` request-state entries.
 - `block_table` is int32 with shape `[max_num_reqs, max_num_blocks]` and contains manager block IDs; its matching `block_size` must be positive.
 - `query_slot_mapping` and `context_slot_mapping` are int32. Query/context positions and `sample_indices`/`sample_pos` are int64. `sample_idx_mapping` is int32.
+- DSpark passes the current K as `num_speculative_steps`. Query width is K for anchor sampling and K + 1 for fill-in. At K = 0 both widths are zero and only context KV is needed. The kernel excludes both runtime widths from value specialization. Only the first `max_num_reqs * K` entries of each sampling buffer are written, including request padding.
 - The legacy DFlash path uses `sample_from_anchor=False` and `num_query_per_req == num_speculative_steps + 1`.
 - Normally `num_reqs * num_query_per_req <= max_num_tokens`. When `speculative_config.prefill_context_kv_only=True` allows `num_reqs * num_query_per_req > max_num_tokens`, the kernel and launcher enforce an overflow clamp with the following caller contract:
     - **Consumable outputs for context-only callers**: `context_positions[:num_target_tokens]` and `context_slot_mapping[:num_target_tokens]` are written in full and remain valid for context KV precompute.
