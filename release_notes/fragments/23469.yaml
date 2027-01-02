@@ -1,0 +1,11 @@
+pr: 23469
+entries:
+  - category: performance
+    text: >-
+      Added opt-in cross-parameter packed batching for the `hccl_m2n` weight
+      transfer backend to coalesce small mixed-dtype parameters into aligned
+      per-peer staging buffers with double-buffered async streaming, reducing
+      HCCL P2P launch overhead during RL weight updates. Enable it by setting
+      `packed_buffer_size_bytes` (for example, `128 * 1024 * 1024`) in
+      `HCCLM2NTrainerInitInfo` across all trainer ranks (defaults to `0`,
+      disabled).
