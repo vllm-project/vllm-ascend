@@ -141,7 +141,26 @@ class DeepseekV41Aligner(nn.Module):
         merge_mask: torch.Tensor,
     ) -> torch.Tensor:
         """Match unfold's channel-major merge, including odd-grid padding."""
-        rows = merge_idx.shape[0]
-        gathered = (x[merge_idx] * merge_mask).view(rows, self.downsample_ratio**2, -1)
-        gathered = gathered.permute(0, 2, 1).reshape(rows, -1)
-        return self.w2(F.gelu(self.w1(gathered)))
+        return self.w2(F.gelu(self.w1(_merge_packed_patches(x, merge_idx, merge_mask))))
+
+
+def _merge_packed_patches(x: torch.Tensor, merge_idx: torch.Tensor, merge_mask: torch.Tensor) -> torch.Tensor:
+    rows, patches_per_row = merge_idx.shape
+    channels = x.shape[-1]
+    # The direct gather pays off once enough patch groups share the launch.
+    if (
+        rows >= 128
+        and x.device.type == "npu"
+        and x.is_contiguous()
+        and merge_idx.is_contiguous()
+        and merge_idx.device == x.device
+        and merge_mask.device == x.device
+        and merge_mask.dtype == x.dtype
+    ):
+        # Packed metadata supplies in-range, nonnegative indices. Gather
+        # directly along the patch axis and mask the temporary in place.
+        gathered = x.index_select(0, merge_idx.view(-1)).view(rows, patches_per_row, channels)
+        gathered.mul_(merge_mask)
+    else:
+        gathered = (x[merge_idx] * merge_mask).view(rows, patches_per_row, channels)
+    return gathered.transpose(1, 2).reshape(rows, channels * patches_per_row)
