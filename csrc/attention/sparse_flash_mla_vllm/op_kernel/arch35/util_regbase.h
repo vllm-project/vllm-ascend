@@ -267,6 +267,7 @@ struct RunInfo {
     uint32_t cmpMaskMode
 
 struct ConstInfo {
+    __gm__ uint8_t *decodeGather = nullptr;
     COMMON_CONST_INFO;
     INFER_CONST_INFO;
 };

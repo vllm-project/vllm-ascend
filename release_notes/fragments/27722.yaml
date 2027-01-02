@@ -1,0 +1,7 @@
+pr: 27722
+entries:
+  - category: feature
+    text: >-
+      On Ascend 950, eligible dense MLA target models with request-sharded PCP,
+      DCP size 1 and BF16 KV cache now use FlashMLA automatically for prefill
+      and decode. No configuration change is required.

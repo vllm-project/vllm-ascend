@@ -26,7 +26,7 @@
 
     ???+ note "950DT container startup requirements"
 
-        Add `--pid=host` so that the container can see the host PID namespace. CPU binding is enabled by default on ARM-based 950DT Products servers and pins the host `uvb_poll_window_thread` threads; without this option, vLLM Ascend logs `uvb_poll_window_thread not found` at startup. See [CPU Binding](../user_guide/feature_guide/cpu_binding.md#requirements).
+        Add `--pid=host` so that the container can see the host PID namespace. Because CPU binding is enabled by default on ARM-based 950DT Products servers and pins the host `uvb_poll_window_thread` threads, the container must be able to see the host PID namespace; without `--pid=host`, vLLM Ascend logs `uvb_poll_window_thread not found` at startup. See [CPU Binding](../user_guide/feature_guide/cpu_binding.md#requirements).
 
     === "Ubuntu"
 

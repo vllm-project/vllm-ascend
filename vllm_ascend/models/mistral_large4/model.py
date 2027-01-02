@@ -99,6 +99,7 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAInde
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter, sp_shard
+from vllm_ascend.models.mistral_large4.qsfa import token_parallel_prefill
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
 from vllm_ascend.ops.rotary_embedding import (
     gather_mla_rope,
@@ -299,6 +300,21 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         impl.prepare_query_hook = self._prepare_sfa_query
         impl.prepare_native_inputs_hook = self._prepare_sfa_inputs
         impl.use_mistral_k_rope = spec.use_rope
+        # PCP partitions queries but keeps KV replicated across TP ranks without DCP.
+        if (
+            spec.use_sparse
+            and not non_causal
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+            and tp_size in (2, 4, 8)
+            and config.num_attention_heads == 64
+            and self.kv_lora_rank == 512
+            and self.qk_rope_head_dim == 64
+            and config.index_topk == 2048
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and impl.enable_sparse_sfa_c8
+            and impl.c8_cache_dtype == torch.float8_e4m3fn
+        ):
+            impl.prefill_sfa_hook = token_parallel_prefill
 
         install_log_positions_hook(self, impl)
 

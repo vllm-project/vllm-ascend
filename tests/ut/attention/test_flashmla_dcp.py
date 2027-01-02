@@ -218,6 +218,7 @@ def runtime(monkeypatch):
         query_capacity=None,
         max_requests=8,
         pcp_size=1,
+        logical_pcp_size=1,
         sliding_window=None,
         a3_adapter=None,
     ):
@@ -262,6 +263,7 @@ def runtime(monkeypatch):
             torch.triu(torch.ones(2048, 2048, dtype=torch.int8), diagonal=1),
             adapter=adapter,
             max_query_len=query_capacity,
+            pcp_size=logical_pcp_size,
         )
 
     class AttentionKind(Enum):
@@ -387,6 +389,19 @@ def configure_dspark_metadata(spec, provider):
     spec.input_buffers = SimpleNamespace(positions=torch.arange(6))
     spec.attn_vllm_config = SimpleNamespace(parallel_config=object())
     spec._prepare_draft_dcp_metadata_inputs = lambda *args: None
+
+
+@pytest.mark.parametrize("initial_scale", [0.0625, 0.125])
+def test_a3_builder_uses_final_layer_scale(runtime, initial_scale):
+    a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
+    original = a3.A3MLAAdapter(a3.A3MLAConfig(8, initial_scale), object(), object())
+    builder = runtime.builder(size=2, a3_adapter=original)
+    assert (builder.current_adapter is original) == (initial_scale == 0.125)
+    assert original.config.softmax_scale == initial_scale
+    for adapter in (builder.current_adapter, *builder.adapters.values()):
+        assert adapter.config.softmax_scale == 0.125
+        assert adapter.attention_op is original.attention_op
+        assert adapter.metadata_op is original.metadata_op
 
 
 @pytest.mark.parametrize("size", [1, 8])

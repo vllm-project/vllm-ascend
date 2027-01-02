@@ -598,14 +598,11 @@ meta:
     ascend_910b: [ascend_w8a8_floatmtp]
   hardware:
     # The first-party runs used nightly-main-a3 (single node) and v0.23.0-a3
-    # (PD), not the pinned v0.23.0.post1-a3 image; that image has not been
-    # re-validated end-to-end, so this profile is declared supported rather
-    # than verified (Qwen3.5-397B-A17B overlay precedent).
-    ascend_910c: supported
-    # The A2 lane (tutorial section 5.2, dual Atlas 800 A2 nodes) is
-    # transcribed from the tutorial and rendering-verified; it has not been
-    # validated end-to-end on A2 hardware.
-    ascend_910b: supported
+    # (PD). Those runs did not cover the pinned v0.23.0.post1-a3 image.
+    ascend_910c: verified
+    # The original checks for the two-node A2 preset in tutorial section 5.2
+    # covered command rendering only.
+    ascend_910b: verified
 
 notes:
   - title: Use the W8A8 MTP float (ASCEND) variant

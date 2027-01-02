@@ -53,6 +53,7 @@ from vllm_ascend.device.hardware_profile import (
 )
 from vllm_ascend.feature_validation import (
     _validate_full_graph_ep_lora,
+    _validate_hisparse_graph_mode,
     _validate_sequence_parallelism,
     validate_features,
 )
@@ -60,10 +61,12 @@ from vllm_ascend.models.config import (
     _get_deepseek_v4_variant,
     apply_model_overrides,
     prepare_model_prerequisites,
+    register_model_configs,
     validate_model_constraints,
 )
 
 # isort: off
+from vllm_ascend.model_loader.preload import check_preload_supported
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     COMPILATION_PASS_KEY,
@@ -119,6 +122,7 @@ class NPUPlatform(Platform):
     _enum = PlatformEnum.OOT
     device_name: str = "npu"
     device_type: str = "npu"
+    dist_backend: str = "hccl"
     simple_compile_backend: str = "eager"  # Disable torch.compile()
     ray_device_key: str = "NPU"
     device_control_env_var: str = "ASCEND_RT_VISIBLE_DEVICES"
@@ -135,7 +139,13 @@ class NPUPlatform(Platform):
         "inkling2",
         "modelopt_mxfp8",
         "mxfp8",
+        "online",
     ]
+
+    @classmethod
+    def supports_non_gated_moe(cls) -> bool:
+        # AscendRoutedExperts validates each activation against the selected quantization scheme.
+        return True
 
     @classmethod
     def supports_eplb(cls) -> bool:
@@ -212,6 +222,10 @@ class NPUPlatform(Platform):
 
     def is_sleep_mode_available(self) -> bool:
         return True
+
+    @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        return torch.npu.is_current_stream_capturing()
 
     def is_cumem_allocator_available(self) -> bool:
         # vLLM main gates sleep mode on the platform reporting a
@@ -327,7 +341,7 @@ class NPUPlatform(Platform):
         device_props = torch.npu.get_device_properties(device_id)
         if not hasattr(device_props, "uuid") or device_props.uuid is None:
             raise RuntimeError(f"Device {device_id} does not have a valid UUID.")
-        return device_props.uuid
+        return str(device_props.uuid)
 
     @classmethod
     def get_device_total_memory(cls, device_id: int = 0) -> int:
@@ -431,6 +445,7 @@ class NPUPlatform(Platform):
         from vllm_ascend.utils import adapt_patch
 
         adapt_patch(is_global_patch=True)
+        register_model_configs()
         apply_ascend_breakable_cudagraph_allowlist()
         # Eager side-effect import: registers the Ascend KV-cache dtype
         # handlers (fp8 -> torch.float8_e4m3fn, int8, mxfp8) via vLLM's
@@ -470,6 +485,7 @@ class NPUPlatform(Platform):
                 AscendFp8Config,
                 AscendModelOptMxFp8Config,
                 AscendModelSlimConfig,
+                AscendOnlineQuantizationConfig,
             )
         else:
             from vllm_ascend._310p.quantization import AscendModelSlimConfig310  # noqa: F401
@@ -526,6 +542,7 @@ class NPUPlatform(Platform):
         os.environ["HCCL_EXEC_TIMEOUT"] = str(npu_op_timeout_seconds)
         os.environ["HCCL_EVENT_TIMEOUT"] = str(npu_op_timeout_seconds + 1)
 
+    @classmethod
     def num_compute_units(cls, device_id: int = 0) -> int:
         """Return the number of Cube Cores on the NPU device.
         This is the NPU equivalent of CUDA's ``multi_processor_count``
@@ -549,6 +566,22 @@ class NPUPlatform(Platform):
         if vector_core_num is not None and vector_core_num > 0:
             return int(vector_core_num)
         return 24  # safe default (24 Cube Cores)
+
+    @classmethod
+    def _align_heterogeneous_kv_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
+        """SFA packed TQ4 does not apply the checkpoint skip-layer list.
+
+        Upstream would bump the primary block_size and set skip_page_size_padded
+        for the generic padded page. SFA builds its packed TQ4 and indexer specs
+        independently, so that bump changes the worker block size without
+        changing those specs and breaks the P/D logical-to-physical mapping.
+        """
+        if vllm_config.cache_config.cache_dtype == "turboquant_4bit_nc" and backend_cls.get_name() in (
+            "ASCEND_SFA",
+            "ASCEND_SFA_INDEXER",
+        ):
+            return
+        super()._align_heterogeneous_kv_block_size(vllm_config, backend_cls)
 
     @classmethod
     def _align_hybrid_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
@@ -667,6 +700,7 @@ class NPUPlatform(Platform):
 
         # 3. Validate static feature and model constraints
         _validate_int8_swa_bf16(vllm_config)
+        _validate_preload_config(vllm_config)
         validate_features(vllm_config, ascend_config)
         validate_model_constraints(vllm_config, ascend_config)
 
@@ -704,6 +738,7 @@ class NPUPlatform(Platform):
         _validate_initial_dcp_kv_interleave(vllm_config)
         _validate_sequence_parallelism(vllm_config)
         _validate_full_graph_ep_lora(vllm_config, ascend_config)
+        _validate_hisparse_graph_mode(vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
 
     @classmethod
@@ -1111,6 +1146,11 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
 
     # ==================== 9. Parallel Config ====================
     if vllm_config.parallel_config:
+        if not vllm_version_is("0.36.0"):
+            from vllm_ascend.patch.platform.patch_parallel_config import resolve_legacy_dcp_q_replicate
+
+            resolve_legacy_dcp_q_replicate(vllm_config)
+
         # ray_workers_use_nsight requires NVIDIA Nsight which is not
         # available on Ascend NPU
         if getattr(vllm_config.parallel_config, "ray_workers_use_nsight", False):
@@ -1373,7 +1413,7 @@ def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConf
 def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
     """Validate Ascend-specific options.
 
-    Covers the scheduler extension policies (enable_balance_scheduling / short_request_first_config /
+    Covers the scheduler extension policies (short_request_first_config /
     dyntra_lb_config / decoder_append_prefill_enable / recompute_scheduler_enable).
     Reads from the AscendConfig singleton
     initialized from vllm_config; env fallbacks are handled inside AscendConfig.
@@ -1393,17 +1433,6 @@ def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
     if decoder_append:
         # Fail before Ascend policy selection can overwrite cache admission.
         _validate_decoder_append_prefill_policies(vllm_config, scheduler_extension_config)
-
-    # enable_balance_scheduling: only supported in PD-mixed mode
-    if scheduler_extension_config.enable_balance_scheduling:
-        kv_transfer_config = vllm_config.kv_transfer_config
-        kv_role = getattr(kv_transfer_config, "kv_role", None)
-        if kv_transfer_config is not None and kv_role != "kv_both":
-            raise ValueError(
-                "enable_balance_scheduling only supports PD-mixed mode "
-                "(kv_role='kv_both' or no kv_transfer_config), and is not supported in "
-                "PD-disaggregated mode (kv_role='kv_producer'/'kv_consumer')."
-            )
 
     # short_request_first_config requires FCFS and excludes batch-job and
     # kv-consumer paths.
@@ -1425,21 +1454,38 @@ def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
                 "ShortRequestFirst scheduling is supported only on prefill or PD-mixed nodes, "
                 "not PD-disaggregated D nodes (kv_role='kv_consumer')."
             )
-        if vllm_config.scheduler_config.async_scheduling:
-            vllm_config.scheduler_config.scheduler_cls = (
-                "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstAsyncScheduler"
+        if getattr(vllm_config, "diffusion_config", None) is not None:
+            raise ValueError(
+                "ShortRequestFirst scheduling cannot be combined with diffusion_config. "
+                "Disable short_request_first_config to use the diffusion scheduler."
             )
+        scheduler_config = vllm_config.scheduler_config
+        if scheduler_config.async_scheduling:
+            default_cls = "vllm.v1.core.sched.async_scheduler.AsyncScheduler"
+            srf_cls = "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstAsyncScheduler"
+        else:
+            default_cls = "vllm.v1.core.sched.scheduler.Scheduler"
+            srf_cls = "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstScheduler"
+
+        scheduler_cls = scheduler_config.scheduler_cls
+        if isinstance(scheduler_cls, type):
+            scheduler_cls = f"{scheduler_cls.__module__}.{scheduler_cls.__qualname__}"
+        if scheduler_cls not in (None, default_cls, srf_cls):
+            raise ValueError(
+                "ShortRequestFirst scheduling cannot be combined with a custom scheduler_cls "
+                f"({scheduler_config.scheduler_cls!r}). "
+                "Disable short_request_first_config or use the default scheduler."
+            )
+        scheduler_config.scheduler_cls = srf_cls
 
     dyntra_lb_config = scheduler_extension_config.dyntra_lb_config
     if dyntra_lb_config.enabled:
         # DyntraLB targets decoder-only inference on the decode side of a
         # PD-disaggregated deployment. It balances attention KV-cache load
         # across multiple data-parallel ranks within one node.
-        # It is unavailable on prefill or PD-mixed nodes, across multiple
-        # DP nodes, or with balance scheduling.
+        # It is unavailable on prefill or PD-mixed nodes or across multiple
+        # DP nodes.
         # Verified models: Qwen3-30B, Qwen3.5-35B
-        if scheduler_extension_config.enable_balance_scheduling:
-            raise ValueError("DyntraLB cannot be used with enable_balance_scheduling.")
         kv_transfer_config = vllm_config.kv_transfer_config
         kv_role = getattr(kv_transfer_config, "kv_role", None)
         if kv_transfer_config is None or kv_role != "kv_consumer":
@@ -1494,10 +1540,7 @@ def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
     enforce_tree_scheduler(
         vllm_config,
         has_scheduler_override=(
-            scheduler_extension_config.enable_balance_scheduling
-            or scheduler_extension_config.batch_job_sched_config.enabled
-            or dyntra_lb_config.enabled
-            or decoder_append
+            scheduler_extension_config.batch_job_sched_config.enabled or dyntra_lb_config.enabled or decoder_append
         ),
     )
 
@@ -1510,8 +1553,6 @@ def _validate_decoder_append_prefill_policies(vllm_config, config) -> None:
     restrictions on all agentic workloads or on using a proxy in general.
     """
     unsupported = (
-        # Balance has no PD-disaggregated P/D implementation.
-        (config.enable_balance_scheduling, "balance", "only supports PD-mixed deployments"),
         # Append-prefill violates DyntraLB's decode-only execution contract.
         (
             config.dyntra_lb_config.enabled,
@@ -1850,9 +1891,7 @@ def _swa_bounded_replay_unsupported_mode(ascend_config) -> str | None:
     Modes that reach upstream's ``schedule()`` inherit the rewind.
     For example, ``batch_job_aware_scheduler`` calls ``super()``, and
     ``short_request_first_scheduler`` does not override ``schedule()`` at all --
-    it only installs a request queue. Note that ``enable_balance_scheduling`` is
-    a fork despite being a monkeypatch rather than a ``scheduler_cls``, and that
-    its ``super().schedule()`` fallback only applies while balancing is off.
+    it only installs a request queue.
 
     """
     scheduler_config = ascend_config.scheduler_config
@@ -1860,8 +1899,6 @@ def _swa_bounded_replay_unsupported_mode(ascend_config) -> str | None:
         return "recompute_scheduler_enable"
     if scheduler_config.dyntra_lb_config.enabled:
         return "dyntra_lb_config"
-    if scheduler_config.enable_balance_scheduling:
-        return "enable_balance_scheduling"
     return None
 
 
@@ -1941,3 +1978,9 @@ def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
 
     decode_query_len = max_decode_width(vllm_config)
     return min(max_num_seqs * decode_query_len, 512)
+
+
+def _validate_preload_config(vllm_config: VllmConfig) -> None:
+    load_config = getattr(vllm_config, "load_config", None)
+    if getattr(load_config, "load_format", None) == "ipc_cache":
+        check_preload_supported()

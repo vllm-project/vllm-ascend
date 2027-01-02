@@ -67,3 +67,27 @@ def test_mla_forward_preserves_output_gate(is_prefill, preprocess_path, gate_lay
     torch.testing.assert_close(result, expected)
     if impl.g_proj is not None:
         impl.g_proj.assert_called_once()
+
+
+def test_skip_o_proj_mixed_batch_preserves_padding_and_kv_transfer():
+    impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl.use_pcp = impl.use_mla_rope = False
+    impl.is_pcp_decode_sharded = False
+    impl.fa_quant_layer = impl.enable_mlapo = False
+    impl.o_proj = MagicMock()
+    metadata = SimpleNamespace(
+        num_actual_tokens=6, num_decodes=1, num_prefills=1, num_decode_tokens=4, external_flashmla=None
+    )
+    heads = torch.arange(6 * 1024, dtype=torch.float32).view(6, 1024)
+    impl._mla_preprocess = lambda *_: (object(), MagicMock(), None)
+    impl._forward_decode = lambda *_: heads[:4]
+    impl._forward_prefill = lambda *_: heads[4:]
+    output = torch.full((8, 1024), torch.nan)
+    cache = (torch.empty(1, 128, 1, 512), torch.empty(1, 128, 1, 64))
+    with patch("vllm_ascend.attention.mla_v1.maybe_save_kv_layer_to_connector") as save:
+        result = impl.forward("layer", torch.empty(8, 4096), cache, metadata, output, skip_o_proj=True)
+    assert result is output
+    torch.testing.assert_close(output[:6], heads)
+    assert output[6:].count_nonzero() == 0
+    impl.o_proj.assert_not_called()
+    save.assert_called_once_with("layer", list(cache))

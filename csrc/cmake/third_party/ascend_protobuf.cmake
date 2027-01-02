@@ -66,6 +66,9 @@ else()
         "protobuf_ABSL_PROVIDER=module"
     )
 
+    # Keep workspace paths and launcher settings out of the portable recipe.
+    list(TRANSFORM _protobuf_build_recipe PREPEND "-D" OUTPUT_VARIABLE _protobuf_configure_options)
+
     vllm_ascend_build_cache_command(
         _protobuf_build_command
         DOMAIN third_party
@@ -90,20 +93,10 @@ else()
                         PATCH_COMMAND patch -p1 < ${CMAKE_CURRENT_LIST_DIR}/build/modules/patch/protobuf_25.1_change_version.patch
                         CONFIGURE_COMMAND ${CMAKE_COMMAND}
                             -DCMAKE_MESSAGE_LOG_LEVEL=ERROR
-                            -DCMAKE_INSTALL_LIBDIR=lib
-                            -Dprotobuf_WITH_ZLIB=OFF
-                            -DLIB_PREFIX=ascend_
-                            -DCMAKE_SKIP_RPATH=TRUE
-                            -Dprotobuf_BUILD_TESTS=OFF
-                            -DBUILD_SHARED_LIBS=OFF
-                            -DCMAKE_CXX_STANDARD=14
-                            -DCMAKE_CXX_FLAGS=${protobuf_CXXFLAGS}
-                            -DCMAKE_CXX_LDFLAGS=${protobuf_LDFLAGS}
+                            ${_protobuf_configure_options}
                             -DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}
                             -DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}
                             -DCMAKE_INSTALL_PREFIX=${ASCEND_PROTOBUF_DIR}
-                            -Dprotobuf_BUILD_PROTOC_BINARIES=ON
-                            -Dprotobuf_ABSL_PROVIDER=module
                             -DABSL_ROOT_DIR=${ABSL_SOURCE_DIR}
                             <SOURCE_DIR>
                         SOURCE_DIR ${ASCEND_PROTOBUF_SOURCE_DIR}
