@@ -24,6 +24,7 @@ from vllm_ascend.ops.triton.qwen4_exp import hc_prefill
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, is_internal_npu_format
 
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
+_HC_COMBINE_FINAL_SINGLE_CTA_MAX_GROUP_DIM = 4096
 
 
 @lru_cache(maxsize=1)
@@ -796,7 +797,13 @@ def _hc_combine_final(
         return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim)
     output = residual.new_empty(residual.shape)
     if rows:
-        _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](
+        if group_dim <= _HC_COMBINE_FINAL_SINGLE_CTA_MAX_GROUP_DIM:
+            block_size = triton.next_power_of_2(group_dim)
+            grid = (rows, hc_count, 1)
+        else:
+            block_size = _HC_COMBINE_FINAL_BLOCK_SIZE
+            grid = (rows, hc_count, triton.cdiv(group_dim, block_size))
+        _hc_combine_final_kernel[grid](
             residual,
             block_output,
             residual if injection is None else injection,
@@ -809,7 +816,7 @@ def _hc_combine_final(
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection is not None,
-            BLOCK_SIZE=_HC_COMBINE_FINAL_BLOCK_SIZE,
+            BLOCK_SIZE=block_size,
         )
     return output
 
