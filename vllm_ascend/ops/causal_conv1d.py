@@ -156,6 +156,82 @@ def causal_conv1d_fn(
     return torch.cat(out_chunks, dim=-1)
 
 
+def _update_indexed_tokens(
+    x: torch.Tensor,
+    history: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    activation: str | None,
+    slots: torch.Tensor,
+    pad_slot_id: int,
+    null_block_id: int | None,
+) -> torch.Tensor:
+    """Run one convolution for all rows, including ordered repeats of a slot."""
+    batch, dim = x.shape
+    length = weight.shape[-1] - 1
+    if slots.shape[0] < batch:
+        raise ValueError("causal_conv1d_update: expected a state index for each decode token")
+    slots = slots[:batch]
+    if slots.ndim == 2:
+        slots = slots[:, 0]
+    slots = slots.to(device=x.device, dtype=torch.long)
+    padding = slots == pad_slot_id
+    if null_block_id is not None:
+        padding |= slots == null_block_id
+
+    tokens = x.to(history.dtype)
+    if length == 0:
+        # A width-one filter has no history, even for repeated slots.
+        out, _ = causal_conv1d_ref(tokens.unsqueeze(-1), weight, bias, activation=activation)
+        return torch.where(padding[:, None], x, out.squeeze(-1).to(x.dtype))
+
+    # Keep padding separate from live slot zero. Only the batch shape, not
+    # an index value, determines whether we need to group repeated slots.
+    keys = slots.masked_fill(padding, -1)
+    order = None
+    if batch > 1:
+        # TODO: Drop the exact FP32 sort keys once stable integer argsort no longer
+        # falls back to AiCPU. Page IDs below 2**24 are exactly representable.
+        order = torch.argsort(keys.float() if history.shape[0] <= 2**24 else keys, stable=True)
+        keys = keys.index_select(0, order)
+        tokens = tokens.index_select(0, order)
+
+    # Select pages before slicing the MTP extension to avoid a full cache copy.
+    pages = keys.clamp_min(0)
+    selected = history.index_select(0, pages)
+    old = selected[..., :length]
+    if order is None:
+        window = torch.cat((old, tokens.unsqueeze(-1)), dim=-1)
+    else:
+        # A slot's timeline is its old history followed by its tokens in input
+        # order. Row j in the group consumes the window starting at offset j.
+        first = torch.searchsorted(keys, keys)
+        offset = torch.arange(batch, device=x.device) - first
+        columns = offset[:, None] + torch.arange(length + 1, device=x.device)
+        source = torch.where(
+            columns < length,
+            first[:, None] * length + columns,
+            batch * length + first[:, None] + columns - length,
+        )
+        bank = torch.cat((old.transpose(1, 2).reshape(batch * length, dim), tokens))
+        window = bank.index_select(0, source.flatten()).view(batch, length + 1, dim).transpose(1, 2)
+
+    result = F.conv1d(window.to(weight.dtype), weight.unsqueeze(1), bias, groups=dim).squeeze(-1)
+    if activation is not None:
+        result = F.silu(result)
+    result = result.to(history.dtype).to(x.dtype)
+
+    # All writes to a repeated page must carry its last update. Live zero
+    # sorts after padding, which maps to the same page but keeps its history.
+    old.copy_(torch.where((keys >= 0)[:, None, None], window[..., 1:], old))
+    if order is not None:
+        last = torch.searchsorted(pages, pages, right=True) - 1
+        selected = selected.index_select(0, last)
+        result = torch.empty_like(x).index_copy_(0, order, result)
+    history.index_copy_(0, pages, selected)
+    return torch.where(padding[:, None], x, result)
+
+
 def causal_conv1d_update(
     x: torch.Tensor,
     conv_state: torch.Tensor,
@@ -166,6 +242,8 @@ def causal_conv1d_update(
     num_accepted_tokens: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
     pad_slot_id: int = PAD_SLOT_ID,
+    *,
+    null_block_id: int | None = None,
 ):
     """
     PyTorch implementation of causal_conv1d_update.
@@ -180,6 +258,7 @@ def causal_conv1d_update(
         num_accepted_tokens: (batch,) int32
         query_start_loc: (batch + 1,) int32
         pad_slot_id: int
+        null_block_id: Optional null page for indexed single-token updates.
 
     Returns:
         out: same shape as x
@@ -188,9 +267,6 @@ def causal_conv1d_update(
         activation = "silu" if activation is True else None
     elif activation is not None:
         assert activation in ["silu", "swish"]
-
-    original_x_dtype = x.dtype
-    x = x.to(conv_state.dtype)
 
     feature_dim = x.shape[-1] if query_start_loc is None else x.shape[1]
     if weight.shape[0] != feature_dim and weight.shape[1] == feature_dim:
@@ -217,6 +293,23 @@ def causal_conv1d_update(
             f"causal_conv1d_update: conv_state too short, need >= {state_len}, got {conv_state.shape[-1]}"
         )
 
+    # One index per token gives a fixed-shape update without host reads during
+    # capture. Empty batches or caches, variable-length sequences and speculative
+    # windows keep the existing paths below.
+    if (
+        x.ndim == 2
+        and x.shape[0] > 0
+        and conv_state.shape[0] > 0
+        and query_start_loc is None
+        and num_accepted_tokens is None
+        and conv_state_indices is not None
+    ):
+        return _update_indexed_tokens(
+            x, conv_state, weight, bias, activation, conv_state_indices, pad_slot_id, null_block_id
+        )
+
+    original_x_dtype = x.dtype
+    x = x.to(conv_state.dtype)
     out = x.clone()
 
     def _select_state(i: int) -> torch.Tensor | None:

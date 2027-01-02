@@ -1,0 +1,4 @@
+pr: 29191
+entries:
+  - category: bugfix
+    text: Fixed an ACL graph capture failure during indexed single-token Mamba decoding. Padded tokens now leave the convolution history unchanged.
