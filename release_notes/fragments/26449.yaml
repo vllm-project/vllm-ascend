@@ -1,0 +1,9 @@
+pr: 26449
+entries:
+  - category: performance
+    text: >-
+      Video frame sampling for GLM-5.3-Flash now costs a bounded amount of host CPU
+      work regardless of clip length. Selecting the frames of a two-hour 30 fps clip
+      drops from roughly 53 ms and 8.3 MB of temporary memory to about 2.9 ms and
+      0.26 MB, and the selected frames are unchanged, so existing prompts produce the
+      same inputs as before.

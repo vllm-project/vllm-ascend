@@ -89,7 +89,6 @@ def glm_sample_frame_indices(
     extract_t = min(extract_t, int(max_frame_count))
 
     duration_per_frame = 1 / fps
-    timestamps = [i * duration_per_frame for i in range(total_frames)]
     max_second = int(duration)
 
     if total_frames < extract_t:
@@ -99,10 +98,15 @@ def glm_sample_frame_indices(
         current_second = 0.0
         inv_fps = 1 / (temporal_patch_size * target_fps)
         for frame_index in range(total_frames):
-            if timestamps[frame_index] >= current_second:
+            # The timestamp is derived on demand: a two-hour 30 fps clip used to
+            # allocate one float per source frame before the walk even started.
+            if frame_index * duration_per_frame >= current_second:
                 current_second += inv_fps
                 frame_indices.append(frame_index)
-                if current_second >= max_second:
+                # One pick past extract_t is enough to know the walk is replaced
+                # by the uniform re-spread below, so the remaining frames cannot
+                # change the result.
+                if current_second >= max_second or len(frame_indices) > extract_t:
                     break
 
     if len(frame_indices) < extract_t:
