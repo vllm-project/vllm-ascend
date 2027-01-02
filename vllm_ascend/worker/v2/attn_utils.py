@@ -57,6 +57,7 @@ from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, layer_kernel_block_size, select_common_block_size
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec
@@ -218,6 +219,9 @@ def initialize_kernel_block_table_buffers(
         group.kernel_block_table = expanded
 
 
+SHARE_VERIFY_PLAN = envs.VLLM_ASCEND_SHARE_VERIFY_PLAN
+
+
 def build_attn_metadata(
     *,
     attn_groups: list[list[AttentionGroup]],
@@ -333,6 +337,18 @@ def build_attn_metadata(
         slot_mapping_rows if slot_mapping_rows is not None else slot_mappings
     )
     kv_cache_groups = kv_cache_config.kv_cache_groups
+    verify = None
+    if SHARE_VERIFY_PLAN and len(kv_cache_groups) > 1 and pcp_context is None:
+        from vllm_ascend.worker.v2.qfa_verify import QFAVerifyStep
+
+        verify = QFAVerifyStep.create(
+            attn_groups,
+            block_tables,
+            query_start_loc_gpu,
+            active_seq_lens,
+            reuse=not for_cudagraph_capture and common_metadata_callback is None,
+            full_graph=full_graph_mode,
+        )
     global_groups = kv_cache_config.global_kv_cache_groups
     tq_groups = global_groups or kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(tq_groups)
@@ -518,6 +534,12 @@ def build_attn_metadata(
                         attn_group._with_kernel_block_table(variant_common),
                         **attn_metadata_extra_kwargs,
                     )
+                elif (
+                    verify is not None
+                    and variant_common is common_attn_metadata
+                    and verify.can_reuse(attn_group, variant_common, attn_metadata_extra_kwargs)
+                ):
+                    metadata = verify.build(attn_group, attn_metadata_builder, variant_common)
                 else:
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
@@ -530,6 +552,8 @@ def build_attn_metadata(
                     # Preserve sharing even if a builder replaces one of the
                     # dictionaries while constructing its metadata.
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
+                if verify is not None:
+                    verify.attach(attn_group, metadata)
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
     # Builders queue compatible SWA groups so one launch can refresh their persistent

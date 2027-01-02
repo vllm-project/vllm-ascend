@@ -528,3 +528,34 @@ class TestC8MXFPQfaMetadataPlan(TestBase):
         # was built for has to be the one the main call then uses.
         _, invocations = self._plans([{"mask_mode": 3}])
         self.assertEqual(invocations[0][1]["mask_mode"], 3)
+
+    def test_distinct_kv_lengths_do_not_share_a_plan(self):
+        _, calls = self._plans([{}, {"seqused_kv": torch.tensor([10, 21], dtype=torch.int32)}])
+        self.assertEqual(len(calls), 2)
+
+    def test_direct_verify_scale_preserves_bytes(self):
+        with patch("vllm_ascend.attention.attention_c8_mxfp.QFA_VERIFY_LAYOUT", "direct"):
+            for heads, dim, width in [(16, 256, 6), (32, 128, 4)]:
+                self.impl.num_heads, self.impl.num_kv_heads, self.impl.head_size = heads, 1, dim
+                self.impl.vllm_config = SimpleNamespace(
+                    speculative_config=SimpleNamespace(num_speculative_tokens=width - 1)
+                )
+                shape = (width * 2, heads, dim // 64, 2)
+                scales = torch.randint(256, shape, dtype=torch.uint8)
+                pack = self.impl._qfa_query_scale_for_layout
+                packed, layout = pack(scales, width, decode_only=True)
+                self.assertEqual(layout, "N2TGD")
+                self.assertEqual(packed.data_ptr(), scales.data_ptr())
+                torch.testing.assert_close(packed[0], scales)
+                self.assertEqual(pack(scales, width + 1, decode_only=True)[1], "TND")
+                self.assertEqual(pack(scales, width)[1], "TND")
+                self.assertEqual(pack(scales[::2], width, decode_only=True)[1], "TND")
+
+    def test_direct_verify_rejects_scale_copy(self):
+        self.impl.num_heads, self.impl.num_kv_heads = 32, 2
+        self.impl.vllm_config = SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=5))
+        scales = torch.zeros((12, 32, 2, 2), dtype=torch.uint8)
+        with patch("vllm_ascend.attention.attention_c8_mxfp.QFA_VERIFY_LAYOUT", "direct"):
+            packed, layout = self.impl._qfa_query_scale_for_layout(scales, 6, decode_only=True)
+            self.assertIs(packed, scales)
+            self.assertEqual(layout, "TND")

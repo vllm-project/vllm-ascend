@@ -1,0 +1,8 @@
+pr: 29243
+entries:
+  - category: performance
+    text: >-
+      MXFP8 verification can optionally share attention plans and batch compatible block tables.
+      Set VLLM_ASCEND_SHARE_VERIFY_PLAN=1 to enable sharing.
+      VLLM_ASCEND_QFA_VERIFY_LAYOUT=direct allows zero-copy packed query scales for complete
+      speculative decode windows above the default layout threshold.
