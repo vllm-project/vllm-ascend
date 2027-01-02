@@ -171,6 +171,10 @@ def npugraph_ex_compile(
 ) -> tuple[Callable | None, Any | None]:
     # Try npugraph_ex first, fall back to torchair for backward compatibility.
     try:
+        try:
+            import torch_npu.dynamo  # noqa: F401  # registers npugraph_ex/torchair aliases
+        except ImportError:
+            pass
         import npugraph_ex as nge
 
         cache_path = os.path.join(cache_dir, key) if (cache_dir and key) else None
