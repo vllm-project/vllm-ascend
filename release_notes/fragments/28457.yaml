@@ -1,0 +1,9 @@
+pr: 28457
+entries:
+  - category: feature
+    text: >-
+      Users can now offload unquantized BF16 SwiGLU routed experts to CPU
+      memory on a single Ascend A2 device. In ModelRunner V2, enable
+      `expert_offload_config.enabled` and set `expert_offload_config.num_device_experts`
+      in `--additional-config` without speculative decoding.
+    hardware: [A2]

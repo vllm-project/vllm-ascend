@@ -85,6 +85,13 @@ def expert_offload_weights(layer, ascend_config):
     from .expert_offload_manager import LayerOffloadBinding
     from .expert_offload_method import ExpertOffloadMoEMethod
 
+    if layer.quant_config is None:
+        # The BF16 method inherits from routed_experts, which imports this module.
+        from .bf16_expert_offload import bind_bf16_experts
+
+        bind_bf16_experts(layer, expert_offload_config)
+        return
+
     layer.quant_method = ExpertOffloadMoEMethod(layer.quant_method, layer.moe_config, expert_offload_config)
     layer._expert_offload_binding = LayerOffloadBinding(layer, layer.quant_method.quant_method, expert_offload_config)
 

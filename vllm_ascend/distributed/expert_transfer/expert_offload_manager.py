@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from itertools import takewhile
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 from vllm.config.compilation import CUDAGraphMode
@@ -29,11 +29,14 @@ ACL_MEMCPY_DEVICE_TO_HOST = 2
 EXPERTS_PER_HOST_CHUNK = 32
 
 
-class MXFPExpertAdapter:
-    """Reuse native MXFP post-processing for bounded expert chunks."""
+class NativeExpertAdapter:
+    """Reuse the selected method's native post-processing for bounded expert chunks."""
 
-    tensor_names: tuple[str, ...] = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
-    output_names: tuple[str, ...] = tensor_names
+    tensor_names: tuple[str, ...]
+    output_names: tuple[str, ...]
+
+    def host_chunk_size(self, num_experts: int, expert_bytes: int) -> int:
+        return EXPERTS_PER_HOST_CHUNK
 
     def __init__(self, layer, quant_scheme):
         self.quant_scheme = quant_scheme
@@ -62,6 +65,11 @@ class MXFPExpertAdapter:
             setattr(temporary_layer, name, torch.nn.Parameter(checkpoint_tensor, requires_grad=False))
         self.quant_scheme.process_weights_after_loading(temporary_layer)
         return {name: getattr(temporary_layer, name).detach() for name in self.output_names}
+
+
+class MXFPExpertAdapter(NativeExpertAdapter):
+    tensor_names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+    output_names = tensor_names
 
 
 class HostExpertStore:
@@ -114,14 +122,19 @@ class HostExpertStore:
                     # The host allocator rounds large pinned allocations up to a
                     # power of two. Splitting 288 experts into 32-expert chunks
                     # avoids reserving space for 512 experts in every GLM layer.
+                    chunk_size = (
+                        adapter.host_chunk_size(self.num_experts, expert_bytes)
+                        if isinstance(adapter, NativeExpertAdapter)
+                        else EXPERTS_PER_HOST_CHUNK
+                    )
                     host_chunks = tuple(
                         torch.empty(
-                            (min(EXPERTS_PER_HOST_CHUNK, self.num_experts - start), expert_bytes),
+                            (min(chunk_size, self.num_experts - start), expert_bytes),
                             dtype=torch.uint8,
                             device="cpu",
                             pin_memory=True,
                         )
-                        for start in range(0, self.num_experts, EXPERTS_PER_HOST_CHUNK)
+                        for start in range(0, self.num_experts, chunk_size)
                     )
                     prepared[name] = PreparedExpertTensor(
                         data=host_chunks[0],
@@ -147,6 +160,51 @@ class HostExpertStore:
         self.tensors.clear()
 
 
+class ExpertCachePolicy(Protocol):
+    """One instance per layer. Only real observed token rows update the policy."""
+
+    @property
+    def requires_router_scores(self) -> bool:
+        """Stable for the lifetime of the binding, including graph capture."""
+        ...
+
+    def observe(
+        self,
+        layer_idx: int,
+        topk_ids: Sequence[Sequence[int]],
+        router_scores: Sequence[Sequence[float]] | None = None,
+    ) -> set[int]: ...
+
+    def choose_victims(self, layer_idx: int, slot_owner: dict[int, int], protected: set[int], count: int) -> list[int]:
+        """Return resident expert IDs in eviction order, excluding protected IDs."""
+        ...
+
+    def layer_step(self, layer_idx: int) -> int: ...
+
+
+class ExpertTransfer(Protocol):
+    """Copy a plan without changing slot ownership or publishing mappings."""
+
+    def copy_experts(
+        self,
+        adapter: NativeExpertAdapter,
+        host_store: HostExpertStore,
+        destination_weights: dict[str, torch.Tensor],
+        expert_loads: tuple[tuple[int, int], ...],
+        device: torch.device,
+        *,
+        resident_weights: dict[str, torch.Tensor] | None = None,
+        resident_loads: tuple[tuple[int, int], ...] = (),
+        stream: torch.npu.Stream | None = None,
+    ) -> None:
+        """Copy (expert, slot) from host and (slot, slot) from device.
+
+        Fence before return unless the caller supplies an ordered pool stream.
+        Drain partially submitted copies before propagating errors.
+        """
+        ...
+
+
 class LayerOffloadBinding:
     """Constructed with its target layer; the runner adopts it after loading."""
 
@@ -156,6 +214,9 @@ class LayerOffloadBinding:
         quant_scheme,
         expert_offload_config,
         *,
+        adapter_cls: type[NativeExpertAdapter] = MXFPExpertAdapter,
+        cache_policy: ExpertCachePolicy | None = None,
+        transfer: ExpertTransfer = TorchExpertTransfer,
         cache_recent_window: int = 32,
         cache_ema_beta: float = 0.9,
         cache_recent_weight: float = 1.0,
@@ -189,7 +250,7 @@ class LayerOffloadBinding:
         self.num_slots = expert_offload_config.num_device_experts
         self.top_k = layer.top_k
         self.device = torch.device(layer.moe_config.device)
-        self.adapter = MXFPExpertAdapter(layer, quant_scheme)
+        self.adapter = adapter_cls(layer, quant_scheme)
         self.host_store = HostExpertStore(layer, self.adapter.tensor_names)
         self.slot_to_expert: tuple[int, ...]
         self.manager: ExpertOffloadManager | None = None
@@ -197,23 +258,35 @@ class LayerOffloadBinding:
         self.resident: dict[str, torch.Tensor] = {}
         self.mapping: ExpertMapBuffer | None = None
         self.topk_ids_cpu: torch.Tensor
-        self.lrc = LRCExpertCachePolicy(
-            num_layers=1,
-            num_experts=self.num_experts,
-            cache_size=self.num_slots,
-            topk=self.top_k,
-            recent_window=cache_recent_window,
-            ema_beta=cache_ema_beta,
-            recent_weight=cache_recent_weight,
-            ema_weight=cache_ema_weight,
-            router_weight=cache_router_weight,
-            age_weight=cache_age_weight,
-        )
+        self.transfer = transfer
+        if cache_policy is None:
+            cache_policy = LRCExpertCachePolicy(
+                num_layers=1,
+                num_experts=self.num_experts,
+                cache_size=self.num_slots,
+                topk=self.top_k,
+                recent_window=cache_recent_window,
+                ema_beta=cache_ema_beta,
+                recent_weight=cache_recent_weight,
+                ema_weight=cache_ema_weight,
+                router_weight=cache_router_weight,
+                age_weight=cache_age_weight,
+            )
+        self.cache_policy = cache_policy
         self.topk_weights_cpu: torch.Tensor | None = None
         self.observation_tokens_cpu: torch.Tensor | None = None
         self.cache_stats_log_interval = cache_stats_log_interval
         self.cache_calls = self.cache_hits = self.cache_misses = self.cache_fallbacks = 0
         self.cache_loads = self.cache_h2d_bytes = 0
+
+    @property
+    def lrc(self) -> ExpertCachePolicy:
+        """Compatibility alias for callers that inspect or reset the default policy."""
+        return self.cache_policy
+
+    @lrc.setter
+    def lrc(self, policy: ExpertCachePolicy) -> None:
+        self.cache_policy = policy
 
     @property
     def dspark_expert_pool(self) -> DSparkExpertPool | None:
@@ -235,7 +308,7 @@ class LayerOffloadBinding:
         self.observation_tokens_cpu = torch.empty(
             1, dtype=torch.int32, device="cpu", pin_memory=self.device.type == "npu"
         )
-        if self.lrc.router_weight:
+        if self.cache_policy.requires_router_scores:
             self.topk_weights_cpu = torch.empty(
                 self.num_slots, dtype=torch.float32, device="cpu", pin_memory=self.device.type == "npu"
             )
@@ -270,11 +343,11 @@ class LayerOffloadBinding:
             num_tokens = manager.num_observed_tokens
             if num_tokens:
                 scores_cpu = None
-                if self.lrc.router_weight:
+                if self.cache_policy.requires_router_scores:
                     if topk_weights is None:
-                        raise ValueError("LRC router hotness requires topk_weights")
+                        raise ValueError("expert cache policy requires topk_weights")
                     scores_cpu = topk_weights.detach().to(device="cpu", dtype=torch.float32)
-                observed = self.lrc.observe(
+                observed = self.cache_policy.observe(
                     0,
                     ids_cpu[:num_tokens].tolist(),
                     None if scores_cpu is None else scores_cpu[:num_tokens].tolist(),
@@ -303,16 +376,25 @@ class LayerOffloadBinding:
         )
 
     def plan_expert_loads(self, selected_expert_ids: set[int]) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
+        if len(selected_expert_ids) > len(self.slot_to_expert):
+            raise ValueError("selected experts exceed resident slot capacity")
         slot_to_expert = list(self.slot_to_expert)
         missing_expert_ids = sorted(selected_expert_ids - set(slot_to_expert))
-        # Keep hits and evict the coldest unneeded resident experts.
-        victims = self.lrc.choose_victims(
-            0, dict(enumerate(slot_to_expert)), selected_expert_ids, len(missing_expert_ids)
+        # The policy selects victims. The binding validates them before any copy.
+        victims = self.cache_policy.choose_victims(
+            0, dict(enumerate(slot_to_expert)), selected_expert_ids.copy(), len(missing_expert_ids)
         )
+        if len(victims) != len(missing_expert_ids):
+            raise ValueError(
+                f"expert cache policy returned an invalid victim count: expected {len(missing_expert_ids)}, "
+                f"got {len(victims)}"
+            )
         expert_to_slot = {expert_id: slot for slot, expert_id in enumerate(slot_to_expert)}
+        if len(set(victims)) != len(victims) or any(
+            v in selected_expert_ids or v not in expert_to_slot for v in victims
+        ):
+            raise ValueError("invalid resident victims returned by expert cache policy")
         replaceable_slots = [expert_to_slot[expert_id] for expert_id in victims]
-        if len(missing_expert_ids) > len(replaceable_slots):
-            raise ValueError("selected experts exceed resident slot capacity")
         expert_loads = tuple(zip(missing_expert_ids, replaceable_slots))
         for expert_id, slot in expert_loads:
             slot_to_expert[slot] = expert_id
@@ -333,11 +415,12 @@ class LayerOffloadBinding:
         self.cache_h2d_bytes += loads * sum(item.expert_bytes for item in self.host_store.prepared.values())
         if self.cache_calls % self.cache_stats_log_interval == 0:
             logger.info(
-                "[EXPERT-OFFLOAD-CACHE] layer=%s policy=lrc calls=%d policy_step=%d "
+                "[EXPERT-OFFLOAD-CACHE] layer=%s policy=%s calls=%d policy_step=%d "
                 "hits=%d misses=%d fallback_calls=%d loads=%d h2d_bytes=%d",
                 self.layer_name,
+                "lrc" if type(self.cache_policy) is LRCExpertCachePolicy else type(self.cache_policy).__name__,
                 self.cache_calls,
-                self.lrc.layer_step(0),
+                self.cache_policy.layer_step(0),
                 self.cache_hits,
                 self.cache_misses,
                 self.cache_fallbacks,
@@ -347,7 +430,7 @@ class LayerOffloadBinding:
 
     def load_resident(self, slot_to_expert, expert_loads) -> None:
         """Update slots and their map after every weight/scale copy completes."""
-        TorchExpertTransfer.copy_experts(self.adapter, self.host_store, self.resident, expert_loads, self.device)
+        self.transfer.copy_experts(self.adapter, self.host_store, self.resident, expert_loads, self.device)
         self.slot_to_expert = slot_to_expert
         cast(ExpertMapBuffer, self.mapping).update(slot_to_expert)
 
@@ -368,7 +451,7 @@ class LayerOffloadBinding:
                     if self.topk_weights_cpu is not None
                     else None
                 )
-                observed = self.lrc.observe(
+                observed = self.cache_policy.observe(
                     0,
                     ids_cpu.reshape(-1, self.top_k)[:num_tokens].tolist(),
                     None if scores_cpu is None else scores_cpu[:num_tokens].tolist(),
@@ -395,7 +478,7 @@ class LayerOffloadBinding:
         assert self.manager.observation_tokens is not None
         if self.topk_weights_cpu is not None:
             if topk_weights is None:
-                raise ValueError("LRC router hotness requires topk_weights")
+                raise ValueError("expert cache policy requires topk_weights")
             self.topk_weights_cpu[:num_topk_ids].copy_(topk_weights.reshape(-1).to(torch.float32), non_blocking=True)
         # Replay copies the metadata written for this batch on the execution stream.
         self.observation_tokens_cpu.copy_(self.manager.observation_tokens, non_blocking=True)
@@ -507,7 +590,7 @@ class FullExpertPool:
         )
         # Invalidate before submission: even a partial transfer destroys the old layer.
         self.owners[slot] = None
-        TorchExpertTransfer.copy_experts(
+        binding.transfer.copy_experts(
             binding.adapter,
             binding.host_store,
             self.buffers[slot],

@@ -60,6 +60,10 @@ class LRCExpertCachePolicy:
         self.age_weight = age_weight
         self.layer_states = [self._new_state() for _ in range(num_layers)]
 
+    @property
+    def requires_router_scores(self) -> bool:
+        return bool(self.router_weight)
+
     def _new_state(self) -> LRCLayerState:
         return LRCLayerState(
             recent_queue=deque(),
