@@ -378,3 +378,53 @@ def test_fused_recurrent_kda_fp32(
         e = cu_seqlens[i + 1]
         tri_state = tri_ht[e - 1].transpose(-1, -2).unsqueeze(0)
         assert_close(f"ht_{i}", ref_states[i], tri_state, NPU_RMSE_RATIO_HT)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_fused_recurrent_kda_non_pow2_k_masked_gk():
+    """Regression test: p_gk load must mask K < BK to avoid OOB reads."""
+    B, T, H, K, V = 1, 1, 2, 96, 96
+    cu_seqlens_t = torch.LongTensor([0, 1]).to(DEVICE)
+
+    q = torch.ones(B, T, H, K, dtype=torch.float32, device=DEVICE) * 0.1
+    k = torch.ones(B, T, H, K, dtype=torch.float32, device=DEVICE) * 0.1
+    v = torch.ones(B, T, H, V, dtype=torch.float32, device=DEVICE) * 0.1
+    beta = torch.full((B, T, H), 0.5, dtype=torch.float32, device=DEVICE)
+    h0 = torch.zeros(T, H, V, K, dtype=torch.float32, device=DEVICE)
+
+    # Backing buffer with NaN canary immediately past the contiguous g tensor
+    # to catch unmasked tl.load(p_gk) when BK = next_power_of_2(K) > K.
+    g_numel = B * T * H * K
+    g_backing = torch.full((g_numel + 64,), float("nan"), dtype=torch.float32, device=DEVICE)
+    g_backing[:g_numel] = -0.5
+    g = g_backing[:g_numel].view(B, T, H, K)
+
+    ref_o, ref_ht = naive_recurrent_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        initial_state=h0[0].transpose(-1, -2).unsqueeze(0),
+        output_final_state=True,
+    )
+    tri_o, tri_ht = fused_recurrent_kda(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=h0,
+        inplace_final_state=False,
+        use_qk_l2norm_in_kernel=False,
+        cu_seqlens=cu_seqlens_t,
+    )
+
+    assert not torch.isnan(tri_o).any(), "Triton output o contains NaN (unmasked p_gk OOB read)"
+    assert not torch.isnan(tri_ht).any(), "Triton output ht contains NaN (unmasked p_gk OOB read)"
+    assert_close("o", ref_o, tri_o, NPU_RMSE_RATIO_O)
+    assert_close("ht", ref_ht, tri_ht[0].transpose(-1, -2).unsqueeze(0), NPU_RMSE_RATIO_HT)

@@ -13,7 +13,8 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.kda.kda import chunk_kda
+from vllm_ascend.ops.triton.kda.chunk_delta_h import chunk_gated_delta_rule_fwd_h_kda
+from vllm_ascend.ops.triton.kda.kda import chunk_gla_fwd_o_gk, chunk_kda
 
 DEVICE = "npu"
 
@@ -165,3 +166,62 @@ def test_chunk_kda(
     assert not torch.isnan(tri_ht).any(), "Triton output ht contains NaN"
     assert_close("o", ref_o, tri_o, NPU_RMSE_RATIO_O)
     assert_close("ht", ref_ht, tri_ht.transpose(-1, -2).contiguous(), NPU_RMSE_RATIO_HT)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_chunk_kda_large_h_int64_offsets():
+    """Regression test: 64-bit offsets when h exceeds 2^31 elements (boh=4096, H=32, K=V=128)."""
+    N, H, K, V = 4097, 32, 128, 128
+    cu_seqlens = torch.arange(N + 1, dtype=torch.int64, device=DEVICE)
+
+    k = torch.zeros(1, N, H, K, dtype=torch.float16, device=DEVICE)
+    w = torch.zeros(1, N, H, K, dtype=torch.float16, device=DEVICE)
+    u = torch.zeros(1, N, H, V, dtype=torch.float16, device=DEVICE)
+    gk = torch.zeros(1, N, H, K, dtype=torch.float32, device=DEVICE)
+    h0 = torch.zeros(N, H, V, K, dtype=torch.float16, device=DEVICE)
+    h0[4095].fill_(1.0)
+    h0[4096].fill_(1.0)
+
+    h, _, _ = chunk_gated_delta_rule_fwd_h_kda(
+        k=k,
+        w=w,
+        u=u,
+        gk=gk,
+        initial_state=h0,
+        output_final_state=False,
+        cu_seqlens=cu_seqlens,
+        chunk_size=64,
+    )
+    assert abs(h[0, 4095].float().mean().item() - 1.0) < 1e-3
+    assert abs(h[0, 4096].float().mean().item() - 1.0) < 1e-3
+
+    # Reuse h (with h[0, 4095] == h[0, 4096] == 1.0) to verify chunk_gla_fwd_o_gk
+    # past i_tg * H * K * V == 2^31.
+    del k, w, u, gk, h0
+    q = torch.full((1, N, H, K), 0.01, dtype=torch.float16, device=DEVICE)
+    v = torch.zeros(1, N, H, V, dtype=torch.float16, device=DEVICE)
+    g = torch.zeros(1, N, H, K, dtype=torch.float32, device=DEVICE)
+    A = torch.zeros(1, N, H, 64, dtype=torch.float16, device=DEVICE)
+    o = torch.zeros(1, N, H, V, dtype=torch.float16, device=DEVICE)
+
+    o = chunk_gla_fwd_o_gk(
+        q=q,
+        v=v,
+        g=g,
+        A=A,
+        h=h,
+        o=o,
+        scale=1.0,
+        cu_seqlens=cu_seqlens,
+        chunk_size=64,
+    )
+    expected = K * 0.01
+    assert abs(o[0, 4095].float().mean().item() - expected) < 1e-2
+    assert abs(o[0, 4096].float().mean().item() - expected) < 1e-2
+
+    del q, v, g, A, h, o
+    torch.npu.empty_cache()
