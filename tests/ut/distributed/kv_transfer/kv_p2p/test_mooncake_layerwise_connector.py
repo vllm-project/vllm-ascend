@@ -301,7 +301,7 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
             v_cache=value,
             layer_idx=0,
             layer_name="layer0",
-            group_rearrange_block_ids=[[5, 8]],
+            group_block_positions=[{5: 0, 8: 1}],
         )
 
         thread._transfer_kv_cache(send_task)
@@ -325,6 +325,24 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
         self.assertEqual(dst_list[2] - 8000, expected_offsets[0])
         self.assertEqual(dst_list[3] - 8000, expected_offsets[1])
 
+    def test_quantized_transfer_uses_group_positions_for_shared_blocks(self):
+        self.thread.enable_c8_quant = True
+        self.fake_k_buffer.data_ptr.return_value = 10000
+        self.fake_v_buffer.data_ptr.return_value = 20000
+        task = SendTask(
+            layer_name="layer0",
+            k_quant_cache=self.key,
+            group_block_positions=[{2: 0, 5: 1, 6: 2, 8: 3}],
+        )
+        meta = self.req_meta_base
+        meta.local_block_ids = [[5, 6, 2]]
+        meta.remote_block_ids = [[10, 11, 20]]
+        src, dst, lengths = self.thread.get_transfer_meta(task, "a", meta, "layer0", 0)
+
+        self.assertEqual(src, [10512, 10000, 21024, 20000])
+        self.assertEqual(dst, [9120, 14240, 18240, 28480])
+        self.assertEqual(lengths, [1024, 512, 2048, 1024])
+
     def test_transfer_skips_when_no_local_blocks(self):
         req_meta = self.req_meta_base
         req_meta.local_block_ids = [[]]
@@ -335,7 +353,7 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
             v_cache=torch.zeros((1, 8)),
             layer_idx=0,
             layer_name="layer0",
-            group_rearrange_block_ids=[[]],
+            group_block_positions=[{}],
         )
         self.thread._transfer_kv_cache(send_task)
         self.engine.batch_transfer_sync_write.assert_not_called()
@@ -522,7 +540,7 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
             wait_event=MagicMock(),
             layer_idx=0,
             layer_name="layer0",
-            group_rearrange_block_ids=[[5, 8]],
+            group_block_positions=[{5: 0, 8: 1}],
         )
 
         error = self.thread._transfer_kv_cache(send_task)
@@ -568,7 +586,7 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
             v_cache=value,
             layer_idx=2,
             layer_name="layer2",
-            group_rearrange_block_ids=[[]],
+            group_block_positions=[{}],
         )
         self.thread.send_queue.put(send_task)
         self.thread._handle_request(send_task)
@@ -1406,6 +1424,30 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
         self.connector.get_kv_connector_stats = MagicMock(return_value=None)
         self.connector.get_kv_connector_kv_cache_events = MagicMock(return_value=None)
         self.connector.build_connector_worker_meta = MagicMock(return_value=None)
+
+    @patch("torch.npu.Event")
+    def test_staging_positions_shared_by_layers_and_isolated_between_steps(self, _mock_event):
+        worker = self.worker
+        worker.attn_resharding_group_idx = {0}
+        worker.k_buffer = torch.empty(0)
+        worker.block_size = [16]
+        metadata = MooncakeLayerwiseConnectorMetadata()
+        metadata.requests = {"a": MagicMock(), "b": MagicMock()}
+
+        def mapping(blocks):
+            return {("decoder", 30300): {"local_block_ids": blocks, "remote_block_ids": blocks, "trans_count": 1}}
+
+        worker._get_kv_split_metadata.side_effect = [mapping([5, 2]), mapping([2, 8]), mapping([8]), mapping([1])]
+        worker.prepare_layerwise_step(metadata)
+        for name in ("layer0", "mtp.layer1"):
+            worker.save_kv_layer(name, [MagicMock(), MagicMock()], MagicMock(), metadata)
+        first, second = (call.args[0] for call in worker.kv_send_layer_thread.send_queue.put.call_args_list)
+        self.assertIs(first.group_block_positions, second.group_block_positions)
+        self.assertEqual(metadata.send_task.group_block_table[0].tolist(), [[4, 5, 10, 11, 16, 17]])
+
+        worker.prepare_layerwise_step(metadata)
+        self.assertEqual(metadata.send_task.group_block_positions, [{2: 0, 3: 1, 16: 2, 17: 3}])
+        self.assertEqual(first.group_block_positions, [{4: 0, 5: 1, 10: 2, 11: 3, 16: 4, 17: 5}])
 
     def _run_producer_steps(self, has_sync_kv_loads):
         # register_kv_caches is the only constructor hook that needs a real

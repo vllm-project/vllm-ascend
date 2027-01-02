@@ -1,0 +1,4 @@
+pr: 29123
+entries:
+  - category: performance
+    text: MooncakeLayerwiseConnector uses less CPU time to prepare batched KV transfers with cache quantization or tensor-parallel resharding. No configuration changes are required.
