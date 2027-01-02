@@ -26,6 +26,13 @@ QOS_MAX = 7
 QOS_WARNING_THRESHOLD = 4
 
 
+def kv_connector_tree(connector: Any) -> Iterator[Any]:
+    """Include connectors nested in a vLLM MultiConnector."""
+    yield connector
+    for child in getattr(connector, "sub_connectors", ()):
+        yield from kv_connector_tree(child)
+
+
 def truncate_block_hashes_fallback(request: "Request", hash_block_size: int, num_hash_lookahead_tokens: int) -> None:
     """Discard hashes invalidated by P-side truncation on vLLM versions earlier than 0.34."""
     num_valid_hashes = max(0, request.num_tokens - num_hash_lookahead_tokens) // hash_block_size

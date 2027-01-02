@@ -1,39 +1,44 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-disagg_encoder_proxy.py
+"""Route OpenAI chat completions to E+PD or E+P+D using KV pull.
 
-Proxy that routes OpenAI-compatible “/v1/chat/completions” requests to two
-clusters:
-  • encode  (multimodal feature extraction)
-  • decode  (language-model inference)
-
-For MM input we:
-    1. Extract *every* image/audio item.
-    2. Fire N concurrent requests to the encoder cluster
-       (one request per item, with **all text removed**).
-    3. Wait for all of them to succeed.
-    4. Forward the *original* request to a decode server.
+Encode the complete multimodal request once by default. Fanout sends one
+child request per media part. With separate P and D, wait for a matching
+prefill allocation before forwarding the original messages to D.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import copy
+import json
 import logging
+import math
 import os
 import random
+import sys
+import time
 import uuid
-from collections.abc import AsyncIterator
+from collections import Counter
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from enum import Enum
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import aiohttp
 import uvicorn
-from aiohttp import ClientResponse
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+if TYPE_CHECKING or __package__:
+    from examples import epd_protocol
+else:
+    # Also support running the example by path from outside the checkout.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import epd_protocol
 
 ###############################################################################
 # FastAPI app & global state
@@ -41,6 +46,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 logging.basicConfig(level=logging.DEBUG, format="%(asctime)s %(levelname)s: %(message)s")
 logger = logging.getLogger("proxy")
+
+_MAX_ATTEMPTS = 3
+_HEALTH_TIMEOUT_SECONDS = 3.0
+_STAGE_IO_ERRORS = (asyncio.TimeoutError, TimeoutError, aiohttp.ClientError)
 
 app = FastAPI()
 encode_session: aiohttp.ClientSession | None = None
@@ -52,214 +61,206 @@ decode_session: aiohttp.ClientSession | None = None
 ###############################################################################
 
 
-MM_TYPES = {"image_url", "audio_url", "input_audio"}
-
-
 class EncoderDispatchMode(str, Enum):
     SINGLE = "single"
     FANOUT = "fanout"
 
 
-def extract_mm_items(request_data: dict) -> list[dict]:
-    """
-    Return *all* image/audio items that appear anywhere in `messages`.
-
-    Each returned dict looks like:
-        { "type": "image_url", "image_url": {...} }
-    """
-    items: list[dict] = []
-    for msg in request_data.get("messages", []):
-        content = msg.get("content")
-        if not isinstance(content, list):
-            continue
-
-        for item in content:
-            if item.get("type") in MM_TYPES:
-                items.append(item)
-    return items
+_STAGE_HISTOGRAM_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600)
 
 
-async def _encode_fanout(
-    orig_request: dict,
-    e_urls: list[str],
+class ProxyStats:
+    """In-process counters and histograms exposed by the /metrics endpoint."""
+
+    def __init__(self) -> None:
+        self.stage_requests: Counter[tuple[str, str]] = Counter()
+        self.stage_body_bytes: Counter[tuple[str, str]] = Counter()
+        self.retries: Counter[str] = Counter()
+        self.stage_histograms: dict[str, dict] = {}
+
+    def record_stage(self, stage: str, status: str, duration_seconds: float) -> None:
+        self.stage_requests[stage, status] += 1
+        histogram = self.stage_histograms.setdefault(
+            stage,
+            {"buckets": [0] * len(_STAGE_HISTOGRAM_BUCKETS), "sum": 0.0, "count": 0},
+        )
+        for index, bucket_bound in enumerate(_STAGE_HISTOGRAM_BUCKETS):
+            if duration_seconds <= bucket_bound:
+                histogram["buckets"][index] += 1
+        histogram["sum"] += duration_seconds
+        histogram["count"] += 1
+
+    def record_stage_body(self, stage: str, response: aiohttp.ClientResponse, response_bytes: int) -> None:
+        # aiohttp sets Content-Length on our JSON POSTs after serializing them.
+        size = response.request_info.headers.get("Content-Length")
+        if size is None:
+            # An unmeasured, chunked POST must not turn a completed handoff into a failure.
+            return
+        self.stage_body_bytes[stage, "request"] += int(size)
+        self.stage_body_bytes[stage, "response"] += response_bytes
+
+    def render_prometheus(self) -> str:
+        lines = ["# TYPE epd_requests_total counter"]
+        for (stage, status), count in sorted(self.stage_requests.items()):
+            lines.append(f'epd_requests_total{{stage="{stage}",status="{status}"}} {count}')
+        lines.append("# TYPE epd_stage_http_body_bytes_total counter")
+        for (stage, direction), size in sorted(self.stage_body_bytes.items()):
+            lines.append(f'epd_stage_http_body_bytes_total{{stage="{stage}",direction="{direction}"}} {size}')
+        lines.append("# TYPE epd_stage_seconds histogram")
+        for stage, histogram in sorted(self.stage_histograms.items()):
+            for bucket_bound, bucket_count in zip(_STAGE_HISTOGRAM_BUCKETS, histogram["buckets"]):
+                le = f"{bucket_bound:g}"
+                lines.append(f'epd_stage_seconds_bucket{{stage="{stage}",le="{le}"}} {bucket_count}')
+            lines.append(f'epd_stage_seconds_bucket{{stage="{stage}",le="+Inf"}} {histogram["count"]}')
+            lines.append(f'epd_stage_seconds_sum{{stage="{stage}"}} {histogram["sum"]:.6f}')
+            lines.append(f'epd_stage_seconds_count{{stage="{stage}"}} {histogram["count"]}')
+        lines.append("# TYPE epd_retries_total counter")
+        for stage, count in sorted(self.retries.items()):
+            lines.append(f'epd_retries_total{{stage="{stage}"}} {count}')
+        return "\n".join(lines) + "\n"
+
+
+async def _status_error(stage: str, resp: aiohttp.ClientResponse, consumes_cache: bool) -> HTTPException:
+    try:
+        body = await resp.read()
+    except _STAGE_IO_ERRORS:
+        # Losing an error body must not turn a 4xx into a retryable 502.
+        body = b""
+    status = resp.status if 400 <= resp.status < 600 else 502
+    detail = {"stage": stage, "status": resp.status, "message": body.decode(errors="replace")[:500]}
+    # A 503 may follow consumption. Only explicit admission failures allow SDK backoff.
+    rejected = status == 503 and epd_protocol.is_admission_rejection(body)
+    if consumes_cache and status >= 500 and not rejected:
+        return epd_protocol.InvalidStageResponse(detail, status_code=status)
+    return HTTPException(status_code=status, detail=detail)
+
+
+async def _post_stage(
+    stage: str,
+    session: aiohttp.ClientSession | None,
+    server: str,
+    payload: dict,
     req_id: str,
-):
-    logger.info("[%s] Processing multimodal items...", req_id)
+    *,
+    consumes_cache: bool = False,
+) -> AsyncGenerator[dict | bytes, None]:
+    """Yield a validated JSON result or complete SSE events, with one retry policy for both."""
+    if session is None:
+        raise HTTPException(status_code=500, detail=f"{stage} session not initialized")
+    stats = app.state.stats
+    seconds = app.state.stage_timeouts[stage]
+    # Passing timeout=None disables the session default.
+    options: dict = {"timeout": aiohttp.ClientTimeout(total=seconds)} if seconds > 0 else {}
+    url = f"{server}/v1/chat/completions"
+    expected_id = f"chatcmpl-{req_id}"
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        started = time.perf_counter()
+        label = "cancelled"
+        accepted = False
+        try:
+            # A redirect can replay a cache-consuming POST outside this retry loop.
+            async with session.post(
+                url, json=payload, headers={"x-request-id": req_id}, allow_redirects=False, **options
+            ) as resp:
+                if not 200 <= resp.status < 300:
+                    label = "http_4xx" if 400 <= resp.status < 500 else "http_5xx"
+                    raise await _status_error(stage, resp, consumes_cache)
+                accepted = stage != "encode"
+                if payload.get("stream"):
+                    size = 0
+                    events = epd_protocol.SSEBuffer(payload, expected_id)
+                    async for chunk in resp.content.iter_chunked(1024):
+                        size += len(chunk)
+                        for event in events.feed(chunk):
+                            yield event
+                    if final := events.finish():
+                        yield final
+                else:
+                    body = await resp.read()
+                    size = len(body)
+                    if stage == "encode" and resp.status == 204 and not body:
+                        result = {}  # Explicit acknowledgement for cache-only encode.
+                    else:
+                        result = epd_protocol.parse_stage_response(stage, body, expected_id, payload)
+                stats.record_stage_body(stage, resp, size)
+                label = "ok"
+        except epd_protocol.InvalidStageResponse:
+            if label == "cancelled":
+                label = "error"
+            raise
+        except HTTPException as exc:
+            if consumes_cache or exc.status_code < 500 or attempt == _MAX_ATTEMPTS:
+                raise
+        except _STAGE_IO_ERRORS as exc:
+            timed_out = isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+            label = "timeout" if timed_out else "connection"
+            # E can rebuild a lost entry. P and multimodal D can only retry a failed connection setup.
+            connected = not isinstance(exc, (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError))
+            detail = {"stage": stage, "error": label}
+            code = 504 if timed_out else 502
+            if accepted or (consumes_cache and connected):
+                raise epd_protocol.InvalidStageResponse(detail, status_code=code) from exc
+            if attempt == _MAX_ATTEMPTS:
+                raise HTTPException(status_code=code, detail=detail) from exc
+        else:
+            if not payload.get("stream"):
+                yield result
+            return
+        finally:
+            stats.record_stage(stage, label, time.perf_counter() - started)
+        stats.retries[stage] += 1
+        await asyncio.sleep(0.001 * attempt)
 
-    mm_items = extract_mm_items(orig_request)
-    if not mm_items:
-        logger.info("[%s] No multimodal items, skipping encoder", req_id)
-        return  # nothing to do
 
-    logger.info("[%s] got %d multimodal items...", req_id, len(mm_items))
+async def _post_json(*args, **kwargs) -> dict:
+    async with aclosing(_post_stage(*args, **kwargs)) as results:
+        result = await anext(results)
+        assert isinstance(result, dict)
+        return result
 
+
+async def _encode_fanout(orig_request: dict, items: list[dict], req_id: str) -> None:
+    e_urls = app.state.e_urls
     tasks = []
-
-    # Round-robin over encode servers to distribute load a bit
-    url_cycle = (e_urls[i % len(e_urls)] for i in range(len(mm_items)))
-
-    for idx, (item, target_url) in enumerate(zip(mm_items, url_cycle)):
-        # Derive a *child* request id:  <parent>:<index>:<random-short>
+    for idx, item in enumerate(items):
         child_req_id = f"{req_id}:{idx}:{uuid.uuid4().hex[:6]}"
-        headers = {"x-request-id": child_req_id}
-
         encoder_req = {
-            # You *may* need to keep additional fields
-            "model": orig_request.get("model"),
-            "messages": [
-                {"role": "user", "content": [item]},
-            ],
-            # Only need 1 token so the server actually runs the encoder path
+            **{k: orig_request[k] for k in ("model", "mm_processor_kwargs", "media_io_kwargs") if k in orig_request},
+            "messages": [{"role": "user", "content": [item]}],
             "max_tokens": 1,
             "stream": False,
         }
-        if encode_session is None:
-            raise HTTPException(status_code=500, detail="Encode session not initialized")
-        tasks.append(
-            encode_session.post(
-                f"{target_url}/v1/chat/completions",
-                json=encoder_req,
-                headers=headers,
-            )
-        )
+        tasks.append(_post_json("encode", encode_session, e_urls[idx % len(e_urls)], encoder_req, child_req_id))
 
+    # Retry individual children only. Release all responses before advancing or returning an error.
     results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    # Fail fast if any sub-request failed
-    for idx, r in enumerate(results):
-        if isinstance(r, Exception):
-            logger.error(
-                "[%s] Encoder request #%d raised exception: %s",
-                req_id,
-                idx,
-                r,
-                exc_info=r,
-            )
-            error_detail = str(r)
-            if hasattr(r, "status"):
-                error_detail = f"Status: {r.status}, Error: {error_detail}"
-            elif hasattr(r, "status_code"):
-                error_detail = f"Status: {r.status_code}, Error: {error_detail}"
-            raise HTTPException(status_code=502, detail=f"Encoder request failed: {error_detail}")
-        if isinstance(r, ClientResponse):
-            if hasattr(r, "status") and r.status != 200:
-                try:
-                    detail = await r.text()
-                except Exception:
-                    detail = "<unable to read body>"
-                logger.error(
-                    "[%s] Encoder request #%d returned status %s: %s",
-                    req_id,
-                    idx,
-                    r.status,
-                    detail,
-                )
-                raise HTTPException(
-                    status_code=r.status,
-                    detail=f"Encoder request failed: {detail}",
-                )
-
-    logger.info("[%s] All %d encoder requests completed successfully", req_id, len(mm_items))
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
 
 
-async def _encode_single_request(
-    orig_request: dict,
-    e_url: str,
-    req_id: str,
-) -> None:
-    """
-    1. Build one request *per MM item* with all text removed.
-    2. Send them concurrently to the encode cluster.
-    3. Raise if any of them fails.
-    """
-    logger.info("[%s] Processing multimodal items...", req_id)
+async def _prepare_decode(req_data: dict, req_id: str, p_url: str | None) -> tuple[dict, bool]:
+    """Run E and P once per request, outside the decoder's retry loop."""
+    items = []
+    for kind, part in epd_protocol.message_parts(req_data):
+        if p_url:
+            epd_protocol.check_shared_media(kind, part)
+        items.append(part)
+    if items:
+        if app.state.encoder_dispatch_mode == EncoderDispatchMode.FANOUT:
+            await _encode_fanout(req_data, items, req_id)
+        else:
+            encoder_req = epd_protocol.one_token_request(req_data)
+            await _post_json("encode", encode_session, random.choice(app.state.e_urls), encoder_req, req_id)
+    if not p_url:
+        return req_data, bool(items or req_data.get("kv_transfer_params"))
 
-    request_data = copy.deepcopy(orig_request)
-    headers = {"x-request-id": req_id}
-    request_data["max_tokens"] = 1
-    request_data["stream"] = False
-    request_data.pop("stream_options", None)
-    if "max_completion_tokens" in request_data:
-        request_data["max_completion_tokens"] = 1
-
-    try:
-        if encode_session is None:
-            raise HTTPException(status_code=500, detail="Encode session not initialized")
-
-        encode_response = await encode_session.post(f"{e_url}/v1/chat/completions", json=request_data, headers=headers)
-        encode_response.raise_for_status()
-
-        if encode_response.status != 200:
-            encode_text = await encode_response.text()
-            raise HTTPException(
-                status_code=encode_response.status,
-                detail={"error": "Encoder request failed", "message": encode_text},
-            )
-        logger.debug("Encoder processing completed successfully for req_id: %s", req_id)
-
-        return encode_response
-
-    except Exception as e:
-        logger.error("Encoder processing failed: %s", str(e))
-        raise HTTPException(
-            status_code=500,
-            detail={"error": "Encoder processing error", "message": str(e)},
-        ) from e
-
-    logger.info("[%s] Encoder request completed successfully", req_id)
-
-
-async def fanout_encoder_primer(
-    orig_request: dict,
-    req_id: str,
-):
-    mode = app.state.encoder_dispatch_mode
-
-    if mode == EncoderDispatchMode.SINGLE:
-        e_url = random.choice(app.state.e_urls)
-        await _encode_single_request(orig_request, e_url, req_id)
-
-    elif mode == EncoderDispatchMode.FANOUT:
-        await _encode_fanout(orig_request, app.state.e_urls, req_id)
-
-    else:
-        raise RuntimeError(f"Unknown encoder dispatch mode: {mode}")
-
-
-async def maybe_prefill(
-    req_data: dict,
-    p_url: str,
-    req_id: str,
-) -> dict:
-    """
-    - Do prefill-only task if p_url exist;
-    - Return modified request data with kv transfer params (for nixl connector)
-    - Else, skip and return the original request data for decode
-    """
-    if p_url:
-        logger.info("[%s] Processing through prefill: %s", req_id, p_url)
-
-        prefill_response = await process_prefill_stage(req_data, p_url, req_id)
-        if isinstance(prefill_response, ClientResponse):
-            # for nixl connector to facilitate kv transfer...
-            prefill_response_json = await prefill_response.json()
-            kv_transfer_params = prefill_response_json.get("kv_transfer_params", {})
-            if kv_transfer_params:
-                req_data["kv_transfer_params"] = kv_transfer_params
-        return req_data
-    else:
-        return req_data
-
-
-async def process_prefill_stage(
-    req_data: dict,
-    p_url: str,
-    req_id: str,
-) -> ClientResponse:
-    """Process request through Prefill stage and return kv_transfer_params"""
-    logger.info("[%s] Sending prefill request to: %s", req_id, p_url)
-
-    prefill_request = req_data.copy()
+    prefill_request = epd_protocol.one_token_request(req_data, min_tokens=1)
+    # Mooncake returns KV only on a length-capped finish. The internal P
+    # token must not stop early on EOS or the client's decoding constraints.
+    prefill_request["ignore_eos"] = True
+    for key in ("stop", "stop_token_ids", "allowed_token_ids"):
+        prefill_request.pop(key, None)
     prefill_request["kv_transfer_params"] = {
         "do_remote_decode": True,
         "do_remote_prefill": False,
@@ -268,57 +269,8 @@ async def process_prefill_stage(
         "remote_host": None,
         "remote_port": None,
     }
-    prefill_request["stream"] = False
-    prefill_request["max_tokens"] = 1
-    if "max_completion_tokens" in prefill_request:
-        prefill_request["max_completion_tokens"] = 1
-    if "stream_options" in prefill_request:
-        del prefill_request["stream_options"]
-
-    headers = {"x-request-id": req_id}
-    try:
-        if prefill_session is None:
-            raise HTTPException(status_code=500, detail="Prefill session not initialized")
-
-        prefill_response = await prefill_session.post(
-            f"{p_url}/v1/chat/completions", json=prefill_request, headers=headers
-        )
-        prefill_response.raise_for_status()
-
-        if prefill_response.status != 200:
-            error_text = await prefill_response.text()
-            logger.error(
-                "[%s] Prefill request failed with status %d: %s",
-                req_id,
-                prefill_response.status,
-                error_text,
-            )
-            raise HTTPException(
-                status_code=prefill_response.status,
-                detail={"error": "Prefill request failed", "message": error_text},
-            )
-        logger.info("[%s] Prefill request completed successfully", req_id)
-
-        return prefill_response
-
-    except Exception as e:
-        logger.error("Prefill processing failed: %s", str(e))
-        raise HTTPException(
-            status_code=500,
-            detail={"error": "Prefill processing error", "message": str(e)},
-        ) from e
-
-
-def has_mm_input(request_data: dict):
-    if "messages" not in request_data:
-        return False
-    for message in request_data["messages"]:
-        if not isinstance(message.get("content"), list):
-            continue
-        for content_item in message["content"]:
-            if content_item.get("type") in ["image_url", "audio_url", "input_audio"]:
-                return True
-    return False
+    reply = await _post_json("prefill", prefill_session, p_url, prefill_request, req_id, consumes_cache=True)
+    return {**req_data, "kv_transfer_params": reply["kv_transfer_params"]}, True
 
 
 ###############################################################################
@@ -326,44 +278,41 @@ def has_mm_input(request_data: dict):
 ###############################################################################
 
 
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
-    """Middleware to log all incoming requests and responses"""
-    req_id = request.headers.get("x-request-id", str(uuid.uuid4()))
+class _RequestLoggingMiddleware:
+    """Pass disconnects directly to the stage waiting on the ASGI receive channel."""
 
-    # Log incoming request
-    logger.info(
-        ">>> [%s] %s %s from %s",
-        req_id,
-        request.method,
-        request.url.path,
-        request.client.host if request.client else "unknown",
-    )
+    def __init__(self, app: ASGIApp):
+        self.app = app
+        self._active_ids: set[str] = set()
 
-    try:
-        # Process request
-        response = await call_next(request)
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
+        request.state.active_ids = self._active_ids
+        request.state.request_id = None
 
-        # Log response
-        logger.info(
-            "<<< [%s] %s %s completed with status %d",
-            req_id,
-            request.method,
-            request.url.path,
-            response.status_code,
-        )
+        async def log_response(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                logger.info(
+                    "<<< [%s] %s %s status %d",
+                    request.state.request_id or request.headers.get("x-request-id", "-"),
+                    request.method,
+                    request.url.path,
+                    message["status"],
+                )
+            await send(message)
 
-        return response
-    except Exception as e:
-        # Log errors
-        logger.exception(
-            "!!! [%s] %s %s failed with error: %s",
-            req_id,
-            request.method,
-            request.url.path,
-            str(e),
-        )
-        raise
+        try:
+            await self.app(scope, receive, log_response)
+        finally:
+            # Release only the ID this request claimed, even on a stream disconnect.
+            if request.state.request_id is not None:
+                self._active_ids.remove(request.state.request_id)
+
+
+app.add_middleware(_RequestLoggingMiddleware)
 
 
 ###############################################################################
@@ -399,163 +348,151 @@ async def on_shutdown() -> None:
 ###############################################################################
 
 
-async def forward_non_stream(req_data: dict, req_id: str, p_url: str, d_url: str) -> dict:
+async def forward_non_stream(req_data: dict, req_id: str, p_url: str | None, d_url: str) -> dict:
+    payload, consumes_cache = await _prepare_decode(req_data, req_id, p_url)
+    return await _post_json("decode", decode_session, d_url, payload, req_id, consumes_cache=consumes_cache)
+
+
+async def _forward_non_stream_while_connected(
+    request: Request, req_data: dict, req_id: str, p_url: str | None, d_url: str
+) -> dict:
+    # The complete body has already been read. A non-streaming response
+    # otherwise never observes a disconnect while E, P or D is pending.
+    forwarding = asyncio.create_task(forward_non_stream(req_data, req_id, p_url, d_url))
+
+    async def wait_for_disconnect() -> None:
+        while True:
+            message = await request.receive()
+            if message["type"] == "http.disconnect":
+                # Stop before an E/P response ready on this same loop turn
+                # can advance the request to the next stage.
+                forwarding.cancel()
+                return
+
+    disconnected = asyncio.create_task(wait_for_disconnect())
     try:
-        # Step 1: Process through Encoder instance (if has MM input)
-        async def run_encoder():
-            await fanout_encoder_primer(req_data, req_id)
-
-        if has_mm_input(req_data):
-            await non_stream_retry_wrap(run_encoder)
-
-        # Step 2: Process through Prefill instance
-        async def run_prefill():
-            return await maybe_prefill(req_data, p_url, req_id)
-
-        req_data = await non_stream_retry_wrap(run_prefill)
-
-        async def run_decode_non_stream():
-            # Step 3: Process through Decode instance
-            logger.info("[%s] Forwarding to decode: %s", req_id, d_url)
-            headers = {"x-request-id": req_id}
-
-            # Non-streaming response
-            if decode_session is None:
-                raise HTTPException(status_code=500, detail="Decode session not initialized")
-
-            async with decode_session.post(f"{d_url}/v1/chat/completions", json=req_data, headers=headers) as resp:
-                resp.raise_for_status()
-                return await resp.json()
-
-        return await non_stream_retry_wrap(run_decode_non_stream)
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("[%s] Error in forward_non_stream: %s", req_id, str(e))
-        raise HTTPException(status_code=500, detail=f"Proxy error: {str(e)}") from e
+        return await forwarding
+    except asyncio.CancelledError:
+        if not disconnected.done():
+            raise
+        disconnected.result()
+        raise HTTPException(status_code=499, detail="Client disconnected") from None
+    finally:
+        disconnected.cancel()
+        await asyncio.gather(disconnected, return_exceptions=True)
 
 
-async def stream_retry_wrap(forward_func, max_retries: int = 3, delay: float = 0.001):
-    last_exc = None
-    first_chunk_sent = False
-    for attempt in range(max_retries):
-        try:
-            async for chunk in forward_func():
-                first_chunk_sent = True
-                yield chunk
-            return
-        except Exception as e:
-            if first_chunk_sent:
-                raise
-            if isinstance(e, HTTPException) and e.status_code < 500:
-                raise
-            last_exc = e
-            logger.warning(
-                "attempt %s / %s failed retrying... ",
-                attempt + 1,
-                max_retries,
-            )
-            await asyncio.sleep(delay * (attempt + 1))
-
-    raise RuntimeError(f"all {max_retries} retries failed.") from last_exc
-
-
-async def non_stream_retry_wrap(forward_func, max_retries: int = 3, delay: float = 0.001):
-    last_exc = None
-    for attempt in range(max_retries):
-        try:
-            result = await forward_func()
-            return result
-        except Exception as e:
-            if isinstance(e, HTTPException) and e.status_code < 500:
-                raise
-            last_exc = e
-            logger.warning(
-                "attempt %s / %s failed retrying... ",
-                attempt + 1,
-                max_retries,
-            )
-            await asyncio.sleep(delay * (attempt + 1))
-    raise RuntimeError(f"all {max_retries} retries failed.") from last_exc
-
-
-async def forward_stream(req_data: dict, req_id: str, p_url: str, d_url: str) -> AsyncIterator[str]:
-    try:
-        # Step 1: Process through Encoder instance (if has MM input)
-        async def run_encoder():
-            await fanout_encoder_primer(req_data, req_id)
-
-        if has_mm_input(req_data):
-            await non_stream_retry_wrap(run_encoder)
-
-        # Step 2: Process through Prefill instance
-        async def run_prefill():
-            return await maybe_prefill(req_data, p_url, req_id)
-
-        req_data = await non_stream_retry_wrap(run_prefill)
-
-        async def run_decode_stream():
-            # Step 3: Process through Decode instance
-            logger.info("[%s] Starting streaming from decode: %s", req_id, d_url)
-            headers = {"x-request-id": req_id}
-
-            # Streaming response
-            if decode_session is None:
-                raise HTTPException(status_code=500, detail="Decode session not initialized")
-
-            async with decode_session.post(
-                f"{d_url}/v1/chat/completions",
-                json=req_data,
-                headers=headers,
-            ) as resp:
-                resp.raise_for_status()
-                async for chunk in resp.content.iter_chunked(1024):
-                    if chunk:
-                        yield chunk.decode("utf-8", errors="ignore")
-
-            logger.info("[%s] Streaming completed", req_id)
-
-        async for chunk in stream_retry_wrap(run_decode_stream):
+async def forward_stream(req_data: dict, req_id: str, p_url: str | None, d_url: str) -> AsyncGenerator[bytes, None]:
+    payload, consumes_cache = await _prepare_decode(req_data, req_id, p_url)
+    async with aclosing(
+        _post_stage("decode", decode_session, d_url, payload, req_id, consumes_cache=consumes_cache)
+    ) as chunks:
+        async for chunk in chunks:
+            assert isinstance(chunk, bytes)
             yield chunk
 
-    except HTTPException:
-        logger.exception("[%s] HTTPException in forward_stream", req_id)
-        raise
-    except Exception as e:
-        logger.exception("[%s] Error in forward_stream: %s", req_id, str(e))
-        raise HTTPException(status_code=500, detail=f"Proxy streaming error: {str(e)}") from e
 
+class _DecodeStreamingResponse(StreamingResponse):
+    """Delay HTTP 200 until the first complete event, and close D even if the client disconnects."""
 
-###############################################################################
-# Public routes
-###############################################################################
+    body_iterator: AsyncGenerator[bytes, None]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._stream_task: asyncio.Task | None = None
+        self._disconnected = False
+
+    async def listen_for_disconnect(self, receive: Receive) -> None:
+        await super().listen_for_disconnect(receive)
+        # Starlette's task group schedules cancellation for a later turn.
+        # Cancel now so an E/P read ready on this turn cannot start P/D.
+        self._disconnected = True
+        if self._stream_task is not None:
+            self._stream_task.cancel()
+
+    async def stream_response(self, send: Send) -> None:
+        if self._disconnected:
+            return
+        self._stream_task = asyncio.current_task()
+        try:
+            await self._send_chunks(send)
+        finally:
+            self._stream_task = None
+
+    async def _send_chunks(self, send: Send) -> None:
+        started = done = False
+        final = b""
+        try:
+            async with aclosing(self.body_iterator) as chunks:
+                async for chunk in chunks:
+                    if not started:
+                        await send(
+                            {"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers}
+                        )
+                        started = True
+                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                    if chunk.startswith(b"data:") and chunk[5:].strip() == b"[DONE]":
+                        done = True
+        except HTTPException as exc:
+            upstream_error = isinstance(exc, epd_protocol.DecodeStreamError)
+            if not started:
+                key = "error" if upstream_error else "detail"
+                error = JSONResponse({key: exc.detail}, status_code=exc.status_code, headers=exc.headers)
+                await send({"type": "http.response.start", "status": error.status_code, "headers": error.raw_headers})
+                final = error.body
+            elif not done:
+                info = (
+                    exc.detail
+                    if upstream_error
+                    else {
+                        "message": "The decode stream was interrupted",
+                        "type": "server_error",
+                        "code": exc.status_code,
+                    }
+                )
+                final = b"data: " + json.dumps({"error": info}).encode() + b"\n\n"
+        await send({"type": "http.response.body", "body": final, "more_body": False})
 
 
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     try:
         req_data = await request.json()
-        req_id = request.headers.get("x-request-id", str(uuid.uuid4()))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+    if not isinstance(req_data, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    req_data = epd_protocol.normalize_routing_fields(req_data)
+    # Match vLLM's header > body > generated ID precedence. This ID is
+    # forwarded as an HTTP header even when supplied in the JSON body.
+    req_id = request.headers.get("x-request-id") or req_data.get("request_id")
+    if req_id is None:
+        req_id = str(uuid.uuid4())
+    if (
+        not isinstance(req_id, str)
+        or not req_id
+        or req_id.strip() != req_id
+        or not req_id.isascii()
+        or not req_id.isprintable()
+    ):
+        raise HTTPException(status_code=400, detail="Invalid request ID")
+    if req_id in request.state.active_ids:
+        raise HTTPException(status_code=409, detail="Request ID already in use")
+    request.state.active_ids.add(req_id)
+    request.state.request_id = req_id
+    logger.info(">>> [%s] %s %s", req_id, request.method, request.url.path)
 
-        p_url = random.choice(app.state.p_urls) if app.state.p_urls else None
-        d_url = random.choice(app.state.d_urls)
+    p_url = random.choice(app.state.p_urls) if app.state.p_urls else None
+    # P returns a single KV allocation. Multiple D children cannot
+    # independently consume and release the same remote blocks.
+    if p_url and (req_data.get("n") not in (None, 1) or req_data.get("use_beam_search")):
+        raise HTTPException(status_code=400, detail="Separate P and D require n=1 and no beam search")
+    d_url = random.choice(app.state.d_urls)
 
-        is_streaming = req_data.get("stream", False)
-
-        if is_streaming:
-            return StreamingResponse(
-                forward_stream(req_data, req_id, p_url, d_url),
-                media_type="text/event-stream",
-            )
-        result = await forward_non_stream(req_data, req_id, p_url, d_url)
-        return JSONResponse(content=result)
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Error in chat_completions endpoint: %s", str(e))
-        raise HTTPException(status_code=500, detail=f"Request processing error: {str(e)}") from e
+    if req_data.get("stream"):
+        return _DecodeStreamingResponse(forward_stream(req_data, req_id, p_url, d_url), media_type="text/event-stream")
+    result = await _forward_non_stream_while_connected(request, req_data, req_id, p_url, d_url)
+    return JSONResponse(content=result)
 
 
 @app.get("/v1/models")
@@ -567,20 +504,25 @@ async def list_models():
         return await resp.json()
 
 
+async def _peer_healthy(url: str, session: aiohttp.ClientSession | None) -> bool:
+    if session is None:
+        return False
+    try:
+        async with session.get(
+            f"{url}/health", timeout=aiohttp.ClientTimeout(total=_HEALTH_TIMEOUT_SECONDS), allow_redirects=False
+        ) as response:
+            return 200 <= response.status < 300
+    except _STAGE_IO_ERRORS:
+        return False
+
+
 @app.get("/health")
 async def health_check():
     async def healthy(urls, session):
         if not urls:
             return "empty"
-        for u in urls:
-            try:
-                if session is None:
-                    return "unhealthy"
-                async with session.get(f"{u}/health") as resp:
-                    resp.raise_for_status()
-            except Exception:
-                return "unhealthy"
-        return "healthy"
+        results = await asyncio.gather(*(_peer_healthy(url, session) for url in urls))
+        return "healthy" if all(results) else "unhealthy"
 
     e_status, p_status, d_status = await asyncio.gather(
         healthy(app.state.e_urls, encode_session),
@@ -601,6 +543,11 @@ async def health_check():
         },
         status_code=status_code,
     )
+
+
+@app.get("/metrics")
+async def metrics():
+    return PlainTextResponse(app.state.stats.render_prometheus())
 
 
 ###############################################################################
@@ -693,7 +640,8 @@ async def stop_profile(request: Request):
     return await _profile_cmd("stop", body, e_url, p_url, d_url)
 
 
-if __name__ == "__main__":
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the proxy CLI parser (kept separate so it can be unit tested)."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
@@ -721,9 +669,28 @@ if __name__ == "__main__":
         help="Encoder dispatch mode: single (one request) or fanout (per-MM-item)",
     )
 
-    args = parser.parse_args()
+    for stage in ("encode", "prefill", "decode"):
+        parser.add_argument(
+            f"--{stage}-timeout-seconds",
+            type=float,
+            default=0.0,
+            help=f"{stage.capitalize()} timeout in seconds. 0 keeps the session timeout.",
+        )
+    parser.add_argument(
+        "--shutdown-drain-seconds",
+        type=float,
+        default=0.0,
+        help="Bound Uvicorn request draining in seconds (rounded up); 0 keeps its default graceful shutdown",
+    )
+    return parser
+
+
+def configure_app_state(args: argparse.Namespace) -> None:
+    """Populate app.state from parsed CLI arguments."""
     app.state.e_urls = [u.strip() for u in args.encode_servers_urls.split(",") if u.strip()]
     app.state.d_urls = [u.strip() for u in args.decode_servers_urls.split(",") if u.strip()]
+    if not app.state.e_urls or not app.state.d_urls:
+        raise ValueError("At least one encoder and one decode URL are required")
     # handle prefill instances
     if args.prefill_servers_urls.lower() in ("disable", "none", ""):
         app.state.p_urls = []
@@ -733,6 +700,18 @@ if __name__ == "__main__":
         logger.info("Disaggregated prefill phase is enabled. Running E + P + D...")
 
     app.state.encoder_dispatch_mode = EncoderDispatchMode(args.encoder_dispatch_mode)
+    app.state.stage_timeouts = {
+        "encode": args.encode_timeout_seconds,
+        "prefill": args.prefill_timeout_seconds,
+        "decode": args.decode_timeout_seconds,
+    }
+    app.state.stats = ProxyStats()
+
+
+def main() -> None:
+    """Parse CLI arguments, configure the app and serve the proxy."""
+    args = build_arg_parser().parse_args()
+    configure_app_state(args)
 
     logger.info("Proxy listening on %s:%s", args.host, args.port)
     logger.info("Encode servers: %s", app.state.e_urls)
@@ -746,4 +725,9 @@ if __name__ == "__main__":
         log_level="info",
         loop="uvloop",
         access_log=True,
+        timeout_graceful_shutdown=math.ceil(args.shutdown_drain_seconds) if args.shutdown_drain_seconds > 0 else None,
     )
+
+
+if __name__ == "__main__":
+    main()

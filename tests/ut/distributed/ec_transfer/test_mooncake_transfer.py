@@ -46,4 +46,25 @@ def test_transfer_lazily_reuses_process_ascend_engine(selectors):
     get_transfer_engine.assert_called_once_with(
         "producer-host",
         device_name=None,
+        worker_managed=True,
     )
+
+
+def test_close_waits_for_confirmed_slab_unregistration():
+    transfer = AscendMooncakeTransfer("host", 0)
+    transfer._engine = engine = MagicMock()
+    engine.batch_register_memory.return_value = 0
+    engine.unregister_memory.side_effect = [1, 0]
+    slab = MagicMock(nbytes=128)
+    slab.data_ptr.return_value = 2097152
+    with patch("vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.transfer.global_te") as shared:
+        assert transfer.register_memory(slab) == 0
+        assert not transfer.unregister_memory(slab)
+        with pytest.raises(RuntimeError, match="unconfirmed memory"):
+            transfer.close()
+        assert transfer._engine is engine
+        assert transfer.unregister_memory(slab)
+        transfer.close()
+        transfer.close()
+        shared.release_worker_engine.assert_called_once_with(engine)
+        assert transfer._engine is None and not transfer._retained_owners

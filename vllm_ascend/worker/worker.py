@@ -43,10 +43,12 @@ from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
 from vllm.distributed.ec_transfer import (
     ensure_ec_transfer_initialized,
+    ensure_ec_transfer_shutdown,
     get_ec_transfer,
     has_ec_transfer,
 )
 from vllm.distributed.kv_transfer import (
+    ensure_kv_transfer_shutdown,
     get_kv_transfer_group,
     has_kv_transfer_group,
 )
@@ -116,6 +118,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     plan_sparse_kv_offload_memory,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.distributed.kv_transfer.utils.utils import kv_connector_tree
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.model_loader.preload.config import require_private_weights
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
@@ -227,6 +230,7 @@ class NPUWorker(GPUWorker):
         # driver-side reset does not reach them.
         _force_fx_aot_cache()
 
+        self._pending_kv_release: Any | None = None
         if not envs_ascend.COMPILE_CUSTOM_KERNELS:
             logger.warning(
                 "COMPILE_CUSTOM_KERNELS is set to False. "
@@ -516,6 +520,7 @@ class NPUWorker(GPUWorker):
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
+        self._shutdown_kv_and_ec_transfers()
         super().shutdown()
         # All runners must release their graphs before the static kernel barrier.
         if self._static_kernel_runtime_initialized:
@@ -524,6 +529,30 @@ class NPUWorker(GPUWorker):
         self._disarm_unclean_exit_reporter()
         if engram_error is not None:
             raise engram_error
+
+    def _shutdown_kv_and_ec_transfers(self) -> None:
+        # Upstream drops its global reference on successful KV shutdown. Keep
+        # ownership across an EC shutdown or unregister failure for a retry.
+        if getattr(self, "_pending_kv_release", None) is None:
+            self._pending_kv_release = get_kv_transfer_group() if has_kv_transfer_group() else None
+        if self._pending_kv_release is None:
+            return
+        # These calls clear the global groups, so GPUWorker.shutdown() can
+        # continue with the remaining cleanup without stopping either twice.
+        if ensure_kv_transfer_shutdown is not None:
+            ensure_kv_transfer_shutdown()
+        if ensure_ec_transfer_shutdown is not None:
+            ensure_ec_transfer_shutdown()
+
+        # KV and EC can share the Ascend Direct engine. Stop both before
+        # unregistering KV addresses, which also disconnects native peers.
+        # This must precede runner.shutdown()/empty_cache(), including the
+        # fail-closed path after an unconfirmed remote receive.
+        self.synchronize_device()
+        for connector in kv_connector_tree(self._pending_kv_release):
+            if callable(release := getattr(connector, "release_registered_buffers", None)):
+                release()
+        self._pending_kv_release = None
 
     def _release_static_kernel_runtime(self) -> None:
         world_group = get_world_group()

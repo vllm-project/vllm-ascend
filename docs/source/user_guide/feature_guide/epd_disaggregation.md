@@ -11,6 +11,23 @@ transport setups. Choose the setup for your hardware, start a single-host
 **1E + 1PD** service, then add shared caching and a second Encoder. The serving
 commands use the `ascend` Mooncake protocol in both setups.
 
+## MRV2 standalone encoder and Pull example
+
+For a local check with a shared EC directory, run the following from the
+repository root on two idle devices. The script starts E, PD and the proxy,
+checks their health, sends an image, runs the benchmark and stops the services.
+
+```bash
+MODEL=/path/to/Qwen2.5-VL-7B-Instruct MM_IMAGE_PATH=/path/to/example.png \
+CARD_E=0 CARD_PD=1 NUM_PROMPTS=4 bash examples/disaggregated_encoder/disagg_1e1pd_example.sh
+```
+
+For an independent encoder, start only the producer with `--mm-encoder-only`.
+A successful image request returns `ec_transfer_params` and zero completion
+tokens. Use the [MRV2 topology and protocol guide](../../developer_guide/Design_Documents/epd_disaggregation.md)
+for the full command, three-stage deployment and checks. This example uses
+`ECExampleConnector`. The rest of this page covers `ECMooncakeConnector`.
+
 ## Deployment overview
 
 ```text
@@ -435,7 +452,7 @@ python "$VLLM_ROOT/examples/disaggregated/disaggregated_encoder/disagg_epd_proxy
 `--ec-consumer-zmq-addrs` supplies the PD EC control addresses that the proxy
 passes to the Encoder. It is an argument of that script, not a `vllm serve`
 option. See the upstream
-[ECMooncakeConnector usage guide](https://github.com/vllm-project/vllm/blob/main/docs/features/mooncake_ec_connector_usage.md).
+[ECMooncakeConnector usage guide](https://github.com/vllm-project/vllm/blob/main/docs/features/disagg_encoder.md#ecmooncakeconnector).
 
 The EC address must match PD's `ec_ip` and `ec_port`. Static
 `--ec-consumer-zmq-addrs` supports **E + PD** with
@@ -468,7 +485,7 @@ EOF
 Store reuse is an optional producer-side feature. Configure it only on the
 Encoders; PD keeps its EC consumer configuration. For independently managed
 capacity, prefer [standalone Store mode](#standalone-store-mode), following the
-[Upstream cross-Encoder cache guide](https://github.com/vllm-project/vllm/blob/main/docs/features/cross_encoder_cache.md).
+[Upstream cross-Encoder cache guide](https://github.com/vllm-project/vllm/blob/main/docs/features/disagg_encoder.md#cross-encoder-output-reuse).
 The embedded example below keeps storage in the Encoder processes.
 
 ### Start a RAM Store
@@ -742,7 +759,7 @@ implement this guide's Mooncake EC routing contract.
 ## Related guides
 
 - [Upstream ECMooncakeConnector documentation PR #59196](https://github.com/vllm-project/vllm/pull/59196)
-- [Upstream cross-Encoder cache guide](https://github.com/vllm-project/vllm/blob/main/docs/features/cross_encoder_cache.md)
+- [Upstream cross-Encoder cache guide](https://github.com/vllm-project/vllm/blob/main/docs/features/disagg_encoder.md#cross-encoder-output-reuse)
 - [Ascend encoder-cache offload](encoder_cache_offload.md) for shared CPU-memory caching with `ECCPUConnector`
 - [Mooncake PD disaggregation on one node](../../tutorials/features/pd_disaggregation_mooncake_single_node.md)
 - [Mooncake PD disaggregation across nodes](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md)
