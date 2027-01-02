@@ -1,0 +1,9 @@
+pr: 17602
+entries:
+  - category: performance
+    text: >-
+      Gated LayerNorm and RMSNorm now adapt row tiles to input size and available
+      on-chip memory, including for packed 3D gates. On Ascend 910B3, BF16 gated
+      RMSNorm kernel latency fell from 15.68 to 10.72 microseconds (1.46x speedup)
+      for a packed GDN input with 6,400 rows and 128 columns.
+      No configuration change is required.
