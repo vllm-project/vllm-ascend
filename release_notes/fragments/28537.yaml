@@ -1,0 +1,8 @@
+pr: 28537
+entries:
+  - category: performance
+    text: >-
+      Mistral 5 uses native MoE token dispatch for larger batches on Ascend 950.
+      With a single 16K-token prompt in TP4 eager mode on Ascend 950DT, median
+      time to first token fell by 1.08% for Nano with BF16 experts and 0.66%
+      for Flash with packed MXFP4 experts.
