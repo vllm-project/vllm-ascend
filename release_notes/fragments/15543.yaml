@@ -1,0 +1,6 @@
+pr: 15543
+entries:
+  - category: bugfix
+    text: >-
+      If Triton Gluon is installed but a dependency cannot load, startup now reports the
+      original import error so you can repair the installation before compiling kernels.
