@@ -1,0 +1,4 @@
+pr: 29113
+entries:
+  - category: performance
+    text: Loading compressed-tensors W4A8 MoE checkpoints uses less temporary memory when preparing expert biases and packing weights. No configuration change is needed.

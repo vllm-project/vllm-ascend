@@ -50,6 +50,7 @@ _INT4_VALUES_PER_BYTE = 2
 _INT4_VALUES_PER_INT32 = 8
 _INT4_NZ_OUTPUT_ALIGNMENT = 64
 _INT4_NZ_INPUT_ALIGNMENT = 16
+_W4A8_BIAS_CHUNK_BYTES = 128 * 1024 * 1024
 
 
 @register_scheme("W4A8_DYNAMIC", "moe")
@@ -315,15 +316,9 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         return weight.view(torch.int32).contiguous()
 
     def _pack_int4_to_int8(self, weight: torch.Tensor) -> torch.Tensor:
-        shape = weight.shape
-        weight = weight.reshape(-1, _INT4_VALUES_PER_BYTE)
-        weight0 = weight[:, :1]
-        weight1 = weight[:, 1:]
-        weight1_4 = torch.bitwise_left_shift(weight1, 4)
-        weight2_4 = weight0 & 0b00001111
-        weight_add = torch.bitwise_or(weight1_4, weight2_4)
-        # The clone() call is used to break the view chain
-        return weight_add.reshape(shape[:-1] + (shape[-1] // _INT4_VALUES_PER_BYTE,)).clone()
+        # Shift into a fresh tensor in the final layout so the packed weight owns its storage.
+        low, high = weight.unflatten(-1, (-1, _INT4_VALUES_PER_BYTE)).unbind(-1)
+        return torch.bitwise_left_shift(high, 4).bitwise_or_(low & 0x0F)
 
     def process_weights_after_loading(self, layer):
         if self.quant_method == COMPRESSED_TENSORS_METHOD:
@@ -380,10 +375,17 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
 
         def update_bias_compressed_tensors(weight: torch.Tensor, scale: torch.Tensor):
             group_num, k, n = weight.shape
-            scale = scale.transpose(1, 2).contiguous()
-            scale = scale.reshape(group_num, -1, n)
-            bias = 8 * (weight.to(torch.float32) * scale).sum(axis=1)
-            return bias
+            if weight.numel() == 0:
+                return weight.new_zeros((group_num, n), dtype=torch.float32)
+            scale = scale.transpose(1, 2).contiguous().reshape(group_num, -1, n)
+            # Split only the expert axis so every channel keeps its full K reduction.
+            # The INT8 checkpoint cast owns its storage and can be scaled in place.
+            chunk = max(1, _W4A8_BIAS_CHUNK_BYTES // (k * n * torch.float32.itemsize))
+            parts = [
+                w.to(torch.float32).mul_(s).sum(dim=1)
+                for w, s in zip(weight.split(chunk), scale.split(chunk), strict=True)
+            ]
+            return (parts[0] if len(parts) == 1 else torch.cat(parts)).mul_(8)
 
         w13_bias = update_bias_compressed_tensors(layer.w13_weight.data, layer.w13_weight_scale.data)
         w2_bias = update_bias_compressed_tensors(layer.w2_weight.data, layer.w2_weight_scale.data)

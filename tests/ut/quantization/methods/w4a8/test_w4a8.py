@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 import regex as re
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
@@ -223,7 +224,33 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         mock_format_cast.side_effect = identity
         self.quant_method.quant_method = COMPRESSED_TENSORS_METHOD
         layer = self.build_layer_compressed_tensors()
-        self.quant_method.process_weights_after_loading(layer)
+        # Three experts per W13 chunk leaves a two-expert tail. W2 has a different stride.
+        budget = 3 * layer.w13_weight[0].numel() * torch.float32.itemsize
+        expected = {}
+        for name in ("w13", "w2"):
+            weight = getattr(layer, f"{name}_weight")
+            scale = getattr(layer, f"{name}_weight_scale")
+            weight.copy_(torch.arange(weight.numel()).view_as(weight) % 16 - 8)
+            scale.copy_((torch.arange(scale.numel()).view_as(scale) + 1) / 257)
+            expected[name] = 8 * (weight.transpose(1, 2).contiguous().float() * scale.transpose(1, 2)).sum(dim=1)
+
+        class TrackWorkspace(TorchDispatchMode):
+            largest = 0
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                out = func(*args, **(kwargs or {}))
+                if isinstance(out, torch.Tensor) and out.dtype == torch.float32:
+                    self.largest = max(self.largest, out.nbytes)
+                return out
+
+        with (
+            patch("vllm_ascend.quantization.methods.w4a8.w4a8._W4A8_BIAS_CHUNK_BYTES", budget, create=True),
+            TrackWorkspace() as workspace,
+        ):
+            self.quant_method.process_weights_after_loading(layer)
+        self.assertLessEqual(workspace.largest, budget)
+        for name, bias in expected.items():
+            torch.testing.assert_close(getattr(layer, f"{name}_scale_bias"), bias, rtol=0, atol=0)
         self.assertTrue(hasattr(layer, "w13_scale_bias"))
         self.assertEqual(layer.w13_scale_bias.data.shape, (self.experts, 2 * self.input_size))
         self.assertEqual(layer.w13_scale_bias.data.dtype, torch.float32)
@@ -267,6 +294,17 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         self.assertEqual(layer.w2_scale_bias.data_ptr(), orig_w2_ptr)
         torch.testing.assert_close(layer.w13_scale_bias.data, first_w13_bias * 2)
         torch.testing.assert_close(layer.w2_scale_bias.data, first_w2_bias * 2)
+
+    def test_pack_signed_int4_pairs(self):
+        values = torch.arange(-8, 8, dtype=torch.int8)
+        pairs = torch.cartesian_prod(values, values)
+        weight = pairs.reshape(2, 8, 32)
+        packed = self.quant_method._pack_int4_to_int8(weight)
+        self.assertTrue(packed.is_contiguous())
+        self.assertEqual(packed.shape, (2, 8, 16))
+        # Decode each nibble with arithmetic right shift to recover its sign.
+        decoded = torch.stack(((packed << 4) >> 4, packed >> 4), dim=-1)
+        torch.testing.assert_close(decoded.reshape(-1, 2), pairs)
 
     def test_pack_to_int32_asserts_packed_dim(self):
         weight = torch.zeros((self.experts, self.output_size, 10), dtype=torch.int8)
