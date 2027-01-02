@@ -173,16 +173,17 @@ __aicore__ inline void InplacePartialRotaryMulABA<T, isBrc, R>::ComputeMul(Local
         int64_t xtotalNum = onceA * count;
         Mul(dtsUb, src0Ub, src1Ub, xtotalNum); //x*cos 非brc elewise乘
     } else {
-        if (headDim <= 64) {
+        if (headDim > 0 && headDim <= 64 && (headDim & 7) == 0 && numHead > 0 && numHead <= UINT8_MAX) {
+            const uint8_t headStride = static_cast<uint8_t>(headDim >> 3);
             int32_t mask = headDim;
             repeatParams_.dstBlkStride = 1;
             repeatParams_.src0BlkStride = 1;
             repeatParams_.src1BlkStride = 1;
-            repeatParams_.dstRepStride = 8;
-            repeatParams_.src0RepStride = 8;
+            repeatParams_.dstRepStride = headStride;
+            repeatParams_.src0RepStride = headStride;
             repeatParams_.src1RepStride = 0;
             for (int64_t j =0; j<onceA; j++) {
-                Mul(dtsUb[j*count], src0Ub[j*count], src1Ub[j*headDim], mask, numHead, repeatParams_); //x*cos 非brc elewise乘
+                Mul(dtsUb[j*count], src0Ub[j*count], src1Ub[j*headDim], mask, static_cast<uint8_t>(numHead), repeatParams_); //x*cos 非brc elewise乘
             }
         } else {
             for (int64_t j =0; j < onceA; j++) {
