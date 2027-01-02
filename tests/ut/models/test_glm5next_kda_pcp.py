@@ -17,7 +17,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next.model import Glm5NextForCausalLM
 from vllm_ascend.models.glm5next.recoverssm_config import validate_glm_recoverssm
-from vllm_ascend.ops import agmm, head_parallel
+from vllm_ascend.ops import agmm, head_parallel, kda_recoverssm
 from vllm_ascend.ops.triton.kda import chunked_verify
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
 
@@ -38,7 +38,7 @@ from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
     ],
 )
 def test_chunked_verify_workspace_dispatch(monkeypatch, device_type, overrides, expected_workspace):
-    monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    monkeypatch.setattr(kda_recoverssm, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     workspace = object()
     manager = Mock()
     manager.get_persistent_resource.return_value = workspace
@@ -49,11 +49,17 @@ def test_chunked_verify_workspace_dispatch(monkeypatch, device_type, overrides, 
     layer = SimpleNamespace(
         A_log=SimpleNamespace(device=torch.device("cpu")),
         get_state_dtype=lambda: (torch.bfloat16, state_dtype),
+        head_dim=128,
         **layer_config,
     )
 
-    result = model_kda.Glm5NextLinearAttention._init_chunked_verify_workspace(layer, max_num_seqs)
-
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        kernel_config=SimpleNamespace(enable_jit_warmup=False),
+    )
+    records, _ = kda_recoverssm.prepare_verify(config, layer)
+    result = records.chunked_workspace
     if expected_workspace:
         assert result is workspace
         manager.get_persistent_resource.assert_called_once()
@@ -239,6 +245,7 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
         parallel_config=ParallelConfig(tensor_parallel_size=tp_size, prefill_context_parallel_size=pcp_size),
         model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=config, hf_text_config=config),
         cache_config=CacheConfig(use_replayssm=recover, enable_prefix_caching=False),
+        kernel_config=SimpleNamespace(enable_jit_warmup=False),
         mamba_config=SimpleNamespace(enable_stochastic_rounding=False),
         kv_transfer_config=SimpleNamespace(kv_role="kv_producer") if pcp_size > 1 else None,
         speculative_config=SimpleNamespace(num_speculative_tokens=3) if recover else None,
@@ -273,7 +280,7 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
         def unexpected_workspace(*args, **kwargs):
             pytest.fail("Chunked Verify workspace initialization requires RecoverSSM")
 
-        monkeypatch.setattr(model_kda.Glm5NextLinearAttention, "_init_chunked_verify_workspace", unexpected_workspace)
+        monkeypatch.setattr(kda_recoverssm, "prepare_verify", unexpected_workspace)
     layer = model_kda.Glm5NextLinearAttention(config, vllm_config, prefix="model.layers.0.linear_attn")
     assert layer.use_recoverssm is recover
     assert layer._needs_output_buffer is needs_output_buffer
@@ -477,8 +484,10 @@ def test_pcp_input_projection_restores_request_order(monkeypatch, parallel_group
         parallel_groups.all_gather.assert_called_once_with(local, dim=0)
 
 
-@pytest.mark.parametrize("indexed_norm", [False, True])
-def test_pcp_prefill_selects_rows_once_and_reduces_tp(monkeypatch, parallel_groups, indexed_norm):
+@pytest.mark.parametrize("norm_mode", ["plain", "indexed", "fused"])
+def test_pcp_output_selects_rows_once_and_reduces_tp(monkeypatch, parallel_groups, norm_mode):
+    fused = norm_mode == "fused"
+    indexed_norm = norm_mode == "indexed"
     monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
     tp = SimpleNamespace(world_size=2, rank_in_group=1, all_reduce=lambda x: x * 2)
     monkeypatch.setattr(head_parallel, "get_tp_group", lambda: tp)
@@ -486,12 +495,12 @@ def test_pcp_prefill_selects_rows_once_and_reduces_tp(monkeypatch, parallel_grou
     projection.weight.weight_loader(projection.weight, torch.arange(48, dtype=torch.float32).reshape(3, 16))
     mapping = torch.tensor([0, 6, 1, 5, 2, 4, 3, 0])
     context = SimpleNamespace(
-        padded_gather_idx=mapping, global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([True]))
+        padded_gather_idx=mapping, global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([not fused]))
     )
     x = torch.arange(14, dtype=torch.float32).view(1, 7, 1, 2)
     normalized = x[:, mapping] if indexed_norm else x
-    norm = Mock(supports_token_indices=indexed_norm, return_value=normalized)
-    layer = SimpleNamespace(pcp_size=4, is_pcp_decode_sharded=False, o_norm=norm, o_proj=projection)
+    norm = Mock(supports_token_indices=indexed_norm or fused, return_value=normalized)
+    layer = SimpleNamespace(pcp_size=4, is_pcp_decode_sharded=fused, o_norm=norm, o_proj=projection)
 
     group = parallel_groups
     group.reduce_scatter = Mock(
@@ -499,7 +508,12 @@ def test_pcp_prefill_selects_rows_once_and_reduces_tp(monkeypatch, parallel_grou
     )
     local_indices = mapping.chunk(group.world_size)[group.rank_in_group]
     expected = x[0, local_indices, 0] @ projection.weight.t() * (group.world_size * tp.world_size)
-    output = model_kda.Glm5NextLinearAttention._output_projection(layer, x, x, local_indices.numel(), None, context)
+    gate = None if fused else x
+    output = model_kda.Glm5NextLinearAttention._output_projection(layer, x, gate, local_indices.numel(), None, context)
     torch.testing.assert_close(output, expected)
-    assert norm.call_args.kwargs.get("token_indices") is (mapping if indexed_norm else None)
+    if fused:
+        norm.assert_not_called()
+    else:
+        norm.assert_called_once()
+        assert norm.call_args.kwargs.get("token_indices") is (mapping if indexed_norm else None)
     group.reduce_scatter.assert_called_once()
