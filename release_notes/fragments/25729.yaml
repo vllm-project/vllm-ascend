@@ -1,0 +1,12 @@
+pr: 25729
+entries:
+  - category: performance
+    text: >-
+      Users running Model Runner V2 speculative decoding with probabilistic
+      draft sampling now skip resampling work for vocabulary blocks fully masked
+      by top-k, top-p, min-p, or logits processors. When
+      `kernel_config.enable_jit_warmup` is enabled (the default), both masking
+      variants are prepared during JIT startup warmup to avoid first-use
+      compilation when logits masks are applied; disabling it falls back to
+      lazy compilation.
+    hardware: [A2, A3, A5]
