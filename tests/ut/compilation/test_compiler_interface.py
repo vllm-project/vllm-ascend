@@ -30,6 +30,7 @@ except ImportError:
     )
 
 from vllm_ascend.compilation.compiler_interface import _configure_backend, npugraph_ex_compile  # noqa: E402
+from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime  # noqa: E402
 
 for _name in _installed_stub_names:
     # Drop the temporary stubs again so importlib.util.find_spec() keeps
@@ -160,3 +161,31 @@ def test_patch_restored_after_compile_failure(monkeypatch, cache_dir):
         )
 
     assert Compiler._get_compiled_gm is original
+
+
+def test_muse_static_cache_writer_is_excluded_per_model(monkeypatch):
+    """Only Muse should use the ordinary KV writer, including after a model switch."""
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    register = MagicMock()
+    module = ModuleType("npugraph_ex._acl_concrete_graph.static_kernel")
+    monkeypatch.setattr(module, "_set_static_kernel_blacklist", register, raising=False)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    def config_for(model_type):
+        text_config = SimpleNamespace(model_type=model_type)
+        return SimpleNamespace(model_config=SimpleNamespace(hf_text_config=text_config))
+
+    for config, exclude_writer in (
+        (config_for("qwen3"), False),
+        (config_for("muse_glimmer_text"), True),
+        (config_for("qwen3"), False),
+        (SimpleNamespace(), False),
+        (SimpleNamespace(model_config=None), False),
+        (SimpleNamespace(model_config=SimpleNamespace()), False),
+    ):
+        register.reset_mock()
+        initialize_static_kernel_runtime(config)
+        register.assert_called_once()
+        blocked = register.call_args.args[0]
+        assert ("ScatterPaKvCache" in blocked) == exclude_writer
+        assert "TopKV2" in blocked
