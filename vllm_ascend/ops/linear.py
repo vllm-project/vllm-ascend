@@ -71,12 +71,44 @@ if not vllm_version_is("0.36.0"):
     from vllm.distributed import get_tp_group_override
 
 
+_ASCEND_INVARIANT_GEMM_CHUNK = 32
+_ASCEND_DECODE_BYPASS_M = 8
+_ASCEND_INVARIANT_MIN_K = 4096
+_ASCEND_INVARIANT_MAX_M = 64
+
+
 def unquantized_gemm(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return torch.nn.functional.linear(x, weight, bias)
+    # Ascend BF16 GEMM is not numerically invariant to M (see #27839 and the
+    # kernel scan evidence). Piecewise prefill pads M to a capture size, so
+    # the same prefix can diverge between eager and graph execution. The 52-case
+    # scan showed divergence only for K>=4096 and 8<M<=64; align both sides to
+    # fixed (32,K,N) blocks there and leave all other shapes on the original
+    # single-GEMM fast path. Flatten leading dims so the guard uses the row
+    # count seen by F.linear, and apply bias only once across chunks.
+    if weight.ndim != 2:
+        return torch.nn.functional.linear(x, weight, bias)
+    k = weight.shape[1]
+    m = x.numel() // k if k else 0
+    if (
+        m <= _ASCEND_DECODE_BYPASS_M
+        or k < _ASCEND_INVARIANT_MIN_K
+        or m > _ASCEND_INVARIANT_MAX_M
+    ):
+        return torch.nn.functional.linear(x, weight, bias)
+    x_2d = x.reshape(m, k)
+    chunk = _ASCEND_INVARIANT_GEMM_CHUNK
+    pad_len = (chunk - (m % chunk)) % chunk
+    x_padded = torch.nn.functional.pad(x_2d, (0, 0, 0, pad_len)) if pad_len else x_2d
+    outs = []
+    for i in range(0, x_padded.shape[0], chunk):
+        y = torch.nn.functional.linear(x_padded[i:i + chunk], weight, None)
+        outs.append(y[:min(chunk, m - i)])
+    out = torch.cat(outs, dim=0).reshape(*x.shape[:-1], weight.shape[0])
+    return out if bias is None else out + bias
 
 
 def unquantized_gemm_fake(
