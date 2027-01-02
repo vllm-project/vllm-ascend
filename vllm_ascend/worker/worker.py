@@ -24,7 +24,7 @@ import logging
 import os
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
@@ -123,6 +123,7 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+from vllm_ascend.quantization.reload import validate_weight_preservation
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -484,6 +485,7 @@ class NPUWorker(GPUWorker):
 
         model = self.get_draft_model() if is_draft else self.get_model()
         if model is not None:
+            validate_weight_preservation(model, self.vllm_config, is_draft=is_draft)
             for module in model.modules():
                 if isinstance(module, WeightReloadValidator):
                     module.validate_weight_reload()
@@ -1730,9 +1732,16 @@ class NPUWorker(GPUWorker):
         self._refresh_recurrent_gate_biases()
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
-    def reload_weights(self, *args, **kwargs) -> None:
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
         require_private_weights(self._loaded_model(), "reload_weights")
-        super().reload_weights(*args, **kwargs)
+        if weights_iterator is not None and is_checkpoint_format:
+            validate_weight_preservation(self.get_model(), self.vllm_config)
+        super().reload_weights(weights_iterator, weights_path, is_checkpoint_format)
         self._refresh_after_weight_update()
 
     def check_health(self) -> None:

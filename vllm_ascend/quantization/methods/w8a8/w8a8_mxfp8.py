@@ -37,6 +37,7 @@ from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, EplbExpertTensorList
 from vllm_ascend.quantization.nz import mxfp8_nz
+from vllm_ascend.quantization.reload import WeightPreservationPolicy, WeightReloadGroup
 from vllm_ascend.quantization.utils import (
     DynamicMXQuantScaleAlg,
     can_use_gmm_swiglu_oai_mx_quant,
@@ -302,6 +303,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
 
         # Store the unpadded shapes expected by the checkpoint loader.
         if not hasattr(layer, "_mxfp8_original_shapes"):
+            layer._weight_reload_group = WeightReloadGroup(names=("weight", "weight_scale"))
             layer._mxfp8_original_shapes = {
                 "weight": tuple(layer.weight.data.shape),
                 "weight_scale": tuple(layer.weight_scale.data.shape),
@@ -638,6 +640,15 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             torch.npu.empty_cache()
         else:
             self._process_batched_weights(layer)
+
+        # Expert lists keep separate checkpoint storage. A batched ND transpose
+        # is a view, while NZ packing also materializes the transposed scales.
+        repacked = []
+        if not use_mega_moe and not self.use_expert_weight_list:
+            for name in ("w13_weight", "w2_weight"):
+                if is_internal_npu_format(getattr(layer, name)):
+                    repacked.extend((name, f"{name}_scale"))
+        layer._weight_reload_group = WeightReloadGroup(names=tuple(repacked))
 
         self._swiglu_oai_weight_ready = False
         if not use_mega_moe:
@@ -1008,6 +1019,14 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             input_repeat = self.block_size // self.group_size
             layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(input_repeat, dim=1)
             layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(self.block_size, dim=0)
+        else:
+            # Only ModelSlim output projections materialize their transposes.
+            policy = (
+                WeightPreservationPolicy.FORBID_PRESERVATION
+                if layer.prefix.endswith(("wo_a", "wo_b"))
+                else WeightPreservationPolicy.ALLOW_ANY_SUBSET
+            )
+            layer._weight_reload_group = WeightReloadGroup(names=("weight", "weight_scale"), direct=policy)
 
         n_dim, k_dim = layer.weight_scale.data.shape
         layer.weight_scale.data = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)

@@ -35,6 +35,7 @@ from vllm_ascend.ops.fused_moe.routed_experts import (
     EplbExpertTensorList,
 )
 from vllm_ascend.quantization.nz import NzCastSpec, fp4_packed_nz, fp4_semantic_nz
+from vllm_ascend.quantization.reload import WeightReloadGroup
 from vllm_ascend.utils import FP8_METHOD, dispose_tensor, is_deepseek_v41
 
 from ..base import (
@@ -140,6 +141,8 @@ class AscendW4A8MXFPDynamicLinearMethod(AscendLinearScheme):
         if getattr(layer, "_mxfp4_transformed", False):
             return
         if not hasattr(layer, "_mxfp4_original_shapes"):
+            # The scale is only a view. Direct cannot reuse the NZ weight as checkpoint bytes.
+            layer._weight_reload_group = WeightReloadGroup(names=("weight",))
             layer._mxfp4_original_shapes = {
                 "weight": tuple(layer.weight.data.shape),
                 "weight_scale": tuple(layer.weight_scale.data.shape),
@@ -371,7 +374,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         g, n, k = layer.w13_weight_scale.shape
         layer.w13_weight_scale.data = layer.w13_weight_scale.data.reshape(g, n, k // 2, 2)
         g, n, k = layer.w2_weight_scale.shape
-        if k % 2 != 0:
+        pad_w2_scale = k % 2 != 0
+        if pad_w2_scale:
             # A TP shard can leave intermediate_size_per_partition // group_size odd
             # (e.g. moe_intermediate_size=2304, group_size=32, tp_size=8 -> 9 groups).
             # The runtime consumes scale groups in pairs, so append one zero group;
@@ -412,6 +416,12 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             torch.npu.empty_cache()
 
         else:
+            # Only padding changes the checkpoint bytes of a scale.
+            repacked: tuple[str, ...] = ("w13_weight", "w2_weight")
+            if pad_w2_scale:
+                repacked += ("w2_weight_scale",)
+            layer._weight_reload_group = WeightReloadGroup(names=repacked)
+
             # Non-mega path (npu_grouped_matmul): format-cast to FRACTAL_NZ and
             # transpose to (in, out) so the packed FP4 K is interpreted correctly.
             w13 = layer.w13_weight.data

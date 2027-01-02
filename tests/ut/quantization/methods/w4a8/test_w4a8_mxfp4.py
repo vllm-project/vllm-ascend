@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, Mock, patch
 import torch
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.model_loader.reload.direct import record_checkpoint_layout
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
@@ -11,6 +12,7 @@ from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicLinearMethod,
 )
+from vllm_ascend.quantization.reload import validate_weight_preservation
 
 
 class TestAscendW4A8MXFP4LinearMethod(TestBase):
@@ -275,8 +277,13 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         )
         layer.w2_weight_scale = nn.Parameter(torch.randint(1, 255, (8, 128, 9), dtype=torch.uint8), requires_grad=False)
         original_scale = layer.w2_weight_scale.data.clone()
+        record_checkpoint_layout(layer)
 
         self.scheme.process_weights_after_loading(layer)
+
+        config = SimpleNamespace(model_config=SimpleNamespace(sleep_preserve_parameter_names=["w2_weight_scale"]))
+        with self.assertRaisesRegex(RuntimeError, "w2_weight_scale"):
+            validate_weight_preservation(layer, config)
 
         # (g, n, k // 2, 2) after padding k=9 -> 10, then transposed to (g, k // 2, n, 2).
         self.assertEqual(layer.w2_weight_scale.shape, (8, 5, 128, 2))
@@ -300,6 +307,29 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         )
         layer.w2_weight_scale = nn.Parameter(torch.randint(0, 255, (8, 128, 8), dtype=torch.uint8), requires_grad=False)
         return layer
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
+    def test_sleep_preservation_of_expert_scales(self, mock_vllm, mock_mega):
+        model = nn.Module()
+        model.experts = self._make_moe_layer()
+        self.scheme.process_weights_after_loading(model.experts)
+        patterns = ["experts.w2_weight_scale"]
+        config = SimpleNamespace(model_config=SimpleNamespace(sleep_preserve_parameter_names=patterns))
+        with self.assertRaisesRegex(RuntimeError, "experts.w2_weight_scale"):
+            validate_weight_preservation(model, config)
+        patterns[:] = ["experts.*"]
+        validate_weight_preservation(model, config)
+
+        # Direct can keep view-only scales but must receive the NZ weights.
+        model.experts = self._make_moe_layer()
+        record_checkpoint_layout(model)
+        self.scheme.process_weights_after_loading(model.experts)
+        patterns[:] = ["experts.*_scale"]
+        validate_weight_preservation(model, config)
+        patterns[:] = ["experts.w13_weight"]
+        with self.assertRaisesRegex(RuntimeError, "experts.w13_weight"):
+            validate_weight_preservation(model, config)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
