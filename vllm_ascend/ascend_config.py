@@ -1257,9 +1257,23 @@ class AscendConfig:
             decode_tp_size = vc.kv_transfer_config.get_from_extra_config("decode", {"tp_size": 1})["tp_size"]
             if prefill_tp_size <= 0 or decode_tp_size <= 0:
                 raise ValueError("KV transfer prefill and decode TP sizes must be positive.")
-            if prefill_tp_size % decode_tp_size:
-                raise AssertionError("Prefill TP size must be divisible by Decode TP size.")
-            self.pd_tp_ratio = prefill_tp_size // decode_tp_size
+            if prefill_tp_size < decode_tp_size:
+                transfer = vc.kv_transfer_config
+                is_pull = transfer.kv_connector == "MooncakePullConnector" or (
+                    transfer.kv_connector == "MooncakeConnectorV2"
+                    and not transfer.get_from_extra_config("use_layerwise", False)
+                )
+                if transfer.kv_connector_module_path is not None or not is_pull:
+                    raise AssertionError("Prefill TP size must be divisible by Decode TP size.")
+                if decode_tp_size % prefill_tp_size:
+                    raise AssertionError("Mooncake pull requires one TP size to be divisible by the other.")
+                # Pull slices each producer shard on the consumer. No producer-side
+                # all-to-all group is needed when decode has more TP ranks.
+                self.pd_tp_ratio = 1
+            else:
+                if prefill_tp_size % decode_tp_size:
+                    raise AssertionError("Prefill TP size must be divisible by Decode TP size.")
+                self.pd_tp_ratio = prefill_tp_size // decode_tp_size
             if self.pd_tp_ratio > 1:
                 num_kv_head = vc.model_config.get_total_num_kv_heads()
                 if not num_kv_head or num_kv_head < 1:

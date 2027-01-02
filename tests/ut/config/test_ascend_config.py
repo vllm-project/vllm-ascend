@@ -1239,6 +1239,37 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_kv_transfer_wider_decode_tp(self, _check_config):
+        for connector, layerwise, prefill, decode, allowed in (
+            ("MooncakeConnectorV2", False, 1, 2, True),
+            ("MooncakePullConnector", False, 2, 8, True),
+            ("MooncakeConnectorV2", False, 2, 3, False),
+            ("MooncakeConnectorV2", True, 1, 2, False),
+            ("AscendStoreConnector", False, 1, 2, False),
+        ):
+            for role in ("kv_producer", "kv_consumer"):
+                with self.subTest(connector=connector, layerwise=layerwise, prefill=prefill, decode=decode, role=role):
+                    config = VllmConfig()
+                    config.model_config = self._make_model_config()
+                    config.parallel_config.tensor_parallel_size = prefill if role == "kv_producer" else decode
+                    config.kv_transfer_config = KVTransferConfig(
+                        kv_connector=connector,
+                        kv_role=role,
+                        kv_connector_extra_config={
+                            "use_layerwise": layerwise,
+                            "prefill": {"tp_size": prefill},
+                            "decode": {"tp_size": decode},
+                        },
+                    )
+                    if allowed:
+                        cfg = init_ascend_config(config)
+                        self.assertEqual((cfg.pd_tp_ratio, cfg.pd_head_ratio, cfg.num_head_replica), (1, 1, 1))
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "divisible"):
+                            init_ascend_config(config)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_with_nested_scheduler_config(self, mock_fix_incompatible_config):
         test_vllm_config = VllmConfig()
         test_vllm_config.additional_config = {
