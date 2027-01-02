@@ -335,7 +335,8 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             finished = getattr(scheduler_output, "finished_req_ids", None)
             if finished and int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0) == 0:
                 self.mark_finished(finished)
-            self._reap_finished_requests()
+            # A failed reap must not skip the end-of-wave collective below.
+            self._soft_fail("reap_finished_requests", self._reap_finished_requests)
             self._end_of_wave_if_no_sample(has_scheduled_tokens=has_scheduled_tokens)
         finally:
             self._scheduler_output_for_step = None
@@ -406,13 +407,9 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
 
     def _reap_finished_requests(self) -> None:
         """Clear reqs that are finished and drained."""
-        store = RequestGuardStore.get()
-        wave = self._current_wave()
-        reapable = store.list_reapable(current_wave=wave)
-        if not reapable:
-            return
-        store.clear_many(reapable, detectors=self.detectors)
-        self.wave_tracker.discard_many(reapable)
+        RequestGuardStore.get().reap_finished(
+            current_wave=self._current_wave(), detectors=self.detectors, wave_tracker=self.wave_tracker
+        )
 
     def should_check_after_spec(self) -> bool:
         if not self.action_executor.is_action_leader():
@@ -683,7 +680,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                 logger.exception("[runtime_guard] after-sample CPU detect failed")
             finally:
                 RequestGuardStore.get().finish_cpu_jobs(req_ids_job)
-                self._reap_finished_requests()
+                self._soft_fail("reap_finished_requests", self._reap_finished_requests)
 
         queue = self.action_executor.action_queue
         ok = bool(queue.submit(_cpu_job, heavy=True))

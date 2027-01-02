@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -235,8 +235,16 @@ class WaveTracker:
         with self._lock:
             self._sample_waves.pop(str(req_id), None)
 
+    def try_reap(self, req_id: str, *, force: bool) -> bool:
+        """Reject a stamp recorded since the drain probe, unless the defer cap expired."""
+        with self._lock:
+            if force:
+                self._sample_waves.pop(req_id, None)
+                return True
+            return req_id not in self._sample_waves
+
     def discard_many(self, req_ids: list[str] | None) -> None:
-        # B2: reap-time cleanup — finished requests must not accumulate stamps.
+        # Bulk reset when detection is disabled.
         if not req_ids:
             return
         with self._lock:
@@ -391,25 +399,20 @@ class RequestGuardStore:
         # Soft deps (snapshot wave cache, …): called after state is popped.
         self._on_clear: list[Callable[[str], None]] = []
         self.max_deferred_waves = MAX_DEFERRED_REAP_WAVES
-        self._reaped_ring: deque[str] = deque()
-        self._reaped_set: set[str] = set()
+        self._reaped: OrderedDict[str, None] = OrderedDict()
         # B1: replaces the dead store-side sample-wave FIFO — the processor
         # injects WaveTracker.pending so reap waits for async output drains.
         self._drain_probe: Callable[[str], bool] | None = None
 
     def _note_reaped_locked(self, rid: str) -> None:
         """Remember a cleared id for post-reap zombie detection (caller holds lock)."""
-        if rid in self._reaped_set:
-            return
-        while len(self._reaped_ring) >= REAPED_RING_MAX:
-            old = self._reaped_ring.popleft()
-            self._reaped_set.discard(old)
-        self._reaped_ring.append(rid)
-        self._reaped_set.add(rid)
+        self._reaped[rid] = None
+        if len(self._reaped) > REAPED_RING_MAX:
+            self._reaped.popitem(last=False)
 
     def _discard_reaped_locked(self, rid: str) -> None:
-        """Drop reaped tracking when a new live request starts (caller holds lock)."""
-        self._reaped_set.discard(rid)
+        """Remove the old FIFO position so the next reap goes to the tail."""
+        self._reaped.pop(rid, None)
 
     @classmethod
     def get(cls) -> RequestGuardStore:
@@ -471,6 +474,8 @@ class RequestGuardStore:
                 rid = str(raw)
                 state = self._by_req.get(rid)
                 if state is None:
+                    # Finish can be the first event for a reused request id.
+                    self._discard_reaped_locked(rid)
                     state = RequestGuardState(req_id=rid)
                     self._by_req[rid] = state
                 state.finished = True
@@ -555,51 +560,97 @@ class RequestGuardStore:
             return False
         rid = str(req_id)
         with self._lock:
-            return rid not in self._reaped_set
-
-    def _ready_to_reap_locked(self, state: RequestGuardState, *, current_wave: int) -> bool:
-        # Defer-cap first: a finished req must not linger past it even if the
-        # drain probe is stuck (dropped AsyncOutput / dead consumer).
-        mark = state.finish_mark_wave
-        # Post-reap late append stamps finished=True without a mark (zombie).
-        # Start the defer clock on first reap scan so max_deferred_waves can
-        # still force-reap when cpu_jobs / dump_jobs is stuck.
-        if mark is None:
-            if not state.finished:
-                return True
-            mark = int(current_wave)
-            state.finish_mark_wave = mark
-        if state.cpu_jobs > 0 or state.dump_jobs > 0:
-            if int(current_wave) - mark < int(self.max_deferred_waves):
-                return False
-        if int(current_wave) - mark >= int(self.max_deferred_waves):
-            return True
-        probe = self._drain_probe
-        if probe is not None:
-            try:
-                return not probe(state.req_id)
-            except Exception:
-                logger.debug("[runtime_guard reap] drain probe failed for %s", state.req_id, exc_info=True)
-                return True
-        return True
+            return rid not in self._reaped
 
     def list_req_ids(self) -> list[str]:
         """All request ids currently held in the store (live + finished)."""
         with self._lock:
             return list(self._by_req)
 
-    def list_reapable(self, *, current_wave: int) -> list[str]:
-        """Finished reqs whose drain probe is clear (or past defer cap).
-
-        Scans only the finished index (O(finished)), not every live request.
-        """
-        w = int(current_wave)
+    def _reap_candidates(self, current_wave: int, cutoff: int) -> list[RequestGuardState]:
+        """Snapshot finished states, then run external drain probes without the store lock."""
         with self._lock:
-            out: list[str] = []
+            if not self._finished:
+                return []
+            probe = self._drain_probe
+            candidates: list[RequestGuardState] = []
+            to_probe: list[RequestGuardState] = []
             for rid in self._finished:
-                if self._ready_to_reap_locked(self._by_req[rid], current_wave=w):
-                    out.append(rid)
-            return out
+                state = self._by_req[rid]
+                # A late append after reap starts its defer clock on the first scan.
+                if state.finish_mark_wave is None:
+                    state.finish_mark_wave = current_wave
+                if state.finish_mark_wave <= cutoff:
+                    candidates.append(state)
+                elif not (state.cpu_jobs or state.dump_jobs):
+                    (to_probe if probe is not None else candidates).append(state)
+
+        if probe is None:
+            return candidates
+        for state in to_probe:
+            try:
+                pending = probe(state.req_id)
+            except Exception:
+                logger.debug("[runtime_guard reap] drain probe failed for %s", state.req_id, exc_info=True)
+                pending = False
+            if not pending:
+                candidates.append(state)
+        return candidates
+
+    def _still_reapable_locked(self, state: RequestGuardState, cutoff: int) -> bool:
+        """Never reap a replacement. Only expired requests can bypass new job pins."""
+        if self._by_req.get(state.req_id) is not state or not state.finished:
+            return False
+        return not (state.cpu_jobs or state.dump_jobs) or (
+            state.finish_mark_wave is not None and state.finish_mark_wave <= cutoff
+        )
+
+    def list_reapable(self, *, current_wave: int) -> list[str]:
+        """Return a point-in-time snapshot only. Use reap_finished for actual cleanup."""
+        cutoff = current_wave - self.max_deferred_waves
+        candidates = self._reap_candidates(current_wave, cutoff)
+        if not candidates:
+            return []
+        with self._lock:
+            return [state.req_id for state in candidates if self._still_reapable_locked(state, cutoff)]
+
+    def reap_finished(self, *, current_wave: int, detectors: DetectorManager, wave_tracker: WaveTracker) -> None:
+        """Commit only the probed generation; never pass stale ids to unconditional clear."""
+        cutoff = current_wave - self.max_deferred_waves
+        candidates = self._reap_candidates(current_wave, cutoff)
+        if not candidates:
+            return
+        cleared: list[str] = []
+        failures: list[tuple[str, Exception]] = []
+        with self._lock:
+            hooks = tuple(self._on_clear)
+            for state in candidates:
+                if not self._still_reapable_locked(state, cutoff):
+                    continue
+                rid = state.req_id
+                # Store -> WaveTracker only: tracker methods never call into the store.
+                force = state.finish_mark_wave is not None and state.finish_mark_wave <= cutoff
+                if not wave_tracker.try_reap(rid, force=force):
+                    continue
+                self._pop_locked(rid)
+                cleared.append(rid)
+                # Clear private maps before another request can acquire this id.
+                try:
+                    detectors.clear_history(rid)
+                except Exception as exc:
+                    failures.append((rid, exc))
+        # Logging and user callbacks must not run under the store lock.
+        for rid, error in failures:
+            logger.error("[runtime_guard reap] detector cleanup failed req_id=%s", rid, exc_info=error)
+        for rid in cleared:
+            self._run_clear_hooks(rid, hooks)
+
+    def _pop_locked(self, rid: str) -> RequestGuardState | None:
+        state = self._by_req.pop(rid, None)
+        if state is not None:
+            self._finished.discard(rid)
+            self._note_reaped_locked(rid)
+        return state
 
     def clear(
         self,
@@ -614,11 +665,13 @@ class RequestGuardStore:
         if detectors is not None:
             detectors.clear_finished(rid)
         with self._lock:
-            state = self._by_req.pop(rid, None)
-            if state is not None:
-                self._finished.discard(rid)
-                self._note_reaped_locked(rid)
-            hooks = list(self._on_clear)
+            state = self._pop_locked(rid)
+            hooks = tuple(self._on_clear)
+        self._run_clear_hooks(rid, hooks)
+        return state
+
+    @staticmethod
+    def _run_clear_hooks(rid: str, hooks: tuple[Callable[[str], None], ...]) -> None:
         for hook in hooks:
             try:
                 hook(rid)
@@ -628,7 +681,6 @@ class RequestGuardStore:
                     rid,
                     hook,
                 )
-        return state
 
     def clear_many(
         self,
@@ -666,12 +718,12 @@ class RequestGuardStore:
             if state is None:
                 # New live request, or post-reap late async append (zombie).
                 state = RequestGuardState(req_id=rid)
-                if rid in self._reaped_set:
+                if rid in self._reaped:
                     # S14/R1: clear() already ran; stamp finished so list_reapable
                     # can reap this zombie instead of leaving finished=False forever.
                     state.finished = True
                     self._finished.add(rid)
-                    self._reaped_set.discard(rid)
+                    self._discard_reaped_locked(rid)
                 self._by_req[rid] = state
             state.output_token_ids.extend(token_ids)
             return len(state.output_token_ids)

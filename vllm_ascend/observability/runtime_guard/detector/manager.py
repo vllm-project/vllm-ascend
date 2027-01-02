@@ -104,11 +104,15 @@ class DetectorManager:
         Shared fields (IO / waves) are cleared by
         :meth:`RequestGuardStore.clear`. This also clears ``detection_stopped``
         so direct callers / tests can re-detect without popping the whole state.
-        Prefer Store.clear from ``RuntimeGuardProcessor._reap_finished_requests``.
+        The store's atomic reap uses ``clear_history`` directly.
         """
         state = RequestGuardStore.get().get_state(req_id)
         if state is not None:
             state.detection_stopped = False
+        self.clear_history(req_id)
+
+    def clear_history(self, req_id: str) -> None:
+        """Drop detector-private maps only. Reaping holds the store lock; never re-enter it here."""
         for det in self._registry:
             det.clear_finished(req_id)
 

@@ -50,7 +50,7 @@ from vllm_ascend.observability.runtime_guard.detector.manager import DetectorMan
 from vllm_ascend.observability.runtime_guard.hooks import AscendAsyncOutput
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.observability.runtime_guard.report import dumps_report_json
-from vllm_ascend.observability.runtime_guard.state import WaveTracker
+from vllm_ascend.observability.runtime_guard.state import RequestGuardStore, WaveTracker
 
 from ._helpers import bare_processor as _bare_processor
 
@@ -262,15 +262,24 @@ def test_v8b_reap_discards_wave_stamps():
     wt.advance(has_scheduled_tokens=True)
     wt.record_sample_waves(["r1", "r2"])
     p.wave_tracker = wt
-    p.runtime_config = MagicMock()
-    store = MagicMock()
-    store.list_reapable.return_value = ["r1", "r2"]
-    with patch("vllm_ascend.observability.runtime_guard.processor.RequestGuardStore") as store_cls:
-        store_cls.get.return_value = store
-        # Call the real method (the bare processor mocks the instance attr).
+    store = RequestGuardStore()
+    store.set_drain_probe(wt.pending)
+    store.mark_finished(["r1", "r2"], wave=wt.current_wave())
+    for _ in range(store.max_deferred_waves):
+        wt.advance()
+
+    def reuse_after_clear(rid):
+        if rid == "r2":
+            store.get_or_create(rid)
+            wt.record_sample_waves([rid])
+
+    store.register_on_clear(reuse_after_clear)
+    with patch.object(RequestGuardStore, "get", return_value=store):
         RuntimeGuardProcessor._reap_finished_requests(p)
-    assert wt._sample_waves == {}
-    assert store.clear_many.called
+    assert store.list_req_ids() == ["r2"]
+    assert not wt.pending("r1")
+    assert wt.take_sample_wave("r2") == wt.current_wave()
+    assert not wt.pending("r2")
 
 
 def test_v8c_async_skips_sample_wave_stamp_on_non_tp0():
