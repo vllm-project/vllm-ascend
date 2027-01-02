@@ -5,8 +5,8 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import torch
 from torch import Tensor
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
-from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import (
     sparse_kv_offload_manager as manager_module,
 )
@@ -166,42 +166,47 @@ class _FakeKVCacheSpec:
         self,
         *,
         page_size_bytes,
-        max_blocks_per_request,
         store_on_host,
         block_size=128,
     ):
         self.page_size_bytes = page_size_bytes
-        self.max_blocks_per_request = max_blocks_per_request
         self.store_on_host = store_on_host
         self.block_size = block_size
-        # vLLM main's UniformTypeKVCacheSpecs reads this from each member spec.
         self.dcp_sharded = False
 
-    def max_memory_usage_bytes(self, _vllm_config):
-        return self.max_blocks_per_request * self.page_size_bytes
+
+def _make_group(specs_by_layer, *, block_size=128):
+    return SimpleNamespace(
+        layer_names=list(specs_by_layer),
+        kv_cache_specs=specs_by_layer,
+        block_size=block_size,
+    )
 
 
 def _make_memory_plan_inputs(max_num_seqs=2):
     specs = {
         "host.0": _FakeKVCacheSpec(
             page_size_bytes=1024,
-            max_blocks_per_request=100,
             store_on_host=True,
         ),
         "host.1": _FakeKVCacheSpec(
             page_size_bytes=1024,
-            max_blocks_per_request=100,
             store_on_host=True,
         ),
         "device.0": _FakeKVCacheSpec(
             page_size_bytes=512,
-            max_blocks_per_request=100,
             store_on_host=False,
         ),
     }
-    vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs))
+    layer_configs = {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
+    vllm_config = SimpleNamespace(
+        max_in_flight_tokens=100 * 128,
+        model_config=SimpleNamespace(max_model_len=100 * 128),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+    )
     alignment_reserve = 2 * manager_module._CPU_CACHE_MAX_ALIGNMENT_OVERHEAD_PER_LAYER
-    return specs, vllm_config, alignment_reserve
+    return layer_configs, vllm_config, alignment_reserve
 
 
 class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
@@ -214,10 +219,10 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
             manager_module.init_sparse_kv_offload_manager(None, None, None)
 
     def test_memory_plan_is_limited_by_active_workload(self):
-        specs, vllm_config, alignment_reserve = _make_memory_plan_inputs()
+        layer_configs, vllm_config, alignment_reserve = _make_memory_plan_inputs()
 
         budget = plan_sparse_kv_offload_memory(
-            kv_cache_spec=specs,
+            kv_cache_layer_configs=layer_configs,
             vllm_config=vllm_config,
             available_device_memory_bytes=1000 * 512,
             dram_limit_bytes=alignment_reserve + 1000 * 2048,
@@ -234,10 +239,10 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
         self.assertEqual(budget.limiting_factor, "workload")
 
     def test_memory_plan_is_limited_by_dram_capacity(self):
-        specs, vllm_config, alignment_reserve = _make_memory_plan_inputs()
+        layer_configs, vllm_config, alignment_reserve = _make_memory_plan_inputs()
 
         budget = plan_sparse_kv_offload_memory(
-            kv_cache_spec=specs,
+            kv_cache_layer_configs=layer_configs,
             vllm_config=vllm_config,
             available_device_memory_bytes=1000 * 512,
             dram_limit_bytes=alignment_reserve + 150 * 2048,
@@ -249,11 +254,11 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
         self.assertEqual(budget.limiting_factor, "dram")
 
     def test_warning_when_dram_budget_caps_npu_utilization(self):
-        specs, vllm_config, alignment_reserve = _make_memory_plan_inputs()
+        layer_configs, vllm_config, alignment_reserve = _make_memory_plan_inputs()
 
         with self.assertLogs(manager_module.logger, level="WARNING") as logs:
             plan_sparse_kv_offload_memory(
-                kv_cache_spec=specs,
+                kv_cache_layer_configs=layer_configs,
                 vllm_config=vllm_config,
                 available_device_memory_bytes=1000 * 512,
                 dram_limit_bytes=alignment_reserve + 500 * 2048,
@@ -262,11 +267,11 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
         self.assertTrue(any("dram_size_per_dp_GB" in line for line in logs.output))
 
     def test_no_warning_when_dram_budget_not_below_npu(self):
-        specs, vllm_config, alignment_reserve = _make_memory_plan_inputs()
+        layer_configs, vllm_config, alignment_reserve = _make_memory_plan_inputs()
 
         with patch.object(manager_module.logger, "warning_once") as mock_warn:
             plan_sparse_kv_offload_memory(
-                kv_cache_spec=specs,
+                kv_cache_layer_configs=layer_configs,
                 vllm_config=vllm_config,
                 available_device_memory_bytes=1000 * 512,
                 dram_limit_bytes=alignment_reserve + 1000 * 2048,
@@ -275,11 +280,11 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
         mock_warn.assert_not_called()
 
     def test_keep_device_cache_counts_full_npu_page(self):
-        specs, vllm_config, alignment_reserve = _make_memory_plan_inputs()
+        layer_configs, vllm_config, alignment_reserve = _make_memory_plan_inputs()
         total_page_size = 2048 + 512
 
         budget = plan_sparse_kv_offload_memory(
-            kv_cache_spec=specs,
+            kv_cache_layer_configs=layer_configs,
             vllm_config=vllm_config,
             available_device_memory_bytes=125 * total_page_size,
             dram_limit_bytes=alignment_reserve + 1000 * 2048,
@@ -292,7 +297,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
         self.assertEqual(budget.limiting_factor, "npu")
 
     def test_non_positive_capacity_produces_zero_blocks(self):
-        specs, vllm_config, alignment_reserve = _make_memory_plan_inputs()
+        layer_configs, vllm_config, alignment_reserve = _make_memory_plan_inputs()
 
         for available_device_memory, dram_limit, limiting_factor in (
             (-1, alignment_reserve + 1000 * 2048, "npu"),
@@ -300,7 +305,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
         ):
             with self.subTest(limiting_factor=limiting_factor):
                 budget = plan_sparse_kv_offload_memory(
-                    kv_cache_spec=specs,
+                    kv_cache_layer_configs=layer_configs,
                     vllm_config=vllm_config,
                     available_device_memory_bytes=available_device_memory,
                     dram_limit_bytes=dram_limit,
@@ -311,28 +316,29 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
                 self.assertEqual(budget.limiting_factor, limiting_factor)
 
     def test_memory_plan_rejects_invalid_spec_layouts(self):
-        specs, vllm_config, alignment_reserve = _make_memory_plan_inputs()
+        layer_configs, vllm_config, alignment_reserve = _make_memory_plan_inputs()
         invalid_cases = (
-            ({"device.0": specs["device.0"]}, "at least one host"),
-            ({"host.0": specs["host.0"]}, "at least one device"),
+            ({"device.0": layer_configs["device.0"]}, "at least one host"),
+            ({"host.0": layer_configs["host.0"]}, "at least one device"),
             (
                 {
-                    **specs,
-                    "device.1": _FakeKVCacheSpec(
-                        page_size_bytes=512,
-                        max_blocks_per_request=100,
-                        store_on_host=False,
-                        block_size=64,
+                    **layer_configs,
+                    "device.1": FullAttentionManager.layer_config(
+                        _FakeKVCacheSpec(
+                            page_size_bytes=512,
+                            store_on_host=False,
+                            block_size=64,
+                        )
                     ),
                 },
                 "one shared block size",
             ),
         )
 
-        for invalid_specs, message in invalid_cases:
+        for invalid_configs, message in invalid_cases:
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 plan_sparse_kv_offload_memory(
-                    kv_cache_spec=invalid_specs,
+                    kv_cache_layer_configs=invalid_configs,
                     vllm_config=vllm_config,
                     available_device_memory_bytes=1000 * 512,
                     dram_limit_bytes=alignment_reserve + 1000 * 2048,
@@ -340,16 +346,10 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
                 )
 
     def test_cpu_pool_size_includes_per_layer_alignment_reserve(self):
-        specs, _, alignment_reserve = _make_memory_plan_inputs()
+        layer_configs, _, alignment_reserve = _make_memory_plan_inputs()
         kv_cache_config = SimpleNamespace(
             num_blocks=200,
-            kv_cache_groups=[
-                SimpleNamespace(
-                    layer_names=[name],
-                    kv_cache_spec=spec,
-                )
-                for name, spec in specs.items()
-            ],
+            kv_cache_groups=[_make_group({name: cfg.spec}) for name, cfg in layer_configs.items()],
         )
 
         self.assertEqual(
@@ -358,19 +358,11 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
         )
 
     def test_cpu_pool_size_supports_uniform_specs(self):
-        specs, _, alignment_reserve = _make_memory_plan_inputs()
-        uniform_specs = UniformTypeKVCacheSpecs(
-            block_size=128,
-            kv_cache_specs=specs,
-        )
+        layer_configs, _, alignment_reserve = _make_memory_plan_inputs()
+        specs = {name: cfg.spec for name, cfg in layer_configs.items()}
         kv_cache_config = SimpleNamespace(
             num_blocks=200,
-            kv_cache_groups=[
-                SimpleNamespace(
-                    layer_names=list(specs),
-                    kv_cache_spec=uniform_specs,
-                )
-            ],
+            kv_cache_groups=[_make_group(specs)],
         )
 
         self.assertEqual(
@@ -379,15 +371,10 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
         )
 
     def test_cpu_pool_size_rejects_missing_host_specs(self):
-        specs, _, _ = _make_memory_plan_inputs()
+        layer_configs, _, _ = _make_memory_plan_inputs()
         kv_cache_config = SimpleNamespace(
             num_blocks=200,
-            kv_cache_groups=[
-                SimpleNamespace(
-                    layer_names=["device.0"],
-                    kv_cache_spec=specs["device.0"],
-                )
-            ],
+            kv_cache_groups=[_make_group({"device.0": layer_configs["device.0"].spec})],
         )
 
         with self.assertRaisesRegex(ValueError, "host-resident"):
@@ -396,12 +383,11 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
     def _make_manager_init_inputs(self, dram_size_per_dp_gb=1, store_port_base=8500):
         spec = _FakeKVCacheSpec(
             page_size_bytes=1024,
-            max_blocks_per_request=100,
             store_on_host=True,
         )
         kv_cache_config = SimpleNamespace(
             num_blocks=200,
-            kv_cache_groups=[SimpleNamespace(layer_names=["host.0"], kv_cache_spec=spec)],
+            kv_cache_groups=[_make_group({"host.0": spec})],
         )
         vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(

@@ -8,21 +8,19 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
-from vllm_ascend.core.kv_cache_compat import (
-    SlidingWindowSpec,
-    register_all_kvcache_specs,
-)
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     requires_padded_page_layout,
 )
+from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_kv_cache_config,
     get_glm5_next_kv_cache_groups,
@@ -89,7 +87,6 @@ def _make_specs(main_head_size=4):
         STATE: AscendIndexerKPoolTailSpec(
             block_size=2,
             ring_capacity=2,
-            sliding_window=2,
             compress_ratio=2,
             num_kv_heads=1,
             head_size=1,
@@ -114,12 +111,21 @@ def _make_layers():
     }
 
 
+def _layer_configs(specs):
+    return {
+        name: MambaManager.layer_config(spec)
+        if isinstance(spec, MambaSpec)
+        else AscendCircularBufferManager.layer_config(spec)
+        if isinstance(spec, AscendIndexerKPoolTailSpec)
+        else FullAttentionManager.layer_config(spec)
+        for name, spec in specs.items()
+    }
+
+
 def _make_plan(num_blocks=3, main_head_size=4, model_type: str | None = "glm5_next_text"):
-    # Match production: vLLM registers built-in specs before the Ascend hook.
-    register_all_kvcache_specs(None)
     config = _make_config(model_type=model_type)
     specs = _make_specs(main_head_size)
-    groups = get_glm5_next_kv_cache_groups(config, specs)
+    groups = get_glm5_next_kv_cache_groups(config, _layer_configs(specs))
     plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=num_blocks)
     return config, groups, plan
 
@@ -199,8 +205,7 @@ def test_glm_fp8_indexer_keys_and_scales_share_padded_pages_without_overlapping(
         scale_dtype=torch.float32,
         page_size_padded=640,
     )
-    register_all_kvcache_specs(None)
-    groups = get_glm5_next_kv_cache_groups(config, specs)
+    groups = get_glm5_next_kv_cache_groups(config, _layer_configs(specs))
     plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=3)
     layers = _make_layers()
     config.compilation_config.static_forward_context = layers
@@ -224,7 +229,7 @@ def test_glm_fp8_indexer_keys_and_scales_share_padded_pages_without_overlapping(
     assert torch.all(key[1].view(torch.uint8) == 23)
 
     # The group table holds manager IDs. Verify the dump against the bound scale view.
-    planned_indexer_spec = groups[0].kv_cache_spec.kv_cache_specs[INDEXER]
+    planned_indexer_spec = groups[0].kv_cache_specs[INDEXER]
     group = AttentionGroup(AscendIndexerKPoolBackend, [INDEXER], planned_indexer_spec, 0)
     runner = SimpleNamespace(
         kv_cache_config=plan,
@@ -254,7 +259,7 @@ def test_native_hisparse_binds_split_bf16_dspark_views_without_kpool():
     from vllm_ascend.core.kv_cache_config_builder import _DSparkKVCacheGroup
     from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
 
-    draft = SlidingWindowSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
+    draft = AttentionSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16)
     indexer = AscendMLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
@@ -369,7 +374,7 @@ def test_native_hisparse_preserves_core_expansion_with_dspark():
         dtype=torch.float8_e4m3fn,
         cache_role=SparseCacheRole.SPARSE,
     )
-    draft = SlidingWindowSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
+    draft = AttentionSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16)
     layers = {
         MAIN: FullAttentionManager.layer_config(main),
         INDEXER: FullAttentionManager.layer_config(indexer),
@@ -470,7 +475,7 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
         for i in range(78)
     }
     layers.update({f"indexer.{i}": FullAttentionManager.layer_config(indexer) for i in sorted(leaders)})
-    spec = SlidingWindowSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
+    spec = AttentionSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16)
     draft = replace(DFlashSlidingWindowManager.layer_config(spec, sliding_window=2048), is_draft=True)
     draft_names = [f"draft.{i}" for i in range(3)]
     layers.update(dict.fromkeys(draft_names, draft))
@@ -570,7 +575,7 @@ def test_hisparse_dspark_evaluates_total_request_cost(target_head_sizes, baselin
     config.kv_transfer_config = SimpleNamespace(kv_connector="HiSparseConnector")
     config.cache_config.kv_cache_layout = "BLHNC"
     config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLHNC
-    spec = SlidingWindowSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
+    spec = AttentionSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16)
     draft = replace(DFlashSlidingWindowManager.layer_config(spec, sliding_window=2048), is_draft=True)
     draft_layers = {f"draft.{i}": draft for i in range(3)}
     indexer_spec = AscendSFAIndexerCacheSpec(

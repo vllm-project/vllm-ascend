@@ -6,10 +6,14 @@ from unittest.mock import MagicMock
 
 import pytest
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     MooncakeBaseConnectorScheduler,
@@ -63,7 +67,8 @@ def test_base_scheduler_initializes_parallel_layout_and_control_port(
 ) -> None:
     config = make_scheduler_config()
     spec = make_sliding_spec() if sliding_window else make_full_spec()
-    group = KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)
+    policy = SlidingWindowManager.config(sliding_window=64) if sliding_window else FullAttentionManager.config()
+    group = make_group(spec, policy)
     kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
     ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     init_ascend_config = MagicMock()
@@ -140,7 +145,7 @@ def test_scheduler_keeps_ordinary_dcp_and_rejects_kvpp_with_indexer_cp(monkeypat
     config.parallel_config.decode_context_parallel_size = 1
     config.parallel_config.tensor_parallel_size = tp
     spec = replace(make_sfa_indexer_spec(replication_size=1), indexer_cp_size=tp if on else 1)
-    cache = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(layer_names=["index"], kv_cache_spec=spec)])
+    cache = SimpleNamespace(kv_cache_groups=[make_group(spec, layer_names=["index"])])
     monkeypatch.setattr(base_scheduler, "init_ascend_config", lambda _: None)
     monkeypatch.setattr(
         base_scheduler, "get_ascend_config", lambda: SimpleNamespace(kvpp_config=SimpleNamespace(size=kvpp))
@@ -268,7 +273,7 @@ def test_base_scheduler_keeps_single_circular_block_independent_of_prompt(spec: 
     scheduler.pcp_size = 2
     scheduler.dcp_size = 4
     scheduler.num_speculative_tokens = 3
-    scheduler.kv_cache_groups = [KVCacheGroupSpec(["layer.0"], spec)]
+    scheduler.kv_cache_groups = [make_group(spec, CircularBufferManager.config())]
 
     assert scheduler._get_transfer_block_ids(([10],), prompt_len=4096) == ([10],)
 

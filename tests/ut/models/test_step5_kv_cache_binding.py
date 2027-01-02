@@ -9,17 +9,13 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_ascend.worker.v2.attn_utils as attn_utils_v2
-from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend as FA1Backend
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    SlidingWindowSpec,
-)
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.step5.sparse_attention import (
     AscendStep5CSATailRing,
@@ -53,39 +49,47 @@ SUMMARY0 = f"{L0}.summary"
 SUMMARY2 = f"{L2}.sparse_summary_cache"
 
 
-def _specs():
-    dsa = AscendStep5DSABackend.customize_spec(
-        FullAttentionSpec(
+def _layer_configs():
+    dsa = FullAttentionManager.layer_config(
+        AscendStep5DSABackend.customize_spec(
+            AttentionSpec(
+                block_size=BLOCK,
+                num_kv_heads=NUM_KV_HEADS,
+                head_size=HEAD_DIM,
+                head_size_v=HEAD_DIM,
+                dtype=torch.bfloat16,
+            )
+        )
+    )
+    swa = SlidingWindowManager.layer_config(
+        AttentionSpec(
             block_size=BLOCK,
             num_kv_heads=NUM_KV_HEADS,
             head_size=HEAD_DIM,
             head_size_v=HEAD_DIM,
             dtype=torch.bfloat16,
-        )
-    )
-    swa = SlidingWindowSpec(
-        block_size=BLOCK,
-        num_kv_heads=NUM_KV_HEADS,
-        head_size=HEAD_DIM,
-        head_size_v=HEAD_DIM,
-        dtype=torch.bfloat16,
+        ),
         sliding_window=512,
     )
-    summary = FullAttentionSpec(
-        block_size=BLOCK,
-        num_kv_heads=1,
-        head_size=256,
-        head_size_v=0,
-        dtype=torch.uint8,
-        tokens_per_state=8,
+    summary = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=BLOCK,
+            num_kv_heads=1,
+            head_size=256,
+            head_size_v=0,
+            dtype=torch.uint8,
+            tokens_per_state=8,
+        )
     )
-    ring = CircularBufferSpec(
-        block_size=BLOCK,
-        num_kv_heads=1,
-        head_size=RING_PAGE // (BLOCK * torch.bfloat16.itemsize),
-        head_size_v=0,
-        dtype=torch.bfloat16,
-        block_stride_alignment=RING_ALIGNMENT,
+    ring = CircularBufferManager.layer_config(
+        AttentionSpec(
+            block_size=BLOCK,
+            num_kv_heads=1,
+            head_size=RING_PAGE // (BLOCK * torch.bfloat16.itemsize),
+            head_size_v=0,
+            dtype=torch.bfloat16,
+            block_stride_alignment=RING_ALIGNMENT,
+        )
     )
     return {
         L0: dsa,
@@ -152,11 +156,11 @@ def _plan_and_allocate(
     layout: KVCacheLayout = KVCacheLayout.BLNHC,
     kv_transfer=None,
     swa_backend=AscendFlashAttentionBackend,
-    specs=None,
+    layer_configs=None,
 ):
     vllm_config = _vllm_config(layout=layout, kv_transfer_config=kv_transfer)
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(vllm_config, make_layer_cache_configs(_specs() if specs is None else specs))
+    groups = builder.get_kv_cache_groups(vllm_config, _layer_configs() if layer_configs is None else layer_configs)
     config = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=num_blocks)
 
     monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: vllm_config)
@@ -200,7 +204,7 @@ def test_step5_blnhc_allocation_shares_one_backing_and_preserves_strides(monkeyp
         for tensor in tensors:
             storage_ptrs.add(tensor.untyped_storage().data_ptr())
     assert len(storage_ptrs) == 1
-    assert set(caches) == set(_specs())
+    assert set(caches) == set(_layer_configs())
     if not attn_utils_v2.vllm_version_is("0.36.0"):
         (pool,) = caches.memory.base_tensors
         assert pool.nbytes == config.num_blocks * block_stride
@@ -273,7 +277,7 @@ def test_step5_blnhc_views_bind_to_upstream_ring_and_summary_layers(monkeypatch)
 
 
 def test_step5_blnhc_keeps_host_cache_out_of_unified_allocation():
-    host = SimpleNamespace(layer_names=[L0], kv_cache_spec=SimpleNamespace(store_on_host=True))
+    host = SimpleNamespace(layer_names=[L0], kv_cache_specs={L0: SimpleNamespace(store_on_host=True)})
     plan = SimpleNamespace(kv_cache_groups=[host])
     assert not attn_utils_v2._can_use_unified_kv_cache(_vllm_config(), plan, KVCacheLayout.BLNHC, [])
 
@@ -325,7 +329,7 @@ def test_blnhc_writes_preserve_sibling_layers_and_other_block_ids(monkeypatch):
 @pytest.mark.parametrize("backend", [AscendAttentionBackend, FA1Backend])
 def test_blnhc_keeps_dense_backend_layout_guards(backend):
     with pytest.raises(ValueError, match="BLNHC"):
-        backend.get_runtime_shapes_and_dtypes(_specs()[L1], 3, layout=KVCacheLayout.BLNHC)
+        backend.get_runtime_shapes_and_dtypes(_layer_configs()[L1].spec, 3, layout=KVCacheLayout.BLNHC)
 
 
 @pytest.mark.parametrize(
@@ -336,9 +340,11 @@ def test_blnhc_dense_only_stage_respects_unified_model_list(monkeypatch, model_t
     # A PP stage may have only dense layers and still use the layout resolved by the other stages.
     config = _vllm_config()
     config.model_config.hf_config = config.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
-    spec = FullAttentionSpec(block_size=BLOCK, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=BLOCK, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, make_layer_cache_configs({L0: spec, L1: spec}))
+    groups = builder.get_kv_cache_groups(
+        config, {L0: FullAttentionManager.layer_config(spec), L1: FullAttentionManager.layer_config(spec)}
+    )
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
     layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendFlashAttentionBackend) for name in (L0, L1)}
     monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: config)

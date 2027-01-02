@@ -301,7 +301,8 @@ def test_dflash2_bf16_draft_shares_fp16_target_head(monkeypatch):
 
 @pytest.mark.parametrize("causal", [False, True])
 def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeypatch, causal):
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
     from vllm_ascend.attention.fa_v1 import (
@@ -309,14 +310,13 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
         AscendFlashAttentionImpl,
         AscendFlashAttentionMetadataBuilder,
     )
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 
     num_query = 6
     layer_names = ["draft.layers.0", "draft.layers.1"]
     builder = AscendFlashAttentionMetadataBuilder.__new__(AscendFlashAttentionMetadataBuilder)
     builder.model_config = SimpleNamespace(runner_type="generate")
     builder.attn_mask_builder = SimpleNamespace(get_splitfuse_attn_mask=lambda: None)
-    kv_spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    kv_spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     group = AttentionGroup(
         backend=AscendFlashAttentionBackend,
         layer_names=layer_names,
@@ -341,7 +341,9 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
     speculator.kv_cache_config = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=kv_spec)],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(dict.fromkeys(layer_names, FullAttentionManager.layer_config(kv_spec)))
+        ],
     )
     speculator.block_tables = SimpleNamespace(
         input_block_tables=[torch.zeros(4, 8, dtype=torch.int32)],

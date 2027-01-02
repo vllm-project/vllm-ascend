@@ -9,9 +9,9 @@ from unittest.mock import Mock, patch
 import msgspec
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextDescriptor,
@@ -36,7 +36,15 @@ def _descriptor(request_id="request", generation="allocation-1", prompt_tokens=6
     return DSparkContextDescriptor(request_id, generation, prompt_tokens, (2, 22, 38, 58, 74), 4)
 
 
-def _context_scheduler(draft_spec, *, method="dspark", wrapped=False):
+def _group(specs: dict[str, object]) -> SimpleNamespace:
+    return SimpleNamespace(
+        layer_names=list(specs),
+        kv_cache_specs=specs,
+        block_size=128,
+    )
+
+
+def _context_scheduler(draft_spec, *, method="dspark", shared_group=False):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler import SFAPDRD2HScheduler
 
     scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
@@ -47,21 +55,20 @@ def _context_scheduler(draft_spec, *, method="dspark", wrapped=False):
     host_spec = AscendMLAAttentionSpec(
         block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, store_on_host=True
     )
+    draft_specs = {"target": host_spec, "draft": draft_spec} if shared_group else {"draft": draft_spec}
     scheduler.kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
-            SimpleNamespace(kv_cache_spec=host_spec),
-            SimpleNamespace(kv_cache_spec=SimpleNamespace()),
-            SimpleNamespace(
-                kv_cache_spec=SimpleNamespace(kv_cache_specs={"draft": draft_spec}) if wrapped else draft_spec
-            ),
+            _group({"host": host_spec}),
+            _group({"indexer": SimpleNamespace()}),
+            _group(draft_specs),
         ]
     )
     return scheduler
 
 
 @pytest.mark.parametrize("non_causal", [False, True])
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_scheduler_discovers_resident_mla_independent_of_attention_causality(non_causal, wrapped):
+@pytest.mark.parametrize("shared_group", [False, True])
+def test_scheduler_discovers_resident_mla_independent_of_attention_causality(non_causal, shared_group):
     spec = AscendMLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
@@ -70,7 +77,7 @@ def test_scheduler_discovers_resident_mla_independent_of_attention_causality(non
         store_on_host=False,
         non_causal_multi_token_decode=non_causal,
     )
-    assert _context_scheduler(spec, wrapped=wrapped)._find_dspark_context_groups() == (2,)
+    assert _context_scheduler(spec, shared_group=shared_group)._find_dspark_context_groups() == (2,)
     assert spec.non_causal_multi_token_decode is non_causal
 
 
@@ -84,11 +91,16 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
         block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, store_on_host=True
     )
     draft_spec = replace(host_spec, store_on_host=False, is_draft=True)
-    uniform = UniformTypeKVCacheSpecs(block_size=128, kv_cache_specs={"target": host_spec, "draft": draft_spec})
+    layer_specs = {"target": host_spec, "draft": draft_spec}
+    layers = {
+        "target": FullAttentionManager.layer_config(host_spec),
+        "draft": replace(FullAttentionManager.layer_config(draft_spec), is_draft=True),
+    }
+    group = KVCacheGroup.from_layers(layers)
     config = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["target", "draft"], kv_cache_spec=uniform)],
+        kv_cache_groups=[group],
     )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
@@ -99,19 +111,15 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
         kv_transfer_config=None,
     )
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
-    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-    from tests.ut.kvpp_utils import make_layer_cache_configs
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
-    layers = make_layer_cache_configs(uniform.kv_cache_specs)
-    group = KVCacheGroup.from_layers(layers)
     builder = AscendKVCacheConfigBuilder()
     with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=[group]):
         groups = builder.get_kv_cache_groups(vllm_config, layers)
     with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=config):
         physical = builder.get_kv_cache_config_from_groups(vllm_config, groups, 8)
-    assert physical.kv_cache_groups[0].kv_cache_specs == uniform.kv_cache_specs
+    assert physical.kv_cache_groups[0].kv_cache_specs == layer_specs
     assert physical.dspark_context_group_ids == (0,)
     assert physical.dspark_draft_only_group_ids == ()
     from vllm.v1.engine.core import plan_kv_cache
@@ -346,7 +354,7 @@ def test_cache_metadata_uses_registered_draft_layer_names():
     config = SimpleNamespace(
         num_blocks=3,
         dspark_draft_layer_names=("draft.self_attn",),
-        kv_cache_groups=[SimpleNamespace(layer_names=["draft.self_attn"], kv_cache_spec=SimpleNamespace(block_size=4))],
+        kv_cache_groups=[SimpleNamespace(layer_names=["draft.self_attn"], block_size=4)],
     )
     metadata = build_draft_kv_metadata(config, {"draft.self_attn": torch.empty((3, 4, 2), dtype=torch.bfloat16)})
     item = metadata["draft.self_attn"]

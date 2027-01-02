@@ -154,7 +154,6 @@ def create_kvpp_cache_allocation_plan(
     logical_spec = {name: config.spec for name, config in worker_configs.items()}
 
     def is_full_layout(config: KVCacheLayerConfig) -> bool:
-        # Accept bridged FullAttentionSpec subclasses until bridge_attention_layout() is removed.
         return config.manager_cls is FullAttentionManager and isinstance(config.spec, AttentionSpec)
 
     if (

@@ -198,11 +198,11 @@ def align_hisparse_indexer_specs(
 
 def resolve_ascend_hisparse_specs(
     vllm_config: VllmConfig,
-    kv_cache_spec: dict[str, KVCacheSpec],
-    attn_layers: Mapping[str, Any],
     configs: dict[str, Any],
-) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
+    attn_layers: Mapping[str, Any],
+) -> dict[str, Any]:
     """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
+    kv_cache_spec = {name: config.spec for name, config in configs.items()}
     layout = get_hisparse_layout(kv_cache_spec.values(), configs)
     c8_sources = {name: spec for name, spec in kv_cache_spec.items() if is_hisparse_c8_source_spec(spec)}
     resolved_specs, resolved_configs = layout.resolve_specs(
@@ -214,8 +214,7 @@ def resolve_ascend_hisparse_specs(
     row_bytes = next(iter(row_widths)) if row_widths else None
     aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=row_bytes)
     final_specs = layout.finalize_specs(vllm_config, aligned_specs)
-    resolved_configs = {name: replace(config, spec=final_specs[name]) for name, config in resolved_configs.items()}
-    return final_specs, resolved_configs
+    return {name: replace(config, spec=final_specs[name]) for name, config in resolved_configs.items()}
 
 
 def get_hisparse_indexer_specs(

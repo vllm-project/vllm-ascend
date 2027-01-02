@@ -11,8 +11,9 @@ from vllm.config import VllmConfig
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, KVCacheTensor, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, KVCacheTensor
 
+from vllm_ascend.core.kv_cache_interface import get_draft_layer_names
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import get_backend_class
 
 from .layerwise_cache_layout import (
@@ -96,9 +97,9 @@ class LayerwiseCachePlanner:
     @staticmethod
     def can_reuse_spec(spec: KVCacheSpec, rules: SpecReuseRules | None) -> bool:
         """Apply the rule for the concrete spec type, defaulting to false."""
-        # Normalize compat LegacyMambaSpec (the sole MambaSpec subclass) until Stage C/D removes it.
-        spec_type = MambaSpec if isinstance(spec, MambaSpec) else type(spec)
-        rule = False if rules is None else rules.get(spec_type, False)
+        if rules is None:
+            return False
+        rule = rules.get(type(spec), False)
         result = rule(spec) if callable(rule) else rule
         if not isinstance(result, bool):
             raise TypeError("Spec reuse rules must return bool")
@@ -126,10 +127,15 @@ class LayerwiseCachePlanner:
         self.layer_id_by_entry = get_cache_layer_indices(
             self.spec_by_entry, self.total_layers, getattr(model_config, "hf_text_config", None)
         )
+        group_draft_names = {name for group in config.kv_cache_groups for name in get_draft_layer_names(group)}
+        modules = getattr(getattr(vllm_config, "compilation_config", None), "static_forward_context", {})
         self.draft_names = {
             name
             for name, spec in self.spec_by_entry.items()
-            if getattr(spec, "is_draft", False) or self.layer_id_by_entry[name] >= self.total_layers
+            if name in group_draft_names
+            or getattr(modules.get(name), "is_draft_layer", False)
+            or getattr(spec, "is_draft", False)
+            or self.layer_id_by_entry[name] >= self.total_layers
         }
         self.target_layer_ids = tuple(
             sorted({index for name, index in self.layer_id_by_entry.items() if name not in self.draft_names})

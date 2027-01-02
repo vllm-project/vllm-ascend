@@ -10,16 +10,11 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import AttentionConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
-)
 from vllm_ascend.worker import worker as worker_module
 from vllm_ascend.worker.v2 import attn_utils
 
@@ -41,16 +36,21 @@ def _config():
 
 def _cache_config(sliding_groups=5, dtype=torch.bfloat16, *, head_size=8):
     # Different head dimensions and block sizes, but equal physical pages.
-    full = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=head_size, dtype=dtype)
-    sliding = SlidingWindowSpec(block_size=4, num_kv_heads=1, head_size=head_size // 2, dtype=dtype, sliding_window=8)
-    assert full.page_size_bytes == sliding.page_size_bytes
+    full = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=2, num_kv_heads=1, head_size=head_size, dtype=dtype)
+    )
+    sliding = SlidingWindowManager.layer_config(
+        AttentionSpec(block_size=4, num_kv_heads=1, head_size=head_size // 2, dtype=dtype),
+        sliding_window=8,
+    )
+    assert full.spec.page_size_bytes == sliding.spec.page_size_bytes
     num_blocks = 8
-    layer_size = num_blocks * full.page_size_bytes
+    layer_size = num_blocks * full.spec.page_size_bytes
     groups = []
     descriptors = []
-    for group_index, spec in enumerate([full, *[sliding] * sliding_groups]):
+    for group_index, layer_config in enumerate([full, *[sliding] * sliding_groups]):
         names = [f"model.layers.{2 * group_index + index}.self_attn.attn" for index in range(2)]
-        groups.append(KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec))
+        groups.append(KVCacheGroup.from_layers(dict.fromkeys(names, layer_config)))
         # Split the descriptor to exercise a nonzero offset as well as aliasing.
         for index, name in enumerate(names):
             descriptors.append(
@@ -59,21 +59,14 @@ def _cache_config(sliding_groups=5, dtype=torch.bfloat16, *, head_size=8):
                     layers=[name],
                     offset=index * layer_size,
                     layer_stride=layer_size,
-                    block_stride=spec.page_size_bytes,
+                    block_stride=layer_config.spec.page_size_bytes,
                 )
             )
     return KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=descriptors, kv_cache_groups=groups)
 
 
 def _specs(cache_config):
-    return {name: group.kv_cache_spec for group in cache_config.kv_cache_groups for name in group.layer_names}
-
-
-def _native_groups(cache_config):
-    return [
-        KVCacheGroup.from_layers(make_layer_cache_configs(dict.fromkeys(group.layer_names, group.kv_cache_spec)))
-        for group in cache_config.kv_cache_groups
-    ]
+    return {name: spec for group in cache_config.kv_cache_groups for name, spec in group.kv_cache_specs.items()}
 
 
 @pytest.mark.parametrize("sliding_groups", [4, 5])
@@ -90,7 +83,7 @@ def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, i
     profile = get_hardware_profile(AscendDeviceType._310P if is_310p else AscendDeviceType.A3)
     monkeypatch.setattr(builder_module, "get_current_hardware_profile", lambda: profile)
     builder = builder_module.AscendKVCacheConfigBuilder()
-    groups = _native_groups(cache)
+    groups = cache.kv_cache_groups
     per_group_bytes = sum(spec.page_size_bytes for spec in _specs(cache).values()) // (sliding_groups + 1)
     shares_pool = not is_310p and model_type in ("step3p5", "step3p7", "gemma4_text")
     expected = None if shares_pool else per_group_bytes * (sliding_groups + 1)
@@ -113,9 +106,14 @@ def test_inkling_cache_budget_and_allocation_follow_both_backends(monkeypatch):
     config.compilation_config = SimpleNamespace()
     cache = _cache_config(sliding_groups=1)
     full, sliding = cache.kv_cache_groups
+    full_spec = next(iter(full.kv_cache_specs.values()))
     # Mirror InklingConvState: single packed head_size (head_size_v=0) padded to the attention page.
-    conv_spec = replace(sliding.kv_cache_spec, head_size_v=0, page_size_padded=full.kv_cache_spec.page_size_bytes)
-    sliding.kv_cache_spec = conv_spec
+    conv_spec = replace(
+        next(iter(sliding.kv_cache_specs.values())),
+        head_size_v=0,
+        page_size_padded=full_spec.page_size_bytes,
+    )
+    sliding.kv_cache_specs = dict.fromkeys(sliding.layer_names, conv_spec)
     owners = {name: SimpleNamespace(get_attn_backend=Mock(return_value=attention)) for name in full.layer_names}
     for name in sliding.layer_names:
         state = sconv_mod.AscendInklingConvState.__new__(sconv_mod.AscendInklingConvState)
@@ -127,16 +125,16 @@ def test_inkling_cache_budget_and_allocation_follow_both_backends(monkeypatch):
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     layout = config.cache_config.get_resolved_kv_cache_layout()
     _, _, attn_groups = attn_utils._resolve_cache_attention_groups(config, cache, ())
-    assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(config, _native_groups(cache)) is None
+    assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(config, cache.kv_cache_groups) is None
     assert attn_utils._can_use_unified_kv_cache(config, cache, layout, attn_groups)
-    shapes, _ = attention.get_runtime_shapes_and_dtypes(full.kv_cache_spec, cache.num_blocks)
+    shapes, _ = attention.get_runtime_shapes_and_dtypes(full_spec, cache.num_blocks)
     assert shapes == ((cache.num_blocks, 2, 1, 8),) * 2
     conv_shapes, conv_dtypes = conv.get_runtime_shapes_and_dtypes(conv_spec, cache.num_blocks, layout)
     assert conv_shapes == ((cache.num_blocks, 1, 4, 4),)
     assert conv_dtypes == (torch.bfloat16,)
 
     caches = attn_utils.allocate_kv_cache_main(
-        cache, torch.device("cpu"), layout, [full.kv_cache_spec.block_size, conv_spec.block_size]
+        cache, torch.device("cpu"), layout, [full_spec.block_size, conv_spec.block_size]
     )
     bind_kv_cache_to_layers(caches, owners)
     first_conv, second_conv = (owners[name] for name in sliding.layer_names)
@@ -211,7 +209,7 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
 
     per_group_bytes = sum(spec.page_size_bytes for spec in _specs(cache).values()) // (sliding_groups + 1)
     builder = AscendKVCacheConfigBuilder()
-    pool_bytes = builder._get_pool_bytes_per_block(config, _native_groups(cache))
+    pool_bytes = builder._get_pool_bytes_per_block(config, cache.kv_cache_groups)
     shares_pool = sliding_groups == 0 or model_type in ("step3p5", "step3p7", "gemma4_text")
     assert pool_bytes == (None if shares_pool else per_group_bytes * (sliding_groups + 1))
 
@@ -227,12 +225,12 @@ def test_step3p5_and_step3p7_unified_full_and_sliding_cache(monkeypatch, model_t
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(_specs(cache), layer))
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("legacy allocation")))
 
-    kernel_sizes = [group.kv_cache_spec.block_size for group in cache.kv_cache_groups]
+    kernel_sizes = [group.block_size for group in cache.kv_cache_groups]
     caches = attn_utils.allocate_kv_cache_main(cache, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_sizes)
 
     # Full and sliding layers overlay the same slots, but own distinct live block IDs.
     for group_id, group in enumerate(cache.kv_cache_groups):
-        spec = group.kv_cache_spec
+        spec = next(iter(group.kv_cache_specs.values()))
         for slot, name in enumerate(group.layer_names):
             k, v = caches[name]
             assert k.shape == v.shape == (cache.num_blocks, spec.block_size, spec.num_kv_heads, spec.head_size)
@@ -290,11 +288,14 @@ def test_gemma4_uses_unified_kv_cache_and_keeps_blocks_isolated(
 
     owners = {
         name: SimpleNamespace(
-            get_attn_backend=lambda b=(full_backend if spec.sliding_window is None else AscendAttentionBackend): b,
+            get_attn_backend=lambda b=(
+                full_backend if group.manager_cls is FullAttentionManager else AscendAttentionBackend
+            ): b,
             num_heads=4,
             kv_sharing_target_layer_name=None,
         )
-        for name, spec in _specs(cache).items()
+        for group in cache.kv_cache_groups
+        for name in group.layer_names
     }
     owners["g0.shared"] = SimpleNamespace(
         get_attn_backend=lambda b=full_backend: b,
@@ -335,8 +336,8 @@ def test_gemma4_uses_unified_kv_cache_and_keeps_blocks_isolated(
 
     # Verify concrete block strides and K/V byte offsets within each physical page.
     elem_bytes = full_k.element_size()
-    full_page_bytes = cache.kv_cache_groups[0].kv_cache_spec.page_size_bytes
-    sliding_page_bytes = cache.kv_cache_groups[1].kv_cache_spec.page_size_bytes
+    full_page_bytes = next(iter(cache.kv_cache_groups[0].kv_cache_specs.values())).page_size_bytes
+    sliding_page_bytes = next(iter(cache.kv_cache_groups[1].kv_cache_specs.values())).page_size_bytes
     assert full_k.stride(0) * elem_bytes == full_page_bytes
     assert full_v.stride(0) * elem_bytes == full_page_bytes
     assert (full_v.storage_offset() - full_k.storage_offset()) * elem_bytes == full_page_bytes // 2
@@ -355,7 +356,7 @@ def test_gemma4_uses_unified_kv_cache_and_keeps_blocks_isolated(
         k_cache.zero_()
         v_cache.zero_()
     for group_id, group in enumerate(cache.kv_cache_groups):
-        ratio = group.kv_cache_spec.block_size // 2
+        ratio = group.block_size // 2
         start = group_id * ratio
         end = start + ratio
         for slot, name in enumerate(group.layer_names):
@@ -363,7 +364,7 @@ def test_gemma4_uses_unified_kv_cache_and_keeps_blocks_isolated(
             k_cache[start:end].fill_(10 * group_id + slot + 1)
             v_cache[start:end].fill_(-10 * group_id - slot - 1)
     for group_id, group in enumerate(cache.kv_cache_groups):
-        ratio = group.kv_cache_spec.block_size // 2
+        ratio = group.block_size // 2
         start = group_id * ratio
         end = start + ratio
         for slot, name in enumerate(group.layer_names):
@@ -402,7 +403,7 @@ def test_shared_dense_multi_group_budget_uses_per_layer_sum_for_block_outer_layo
     )
     builder = builder_module.AscendKVCacheConfigBuilder()
     cache = _cache_config(head_size=512)
-    groups = _native_groups(cache)
+    groups = cache.kv_cache_groups
     expected_sum = sum(spec.page_size_bytes for spec in _specs(cache).values())
 
     config = _config()

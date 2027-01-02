@@ -563,19 +563,18 @@ def _derive_blocks_per_kv_block(runner: Any, kv_cache_group: int, layer_name: st
         return 1, False
     group = groups[kv_cache_group]
     spec = getattr(group, "kv_cache_spec", None)
+    per_layer = getattr(group, "kv_cache_specs", None) or getattr(spec, "kv_cache_specs", None)
     if layer_name is None:
         layer_name = next(iter(getattr(group, "layer_names", ()) or ()), None)
-    if layer_name is not None:
-        per_layer = getattr(spec, "kv_cache_specs", None)
-        if per_layer:
-            # Forward-context layer names may carry an ``.attn`` wrapper or a
-            # dump part suffix while the spec keys use config layer names;
-            # mirror ``_names_compatible`` before falling back to the group
-            # spec (a heterogeneous group spec cannot answer ``num_states``).
-            for cand in (layer_name, *_layer_name_aliases(layer_name)):
-                if cand in per_layer:
-                    spec = per_layer[cand]
-                    break
+    if layer_name is not None and per_layer:
+        # Forward-context layer names may carry an ``.attn`` wrapper or a
+        # dump part suffix while the spec keys use config layer names;
+        # mirror ``_names_compatible`` before falling back to the group
+        # spec (a heterogeneous group spec cannot answer ``num_states``).
+        for cand in (layer_name, *_layer_name_aliases(layer_name)):
+            if cand in per_layer:
+                spec = per_layer[cand]
+                break
     if spec is None:
         _warn_underivable_blocks_per_kv(kv_cache_group, reason="missing kv_cache_spec")
         return 1, True

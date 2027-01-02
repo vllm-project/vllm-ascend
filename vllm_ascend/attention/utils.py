@@ -29,9 +29,6 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.attention.a3_mla_sink import is_k3_target
-from vllm_ascend.core.kv_cache_compat import (
-    SlidingWindowMLASpec,
-)
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio, supports_component_major_mla_pd
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
@@ -187,9 +184,7 @@ def supports_strided_mla_cache(
     Ascend layout metadata, so inspect the geometry and layer markers directly.
     LoRA admission checks omit DCP workspaces allocated after model loading.
     """
-    if not isinstance(attn_module, MLAAttention) or not isinstance(
-        kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
-    ):
+    if not isinstance(attn_module, MLAAttention) or not isinstance(kv_cache_spec, MLAAttentionSpec):
         return False
     impl = getattr(attn_module, "impl", None)
     if (

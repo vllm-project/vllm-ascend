@@ -10,9 +10,9 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec, SlidingWindowSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import lookup_key
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -32,7 +32,7 @@ from .test_shared_layout import copy_modes, get_conv_state_layout, state
 from .test_shared_transfer import step, transfer
 
 
-def _scheduler(monkeypatch, state_spec, *, shared=False, pp_size=1):
+def _scheduler(monkeypatch, state_layer, *, shared=False, pp_size=1):
     backend = "memcache" if shared else "mooncake"
     extra = {"backend": backend, "store_tp_size": 2} if shared else {"backend": backend}
     config = make_config(extra_config=extra)
@@ -42,8 +42,10 @@ def _scheduler(monkeypatch, state_spec, *, shared=False, pp_size=1):
     config.speculative_config = None
     config.num_hash_lookahead_tokens = 0
     config.cache_config.prefix_cache_retention_interval = 0
-    att = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
-    groups = [KVCacheGroupSpec(["attention"], att), KVCacheGroupSpec(["state"], state_spec)]
+    att = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    )
+    groups = [KVCacheGroup.from_layers({"attention": att}), KVCacheGroup.from_layers({"state": state_layer})]
     cache = KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=groups)
     monkeypatch.setattr(get_backend_class(backend), "create_scheduler_client", MagicMock())
     if shared:
@@ -101,7 +103,10 @@ def _first_prefill(scheduler, request, hit, chunk, ids):
 
 @pytest.mark.parametrize("pp_size", [1, 2], ids=["local", "rpc-missing-pp-owners"])
 def test_recomputed_swa_tail_is_published_without_rewriting_attention(monkeypatch, pp_size):
-    swa = SlidingWindowSpec(block_size=16, sliding_window=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    swa = SlidingWindowManager.layer_config(
+        AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32),
+        sliding_window=16,
+    )
     scheduler = _scheduler(monkeypatch, swa, pp_size=pp_size)
     db = ChunkedTokenDatabase([KeyMetadata(scheduler.model_name, 0, 0, 0, g) for g in range(2)], [16, 16], None, 16)
     buffers = torch.zeros((2, 128), dtype=torch.uint8)
@@ -149,10 +154,11 @@ def test_shared_stateful_restore_uses_the_scheduled_checkpoint(monkeypatch):
     original, buffers, _ = state(1, 0, False, get_conv_state_layout(), store_tp=2)
     name, spec = next(iter(original.specs.items()))
     spec = replace(spec, block_size=16)
-    scheduler_spec = LegacyMambaSpec(
-        block_size=16, shapes=spec.shapes, dtypes=spec.dtypes, mamba_type=spec.mamba_type, mamba_cache_mode="align"
+    scheduler_layer = MambaManager.layer_config(
+        MambaSpec(block_size=16, shapes=spec.shapes, dtypes=spec.dtypes, mamba_type=spec.mamba_type),
+        enable_prefix_caching=True,
     )
-    scheduler = _scheduler(monkeypatch, scheduler_spec, shared=True)
+    scheduler = _scheduler(monkeypatch, scheduler_layer, shared=True)
     backend = MemoryBackend()
     pool, _ = transfer(backend, 1, 0, False, False, kv_role="kv_consumer")
     try:
@@ -171,7 +177,7 @@ def test_shared_stateful_restore_uses_the_scheduled_checkpoint(monkeypatch):
         # Dense attention is readable at all four boundaries. Store distinct
         # checkpoint bytes at 32 and 64 so loading the wrong one is observable.
         att_name = "model.layers.0.attn"
-        att_spec = FullAttentionSpec(block_size=16, num_kv_heads=8, head_size=3, head_size_v=5, dtype=torch.float32)
+        att_spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=3, head_size_v=5, dtype=torch.float32)
         attention = SharedPoolLayout(
             KeyMetadata("model", 0, 0, 0),
             {att_name: att_spec},

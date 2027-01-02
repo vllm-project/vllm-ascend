@@ -62,10 +62,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.core.kv_cache_interface import (
-    AscendSFAIndexerCacheSpec,
-    AscendSlidingWindowMLASpec,
-)
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     coalesce_adjacent_page_components,
     get_global_kv_cache_groups,
@@ -2406,7 +2403,7 @@ class MooncakeConnectorWorker:
         # grouping, but remains a distinct key-only transfer layout.
         if isinstance(spec, AscendSFAIndexerCacheSpec):
             return 1
-        if isinstance(spec, (MLAAttentionSpec, AscendSlidingWindowMLASpec)):
+        if isinstance(spec, MLAAttentionSpec):
             return 1
         local_num_kv_heads = self._get_spec_num_key_value_heads(spec)
         if local_num_kv_heads is None:

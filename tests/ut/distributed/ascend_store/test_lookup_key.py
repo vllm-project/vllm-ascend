@@ -6,7 +6,11 @@ from unittest.mock import MagicMock, patch
 import torch
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
+
+# isort: split
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
+
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import (
     LookupKeyClient,
@@ -29,23 +33,29 @@ class TestBoundedLookup(unittest.TestCase):
         for ranks in (1, 2, 4):
             with self.subTest(ranks=ranks), tempfile.TemporaryDirectory(prefix="kv-lookup-") as rpc_dir:
                 groups = [
-                    KVCacheGroupSpec(
-                        ["layer.0"],
-                        FullAttentionSpec(
-                            block_size=16,
-                            num_kv_heads=1,
-                            head_size=1,
-                            dtype=torch.float32,
-                        ),
+                    KVCacheGroup.from_layers(
+                        {
+                            "layer.0": FullAttentionManager.layer_config(
+                                AttentionSpec(
+                                    block_size=16,
+                                    num_kv_heads=1,
+                                    head_size=1,
+                                    dtype=torch.float32,
+                                )
+                            )
+                        }
                     ),
-                    KVCacheGroupSpec(
-                        ["layer.1"],
-                        LegacyMambaSpec(
-                            block_size=16,
-                            shapes=((4,),),
-                            dtypes=(torch.float32,),
-                            mamba_cache_mode="align",
-                        ),
+                    KVCacheGroup.from_layers(
+                        {
+                            "layer.1": MambaManager.layer_config(
+                                MambaSpec(
+                                    block_size=16,
+                                    shapes=((4,),),
+                                    dtypes=(torch.float32,),
+                                ),
+                                enable_prefix_caching=True,
+                            )
+                        }
                     ),
                 ]
                 worker = KVPoolWorker.__new__(KVPoolWorker)
