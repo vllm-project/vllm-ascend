@@ -145,9 +145,20 @@ class MembPullReadThread(threading.Thread):
         """Accumulate a contributor's last-layer arrival."""
         with self._lock:
             for ext_id in done_ext_ids:
+                if ext_id in self._failed_requests:
+                    continue
+                if ratio <= 0:
+                    self._failed_requests.add(ext_id)
+                    self._done_contributors.pop(ext_id, None)
+                    self._expected_ratio.pop(ext_id, None)
+                    self._done_requests.discard(ext_id)
+                    continue
                 previous = self._expected_ratio.setdefault(ext_id, ratio)
                 if previous != ratio:
                     self._failed_requests.add(ext_id)
+                    self._done_contributors.pop(ext_id, None)
+                    self._expected_ratio.pop(ext_id, None)
+                    self._done_requests.discard(ext_id)
                     continue
                 contributors = self._done_contributors.setdefault(ext_id, set())
                 contributors.add(group_member_idx)
