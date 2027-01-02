@@ -330,6 +330,27 @@ For a target that uses an assistant, such as Gemma 4, set `model` in the
     DeepSeek checkpoints with one MTP prediction layer reuse it for longer
     drafts. Start with `K=1` and check accuracy and throughput before increasing it.
 
+##### Quantizing the draft LM head copy
+
+When the drafter shares the target's unquantized LM head, set
+`--quantization-config.draft_lm_head` to give the drafter a private quantized
+copy. The target verifies with its own head. This option
+requires Model Runner V2.
+
+```shell
+vllm serve /path/to/Qwen3.8-27B \
+  --tensor-parallel-size 1 \
+  --max-model-len 32768 \
+  --trust-remote-code \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --quantization-config.draft_lm_head mxfp8
+```
+
+Use `int8` (`int8_per_channel_static`) on A2, A3 or A5. A5 also supports `mxfp8`.
+You can also set `draft_lm_head_quantization` in `--speculative-config`.
+Set only one of these options. Both formats use dynamic activation quantization.
+The MXFP8 method requires hardware with MX matmul support.
+
 #### DFlash
 
 Set `method` to `dflash` and `model` to a checkpoint trained for the target.
@@ -1085,3 +1106,4 @@ See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en
 | `num_speculative_tokens` | `int` | `None` | When the draft length cannot be inferred | Positive number of draft tokens to generate per step (`K`). Some checkpoints supply it through `n_predict`. |
 | `draft_tensor_parallel_size` | `int` | `None` | No | Tensor parallel size of the draft model. Set to `1` or the target TP size, subject to the drafter's requirements. |
 | `draft_temperature_scale` | `float` or `None` | `None` | No | Finite, non-negative scale for model-based drafts. Positive values require probabilistic drafting. Zero selects greedy drafting. See [Draft Temperature Scale](#draft-temperature-scale). |
+| `draft_lm_head_quantization` | `str` | `None` | No | Format for the drafter's private copy of a shared LM head in Model Runner V2. Use `int8` on A2, A3 or A5, or `mxfp8` on A5. |

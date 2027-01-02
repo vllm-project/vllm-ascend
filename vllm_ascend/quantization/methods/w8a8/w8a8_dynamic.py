@@ -167,6 +167,25 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
         layer.weight_offset.data = layer.weight_offset.data.flatten()
 
 
+class AscendW8A8DynamicLmHeadMethod(AscendW8A8DynamicLinearMethod):
+    """Quantize a floating-point LM head copy into per-channel INT8.
+
+    Instantiated only through the "int8" `draft_lm_head_quantization`
+    format and loads no quantized checkpoint.
+    """
+
+    def get_perchannel_param(self, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
+        # npu_dynamic_quant returns FP32 scales; keep them in FP32 for quant_matmul.
+        return super().get_perchannel_param(output_size, torch.float32)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        layer.weight.data, layer.weight_scale.data = torch_npu.npu_dynamic_quant(
+            layer.weight.data.contiguous(), dst_type=torch.int8
+        )
+        layer.weight_offset.data.zero_()
+        super().process_weights_after_loading(layer)
+
+
 @register_scheme("W8A8_DYNAMIC", "moe")
 class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
     """FusedMoE method for Ascend W8A8_DYNAMIC."""

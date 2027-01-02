@@ -25,6 +25,7 @@ from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
 from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import MXFP8_BLOCK_SIZE
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.utils import refill_derived, replace_parameter
 from vllm.utils.math_utils import cdiv
@@ -433,6 +434,30 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
 
         # Allow post-load processing after the next weight load
         layer._already_called_process_weights_after_loading = False
+
+
+class AscendW8A8MXFP8DynamicLmHeadMethod(AscendW8A8MXFP8DynamicLinearMethod):
+    """Quantize a floating-point LM head copy into per-group MXFP8.
+
+    Instantiated only through the "mxfp8" `draft_lm_head_quantization`
+    format on A5-class devices; loads no quantized checkpoint.
+    """
+
+    def __init__(self):
+        super().__init__()
+        # The target checkpoint's group size does not apply to the draft copy.
+        self.group_size = MXFP8_BLOCK_SIZE
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        layer.weight.data, scale = torch_npu.npu_dynamic_mx_quant(
+            layer.weight.data.contiguous(),
+            dst_type=torch.float8_e4m3fn,
+            block_size=self.group_size,
+            scale_alg=self.dynamic_mx_quant_scale_alg,
+        )
+        # Drop the operator's padding before the parent packs pairs of scales.
+        layer.weight_scale.data = scale.flatten(1)[:, : layer.weight_scale.shape[1]]
+        super().process_weights_after_loading(layer)
 
 
 @register_scheme("W8A8_MXFP8", "moe")

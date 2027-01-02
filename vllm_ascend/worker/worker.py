@@ -237,6 +237,12 @@ class NPUWorker(GPUWorker):
 
         adapt_patch()
 
+        # Spawned workers do not run the driver's pre_register_and_update().
+        # A shared draft head looks up "online" even for an unquantized target.
+        spec = vllm_config.speculative_config
+        if spec is not None and spec.draft_lm_head_quantization is not None:
+            from vllm_ascend.quantization import AscendOnlineQuantizationConfig  # noqa: F401
+
         # Register ops when worker init.
         from vllm_ascend import ops
 
