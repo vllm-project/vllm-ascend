@@ -117,6 +117,21 @@ def update_cached_tokens_in_chunk(chunk_json: dict, cached_tokens: int | None) -
     return True
 
 
+def _valid_nonstream_choices(api: str, choices: Any) -> bool:
+    if not isinstance(choices, list) or not choices:
+        return False
+    if any(not isinstance(choice, dict) or not choice for choice in choices):
+        return False
+
+    # The first choice can signal a retry or KV loss without a completion payload.
+    if choices[0].get("stop_reason") in (DECODER_CACHE_MISS, DECODER_CACHE_LOST_AFTER_OUTPUT, "recomputed"):
+        return True
+    if api == "/completions":
+        return all(isinstance(choice.get("text"), str) for choice in choices)
+    # A chat message can contain a tool call with no text.
+    return all(isinstance(choice.get("message"), dict) and choice["message"] for choice in choices)
+
+
 def encode_response_chunk(chunk_json: dict, is_sse: bool) -> bytes:
     chunk = json.dumps(chunk_json, ensure_ascii=False).encode("utf-8")
     return b"data: " + chunk + b"\n\n" if is_sse else chunk
@@ -1629,8 +1644,8 @@ async def _replay_first_chunk(first_chunk: dict[str, Any] | bytes, gen: Any):
     still receives the full stream.
     """
     try:
-        if first_chunk != b"":
-            yield first_chunk
+        # An empty non-streaming body still needs to reach response validation.
+        yield first_chunk
         async for chunk in gen:
             yield chunk
     finally:
@@ -1834,7 +1849,7 @@ async def handle_completions_impl(api: str, request: Request):
                             released_kv = True
                         if not isinstance(event, bytes):
                             chunk_json = event
-                        elif event == SSE_DONE:
+                        elif stream_flag and event == SSE_DONE:
                             for pending_chunk in pending_admission_chunks:
                                 yield pending_chunk
                             pending_admission_chunks.clear()
@@ -1842,14 +1857,21 @@ async def handle_completions_impl(api: str, request: Request):
                             continue
                         else:
                             try:
-                                body = event.decode("utf-8").strip()
-                                if not body:
-                                    continue
-                                chunk_json = json.loads(body)
-                            except (UnicodeDecodeError, json.JSONDecodeError):
-                                logger.debug("Passing through an invalid JSON response: %s", event)
+                                chunk_json = json.loads(event.decode("utf-8"))
+                            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                                raise BackendContractError(
+                                    "Decoder returned invalid JSON", "decode_backend_incomplete"
+                                ) from exc
+                            # An error takes precedence over any cache-miss or retry signal in choices.
+                            if isinstance(chunk_json, dict) and chunk_json.get("error") is not None:
+                                response_status_code = 502
                                 yield event
-                                continue
+                                return
+                            choices = chunk_json.get("choices") if isinstance(chunk_json, dict) else None
+                            if not _valid_nonstream_choices(api, choices):
+                                raise BackendContractError(
+                                    "Decoder returned no completion", "decode_backend_incomplete"
+                                )
                         # HTTP headers describe the initial route and cannot be
                         # changed after streaming starts. The final JSON (or
                         # parsed SSE chunks) records any recompute recovery so

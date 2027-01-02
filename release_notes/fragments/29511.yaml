@@ -1,0 +1,7 @@
+pr: 29511
+entries:
+  - category: bugfix
+    text: >-
+      The Decoder Append-Prefill proxy now returns HTTP 502 when the Decoder
+      sends an incomplete non-streaming response or an error with HTTP 200.
+      A failed first turn leaves the session cold.

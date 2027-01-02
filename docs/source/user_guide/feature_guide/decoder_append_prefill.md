@@ -157,6 +157,8 @@ Expected startup log: `Initialized 1 prefill clients and 1 decode clients in wor
       }'
     ```
 
+    If the Decoder returns HTTP `200` with an incomplete non-streaming response or an error, the proxy returns HTTP `502`. A failed first turn leaves the session cold, so the next request uses P/D.
+
 3. Send a follow-up turn with the same `X-Session-ID` and complete history, including the preceding assistant reply:
 
     ```bash
