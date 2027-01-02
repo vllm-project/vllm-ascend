@@ -2187,3 +2187,9 @@ guide_sections:
     - [950DT FP8 (1017) DP8 Memcache (§5.3.1)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#531-memcache-kv-cache-pool) starts one MetaService. Each worker contributes memory through its embedded LocalService. Once Meta is ready, start all worker groups.
     - [A3 Memcache (§5.3.2)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#532-memcache-kv-cache-pool) starts one capacity provider on each model host. Wait for both providers to log `Successfully initialized Memcache` before starting Prefill, then Decode. The engine clients contribute zero DRAM. For SSD reuse, check the provider's configuration on each host.
     - [A2 Memcache (§5.3.3)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#533-memcache-kv-cache-pool) starts one MetaService on Prefill. W4A8 (1017 and 1214) uses Prefill (DP2/PCP4) and Decode (DP8) on two hosts.
+      Keep the Ascend driver version identical on the Prefill and Decode hosts. Mixed driver
+      versions can fail the first decode launch during DRAM pool allocation with an
+      intermittent `[HYBM] AllocDramMem` `ENOMEM` (retrying the identical command succeeds).
+      If it recurs, reserve 2 MB hugepages on both hosts so pool allocation uses the hugepage
+      `mmap` path instead of the `halMemAlloc` fallback. See
+      [KV cache pool troubleshooting Q16](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/developer_guide/performance_and_debug/kv_cache_pool_troubleshooting.md#q16-intermittent-allocdrammem-enomem-on-the-first-decode-launch-kills-all-dp-ranks).

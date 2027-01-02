@@ -93,6 +93,7 @@ Match the earliest error string in the first column. Use **Log Source** to open 
 | `Trying to connect to 127.0.0.1:6000 errno:111` (Meta uses another port) | `vllm serve` stderr / MemCache `LocalService` log | L2A (Route A) | Check `config_store_url` keys in `mmc.conf` / `mmc-local.conf` | [Q2](#case-port-6000) |
 | `Client not available` / `Failed to create client ... retry 1/20` | `vllm serve` stderr (Mooncake client glog) | L2B (Route B) | Run `curl -sS http://<master_ip>:<admin_port>/health` | [Master health](#case-client-not-available) |
 | `Failed to allocate memory: 207001` / `EL0018` / `Cannot allocate memory` | `vllm serve` stderr + CANN `plog` | L3 / L5 (Both) | Check `/proc/buddyinfo`, `/proc/meminfo`, and `mfcli mem scan` | [Memory table](#case-memory) · [Q5](#case-207001) |
+| `[HYBM] AllocDramMem alloc local host mem failed` (`MapSlice ... error:12`) on the first launch | `vllm serve` stderr (HYBM) | L3 / L5 (Route A) | Retry once; check `HugePages_Total` and P/D driver versions | [Q16](#case-allocdram-enomem) |
 | `protocol_desc=... conflicts with InterconType=...` (`ErrorNo: 503900`) | CANN host `plog` | L4 (Route B) | Check `ASCEND_GLOBAL_RESOURCE_CONFIG` | [protocol_desc](#case-protocol-desc) |
 | `SocketHandShakePlugin: connect() ... Connection refused [111]` | `vllm serve` stderr (Mooncake TransferEngine) | L3B (Route B) | Check peer RPC IP, port, `HCCL_IF_IP`, and firewall | [TCP refused](#case-handshake-refused) |
 | `[Channel] Create failed` / `HixlCSClientConnect failed` | CANN host `plog` | L4 / L5 (Route B) | Check EID and plane in `plog`, plus `urma_admin` or `hccn_tool` | [Q8](#case-hixl-timeout) |
@@ -651,6 +652,17 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 - **Cause**: Two workers or P/D instances use overlapping `kv_port`, `lookup_rpc_port`, or HIXL listen ports.
 - **Fix and verify**: Run `ss -tulpn` to list active ports. Separate `kv_port` bases by at least `dp_size * pp_size * tp_size * pcp_size + dp_size + 100`. Keep `kv_port` outside `[20000, 20000 + N * 1000)`, where `N` is the NPU count per node.
 
+### 5.4 Intermittent First-Launch Failures
+
+<a id="case-allocdram-enomem"></a>
+
+#### Q16: Intermittent `AllocDramMem` `ENOMEM` on the first decode launch kills all DP ranks
+
+- **Log source**: `vllm serve` stderr (HYBM `hybm_conn_based_segment.cpp` `MapSlice` / `AllocMemory`) and `/var/log/memfabric_hybrid/`.
+- **Symptom**: On a PD cluster with embedded LocalServices (for example the DeepSeek-V4.1-Flash A2 Memcache preset, `dram` point), the first decode launch fails while the workers allocate their DRAM pools: most workers log `Successfully allocated DRAM memory via halMemAlloc`, one worker logs `MapSlice Failed to alloc ... error:12 Cannot allocate memory` followed by `[HYBM] AllocDramMem alloc local host mem failed`, and the DP supervisor then force-kills all ranks ([#27988](https://github.com/vllm-project/vllm-ascend/issues/27988)). Re-running the identical command succeeds and the full PD chain passes verification, so the failure is intermittent rather than deterministic.
+- **Cause**: With no 2 MB hugepages reserved, the per-worker DRAM pool allocation skips the primary hugepage `mmap` path (a `WARN` is logged) and falls back to the driver-level `halMemAlloc`. When all workers on a host allocate their pools within seconds of each other, a transient race on that fallback path can fail a single worker with `ENOMEM` even though host RAM is plentiful. Mixed Ascend driver versions across the P and D hosts (observed: C10 with HYBM GVA V5 on the prefill host and C23 with GVA V4 on the decode host) are a plausible trigger.
+- **Fix and verify**: Retry the launch once; identical re-runs succeed. To keep the allocation on the primary path, reserve 2 MB hugepages on every PD host (check `HugePages_Total` in `/proc/meminfo`) so the hugepage `mmap` path is used instead of the `halMemAlloc` fallback, and use the same Ascend driver version on the P and D hosts (compare `cat /usr/local/Ascend/driver/version.info` on each host). A first-launch allocation failure in one worker is not evidence of a host RAM shortage while `free -h` and `mfcli mem scan` show ample free memory.
+
 ---
 
 ## 6. Error Codes and CLI Reference
@@ -669,6 +681,7 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 | **MemCache (`MMC`)** | `-3110` (`MMC_TARGET_DRAINING`) | `LocalService` log | Target rank is draining | Expected during scale-in; retry on a healthy rank |
 | **MemFabric (`SMEM`)** | `-2000` to `-2008` (`SMEM_*`) | `/var/log/memfabric_hybrid/` | ConfigStore or group join failure | Check `world_size`, `MF_GROUP_JOIN_MAX_TIMEOUT`, `local_service.config_store_url` |
 | **MemFabric (`HYBM`)** | `BM_TIMEOUT (-7)` / `BM_GVA_NOT_FOUND (-12)` | `/var/log/memfabric_hybrid/` | HYBM operation timeout or stale GVA | Check peer liveness and `max.dram.size` consistency |
+| **MemFabric (`HYBM`)** | `AllocDramMem ... error:12` (`ENOMEM`) on the first launch | `vllm serve` stderr (HYBM) | Transient `halMemAlloc` fallback race during concurrent pool allocation (no 2 MB hugepages) | Retry the launch; reserve 2 MB hugepages and align P/D driver versions ([Q16](#case-allocdram-enomem)) |
 | **MemFabric (`HAL` / `HCOM`)** | `HalMemCreate ret:6` / `0x1f466` / `HCOM res:101` | `/var/log/memfabric_hybrid/` + `dmesg` | Contiguous RAM fail / 4K MR limit / wildcard NIC bind | Run `mfcli mem scan`, reduce MR count, pass non-wildcard `--nic` IP |
 
 ### 6.2 Route B and CANN Error Codes (Mooncake, HIXL, and Runtime)
