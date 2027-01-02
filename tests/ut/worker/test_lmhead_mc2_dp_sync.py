@@ -13,6 +13,8 @@ from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend import platform, utils
 from vllm_ascend.ops.fused_moe import prepare_finalize
 
+_ORIG_GET_MC2_MASK = afc.get_mc2_mask
+
 
 @pytest.fixture
 def mc2_context(monkeypatch):
@@ -68,3 +70,22 @@ def test_dp_max_length_and_mask_survive_tp_split(monkeypatch, mc2_context, graph
         assert prepared.hidden_states.shape == (4, 4)
         torch.testing.assert_close(prepared.mc2_mask, expected[rank * 4 : (rank + 1) * 4])
         assert int(prepared.mc2_mask.sum()) == max(0, min(4, active_tokens - rank * 4))
+
+
+def test_full_graph_mc2_mask_survives_subsequent_smaller_eager_step(monkeypatch, mc2_context):
+    monkeypatch.setattr(afc, "_reserved_mc2_mask", None)
+    monkeypatch.setattr(afc, "_mc2_tokens_capacity", None)
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(afc, "get_mc2_mask", _ORIG_GET_MC2_MASK)
+    vllm_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=2),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=8),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        speculative_config=None,
+    )
+    afc.set_mc2_mask(vllm_cfg, torch.device("cpu"))
+
+    captured_full = mc2_context(8, graph=True)["mc2_mask"]
+    eager_small = mc2_context(2, graph=False)["mc2_mask"]
+    assert eager_small.tolist() == [True] * 2 + [False] * 6
+    assert captured_full.tolist() == [True] * 8
