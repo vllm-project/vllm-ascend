@@ -135,6 +135,24 @@ def test_mega_mhc_batch_dispatch(monkeypatch, mode, tokens, prefill_reqs, length
     assert not layer._can_use_mega_mhc(hidden)
 
 
+def test_unfused_ihc_uses_ascend_attention_and_mlp_outputs():
+    layer = object.__new__(model.AscendHYV4FlashDecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.enable_ihc = True
+    layer.sequence_parallel = layer.defer_reduction = False
+    layer.hc_attn_layer = layer.hc_mlp_layer = SimpleNamespace(
+        prepare_input=lambda x: x, pre=lambda x: (x, None, x), post=lambda x, residual, gates: x + residual
+    )
+    layer.input_layernorm = layer.post_attention_layernorm = torch.nn.Identity()
+    layer.self_attn = lambda positions, hidden_states: hidden_states + 1
+    layer.mlp = lambda x: x * 2
+
+    hidden = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    output, residual = layer(torch.arange(2), hidden, None)
+    torch.testing.assert_close(output, (2 * hidden + 1) * 3)
+    assert residual is None
+
+
 def test_mega_mhc_identity_buffer_is_shared_across_capture_layers():
     layer = SimpleNamespace(_use_mega_mhc=True)
     other_layer = SimpleNamespace(_use_mega_mhc=True)

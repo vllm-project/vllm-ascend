@@ -15,8 +15,8 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.utils import WeightsMapper, copy_pp_buffers, is_pp_missing_parameter
-from vllm.models.hy_v4.nvidia.model import HYV4ForCausalLM, HYV4Model
-from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashDecoderLayer, HYV4FlashModel
+from vllm.models.hy_v4.nvidia.model import HYV4DecoderLayer, HYV4ForCausalLM, HYV4Model
+from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashModel
 from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashFeedForward
 from vllm.sequence import IntermediateTensors
 
@@ -170,7 +170,9 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
             raise ValueError(f"{field} must be divisible by tensor_parallel_size")
 
 
-class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
+# Ascend handles sequence parallelism locally. The Flash subclass expects
+# deferred reductions on the CUDA attention and MLP modules.
+class AscendHYV4FlashDecoderLayer(HYV4DecoderLayer):
     attention_cls = AscendHYV4FlashAttention
     hc_layer_cls = FlashHCLayer
     moe_cls = AscendFlashMoE

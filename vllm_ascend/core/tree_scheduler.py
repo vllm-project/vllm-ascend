@@ -3,12 +3,16 @@
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler, SpecDecodingStats
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.metrics.stats import RequestSpecDecodeMetrics
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 
 from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+from vllm_ascend.utils import vllm_version_is
 
 
 # TODO(vllm-project/vllm): [PATCH] Remove this override when Scheduler sizes tree budget and draft depth separately.
@@ -41,12 +45,29 @@ class TreeScheduler(Scheduler):
                 if not issubclass(group.manager_cls, MambaManager)
             )
 
-    def add_request(self, request: Request) -> None:
-        # Only a single path can be accepted. Preserve accumulated metrics on streaming updates.
-        is_new = request.request_id not in self.requests
-        super().add_request(request)
-        if is_new and request.spec_decode_metrics is not None:
-            request.spec_decode_metrics = RequestSpecDecodeMetrics.new(self.draft_depth)
+    if vllm_version_is("0.36.0"):
+
+        def add_request(self, request: Request) -> None:
+            # Only a single path can be accepted. Preserve accumulated metrics on streaming updates.
+            is_new = request.request_id not in self.requests
+            super().add_request(request)
+            if is_new and request.spec_decode_metrics is not None:
+                request.spec_decode_metrics = RequestSpecDecodeMetrics.new(self.draft_depth)
+    else:
+
+        def update_from_output(
+            self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput
+        ) -> dict[int, EngineCoreOutputs]:
+            batches = super().update_from_output(scheduler_output, model_runner_output)
+            # The frontend sizes the acceptance histogram from the first output,
+            # even if it has no verification steps yet. Keep full tree step counts.
+            if self.spec_decode_metrics_level != "none":
+                for batch in batches.values():
+                    for output in batch.outputs:
+                        stats = output.spec_decode_stats  # type: ignore[attr-defined]
+                        if stats is not None:
+                            stats.num_spec_tokens = self.draft_depth
+            return batches
 
     # TODO(vllm-project/vllm): [PATCH] Delegate once vLLM separates tree totals from per-depth counters.
     def make_spec_decoding_stats(

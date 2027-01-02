@@ -68,7 +68,7 @@ The worker records the model's module hierarchy by default. The `torch_profiler_
 Start the online service and set the `--profiler-config` parameter to control the path for saving performance files. After the parameter is set, the collection function is enabled.
 
 ```bash
-python3 -m vllm.entrypoints.openai.api_server \
+python3 -m vllm.entrypoints.launchers.api_server.entry \
 --port 8080 \
 --model "facebook/opt-125m" \
 --tensor-parallel-size 1 \

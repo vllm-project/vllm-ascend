@@ -16,8 +16,10 @@
 | `token_ids_ptr`, `token_ids_stride`, `idx_mapping_ptr`, `total_len_ptr`, `num_sampled_ptr` | Input / Attribute | Histories, row stride, request slots and valid/sample counts | int32, integer | `[R, L]`, scalar, `[B]`, `[R]`, `[B]` |
 | `last_sampled_ptr`, `scratch_ptr`, `scratch_stride`, `num_blocks`, `Lp1` | Input / Attribute | Filler tokens, packed scan scores, row stride, block count and radix | int64, integers | `[R]`, `[B, N]`, scalars |
 | `corpus_ptr`, `corpus_len`, `table_ptr` | Input / Attribute | Optional token ring and hash indexes | int32, integer, int64 | `[C]`, scalar, `[2, NUM_BUCKETS, SLOTS]` |
-| `drafts_ptr`, `num_valid_ptr` | Output | Fixed-width drafts and retrieved token counts | int64, int32 | `[B, K]`, `[B]` |
-| `stats_ptr`, `last_bucket_ptr`, `last_valid_ptr`, `conf_ptr` | Input / Output | Adaptive counts, next-draft metadata and confidence | int64, int32, float32 | `[18, K, 2]`, `[R]`, `[R]`, `[B, K]` |
+| `drafts_ptr` | Output | Fixed-width drafts | int64 | `[B, K]` |
+| `num_drafted_ptr` | Output | Real draft counts by request slot, including non-adaptive decoding on main | int32 | `[R]` |
+| `num_valid_ptr`, `last_valid_ptr` | Output | v0.36.0 writes batch counts and, only with adaptive verification, request counts | int32 | `[B]`, `[R]` |
+| `stats_ptr`, `last_bucket_ptr`, `conf_ptr` | Input / Output | Adaptive counts, next-draft metadata and confidence | int64, int32, float32 | `[18, K, 2]`, `[R]`, `[B, K]` |
 | `HAS_CORPUS`, `ADAPTIVE`, `HASH_MUL`, `NUM_BUCKETS`, `SLOTS`, `MAX_DEPTH`, `DEPTH_PO2`, `K`, `K_PO2`, `NB_PO2`, `launch_options` | Attribute | Feature flags, hash configuration, padded limits and compiler options | Booleans / integers / mapping | Host values |
 
 ## Constraints
