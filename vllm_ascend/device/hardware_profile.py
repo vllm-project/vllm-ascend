@@ -413,6 +413,8 @@ class HardwareProfile:
     # Minimum per-rank token stride where eager AllGather W4A8 MoE uses
     # microbatch SDMA pipelining. None disables the pipeline.
     moe_allgather_microbatch_min_tokens: int | None = None
+    # Use decode-only graphs for BF16 Qwen4 QSA with LoRA or MTP on TP2.
+    qwen4_tp2_decode_only_default: bool = False
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -500,6 +502,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         AscendDeviceType.A2: HardwareProfile(
             _device_type=AscendDeviceType.A2,
             hixl_reader_requires_device_roce=True,
+            qwen4_tp2_decode_only_default=True,
             flash_attn_npu_3_models=frozenset(
                 {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.GEMMA4}
             ),
