@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from collections import deque
 from dataclasses import dataclass, fields
@@ -25,6 +26,7 @@ from typing import Any
 from vllm.config import SchedulerConfig, VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import is_mamba_group
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import IterationDetails, KVConnectorBlockState, NewRequestData, SchedulerOutput
@@ -94,6 +96,49 @@ class RecomputeScheduler(Scheduler):
 
     prefill_capacity_bound: bool
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._last_mamba_accepted_tokens: dict[str, int] = {}
+        self._inflight_spec_draft_counts: dict[str, deque[int]] = {}
+        self._preempt_hook_sig_cache: tuple[object, bool] | None = None
+        self._track_mamba_preempt_state: bool = self._should_track_mamba_preempt_state()
+
+    def _should_track_mamba_preempt_state(self) -> bool:
+        if self.connector is None or self.vllm_config.speculative_config is None:
+            return False
+        if getattr(self.connector, "update_state_before_preempt", None) is None:
+            return False
+        sub_connectors = getattr(self.connector, "_connectors", None)
+        if isinstance(sub_connectors, (list, tuple)) and not any(
+            getattr(c, "update_state_before_preempt", None) is not None for c in sub_connectors
+        ):
+            return False
+        kv_cfg = getattr(self, "kv_cache_config", None)
+        if kv_cfg is None:
+            return False
+        return any(is_mamba_group(group) for group in getattr(kv_cfg, "kv_cache_groups", ()) or ())
+
+    def _get_mamba_tracking(self) -> tuple[dict[str, int], dict[str, deque[int]]]:
+        last_accepted = getattr(self, "_last_mamba_accepted_tokens", None)
+        if last_accepted is None:
+            last_accepted = {}
+            self._last_mamba_accepted_tokens = last_accepted
+        inflight_drafts = getattr(self, "_inflight_spec_draft_counts", None)
+        if inflight_drafts is None:
+            inflight_drafts = {}
+            self._inflight_spec_draft_counts = inflight_drafts
+        return last_accepted, inflight_drafts
+
+    def finish_requests(self, request_ids, finished_status):
+        finished_requests = super().finish_requests(request_ids, finished_status)
+        if getattr(self, "_track_mamba_preempt_state", False) and finished_requests:
+            last_accepted, inflight_drafts = self._get_mamba_tracking()
+            for req in finished_requests:
+                rid = req.request_id
+                last_accepted.pop(rid, None)
+                inflight_drafts.pop(rid, None)
+        return finished_requests
+
     def _is_pending_decoder_cache_rejection(self, request: Request) -> bool:
         """Hook for requests awaiting decoder-local cache-rejection output."""
         return False
@@ -119,16 +164,61 @@ class RecomputeScheduler(Scheduler):
         preempt_hook = getattr(connector, "update_state_before_preempt", None) if connector is not None else None
         offloaded = False
         offload_raised = False
-        if preempt_hook is not None:
+        track_mamba = getattr(self, "_track_mamba_preempt_state", False)
+        skip_mamba_offload = False
+        mamba_accepted_tokens = None
+        num_inflight_spec_tokens = None
+        if preempt_hook is not None and track_mamba:
+            last_accepted, inflight_drafts = self._get_mamba_tracking()
+            if request.num_output_placeholders > 0:
+                draft_q = inflight_drafts.get(request.request_id)
+                # If the in-flight verify output will be dropped, or the tracked
+                # in-flight draft count is missing/ambiguous (len != 1), the GPU
+                # Mamba state cannot be mapped unambiguously to a single restorable
+                # slot; skip offload and follow the existing non-offloaded fallback.
+                if drop_stale_output or not draft_q or len(draft_q) != 1:
+                    skip_mamba_offload = True
+                else:
+                    num_inflight_spec_tokens = draft_q[0]
+            else:
+                mamba_accepted_tokens = last_accepted.get(request.request_id, 0)
+
+        if preempt_hook is not None and not skip_mamba_offload:
             try:
                 block_ids = self.kv_cache_manager.get_block_ids(request.request_id)
-                offloaded = bool(
-                    preempt_hook(
-                        request,
-                        block_ids,
-                        request.num_computed_tokens,
+                accepts_extra = False
+                if track_mamba:
+                    hook_key = getattr(preempt_hook, "__func__", preempt_hook)
+                    cached = getattr(self, "_preempt_hook_sig_cache", None)
+                    if cached is not None and cached[0] is hook_key:
+                        accepts_extra = cached[1]
+                    else:
+                        try:
+                            params = inspect.signature(preempt_hook).parameters
+                            accepts_extra = (
+                                "mamba_accepted_tokens" in params and "num_inflight_spec_tokens" in params
+                            ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                        except (TypeError, ValueError):
+                            accepts_extra = False
+                        self._preempt_hook_sig_cache = (hook_key, accepts_extra)
+                if accepts_extra:
+                    offloaded = bool(
+                        preempt_hook(
+                            request,
+                            block_ids,
+                            request.num_computed_tokens,
+                            mamba_accepted_tokens=mamba_accepted_tokens,
+                            num_inflight_spec_tokens=num_inflight_spec_tokens,
+                        )
                     )
-                )
+                else:
+                    offloaded = bool(
+                        preempt_hook(
+                            request,
+                            block_ids,
+                            request.num_computed_tokens,
+                        )
+                    )
             except Exception:
                 offload_raised = True
                 logger.warning(
@@ -1182,6 +1272,16 @@ class RecomputeScheduler(Scheduler):
             self._update_after_schedule(scheduler_output)
         if getattr(self, "_enable_diagnostics", False):
             print_scheduler_summary(self, scheduler_output)
+        if getattr(self, "_track_mamba_preempt_state", False):
+            _, inflight_drafts = self._get_mamba_tracking()
+            spec_tokens = scheduler_output.scheduled_spec_decode_tokens
+            for req_id in scheduler_output.num_scheduled_tokens:
+                draft_q = inflight_drafts.get(req_id)
+                if draft_q is None:
+                    draft_q = deque()
+                    inflight_drafts[req_id] = draft_q
+                draft_q.append(len(spec_tokens.get(req_id, ())))
+
         return scheduler_output
 
     def update_from_output(
@@ -1189,10 +1289,52 @@ class RecomputeScheduler(Scheduler):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        track_mamba = getattr(self, "_track_mamba_preempt_state", False)
+        dropped_stale_requests: set[str] = set()
+        if track_mamba:
+            for req_id in scheduler_output.num_scheduled_tokens:
+                req = self.requests.get(req_id)
+                if req is not None and req.num_stale_output_tokens > 0 and req.drop_stale_output:
+                    dropped_stale_requests.add(req_id)
+
         outputs = super().update_from_output(
             scheduler_output,
             model_runner_output,
         )
+
+        if track_mamba:
+            last_accepted, inflight_drafts = self._get_mamba_tracking()
+            req_id_to_index = getattr(model_runner_output, "req_id_to_index", None)
+            if req_id_to_index is None:
+                req_id_to_index = {
+                    rid: idx for idx, rid in enumerate(getattr(model_runner_output, "req_ids", None) or ())
+                }
+            sampled_token_ids = getattr(model_runner_output, "sampled_token_ids", None) or []
+            spec_tokens = scheduler_output.scheduled_spec_decode_tokens
+            num_sampled = getattr(self, "num_sampled_tokens_per_step", 1)
+            for req_id in scheduler_output.num_scheduled_tokens:
+                req = self.requests.get(req_id)
+                if req is None or req.is_finished():
+                    last_accepted.pop(req_id, None)
+                    inflight_drafts.pop(req_id, None)
+                    continue
+                draft_q = inflight_drafts.get(req_id)
+                if draft_q:
+                    draft_q.popleft()
+                if not draft_q or (req.num_output_placeholders == 0 and req.num_stale_output_tokens == 0):
+                    inflight_drafts.pop(req_id, None)
+                if req_id in dropped_stale_requests:
+                    continue
+                req_idx = req_id_to_index.get(req_id)
+                if req_idx is None:
+                    continue
+                num_drafts = len(spec_tokens.get(req_id, ()))
+                if num_drafts == 0:
+                    accepted = 0
+                else:
+                    toks = sampled_token_ids[req_idx] if req_idx < len(sampled_token_ids) else ()
+                    accepted = max(0, min(num_drafts, len(toks) - num_sampled)) if toks else 0
+                last_accepted[req_id] = accepted
         recomputed_by_client: dict[int, list[EngineCoreOutput]] = {}
         for req_info in getattr(scheduler_output, "recomputed_reqs", None) or []:
             logger.warning(

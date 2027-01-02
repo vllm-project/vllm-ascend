@@ -78,6 +78,8 @@ class PreemptedRequestState:
     load_start_tokens: int = 0
     ready: bool = False
     finished: bool = False
+    mamba_accepted_tokens: int | None = None
+    num_inflight_spec_tokens: int | None = None
 
 
 class PreemptOffloadScheduler:
@@ -284,6 +286,9 @@ class PreemptOffloadScheduler:
         request: "Request",
         block_ids: tuple[list[int], ...],
         num_computed_tokens: int,
+        *,
+        mamba_accepted_tokens: int | None = None,
+        num_inflight_spec_tokens: int | None = None,
     ) -> bool:
         if request.request_id in self._preempted_req_states:
             return True
@@ -291,6 +296,8 @@ class PreemptOffloadScheduler:
             request.request_id,
             block_ids,
             num_computed_tokens,
+            mamba_accepted_tokens=mamba_accepted_tokens,
+            num_inflight_spec_tokens=num_inflight_spec_tokens,
         )
 
     def _create_preempt_state(
@@ -298,6 +305,9 @@ class PreemptOffloadScheduler:
         req_id: str,
         block_ids_by_group: tuple[list[int], ...],
         num_computed_tokens: int,
+        *,
+        mamba_accepted_tokens: int | None = None,
+        num_inflight_spec_tokens: int | None = None,
     ) -> bool:
         if num_computed_tokens <= 0 or self._kv_cache_manager is None:
             return False
@@ -403,6 +413,8 @@ class PreemptOffloadScheduler:
             num_computed_tokens=num_computed_tokens,
             store_transfer_meta=store_transfer,
             ready=not waiting_for_store,
+            mamba_accepted_tokens=mamba_accepted_tokens,
+            num_inflight_spec_tokens=num_inflight_spec_tokens,
         )
         logger.info(
             "Created preempt offload state for request %s: "
@@ -463,7 +475,15 @@ class PreemptOffloadScheduler:
         for g, group_cpu_ids in enumerate(state.cpu_block_ids):
             group = self.cpu_kv_cache_config.kv_cache_groups[g]
             if self._group_is_mamba[g]:
-                accept_token_idx = self.num_spec_tokens - (state.num_computed_tokens - request.num_tokens + 1)
+                if state.mamba_accepted_tokens is not None:
+                    accept_token_idx = state.mamba_accepted_tokens
+                else:
+                    inflight_spec_tokens = (
+                        state.num_inflight_spec_tokens
+                        if state.num_inflight_spec_tokens is not None
+                        else self.num_spec_tokens
+                    )
+                    accept_token_idx = inflight_spec_tokens - (state.num_computed_tokens - request.num_tokens + 1)
                 group_gpu_ids = block_ids_by_group[g]
                 state_block_idx = len(group_gpu_ids) - self.num_spec_tokens - 1
                 cpu_block_id = group_cpu_ids[accept_token_idx] if 0 <= accept_token_idx < len(group_cpu_ids) else 0

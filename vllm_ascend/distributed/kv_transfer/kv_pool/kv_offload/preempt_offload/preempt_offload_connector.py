@@ -197,12 +197,21 @@ class PreemptOffloadConnectorV1(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         block_ids: tuple[list[int], ...],
         num_computed_tokens: int,
+        *,
+        mamba_accepted_tokens: int | None = None,
+        num_inflight_spec_tokens: int | None = None,
     ) -> bool:
         if self.scheduler_manager is not None:
+            # Preserve 3-arg forwarding when optional metadata is absent for backward compatibility.
+            kwargs: dict[str, int | None] = {}
+            if mamba_accepted_tokens is not None or num_inflight_spec_tokens is not None:
+                kwargs["mamba_accepted_tokens"] = mamba_accepted_tokens
+                kwargs["num_inflight_spec_tokens"] = num_inflight_spec_tokens
             return self.scheduler_manager.update_state_before_preempt(
                 request,
                 block_ids,
                 num_computed_tokens,
+                **kwargs,
             )
         return False
 
