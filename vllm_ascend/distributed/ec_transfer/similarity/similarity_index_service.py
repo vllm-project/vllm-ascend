@@ -115,7 +115,7 @@ class SimilarityIndexClient:
                     self._socket.connect(self.config.shared_index_endpoint)
                 self._socket.send(payload)
                 response = msgpack.unpackb(self._socket.recv(), raw=False)
-            except (zmq.ZMQError, ValueError) as exc:  # type: ignore[attr-defined]
+            except (zmq.ZMQError, ValueError, msgpack.UnpackException) as exc:  # type: ignore[attr-defined]
                 self._reset_socket()
                 self._retry_after = time.monotonic() + self.config.shared_index_timeout_ms / 1000
                 logging.getLogger(__name__).warning(
@@ -159,16 +159,19 @@ class SimilarityIndexClient:
 
     def _reset_socket(self) -> None:
         if self._socket is not None:
-            self._socket.close(linger=0)
+            sock = self._socket
             self._socket = None
+            sock.close(linger=0)
 
     def close(self) -> None:
         try:
             with self._lock:
                 if not self._closed:
                     self._closed = True
-                    self._reset_socket()
-                    self._context.term()
+                    try:
+                        self._reset_socket()
+                    finally:
+                        self._context.term()
         finally:
             if self._owned_server is not None:
                 self._owned_server.close()
@@ -181,11 +184,12 @@ class SimilarityIndexServer:
         self._settings: dict[str, Any] | None = None
         self._index: LocalSimilarityIndex | None = None
         self._context = zmq.Context()  # type: ignore[attr-defined]
-        self._socket = self._context.socket(zmq.REP)  # type: ignore[attr-defined]
-        self._socket.setsockopt(zmq.LINGER, 0)  # type: ignore[attr-defined]
-        self._socket.setsockopt(zmq.SNDTIMEO, _SERVER_SEND_TIMEOUT_MS)  # type: ignore[attr-defined]
+        self._socket: Any = None
         self._closed = False
         try:
+            self._socket = self._context.socket(zmq.REP)  # type: ignore[attr-defined]
+            self._socket.setsockopt(zmq.LINGER, 0)  # type: ignore[attr-defined]
+            self._socket.setsockopt(zmq.SNDTIMEO, _SERVER_SEND_TIMEOUT_MS)  # type: ignore[attr-defined]
             self._socket.bind(endpoint)
             self.endpoint = self._socket.getsockopt_string(zmq.LAST_ENDPOINT)  # type: ignore[attr-defined]
         except Exception:
@@ -255,8 +259,11 @@ class SimilarityIndexServer:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
-            self._socket.close(linger=0)
-            self._context.term()
+            try:
+                if self._socket is not None:
+                    self._socket.close(linger=0)
+            finally:
+                self._context.term()
 
     def __enter__(self) -> SimilarityIndexServer:
         return self
