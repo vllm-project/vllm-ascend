@@ -59,7 +59,6 @@ from vllm.v1.worker.utils import AttentionGroup, layer_kernel_block_size, select
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
-from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
@@ -103,7 +102,6 @@ from vllm_ascend.utils import (
     get_kv_cache_tensor_layers,
     is_c8_mxfp_kv_quant,
     is_hidden_state_cache_spec,
-    is_qfa_int8_kv_quant,
     kv_cache_spec_uses_packed_sfa_main_cache,
     vllm_version_is,
 )
@@ -117,7 +115,6 @@ if TYPE_CHECKING:
     from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 from vllm.v1.worker.utils import customize_layer_config, groups_with_metadata_builders
 
@@ -163,10 +160,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
             configs[layer_name] = config
             spec = config.spec
-        # Full and sliding-window managers can both expose a plain AttentionSpec.
-        full_attention = type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
-        if full_attention and spec.dtype == torch.int8 and is_qfa_int8_kv_quant(vllm_config):
-            spec = qfa_int8_cache_spec(spec)
         spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
 

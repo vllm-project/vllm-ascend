@@ -24,15 +24,17 @@ prefill alike.
 """
 
 from dataclasses import replace
-from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
+from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import (
+    AscendAttentionBackend,
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
@@ -47,9 +49,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
     attention_transfer_window,
 )
 from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
-
-if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import AttentionSpec
 
 QFA_INT8_GQA_QUANT_MODE = 12
 QFA_INT8_SCALE_LEVEL = 127.0
@@ -79,23 +78,29 @@ def qfa_int8_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     accounted for in page_size_bytes.
 
     The packet geometry is validated here, at planning time, so unsupported
-    shapes fail at startup instead of at the first cache write: the head
-    size must be a multiple of the 32-byte lane width (the packet layout),
-    and the KV head count and fragment count (head_size // 32) must be
-    powers of two -- the latter comes from the scatter kernels' ``tl.arange``
-    ranges, not from the attention operator itself.
+    shapes fail at startup instead of at the first cache write: equal K/V
+    head sizes, a multiple-of-32 head size (the packet layout), and
+    power-of-two KV head and fragment counts (head_size // 32, from the
+    scatter kernels' ``tl.arange`` ranges, not the attention operator).
     """
-    num_frags = spec.head_size // 32
-    if spec.head_size % 32 or not (_is_pow2(spec.num_kv_heads) and _is_pow2(num_frags)):
+    head_size_v = getattr(spec, "head_size_v", None)
+    if head_size_v is not None and head_size_v != spec.head_size:
+        raise ValueError("QFA INT8 requires equal K and V head sizes.")
+    num_frags = spec.head_size // QFA_INT8_NZ_DIM_FRAG
+    if spec.head_size % QFA_INT8_NZ_DIM_FRAG or not (_is_pow2(spec.num_kv_heads) and _is_pow2(num_frags)):
         raise ValueError(
             "QFA INT8 requires a multiple-of-32 head size (the packet's 32-byte "
             "lanes) and power-of-two KV head and fragment counts (head_size // 32, "
             "from the scatter kernels' tl.arange ranges, not the attention operator): "
             f"got heads={spec.num_kv_heads}, head_size={spec.head_size}."
         )
-    packet_bytes = qfa_int8_page_size_bytes(spec.num_kv_heads, spec.block_size, spec.head_size)
-    content_bytes = packet_bytes // (spec.block_size * spec.num_kv_heads)
-    return replace(spec, dtype=torch.int8, state_content_bytes=content_bytes)
+    _validate_qfa_int8_packet(spec.head_size, spec.block_size)
+    result = replace(spec, dtype=torch.int8, state_content_bytes=2 * spec.head_size + 4)
+    page_size_padded = getattr(result, "page_size_padded", None)
+    unpadded_bytes = getattr(result, "unpadded_page_size_bytes", None)
+    if page_size_padded is not None and unpadded_bytes is not None and page_size_padded < unpadded_bytes:
+        raise ValueError("QFA INT8 padded page is smaller than its K/V and descale payload.")
+    return result
 
 
 def qfa_int8_packet_shapes_and_dtypes(
@@ -107,6 +112,44 @@ def qfa_int8_packet_shapes_and_dtypes(
     # MooncakeConnectorV2 expects three dimensions per block for HND dispatch.
     descale_shape = (num_kernel_blocks, num_kv_heads, block_size, 1)
     return (nz_shape, descale_shape, nz_shape), (torch.int8, torch.float32, torch.int8)
+
+
+class AscendQFAInt8AttentionBackend(AscendAttentionBackend):
+    """Backend for A3 QFA INT8 KV cache layers (quant_mode=12 PA_NZ packet)."""
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if type(spec) is AttentionSpec and spec.dtype == torch.int8:
+            return qfa_int8_cache_spec(spec)
+        return spec
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        # PA_NZ fixes the axes of K, K_descale and V for both pool layouts.
+        del layout
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("Attention kernel block size must divide the manager block size.")
+        if spec.head_size_v != spec.head_size:
+            raise ValueError("QFA INT8 requires equal K and V head sizes.")
+        if spec.dtype != torch.int8 or spec.state_content_bytes != 2 * spec.head_size + 4:
+            raise ValueError("QFA INT8 runtime views require a packed INT8 cache spec.")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
+        return qfa_int8_packet_shapes_and_dtypes(runtime_blocks, spec.num_kv_heads, spec.head_size, block_size)
+
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
+
+    @staticmethod
+    def get_impl_cls() -> type["AscendQFA3Int8Impl"]:
+        return AscendQFA3Int8Impl
 
 
 class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
