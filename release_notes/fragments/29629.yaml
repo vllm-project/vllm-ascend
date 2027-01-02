@@ -1,0 +1,9 @@
+pr: 29629
+entries:
+  - category: dependency
+    text: >-
+      DeepSeek V4.1 Flash deployments using the fused MXFP8 indexer on Ascend A5
+      now require a CANN installation that provides cann_ops_transformer.ops.ds41.indexer_prologue_qw.
+      Check that this import succeeds before upgrading, or model initialization will fail on that path.
+    model: deepseek-v4.1
+    hardware: [A5]
