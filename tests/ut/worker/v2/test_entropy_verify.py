@@ -156,11 +156,20 @@ def test_raw_draft_tensor_flows_to_kernels(inputs, launches):
     assert call.kwargs["HAS_DRAFT_LOGITS"] is True
 
 
-def test_sharded_draft_logits_cache_rejected_before_launch(inputs, launches):
-    inputs["draft_logits_cache"] = SimpleNamespace(values=torch.zeros(1, 1, 3), row_mapping=torch.zeros(1))
-    with pytest.raises(NotImplementedError, match="Batch-sharded"):
-        utils.rejection_sample(**inputs, use_entropy_verify=False)
-    launches["_compute_block_stats_kernel"].assert_not_called()
+def test_sharded_draft_logits_cache_flows_row_mapping_to_kernels(inputs, launches):
+    draft = torch.zeros(1, 1, 3)
+    row_mapping = torch.tensor([0], dtype=torch.int32)
+    inputs["draft_logits_cache"] = SimpleNamespace(
+        values=draft,
+        row_mapping=row_mapping,
+        stale_drafts=lambda *args: torch.zeros(2, dtype=torch.bool),
+    )
+    utils.rejection_sample(**inputs, use_entropy_verify=False)
+    stats_call = launches["_compute_block_stats_kernel"].call_args
+    assert stats_call.args[12] is draft
+    assert stats_call.args[15] == 3
+    assert stats_call.args[16] is row_mapping
+    assert launches["resample"].call_args.kwargs["draft_logits_row_mapping"] is row_mapping
 
 
 def test_unsharded_draft_logits_cache_values_flow_to_kernels(inputs, launches):

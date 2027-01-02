@@ -34,8 +34,9 @@
 | `pos` | Input | Per-token RNG position, shape `[num_tokens]`; converted to int32 inside the Triton sampling kernel | int32 / int64 | ND |
 | `apply_temperature` | Attribute | If `True`, non-zero-temperature rows use `logits / temperature`; if `False`, logits are sampled as provided | bool | scalar |
 | `is_drafting` | Attribute | If `True`, adds a fixed RNG-position salt to keep the optional drafting stream separate | bool | scalar |
-| `logits_cache` | Input/Output | Optional cache buffer `[max_num_reqs, num_cols, cache_vocab_size]`; stores raw logits before temperature scaling | fp32 / bf16 | ND |
-| `logits_cache_col` | Input | Optional cache-column selector; either a scalar or shape `[num_tokens]` | int32 | scalar / ND |
+| `logits_cache` | Input/Output | Optional cache buffer `[num_cache_rows, num_cols, cache_vocab_size]`; stores raw logits before temperature scaling | fp32 / bf16 | ND |
+| `logits_cache_col` | Input | Optional cache-column selector; either a 0-D scalar or 1-D `[num_tokens]` | int32 / int64 | scalar / ND |
+| `logits_cache_row_mapping` | Input | Optional request-state to local cache-row mapping, shape `[max_num_reqs]`; negative rows suppress cache writes | int32 / int64 | ND |
 | `use_fp64` | Attribute | Compatibility argument; must be `False` on this NPU implementation | bool | scalar |
 | `sampled_token_ids` | Output | Sampled token ID for each input row, shape `[num_tokens]` | int64 | ND |
 
@@ -47,8 +48,9 @@
 - `temperature == 0` is greedy mode. For non-zero temperature, random sampling is categorical. `apply_temperature=False` means the caller has already applied any required temperature scaling.
 - `pos.shape == [num_tokens]`. The NPU RNG path converts positions to int32; inference positions must therefore remain within the supported int32 range.
 - The vocabulary size does not need to be divisible by 8192 or 1024. Tail elements are masked. The long-vocabulary inference shape `vocab_size=151936` therefore exercises both coarse and fine tail handling.
-- `logits_cache`, when provided, must satisfy `logits_cache.size(-1) >= vocab_size`. Cache values are written before temperature scaling.
-- `logits_cache_col`, when provided, must be either a 0-D scalar tensor or a tensor with one column index per token. If multiple tokens map to the same `(request, cache_col)` location, their cache writes alias; callers requiring deterministic cache contents must avoid that mapping.
+- `logits_cache`, when provided, must satisfy `logits_cache.stride(-1) == 1` and `logits_cache.size(-1) >= vocab_size`. Cache values are written before temperature scaling.
+- `logits_cache_col`, when provided, must be either a 0-D scalar tensor or a 1-D tensor of exact length `num_tokens` (shapes such as `[1]` when `num_tokens > 1` or rank >= 2 are rejected). Callers must guarantee `0 <= col < logits_cache.size(1)` and distinct `(row, col)` targets per launch to avoid write aliasing. When `logits_cache` is `None`, `logits_cache_col` does not modify the RNG seed.
+- `logits_cache_row_mapping`, when provided with `logits_cache`, must be a 1-D `int32`/`int64` tensor on the same device as `logits` covering all request slots (`shape[0] >= temperature.shape[0]`). Both fused single-kernel and two-kernel paths clamp negative rows to `0` for address safety while masking out cache writes for unowned (`row < 0`) and padded (`req_state_idx < 0`) requests; `temperature` and `seed` remain indexed by the original `req_state_idx`, while `pos` remains indexed per token row (`token_idx`).
 - `use_fp64=True` is not supported and raises `NotImplementedError`.
 - Finite logits and `-inf` masking are supported. NaN and `+inf` inputs do not have an additional operator-specific normalization contract.
 - The Python wrapper obtains `num_tokens` and `vocab_size` from tensor shape metadata; it does not perform a device-to-host `.item()` synchronization. Runtime task counts are passed to Triton as scalar kernel arguments.

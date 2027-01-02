@@ -28,6 +28,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.spec_decode import draft_logits as draft_logits_module
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
     DSparkSpeculator,
 )
@@ -66,8 +67,17 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     _lmhead_tp_sample_draft_supported = True
 
     def supports_batch_sharded_draft_logits(self) -> bool:
-        # NPU draft-logits kernels index the cache by request state.
-        return False
+        # PP micro-batches each start at batch position 0 and would overwrite
+        # each other's sharded draft rows (TODO: remove once pinned vLLM
+        # includes upstream vllm#70479).
+        if self.vllm_config.parallel_config.pipeline_parallel_size != 1:
+            return False
+        # Hard precondition: never enable sharded cache without stale ownership
+        # validation to prevent silent wrong-q reads when requests are skipped.
+        cache_cls = getattr(draft_logits_module, "DraftLogitsCache", None)
+        if not callable(getattr(cache_cls, "stale_drafts", None)):
+            return False
+        return super().supports_batch_sharded_draft_logits()
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)

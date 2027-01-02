@@ -14,11 +14,22 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as dspark_module
 from vllm_ascend.models import register_model
+from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 from vllm_ascend.models.quarot_utils import process_weight
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
 from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
+from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import (
     AscendDSparkSpeculator,
+)
+from vllm_ascend.worker.v2.spec_decode.multi_module_mtp.speculator import (
+    AscendMultiModuleMTPSpeculator,
+)
+from vllm_ascend.worker.v2.spec_decode.standalone_ar.speculator import (
+    AscendStandaloneARSpeculator,
+)
+from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
+    AscendTargetDependentARSpeculator,
 )
 
 _HIDDEN = 8
@@ -258,3 +269,99 @@ def test_mla_dcp_draft_uses_exact_device_lengths(monkeypatch, use_flashmla):
         assert lengths is None
     else:
         torch.testing.assert_close(lengths, torch.tensor([11, 23, 0], dtype=torch.int32))
+
+
+@pytest.mark.parametrize(
+    "pp_size,has_target_pcp,has_stale_drafts,has_sample_sequential,declares_sharded_support",
+    [
+        (1, False, True, False, False),
+        (2, False, True, False, False),
+        (1, True, True, False, False),
+        (1, False, False, False, False),
+        (1, False, True, True, False),
+        (1, False, True, True, True),
+    ],
+)
+def test_dspark_supports_batch_sharded_draft_logits_gates(
+    monkeypatch,
+    pp_size,
+    has_target_pcp,
+    has_stale_drafts,
+    has_sample_sequential,
+    declares_sharded_support,
+):
+    """Exercise the real AscendDSparkSpeculator -> DSparkSpeculator -> DFlashSpeculator MRO."""
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size),
+    )
+    spec._has_target_pcp = has_target_pcp
+    model_attrs = {}
+    if has_sample_sequential:
+        model_attrs["sample_sequential"] = lambda *args, **kwargs: None
+    if declares_sharded_support:
+        model_attrs["supports_batch_sharded_draft_logits"] = True
+    spec.model = SimpleNamespace(**model_attrs)
+
+    fake_cache_cls = SimpleNamespace(stale_drafts=lambda *args: None) if has_stale_drafts else SimpleNamespace()
+    monkeypatch.setattr(
+        dspark_module,
+        "draft_logits_module",
+        SimpleNamespace(DraftLogitsCache=fake_cache_cls),
+    )
+
+    # Compute expected outcome strictly from the live upstream superclass so the
+    # test validates both v0.36.0 (custom sample_sequential always disables) and
+    # main (honors model.supports_batch_sharded_draft_logits + target PCP gate).
+    upstream_expected = DSparkSpeculator.supports_batch_sharded_draft_logits(spec)
+    if pp_size != 1 or not has_stale_drafts:
+        expected = False
+    else:
+        expected = upstream_expected
+    assert spec.supports_batch_sharded_draft_logits() is expected
+    if has_sample_sequential and not declares_sharded_support:
+        assert spec.supports_batch_sharded_draft_logits() is False
+    if pp_size == 1 and has_stale_drafts and not has_sample_sequential and not has_target_pcp:
+        assert spec.supports_batch_sharded_draft_logits() is True
+
+
+def test_sharded_draft_logits_cache_row_count_is_ceil_m_over_p(monkeypatch):
+    from vllm.v1.worker.gpu.spec_decode import (  # type: ignore[import-not-found]
+        draft_logits as upstream_draft_logits,
+    )
+
+    monkeypatch.setattr(
+        upstream_draft_logits,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=4, rank_in_group=1),
+    )
+    cache = upstream_draft_logits.DraftLogitsCache(
+        10,
+        2,
+        8,
+        dtype=torch.float32,
+        fill=0.0,
+        device="cpu",
+        sharded=True,
+    )
+    assert cache.values.shape == (3, 2, 8)
+    assert cache.row_mapping is not None
+    assert cache.row_mapping.shape == (10,)
+
+
+@pytest.mark.parametrize(
+    "speculator_cls",
+    [
+        AscendDFlashSpeculator,
+        AscendMultiModuleMTPSpeculator,
+        AscendStandaloneARSpeculator,
+        AscendTargetDependentARSpeculator,
+    ],
+)
+def test_other_ascend_speculators_keep_batch_sharded_draft_logits_disabled(speculator_cls):
+    spec = speculator_cls.__new__(speculator_cls)
+    assert spec.supports_batch_sharded_draft_logits() is False
+
+
+def test_glm5_target_has_no_compute_logits_local():
+    assert not hasattr(AscendGlmMoeDsaForCausalLM, "compute_logits_local")

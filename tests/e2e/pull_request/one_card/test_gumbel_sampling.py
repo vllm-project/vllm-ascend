@@ -8,12 +8,16 @@
 # Validates gumbel_sample and apply_temperature against PyTorch references.
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.triton_utils import triton
 from vllm.triton_utils.dispatcher import KernelOverride
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
+import vllm_ascend.ops.triton.sample.categorical_sample as categorical_sample_module
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
@@ -758,3 +762,252 @@ class TestGumbelSampling:
         )
         torch.npu.synchronize()
         assert sampled.cpu().tolist() == [65 * 8192 + 123, 66 * 8192 + 4 * 1024 + 77]
+
+    @pytest.mark.parametrize("dispatch_path", ["fused", "two_kernel"])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    def test_categorical_sample_sharded_row_mapping_sentinel_slice(self, monkeypatch, dispatch_path, dtype):
+        """Compact sharded cache writes must stay inside the slice across both paths."""
+        torch.manual_seed(307)
+        # Backing buffer covers max raw slot (9 for M=10, P=4) plus guard rows
+        # above and below; expose only the middle 3-row compact slice.
+        max_num_reqs, compact_rows, num_steps, vocab_size = 10, 3, 3, 1031
+        poison = 999.0
+        backing = torch.full((max_num_reqs + 2, num_steps, vocab_size), poison, dtype=dtype, device=DEVICE)
+        compact_cache = backing[2 : 2 + compact_rows]
+        assert compact_cache.shape == (compact_rows, num_steps, vocab_size)
+
+        # Mix: high owned slot (9 -> local row 2), shuffled owned slot (1 -> 0),
+        # unowned valid request (5 -> -1), and negative padding slot (-1).
+        row_mapping = torch.full((max_num_reqs,), -1, dtype=torch.int32, device=DEVICE)
+        row_mapping[9] = 2
+        row_mapping[1] = 0
+        row_mapping[4] = 1
+        idx_mapping = torch.tensor([9, 5, 1, -1], dtype=torch.int32, device=DEVICE)
+        temperature = torch.linspace(0.5, 1.4, max_num_reqs, dtype=torch.float32, device=DEVICE)
+        seed = torch.arange(max_num_reqs, dtype=torch.int64, device=DEVICE) * 97 + 13
+        pos = torch.tensor([10, 20, 30, 40], dtype=torch.int32, device=DEVICE)
+        # Non-contiguous strided per-token column view spanning K >= 2 steps.
+        cols_base = torch.tensor([0, 99, 2, 99, 1, 99, 0, 99], dtype=torch.int32, device=DEVICE)
+        cache_col = cols_base[::2]
+        assert cache_col.stride(0) == 2
+
+        logits = torch.randn(4, vocab_size, dtype=dtype, device=DEVICE)
+        use_fused = dispatch_path == "fused"
+        monkeypatch.setattr(
+            categorical_sample_module,
+            "get_current_hardware_profile",
+            lambda: SimpleNamespace(supports=lambda _: use_fused),
+        )
+
+        fused_hits = 0
+        prepare_hits = 0
+        orig_fused = categorical_sample_module._fused_sample_kernel
+        orig_prepare = categorical_sample_module._categorical_prepare_mass_kernel
+
+        class _HitCounter:
+            def __init__(self, target, is_fused: bool):
+                self._target = target
+                self._is_fused = is_fused
+
+            def __getitem__(self, grid):
+                nonlocal fused_hits, prepare_hits
+                if self._is_fused:
+                    fused_hits += 1
+                else:
+                    prepare_hits += 1
+                return self._target[grid]
+
+        monkeypatch.setattr(categorical_sample_module, "_fused_sample_kernel", _HitCounter(orig_fused, True))
+        monkeypatch.setattr(
+            categorical_sample_module, "_categorical_prepare_mass_kernel", _HitCounter(orig_prepare, False)
+        )
+
+        sampled = categorical_sample(
+            logits,
+            idx_mapping,
+            temperature,
+            seed,
+            pos,
+            apply_temperature=True,
+            is_drafting=True,
+            logits_cache=compact_cache,
+            logits_cache_col=cache_col,
+            logits_cache_row_mapping=row_mapping,
+        )
+        torch.npu.synchronize()
+
+        assert (fused_hits == 1 and prepare_hits == 0) if use_fused else (fused_hits == 0 and prepare_hits == 1)
+
+        # Guard rows outside the compact slice must remain untouched.
+        assert torch.all(backing[:2] == poison)
+        assert torch.all(backing[2 + compact_rows :] == poison)
+        # Owned (row, col) entries hold raw pre-temperature logits bitwise.
+        torch.testing.assert_close(compact_cache[2, 0], logits[0], rtol=0, atol=0)
+        torch.testing.assert_close(compact_cache[0, 1], logits[2], rtol=0, atol=0)
+        # Untouched (row, col) slots inside the compact slice must stay poison.
+        assert torch.all(compact_cache[1] == poison)
+        assert torch.all(compact_cache[2, 1:] == poison)
+        assert torch.all(compact_cache[0, 0] == poison)
+        assert torch.all(compact_cache[0, 2] == poison)
+
+        # Compare sampled tokens for all valid requests (including unowned slot 5)
+        # against a replicated baseline with identical seeds, temps, and cols.
+        replicated_cache = torch.full((max_num_reqs, num_steps, vocab_size), poison, dtype=dtype, device=DEVICE)
+        expected = categorical_sample(
+            logits[:3],
+            idx_mapping[:3],
+            temperature,
+            seed,
+            pos[:3],
+            apply_temperature=True,
+            is_drafting=True,
+            logits_cache=replicated_cache,
+            logits_cache_col=cache_col[:3],
+        )
+        torch.npu.synchronize()
+        assert torch.equal(sampled[:3], expected)
+
+    def test_categorical_sample_empty_batch_invalid_col_and_cache_absent_rng(self):
+        """Cover empty N=0 launch, bad col rejection, and cache-absent RNG invariance."""
+        empty = categorical_sample(
+            torch.empty((0, 32), dtype=torch.float32, device=DEVICE),
+            torch.empty((0,), dtype=torch.int32, device=DEVICE),
+            torch.ones(2, dtype=torch.float32, device=DEVICE),
+            torch.zeros(2, dtype=torch.int64, device=DEVICE),
+            torch.empty((0,), dtype=torch.int32, device=DEVICE),
+            apply_temperature=True,
+            is_drafting=True,
+            logits_cache=torch.zeros((1, 2, 32), dtype=torch.float32, device=DEVICE),
+            logits_cache_col=torch.empty((0,), dtype=torch.int32, device=DEVICE),
+            logits_cache_row_mapping=torch.tensor([0, -1], dtype=torch.int32, device=DEVICE),
+        )
+        assert empty.shape == (0,)
+        assert empty.dtype == torch.int64
+
+        logits = torch.randn(2, 64, dtype=torch.float32, device=DEVICE)
+        idx = torch.tensor([0, 1], dtype=torch.int32, device=DEVICE)
+        temp = torch.ones(2, dtype=torch.float32, device=DEVICE)
+        seed = torch.tensor([11, 29], dtype=torch.int64, device=DEVICE)
+        pos = torch.tensor([3, 7], dtype=torch.int32, device=DEVICE)
+
+        with pytest.raises(ValueError, match="0D or 1D of length 2"):
+            categorical_sample(
+                logits,
+                idx,
+                temp,
+                seed,
+                pos,
+                apply_temperature=True,
+                is_drafting=True,
+                logits_cache=torch.zeros((2, 2, 64), dtype=torch.float32, device=DEVICE),
+                logits_cache_col=torch.tensor([0], dtype=torch.int32, device=DEVICE),
+            )
+
+        with_col = categorical_sample(
+            logits,
+            idx,
+            temp,
+            seed,
+            pos,
+            apply_temperature=True,
+            is_drafting=True,
+            logits_cache=None,
+            logits_cache_col=torch.tensor(1, dtype=torch.int32, device=DEVICE),
+        )
+        without_col = categorical_sample(
+            logits,
+            idx,
+            temp,
+            seed,
+            pos,
+            apply_temperature=True,
+            is_drafting=True,
+            logits_cache=None,
+            logits_cache_col=None,
+        )
+        torch.npu.synchronize()
+        assert torch.equal(with_col, without_col)
+
+    @pytest.mark.parametrize("vocab_size", [8193, 524288, 524289])
+    @pytest.mark.parametrize("col_mode", ["scalar", "vector"])
+    def test_categorical_sample_vocab_boundaries_with_row_mapping(self, monkeypatch, vocab_size, col_mode):
+        """Exercise heavy UB specializations and real hardware dispatch across vocab boundaries."""
+        torch.manual_seed(409)
+        logits = torch.randn(2, vocab_size, dtype=torch.bfloat16, device=DEVICE)
+        cache = torch.zeros((1, 2, vocab_size), dtype=torch.bfloat16, device=DEVICE)
+        row_mapping = torch.tensor([-1, 0, -1, -1], dtype=torch.int32, device=DEVICE)
+        cache_col = (
+            torch.tensor(1, dtype=torch.int32, device=DEVICE)
+            if col_mode == "scalar"
+            else torch.tensor([1, 0], dtype=torch.int32, device=DEVICE)
+        )
+
+        # Observe actual hardware-profile dispatch without mocking the profile.
+        fused_hits = 0
+        prepare_hits = 0
+        orig_fused = categorical_sample_module._fused_sample_kernel
+        orig_prepare = categorical_sample_module._categorical_prepare_mass_kernel
+
+        class _DispatchCounter:
+            def __init__(self, target, is_fused: bool):
+                self._target = target
+                self._is_fused = is_fused
+
+            def __getitem__(self, grid):
+                nonlocal fused_hits, prepare_hits
+                if self._is_fused:
+                    fused_hits += 1
+                else:
+                    prepare_hits += 1
+                return self._target[grid]
+
+        monkeypatch.setattr(categorical_sample_module, "_fused_sample_kernel", _DispatchCounter(orig_fused, True))
+        monkeypatch.setattr(
+            categorical_sample_module, "_categorical_prepare_mass_kernel", _DispatchCounter(orig_prepare, False)
+        )
+
+        sampled = categorical_sample(
+            logits,
+            torch.tensor([1, 2], dtype=torch.int32, device=DEVICE),
+            torch.tensor([0.7, 0.8, 0.9, 1.0], dtype=torch.float32, device=DEVICE),
+            torch.tensor([5, 7, 11, 13], dtype=torch.int64, device=DEVICE),
+            torch.tensor([4, 9], dtype=torch.int32, device=DEVICE),
+            apply_temperature=True,
+            is_drafting=True,
+            logits_cache=cache,
+            logits_cache_col=cache_col,
+            logits_cache_row_mapping=row_mapping,
+        )
+        torch.npu.synchronize()
+
+        padded_blocks = triton.next_power_of_2(triton.cdiv(vocab_size, categorical_sample_module._COARSE_BLOCK_SIZE))
+        expect_fused = (
+            get_current_hardware_profile().supports(HardwareCapability.FUSED_CATEGORICAL_SAMPLING)
+            and padded_blocks <= categorical_sample_module._FUSED_MAX_NUM_BLOCKS
+        )
+        assert (fused_hits == 1 and prepare_hits == 0) if expect_fused else (fused_hits == 0 and prepare_hits == 1)
+        assert sampled.shape == (2,)
+        assert ((sampled >= 0) & (sampled < vocab_size)).all()
+        torch.testing.assert_close(cache[0, 1], logits[0], rtol=0, atol=0)
+        assert torch.all(cache[0, 0] == 0)
+
+        if col_mode == "scalar":
+            # Also confirm bias path forwards row_mapping safely before cache write.
+            bias = torch.full((2, vocab_size), 0.25, dtype=torch.bfloat16, device=DEVICE)
+            cache_bias = torch.zeros((1, 2, vocab_size), dtype=torch.bfloat16, device=DEVICE)
+            categorical_sample(
+                logits,
+                torch.tensor([1, 2], dtype=torch.int32, device=DEVICE),
+                torch.tensor([0.7, 0.8, 0.9, 1.0], dtype=torch.float32, device=DEVICE),
+                torch.tensor([5, 7, 11, 13], dtype=torch.int64, device=DEVICE),
+                torch.tensor([4, 9], dtype=torch.int32, device=DEVICE),
+                apply_temperature=True,
+                is_drafting=True,
+                logits_cache=cache_bias,
+                logits_cache_col=cache_col,
+                logits_cache_row_mapping=row_mapping,
+                bias=bias,
+            )
+            torch.npu.synchronize()
+            expected_cached = (logits[0].float() + bias[0].float()).to(torch.bfloat16)
+            torch.testing.assert_close(cache_bias[0, 1], expected_cached, rtol=0, atol=0)

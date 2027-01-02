@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import torch
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 from vllm_ascend.utils import vllm_version_is
@@ -47,6 +48,7 @@ def _resample_kernel(
     draft_logits_ptr,
     draft_logits_stride_0,
     draft_logits_stride_1,
+    draft_logits_row_mapping_ptr,
     draft_rejected_logsumexp_ptr,
     rejected_step_ptr,
     cu_num_logits_ptr,
@@ -77,14 +79,18 @@ def _resample_kernel(
     for task_idx in tl.range(task_start, task_start + task_count):
         req_idx = task_idx // num_blocks
         block_idx = task_idx - req_idx * num_blocks
-        resample_idx = tl.load(rejected_step_ptr + req_idx)
-        # Cast to int64 before pointer arithmetic: triton-ascend computes
-        # offsets in int32, which overflows when num_logits exceeds INT32_MAX
-        # (upstream vllm #46560).
+        # Cast step and row indices to int64 before pointer arithmetic:
+        # triton-ascend computes offsets in int32, which overflows when
+        # num_logits or cache strides exceed INT32_MAX (upstream vllm #46560).
+        resample_idx = tl.load(rejected_step_ptr + req_idx).to(tl.int64)
         start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
         end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
         resample_token_idx = start_idx + resample_idx
         req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx).to(tl.int64)
+        draft_row = req_state_idx
+        if HAS_DRAFT_LOGITS:
+            draft_row = draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr)
+        safe_draft_row = tl.maximum(draft_row, 0)
         temperature = tl.load(temp_ptr + req_state_idx).to(tl.float32)
         is_bonus = resample_token_idx == end_idx - 1
         needs_resample = (temperature != 0.0) | is_bonus
@@ -92,6 +98,8 @@ def _resample_kernel(
         if needs_resample:
             rejected_draft_token = tl.load(draft_sampled_ptr + resample_token_idx + 1, mask=not is_bonus, other=0)
             is_valid_rejected_draft = rejected_draft_token >= 0
+            if HAS_DRAFT_LOGITS:
+                is_valid_rejected_draft &= draft_row >= 0
             vocab_offsets = block_idx * BLOCK_SIZE + block_lanes
             vocab_mask = vocab_offsets < vocab_size
             target_block_logits = tl.load(
@@ -123,10 +131,10 @@ def _resample_kernel(
                 if HAS_DRAFT_LOGITS:
                     draft_block_logits = tl.load(
                         draft_logits_ptr
-                        + req_state_idx * draft_logits_stride_0
+                        + safe_draft_row * draft_logits_stride_0
                         + resample_idx * draft_logits_stride_1
                         + vocab_offsets,
-                        mask=vocab_mask & (vocab_offsets < draft_vocab_size),
+                        mask=vocab_mask & (vocab_offsets < draft_vocab_size) & (draft_row >= 0),
                         other=float("-inf"),
                     ).to(tl.float32)
                     draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
@@ -186,6 +194,7 @@ def _categorical_finalize_kernel(
     draft_logits_ptr,
     draft_logits_stride_0,
     draft_logits_stride_1,
+    draft_logits_row_mapping_ptr,
     draft_rejected_logsumexp_ptr,
     rejected_step_ptr,
     cu_num_logits_ptr,
@@ -209,20 +218,26 @@ def _categorical_finalize_kernel(
 ):
     """Select the final token using one global categorical threshold per request."""
     req_idx = tl.program_id(0)
-    resample_idx = tl.load(rejected_step_ptr + req_idx)
-    # Cast to int64 before pointer arithmetic: triton-ascend computes
-    # offsets in int32, which overflows when num_logits exceeds INT32_MAX
-    # (upstream vllm #46560).
+    # Cast step and row indices to int64 before pointer arithmetic:
+    # triton-ascend computes offsets in int32, which overflows when
+    # num_logits or cache strides exceed INT32_MAX (upstream vllm #46560).
+    resample_idx = tl.load(rejected_step_ptr + req_idx).to(tl.int64)
     start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
     end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
     resample_token_idx = start_idx + resample_idx
     req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx).to(tl.int64)
+    draft_row = req_state_idx
+    if HAS_DRAFT_LOGITS:
+        draft_row = draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr)
+    safe_draft_row = tl.maximum(draft_row, 0)
 
     temperature = tl.load(temp_ptr + req_state_idx).to(tl.float32)
     is_greedy = temperature == 0.0
     is_bonus = resample_token_idx == end_idx - 1
     rejected_draft_token = tl.load(draft_sampled_ptr + resample_token_idx + 1, mask=not is_bonus, other=0)
     is_valid_rejected_draft = rejected_draft_token >= 0
+    if HAS_DRAFT_LOGITS:
+        is_valid_rejected_draft &= draft_row >= 0
     is_greedy_bonus = is_greedy & is_bonus
     is_random = ~is_greedy
     is_random_bonus = is_random & (is_bonus | ~is_valid_rejected_draft)
@@ -330,9 +345,21 @@ def _categorical_finalize_kernel(
     target_prob = tl.exp(target_log_probs)
 
     if HAS_DRAFT_LOGITS:
+        # Guard address computation when is_random_residual is False (e.g. full
+        # K-step acceptance where resample_idx == K on the last compact row)
+        # while keeping the full mask so no load runs for bonus, stale, greedy,
+        # or zero-mass rows.
+        safe_resample_idx = tl.where(is_random_residual, resample_idx, 0).to(tl.int64)
         draft_block_logits = tl.load(
-            draft_logits_ptr + req_state_idx * draft_logits_stride_0 + resample_idx * draft_logits_stride_1 + token_ids,
-            mask=valid_token_mask & (token_ids < draft_vocab_size) & is_random_residual & has_total_mass,
+            draft_logits_ptr
+            + safe_draft_row * draft_logits_stride_0
+            + safe_resample_idx * draft_logits_stride_1
+            + token_ids,
+            mask=valid_token_mask
+            & (token_ids < draft_vocab_size)
+            & is_random_residual
+            & has_total_mass
+            & (draft_row >= 0),
             other=float("-inf"),
         ).to(tl.float32)
         draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
@@ -418,6 +445,7 @@ def resample(
     cumulative_log_p: torch.Tensor | None = None,
     use_block_verification: bool = False,
     draft_temperature: torch.Tensor | None = None,
+    draft_logits_row_mapping: torch.Tensor | None = None,
 ) -> None:
     """Resample the first rejected token or the bonus token in place.
 
@@ -468,6 +496,23 @@ def resample(
     elif draft_logits is None:
         draft_logits = target_logits.new_empty(1, 1, 1)
 
+    if draft_logits_row_mapping is not None:
+        if not has_draft_logits:
+            raise ValueError("draft_logits_row_mapping requires has_draft_logits=True.")
+        if draft_logits_row_mapping.ndim != 1:
+            raise ValueError(f"draft_logits_row_mapping must be 1D, got shape {tuple(draft_logits_row_mapping.shape)}.")
+        if draft_logits_row_mapping.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"draft_logits_row_mapping must be int32 or int64, got {draft_logits_row_mapping.dtype}.")
+        if draft_logits_row_mapping.device != target_logits.device:
+            raise ValueError("draft_logits_row_mapping must be on the same device as target_logits.")
+        if not draft_logits_row_mapping.is_contiguous():
+            raise ValueError("draft_logits_row_mapping must be contiguous.")
+        if draft_logits_row_mapping.shape[0] < temperature.shape[0]:
+            raise ValueError(
+                f"draft_logits_row_mapping length ({draft_logits_row_mapping.shape[0]}) must cover "
+                f"request slots ({temperature.shape[0]})."
+            )
+
     num_blocks = triton.cdiv(vocab_size, _RESAMPLE_BLOCK_SIZE)
     local_argmax = torch.empty((num_reqs, num_blocks), dtype=torch.int64, device=target_logits.device)
     local_max = torch.empty((num_reqs, num_blocks), dtype=torch.float32, device=target_logits.device)
@@ -487,6 +532,7 @@ def resample(
         draft_logits,
         draft_logits.stride(0),
         draft_logits.stride(1),
+        draft_logits_row_mapping,
         draft_rejected_logsumexp,
         num_sampled,
         cu_num_logits,
@@ -522,6 +568,7 @@ def resample(
         draft_logits,
         draft_logits.stride(0),
         draft_logits.stride(1),
+        draft_logits_row_mapping,
         draft_rejected_logsumexp,
         num_sampled,
         cu_num_logits,
