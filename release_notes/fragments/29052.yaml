@@ -1,0 +1,7 @@
+pr: 29052
+entries:
+  - category: bugfix
+    text: >-
+      Fixed fine-grained DFlash prefix cache lookup with `--prefix-match-unit`
+      returning cached draft blocks beyond the requested maximum cache-hit
+      length.

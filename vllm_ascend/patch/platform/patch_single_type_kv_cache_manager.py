@@ -60,8 +60,10 @@ class _FineGrainedDFlashManager(DFlashSlidingWindowManager):
         end = cdiv(limit, block_size)
         first = min(end, max(0, length - cls.sliding_window_reach(manager_config)) // block_size)
         stride = block_size // alignment_tokens
-        window_hashes = block_hashes[first * stride : end * stride]
-        blocks, hit = FullAttentionManager.find_longest_cache_hit(window_hashes, (end - first) * block_size, *lookup)
+        limit_hashes = limit // alignment_tokens
+        window_hashes = block_hashes[first * stride : limit_hashes]
+        window_limit = max(0, limit - first * block_size)
+        blocks, hit = FullAttentionManager.find_longest_cache_hit(window_hashes, window_limit, *lookup)
         tables = tuple([block_pool.null_block] * first + group for group in blocks)
         return tables, min(limit, first * block_size + hit)
 

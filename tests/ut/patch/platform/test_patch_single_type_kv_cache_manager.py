@@ -92,3 +92,23 @@ class TestDFlashPrefixCache(TestCase):
         blocks, local, boundary, diverged = self.manager.get_computed_blocks_for_connector(request)
         self.assertEqual((local, boundary, diverged), (4608, junction, False))
         self.assertNotIn(tail, blocks.blocks[DRAFT])
+
+    def test_find_longest_cache_hit_respects_max_length_within_partial_block(self):
+        self._init_cache(9600, unit=64, draft_block=4608)
+        pool = self.manager.block_pool
+
+        # Cache a partial draft tail at 5504 (beyond max_length=4800) inside block 1.
+        beyond_limit_tail = pool.get_new_blocks(1)[0]
+        pool.cache_partial_block(self.request, beyond_limit_tail, 5504, DRAFT, 4608)
+
+        blocks, hits = self.coordinator.find_longest_cache_hit_per_group(self.request.block_hashes, 4800, 9600)
+        self.assertEqual(hits[DRAFT], 4608)
+        self.assertNotIn(beyond_limit_tail, blocks[DRAFT])
+
+        # A partial draft tail at the exact max_length=4800 boundary must still hit.
+        at_limit_tail = pool.get_new_blocks(1)[0]
+        pool.cache_partial_block(self.request, at_limit_tail, 4800, DRAFT, 4608)
+
+        blocks, hits = self.coordinator.find_longest_cache_hit_per_group(self.request.block_hashes, 4800, 9600)
+        self.assertEqual(hits[DRAFT], 4800)
+        self.assertIn(at_limit_tail, blocks[DRAFT])
