@@ -1449,6 +1449,11 @@ def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
                 "ShortRequestFirst scheduling cannot be enabled with batch_job_sched_config. "
                 "Please disable one of them."
             )
+        if scheduler_extension_config.history_req_lens_config.enabled:
+            raise ValueError(
+                "ShortRequestFirst scheduling cannot be enabled with history_req_lens_config. "
+                "Please disable one of them."
+            )
         if kv_role == "kv_consumer":
             raise ValueError(
                 "ShortRequestFirst scheduling is supported only on prefill or PD-mixed nodes, "
@@ -1477,6 +1482,54 @@ def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
                 "Disable short_request_first_config or use the default scheduler."
             )
         scheduler_config.scheduler_cls = srf_cls
+
+    # history_req_lens_config requires FCFS and excludes other waiting-queue
+    # policies (short-request-first / batch-job) and kv-consumer paths.
+    if scheduler_extension_config.history_req_lens_config.enabled:
+        kv_transfer_config = vllm_config.kv_transfer_config
+        kv_role = getattr(kv_transfer_config, "kv_role", None)
+        if vllm_config.scheduler_config.policy != "fcfs":
+            raise ValueError(
+                "HistoryReqLens scheduling requires scheduler_config.policy='fcfs', "
+                f"but got {vllm_config.scheduler_config.policy!r}."
+            )
+        if scheduler_extension_config.short_request_first_config.enabled:
+            raise ValueError(
+                "HistoryReqLens scheduling cannot be enabled with short_request_first_config. "
+                "Please disable one of them."
+            )
+        if scheduler_extension_config.batch_job_sched_config.enabled:
+            raise ValueError(
+                "HistoryReqLens scheduling cannot be enabled with batch_job_sched_config. Please disable one of them."
+            )
+        if kv_role == "kv_consumer":
+            raise ValueError(
+                "HistoryReqLens scheduling is supported only on prefill or PD-mixed nodes, "
+                "not PD-disaggregated D nodes (kv_role='kv_consumer')."
+            )
+        if getattr(vllm_config, "diffusion_config", None) is not None:
+            raise ValueError(
+                "HistoryReqLens scheduling cannot be combined with diffusion_config. "
+                "Disable history_req_lens_config to use the diffusion scheduler."
+            )
+        scheduler_config = vllm_config.scheduler_config
+        if scheduler_config.async_scheduling:
+            default_cls = "vllm.v1.core.sched.async_scheduler.AsyncScheduler"
+            history_cls = "vllm_ascend.core.history_req_lens_scheduler.HistoryReqLensAsyncScheduler"
+        else:
+            default_cls = "vllm.v1.core.sched.scheduler.Scheduler"
+            history_cls = "vllm_ascend.core.history_req_lens_scheduler.HistoryReqLensScheduler"
+
+        scheduler_cls = scheduler_config.scheduler_cls
+        if isinstance(scheduler_cls, type):
+            scheduler_cls = f"{scheduler_cls.__module__}.{scheduler_cls.__qualname__}"
+        if scheduler_cls not in (None, default_cls, history_cls):
+            raise ValueError(
+                "HistoryReqLens scheduling cannot be combined with a custom scheduler_cls "
+                f"({scheduler_config.scheduler_cls!r}). "
+                "Disable history_req_lens_config or use the default scheduler."
+            )
+        scheduler_config.scheduler_cls = history_cls
 
     dyntra_lb_config = scheduler_extension_config.dyntra_lb_config
     if dyntra_lb_config.enabled:

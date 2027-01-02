@@ -534,6 +534,7 @@ def make_platform_config(*, async_enabled=False, role="kv_consumer", recompute=F
                 "dyntra_lb_config",
                 "short_request_first_config",
                 "batch_job_sched_config",
+                "history_req_lens_config",
             )
         },
     )

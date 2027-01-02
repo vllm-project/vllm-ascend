@@ -1,0 +1,10 @@
+pr: 25655
+entries:
+  - category: feature
+    text: >-
+      Added `additional_config.scheduler_config.history_req_lens_config`
+      (disabled by default), which records finished decode lengths per prompt
+      and admits waiting requests longest-predicted-first, preempting the
+      longest remaining decode when KV cache runs out. It requires FCFS and
+      rejects `short_request_first_config`, `batch_job_sched_config`, a custom
+      `scheduler_cls`, `diffusion_config`, and `kv_role="kv_consumer"`.
