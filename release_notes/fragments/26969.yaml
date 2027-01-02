@@ -1,0 +1,4 @@
+pr: 26969
+entries:
+  - category: bugfix
+    text: Fixed a loss of precision when combining BF16 expert outputs with FP32 routing weights on Ascend A3. MoE models using AllToAllV may produce different tokens near a decoding tie.
