@@ -28,6 +28,7 @@ from vllm.model_executor.model_loader.reload import (
 
 from vllm_ascend.attention.gdn import (
     _PACKED_CONV_WEIGHT_NAME,
+    _gdn_norm_gate,
     _get_base_conv1d,
     _get_packed_conv_weights,
     _split_head_first_conv_output,
@@ -65,6 +66,32 @@ def _make_layer(weight: torch.Tensor, *, lora: bool = False, events=None) -> nn.
 
 def _source_weight() -> torch.Tensor:
     return torch.arange(18 * 4, dtype=torch.float32).reshape(18, 1, 4)
+
+
+def test_gdn_norm_gate_materializes_only_a5_long_qwen36_layout(monkeypatch):
+    from vllm_ascend.attention import gdn
+
+    gate = torch.empty_strided((4, 32, 128), (12288, 128, 1), dtype=torch.bfloat16)
+    gate.fill_(1)
+    monkeypatch.setattr(
+        gdn, "get_current_hardware_profile", lambda: SimpleNamespace(gdn_norm_gate_materialize_min_tokens=4)
+    )
+
+    short = _gdn_norm_gate(gate, 3)
+    long = _gdn_norm_gate(gate, 4)
+    assert short.data_ptr() == gate.data_ptr()
+    assert not short.is_contiguous()
+    assert long.is_contiguous()
+    assert long.data_ptr() != gate.data_ptr()
+    torch.testing.assert_close(long, gate)
+
+    other_layout = torch.empty_strided((4, 16, 128), (12288, 128, 1), dtype=torch.bfloat16)
+    assert _gdn_norm_gate(other_layout, 4).data_ptr() == other_layout.data_ptr()
+
+    monkeypatch.setattr(
+        gdn, "get_current_hardware_profile", lambda: SimpleNamespace(gdn_norm_gate_materialize_min_tokens=None)
+    )
+    assert _gdn_norm_gate(gate, 4).data_ptr() == gate.data_ptr()
 
 
 def test_packed_weight_is_registered_on_base_conv():
