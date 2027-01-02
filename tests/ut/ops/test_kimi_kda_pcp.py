@@ -32,7 +32,7 @@ def parallel_groups(tp, pcp):
         yield
 
 
-@pytest.mark.parametrize("pcp", [1, 2, 4])
+@pytest.mark.parametrize(("tp", "pcp"), [(2, 1), (2, 2), (2, 4), (4, 2)])
 @pytest.mark.parametrize(
     ("model", "upstream"),
     [
@@ -40,9 +40,11 @@ def parallel_groups(tp, pcp):
         (kimi_k3.AscendKimiK3ForConditionalGeneration, kimi_k3.UpstreamKimiK3ForConditionalGeneration),
     ],
 )
-def test_kda_state_shapes_delegate_to_upstream_without_mutating_config(pcp, model, upstream):
+def test_kda_state_shapes_delegate_to_upstream_without_mutating_config(tp, pcp, model, upstream):
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(tensor_parallel_size=2, prefill_context_parallel_size=pcp),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp, prefill_context_parallel_size=pcp, decode_context_parallel_size=tp * pcp
+        ),
         model_config=object(),
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
         cache_config=SimpleNamespace(use_kda_recoverssm=True),
@@ -52,11 +54,14 @@ def test_kda_state_shapes_delegate_to_upstream_without_mutating_config(pcp, mode
         assert model.get_mamba_state_shape_from_config(config) is shapes
     get_shape.assert_called_once()
     effective = get_shape.call_args.args[0]
-    assert effective.parallel_config.tensor_parallel_size == 2 * pcp
+    assert effective.parallel_config.tensor_parallel_size == tp * pcp
+    assert effective.parallel_config.prefill_context_parallel_size == 1
+    assert effective.parallel_config.decode_context_parallel_size == tp * pcp
     assert effective.model_config is config.model_config
     assert effective.speculative_config is config.speculative_config
     assert effective.cache_config is config.cache_config
-    assert config.parallel_config.tensor_parallel_size == 2
+    assert config.parallel_config.tensor_parallel_size == tp
+    assert config.parallel_config.prefill_context_parallel_size == pcp
     assert (effective is config) == (pcp == 1)
 
 

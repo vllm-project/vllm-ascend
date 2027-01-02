@@ -1,0 +1,7 @@
+pr: 29253
+entries:
+  - category: bugfix
+    text: >-
+      Kimi K3 and K3.1 no longer fail parallel configuration validation at
+      startup when decode context parallelism spans the full tensor and
+      prefill context parallel group, such as TP4 with PCP2 and DCP8.
