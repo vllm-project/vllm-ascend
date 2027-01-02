@@ -1710,14 +1710,15 @@ def test_busy_engine_does_not_block_another_engine(worker, monkeypatch):
     assert len(worker._send_done.call_args_list) == 2
 
 
-@pytest.mark.parametrize("mode", ["heads", "whole", "empty", "mismatch"])
+@pytest.mark.parametrize("mode", ["heads", "whole", "empty_rope", "all_empty", "empty", "mismatch"])
 def test_layer_transfer_vector_addresses(mode):
     worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
     worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[make_group(make_attention_spec(4))])
     name = "model.layers.0.attn"
     worker._layer_indices = {name: 0}
     worker.layer_name_to_spec_index = {name: 0}
-    spec_type = push_worker.MLAAttentionSpec if mode == "whole" else AttentionSpec
+    whole = mode in ("whole", "empty_rope", "all_empty")
+    spec_type = push_worker.MLAAttentionSpec if whole else AttentionSpec
     worker.kv_cache_specs = [Mock(spec=spec_type, is_circular=False)]
     worker.transfer_metadata = replace(
         descriptor(),
@@ -1730,10 +1731,13 @@ def test_layer_transfer_vector_addresses(mode):
     remote = remote_metadata()
     pp = remote.metadata_by_pp_rank[0]
     pp.block_strides[:] = [[96, 192]]
-    pp.block_lens[:] = [[32, 64]] if mode != "whole" else [[64, 128]]
+    pp.block_lens[:] = [[64, 128]] if whole else [[32, 64]]
     pp.block_shapes[:] = [[(2, 4, 2), (2, 4, 4)]]
     pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0].kv_caches_base_addr[:] = [[2**63 + 3000, 2**63 + 4000]]
-    offsets = (0, 0, 1) if mode == "whole" else (1, 1, 1)
+    if mode in ("empty_rope", "all_empty"):
+        for metadata in (worker.transfer_metadata, pp):
+            metadata.block_lens[0] = [64, 0] if mode == "empty_rope" else [0, 0]
+    offsets = (0, 0, 1) if whole else (1, 1, 1)
     event = Mock()
     write = Mock(side_effect=lambda *args: event.synchronize.assert_called_once_with() or 0)
     worker.engine = SimpleNamespace(batch_transfer_sync_write=write)
@@ -1760,11 +1764,12 @@ def test_layer_transfer_vector_addresses(mode):
         return
     assert error is None
     event.synchronize.assert_called_once_with()
-    if mode == "empty":
+    if mode in ("empty", "all_empty"):
         write.assert_not_called()
         return
     src, dst, lengths = [], [], []
-    for cache, size in enumerate((64, 128) if mode == "whole" else (16, 32)):
+    sizes = (64, 128) if whole else (16, 32)
+    for cache, size in enumerate(sizes[:1] if mode == "empty_rope" else sizes):
         for req in requests:
             for local_block, remote_block in zip(
                 req.local_block_ids.tolist(), req.remote_block_ids.tolist(), strict=True
@@ -1888,11 +1893,17 @@ def test_write_arrays_api_and_legacy_fallback(worker, monkeypatch, array_api, ba
     assert all(call.args[1] is None for call in worker._send_done.call_args_list)
 
 
-def test_build_attention_transfer_arrays_rejects_slice_length_mismatch(worker):
+@pytest.mark.parametrize(
+    "side, block_len, heads",
+    [("remote", 64, 2), ("remote", 0, 2), ("remote", 0, 0), ("local", 0, 0)],
+)
+def test_build_attention_transfer_arrays_rejects_slice_length_mismatch(worker, side, block_len, heads):
     remote = remote_metadata()
     pp = remote.metadata_by_pp_rank[0]
     tp_worker = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
-    pp.block_lens[0][0] = 64
+    metadata = worker.transfer_metadata if side == "local" else pp
+    metadata.block_lens[0][0] = block_len
+    metadata.block_shapes[0][0] = (heads, 4, 2)
     bad_len = push_worker.LayerTransferBatch(
         "model.layers.0.attn",
         (0, 0, 0),

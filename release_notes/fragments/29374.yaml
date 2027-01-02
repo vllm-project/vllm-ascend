@@ -1,0 +1,4 @@
+pr: 29374
+entries:
+  - category: bugfix
+    text: Mooncake layerwise Push no longer fails on transports that reject zero-byte writes when both peers have an empty KV cache component.

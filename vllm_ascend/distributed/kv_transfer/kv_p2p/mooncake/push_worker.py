@@ -979,6 +979,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         for cache_index, (local_addr, remote_addr) in enumerate(zip(local_addrs, remote_addrs, strict=True)):
             local_len = local.block_lens[local_index][cache_index]
             remote_len = pp.block_lens[remote_index][cache_index]
+            # An empty component (e.g. MLA RoPE) would generate a zero-byte WRITE per block.
+            if local_len == remote_len == 0:
+                continue
+            if local_len == 0 or remote_len == 0:
+                raise ValueError("P/D cache slice lengths differ")
             if not whole:
                 local_len //= local.block_shapes[local_index][cache_index][0]
                 remote_len //= pp.block_shapes[remote_index][cache_index][0]
