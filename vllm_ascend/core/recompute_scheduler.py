@@ -24,6 +24,7 @@ from typing import Any
 
 from vllm.config import SchedulerConfig, VllmConfig
 from vllm.logger import logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
@@ -32,6 +33,7 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreOutput,
@@ -83,6 +85,14 @@ class RecomputeSchedulerOutput(SchedulerOutput):
     recomputed_reqs: list[RecomputeReqInfo] | None = None
 
 
+@dataclass
+class _RunningHostBudget:
+    """Only appends change the running list during one waiting-admission loop."""
+
+    counted: int = 0
+    pages: int = 0
+
+
 class RecomputeScheduler(Scheduler):
     """Use vLLM scheduling with best-effort decode-side preemption offload.
 
@@ -108,6 +118,67 @@ class RecomputeScheduler(Scheduler):
     def _can_admit_waiting_request(self, request: Request) -> bool:
         """Hook for DyntraLB to filter waiting-request admission."""
         return True
+
+    def _host_admission_has_capacity(
+        self,
+        budget: _RunningHostBudget,
+        request: Request,
+        num_new_tokens: int,
+        num_new_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+        new_computed_blocks: KVCacheBlocks,
+        effective_lookahead_tokens: int,
+        load_kv_async: bool,
+    ) -> bool:
+        """Leave Host pages for outstanding imports and the next running decode step."""
+        from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+
+        coordinator = get_hisparse_coordinator(self.kv_cache_manager)
+        host = coordinator.host_manager
+        group_id = coordinator.host_group_id
+        assert host is not None and group_id is not None
+
+        local = request.num_computed_tokens + num_new_local_computed_tokens
+        total = min(local + num_external_computed_tokens, self.max_model_len)
+        main_tokens = total + num_new_tokens
+        tokens = min(main_tokens + effective_lookahead_tokens, self.max_model_len)
+        decode_step = getattr(self, "_decode_step_tokens", 0)
+        import_step = getattr(coordinator, "import_step_tokens", decode_step)
+        if self.scheduler_reserve_full_isl or load_kv_async:
+            full_tokens = min(request.num_tokens, self.max_model_len)
+            tail = import_step if num_external_computed_tokens else decode_step
+            if full_tokens + tail > tokens:
+                tokens = min(full_tokens + tail, self.max_model_len)
+                main_tokens = full_tokens
+
+        required = FullAttentionManager.get_num_blocks_to_allocate(
+            host, request.request_id, tokens, new_computed_blocks.blocks[group_id], total, local, main_tokens
+        )
+        reservations = getattr(coordinator, "_import_reservations", {})
+        extra = max(required - reservations.get(request.request_id, 0), 0)
+        if not extra:
+            return True
+        available = host.block_pool.get_num_free_blocks() - getattr(coordinator, "reserved_import_pages", 0)
+
+        def additional_pages(other: Request, end: int) -> int:
+            held = len(host.req_to_blocks.get(other.request_id, ()))
+            needed = cdiv(min(end, self.max_model_len), host.block_size)
+            return max(needed - held - reservations.get(other.request_id, 0), 0)
+
+        for other in self._inflight_prefills:
+            if other is not request and other.status != RequestStatus.RUNNING:
+                available -= additional_pages(other, other.num_tokens + import_step)
+        for index in range(budget.counted, len(self.running)):
+            other = self.running[index]
+            if other.num_output_tokens >= other.max_tokens:
+                continue
+            next_token = min(
+                other.num_tokens + other.num_output_placeholders + 1,
+                other.num_prompt_tokens + other.max_tokens - 1,
+            )
+            budget.pages += additional_pages(other, next_token + self.num_spec_tokens + self.num_lookahead_tokens)
+        budget.counted = len(self.running)
+        return extra + budget.pages <= available
 
     def _preempt_or_recompute(
         self,
@@ -544,6 +615,7 @@ class RecomputeScheduler(Scheduler):
         if not preempted_reqs and not self._recomputed_reqs and self._pause_state == PauseState.UNPAUSED:
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
+            host_budget = _RunningHostBudget() if self.kv_cache_config.hisparse_host_num_blocks is not None else None
 
             def skip_request(from_queue) -> None:
                 request_to_skip = from_queue.pop_request()
@@ -894,7 +966,18 @@ class RecomputeScheduler(Scheduler):
                 if not vllm_version_is("0.36.0"):
                     allocate_kwargs["full_sequence_must_fit"] = self.scheduler_reserve_full_isl or load_kv_async
                     allocate_kwargs["num_decode_step_tokens"] = self._decode_step_tokens
-                new_blocks = self.kv_cache_manager.allocate_slots(request, num_new_tokens, **allocate_kwargs)
+                new_blocks = None
+                if host_budget is None or self._host_admission_has_capacity(
+                    host_budget,
+                    request,
+                    num_new_tokens,
+                    num_new_local_computed_tokens,
+                    num_external_computed_tokens,
+                    new_computed_blocks,
+                    effective_lookahead_tokens,
+                    load_kv_async,
+                ):
+                    new_blocks = self.kv_cache_manager.allocate_slots(request, num_new_tokens, **allocate_kwargs)
 
                 if new_blocks is None:
                     stopped_on_kv = True
