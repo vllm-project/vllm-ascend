@@ -48,7 +48,10 @@ jobs:
       startsWith(github.ref, 'refs/heads/releases/v') ||
       (github.event_name != 'create' && github.ref == 'refs/heads/main')
     name: vllm-ascend CodeQL image build
-    runs-on: ubuntu-24.04
+    runs-on: linux-amd64-cpu-4
+    container:
+      # Overlay analysis needs Git 2.38+ for repositories with submodules.
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:codeql-main
     timeout-minutes: 60
     steps:
       - name: Resolve build branch and image tag
@@ -80,9 +83,13 @@ jobs:
           ref: ${{ inputs.release_branch && format('refs/heads/{0}', inputs.release_branch) || '' }}
           persist-credentials: false
 
+      - name: Exercise overlay-base generation on this PR without uploading results
+        if: github.event_name == 'pull_request'
+        run: echo "CODEQL_OVERLAY_DATABASE_MODE=overlay-base" >> "$GITHUB_ENV"
+
       - name: Initialize overlay-base CodeQL database
         if: >-
-          github.event_name != 'pull_request' &&
+          github.event_name == 'pull_request' ||
           github.ref == 'refs/heads/main'
         uses: github/codeql-action/init@v4
         with:
@@ -94,7 +101,7 @@ jobs:
 
       - name: Build overlay-base CodeQL database
         if: >-
-          github.event_name != 'pull_request' &&
+          github.event_name == 'pull_request' ||
           github.ref == 'refs/heads/main'
         uses: github/codeql-action/analyze@v4
         with:
@@ -107,7 +114,7 @@ jobs:
 
       - name: Stage overlay-base database in build context
         if: >-
-          github.event_name != 'pull_request' &&
+          github.event_name == 'pull_request' ||
           github.ref == 'refs/heads/main'
         shell: bash
         run: |
@@ -118,7 +125,7 @@ jobs:
 
       - name: Create empty overlay-base build context directory
         if: >-
-          github.event_name == 'pull_request' ||
+          github.event_name != 'pull_request' &&
           github.ref != 'refs/heads/main'
         shell: bash
         run: |
@@ -133,19 +140,19 @@ jobs:
           username: ${{ vars.QUAY_ASCEND_CI_USERNAME }}
           password: ${{ secrets.QUAY_ASCEND_CI_PASSWORD }}
 
-      - uses: docker/setup-buildx-action@v4
-
       - name: Build image
         uses: docker/build-push-action@v7
         with:
           context: .
+          # TODO: Remove the mirror override once the image builders can reach Docker Hub.
+          build-contexts: ubuntu:24.04=docker-image://mirror.gcr.io/library/ubuntu:24.04
           file: .github/workflows/dockerfiles/Dockerfile.codeql
           platforms: linux/amd64
           tags: ${{ env.IMAGE_REPOSITORY }}:${{ steps.image.outputs.tag }}
           push: ${{ github.event_name != 'pull_request' }}
           provenance: false
           cache-from: type=gha,scope=codeql
-          cache-to: type=gha,mode=max,scope=codeql
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=codeql' || '' }}
           labels: |
             org.opencontainers.image.revision=${{ steps.checkout.outputs.commit }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}

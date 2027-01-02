@@ -1,6 +1,10 @@
 name: Publish Daily Issue
 
 on:
+  # Temporary runner validation for the migration PR.
+  pull_request:
+    paths:
+      - '.github/workflows/publish_daily_issue.yaml'
   workflow_dispatch:
     inputs:
       request_id:
@@ -23,7 +27,7 @@ permissions:
 
 jobs:
   resolve-daily-run:
-    runs-on: ubuntu-latest
+    runs-on: linux-cpu-1
     timeout-minutes: 5
     outputs:
       run_id: ${{ steps.identity.outputs.run_id }}
@@ -32,7 +36,7 @@ jobs:
         id: identity
         shell: bash
         env:
-          REQUEST_ID: ${{ inputs.request_id }}
+          REQUEST_ID: ${{ github.event_name == 'pull_request' && format('daily-{0}-1', github.run_id) || inputs.request_id }}
         run: |
           if [[ ! "$REQUEST_ID" =~ ^daily-([1-9][0-9]*)-([1-9][0-9]*)$ ]]; then
             echo "::error::Invalid Daily round identity"
@@ -47,7 +51,9 @@ jobs:
       group: daily-issue-${{ needs.resolve-daily-run.outputs.run_id }}
       cancel-in-progress: false
       queue: max
-    runs-on: ubuntu-latest
+    runs-on: linux-cpu-2
+    container:
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -57,10 +63,37 @@ jobs:
           sparse-checkout: |
             .github/workflows/scripts/update_daily_issue.py
           sparse-checkout-cone-mode: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
+      - name: Exercise the Daily Issue writer with a fake GitHub client
+        if: github.event_name == 'pull_request'
+        env:
+          RUN_ID: ${{ needs.resolve-daily-run.outputs.run_id }}
+        run: |
+          cd .github/workflows/scripts
+          python3 - <<'PY'
+          import os
+          from unittest.mock import Mock
+          from update_daily_issue import publish_failure
+
+          server = "https://github.com"
+          client = Mock(repository="example/test")
+          run_id = os.environ["RUN_ID"]
+          inputs = {"request_id": f"daily-{run_id}-1", "case_name": "runner smoke test",
+                    "run_url": f"{server}/{client.repository}/actions/runs/{run_id}/attempts/1"}
+          date = "2026-01-01T00:00:00Z"
+          root = {"path": ".github/workflows/schedule_daily_test.yaml", "created_at": date, "run_started_at": date}
+          client.pages.return_value = []
+          client.request.side_effect = [root, {"number": 42}, root, {}]
+          assert publish_failure(client, inputs, server) == 42
+          create = client.request.call_args
+          assert create.args[:2] == ("POST", "issues")
+          client.pages.return_value = [{"number": 42, **create.args[2]}]
+          inputs["case_name"] = "second case"
+          assert publish_failure(client, inputs, server) == 42
+          assert client.request.call_args.args[:2] == ("PATCH", "issues/42")
+          PY
+
       - name: Create or incrementally update the Daily Issue
+        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/workflows/scripts/update_daily_issue.py

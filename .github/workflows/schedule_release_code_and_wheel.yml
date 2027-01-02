@@ -18,6 +18,10 @@
 name: Release Code and Wheel
 
 on:
+  # Temporary runner validation for the migration PR.
+  pull_request:
+    paths:
+      - '.github/workflows/schedule_release_code_and_wheel.yml'
   push:
     tags:
       - 'v*'
@@ -45,6 +49,11 @@ on:
 
 permissions:
   contents: read
+
+# Superseded PR revisions must not stack extra builds. Release runs stay independent.
+concurrency:
+  group: wheel-validation-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   validate-tag:
@@ -75,7 +84,7 @@ jobs:
 
   build_and_release_code:
     needs: [validate-tag]
-    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
+    if: ${{ github.event_name != 'pull_request' && !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
     name: release code
     runs-on: linux-cpu-2
     strategy:
@@ -131,53 +140,46 @@ jobs:
   build_and_release_wheel:
     needs: [validate-tag]
     if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
-    name: build and release wheel
+    name: Build ${{ matrix.target.soc }} wheel (${{ matrix.arch.name }}, Python ${{ matrix.python-version }})
     strategy:
+      # Bound the whole release across all SoCs, architectures and Python versions.
+      max-parallel: 2
+      fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        python-version: ["3.10", "3.11", "3.12"]
+        target:
+          - {soc: a2, variant: 910b, platform: a2, prefix: ''}
+          - {soc: a3, variant: a3, platform: a3, prefix: 'a3-'}
+          - {soc: 310p, variant: 310p, platform: 310p, prefix: '310p-'}
+          - {soc: a5, variant: '950', platform: '950', prefix: 'a5-'}
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.10", "3.11", "3.12"]') }}
+        # Keep the existing artifact names independent of runner selection.
+        arch:
+          - {name: amd64, runner: linux-amd64-cpu-4, artifact_os: ubuntu-24.04}
+          - {name: arm64, runner: linux-arm64-cpu-4, artifact_os: ubuntu-24.04-arm}
 
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.arch.runner }}
+    container:
+      # The manylinux Dockerfile selects the target Python. Repair and variant tools run on Python 3.12.
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
-      - name: checkout vllm-ascend
-        if: ${{ github.event_name != 'workflow_dispatch' }}
+      - name: Checkout vllm-ascend
         uses: actions/checkout@v7
         with:
-          persist-credentials: false
-          submodules: recursive
-
-      - name: checkout vllm-ascend ${{ inputs.tag }}
-        if: ${{ github.event_name == 'workflow_dispatch' }}
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          submodules: recursive
           ref: ${{ inputs.tag }}
+          persist-credentials: false
+          submodules: recursive
 
-      - name: Free up disk space
-        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
-        with:
-          tool-cache: true
-          docker-images: false
-
-      - name: Build wheel
+      - name: Build and export wheel
+        shell: bash
         run: |
-          ls
-          docker build -f ./.github/workflows/dockerfiles/Dockerfile.buildwheel.a2 \
-          --build-arg PY_VERSION=${{ matrix.python-version }} \
-          -t wheel:v1 .
-          docker run --rm \
-          --entrypoint /bin/bash \
-          -u "$(id -u):$(id -g)" \
-          -v "$(pwd):/outpwd" \
-          wheel:v1 \
-          -c "cp -r /workspace/vllm-ascend/dist /outpwd"
+          # The image runners use remote BuildKit. Export only dist/ without a local Docker daemon.
+          {
+            cat .github/workflows/dockerfiles/Dockerfile.buildwheel.${{ matrix.target.soc }}
+            printf '\nFROM scratch\nCOPY --from=0 /workspace/vllm-ascend/dist/ /\n'
+          } | docker buildx build --platform linux/${{ matrix.arch.name }} -f - \
+            --build-arg PY_VERSION=${{ matrix.python-version }} \
+            --output type=local,dest=dist .
           ls dist
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: ${{ matrix.python-version }}
 
       - name: Repair wheels with auditwheel
         run: |
@@ -198,7 +200,7 @@ jobs:
           WHEEL_FILE: dist
           PROJECT_TOML: .github/workflows/scripts/wheel/pyproject.toml
           OUTPUT_DIR: dist/variants
-          VARIANT_LABEL: 910b
+          VARIANT_LABEL: ${{ matrix.target.variant }}
         run: |
           pip install build git+https://github.com/wheelnext/variantlib.git@67a62d53fb8b5a91334d9632bc7d1546ee67349e --quiet
           mkdir -p dist/variants
@@ -210,7 +212,7 @@ jobs:
 
       - name: Stage per-platform wheels
         env:
-          PLATFORM: a2
+          PLATFORM: ${{ matrix.target.platform }}
         run: |
           # Reuse the non-variant wheel built for this platform as the plain wheel
           # published to the per-platform pip directory (platforms/ on the mirror).
@@ -222,316 +224,21 @@ jobs:
       - name: Archive wheel
         uses: actions/upload-artifact@v7
         with:
-          name: vllm-ascend-${{ matrix.os }}-py${{ matrix.python-version }}-wheel
+          name: vllm-ascend-${{ matrix.target.prefix }}${{ matrix.arch.artifact_os }}-py${{ matrix.python-version }}-wheel
           path: dist/
 
       - name: Release
-        if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+        if: matrix.target.soc == 'a2' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         run: |
           python3 -m pip install twine
           python3 -m twine upload --verbose dist/*.whl -u __token__ -p ${{ secrets.PYPI_TOKEN }}
 
-
-  build_and_release_wheel_a3:
-    needs: [validate-tag]
-    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
-    name: build and release wheel (A3)
-    strategy:
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        python-version: ["3.10", "3.11", "3.12"]
-
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: checkout vllm-ascend
-        if: ${{ github.event_name != 'workflow_dispatch' }}
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          submodules: recursive
-
-      - name: checkout vllm-ascend ${{ inputs.tag }}
-        if: ${{ github.event_name == 'workflow_dispatch' }}
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          submodules: recursive
-          ref: ${{ inputs.tag }}
-
-      - name: Free up disk space
-        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
-        with:
-          tool-cache: true
-          docker-images: false
-
-      - name: Build wheel
-        run: |
-          ls
-          docker build -f ./.github/workflows/dockerfiles/Dockerfile.buildwheel.a3 \
-          --build-arg PY_VERSION=${{ matrix.python-version }} \
-          -t wheel-a3:v1 .
-          docker run --rm \
-          --entrypoint /bin/bash \
-          -u "$(id -u):$(id -g)" \
-          -v "$(pwd):/outpwd" \
-          wheel-a3:v1 \
-          -c "cp -r /workspace/vllm-ascend/dist /outpwd"
-          ls dist
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Repair wheels with auditwheel
-        run: |
-          python3 -m pip install auditwheel patchelf
-          python3 .github/workflows/scripts/wheel/auto_exclude.py dist
-          ls dist
-
-      - name: Verify automatic platform tags
-        run: |
-          cd dist
-          for wheel in *.whl; do
-            echo "verification file: $wheel"
-            auditwheel show "$wheel"
-          done
-
-      - name: Generate variant wheels
-        env:
-          WHEEL_FILE: dist
-          PROJECT_TOML: .github/workflows/scripts/wheel/pyproject.toml
-          OUTPUT_DIR: dist/variants
-          VARIANT_LABEL: a3
-        run: |
-          pip install build git+https://github.com/wheelnext/variantlib.git@67a62d53fb8b5a91334d9632bc7d1546ee67349e --quiet
-          mkdir -p dist/variants
-          python3 .github/workflows/scripts/wheel/make_variant.py \
-            -c .github/workflows/scripts/wheel/config.json \
-            -l "${VARIANT_LABEL}"
-          echo "Generated variant wheels:"
-          ls dist/variants/
-
-      - name: Stage per-platform wheels
-        env:
-          PLATFORM: a3
-        run: |
-          # Reuse the non-variant wheel built for this platform as the plain wheel
-          # published to the per-platform pip directory (platforms/ on the mirror).
-          mkdir -p "dist/platforms/${PLATFORM}"
-          cp dist/*.whl "dist/platforms/${PLATFORM}/"
-          echo "Staged plain wheels for platform ${PLATFORM}:"
-          ls "dist/platforms/${PLATFORM}/"
-
-      - name: Archive wheel
-        uses: actions/upload-artifact@v7
-        with:
-          name: vllm-ascend-a3-${{ matrix.os }}-py${{ matrix.python-version }}-wheel
-          path: dist/
-
-
-  build_and_release_wheel_310p:
-    needs: [validate-tag]
-    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
-    name: build and release wheel (310P)
-    strategy:
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        python-version: ["3.10", "3.11", "3.12"]
-
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: checkout vllm-ascend
-        if: ${{ github.event_name != 'workflow_dispatch' }}
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          submodules: recursive
-
-      - name: checkout vllm-ascend ${{ inputs.tag }}
-        if: ${{ github.event_name == 'workflow_dispatch' }}
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          submodules: recursive
-          ref: ${{ inputs.tag }}
-
-      - name: Free up disk space
-        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
-        with:
-          tool-cache: true
-          docker-images: false
-
-      - name: Build wheel
-        run: |
-          ls
-          docker build -f ./.github/workflows/dockerfiles/Dockerfile.buildwheel.310p \
-          --build-arg PY_VERSION=${{ matrix.python-version }} \
-          -t wheel-310p:v1 .
-          docker run --rm \
-          --entrypoint /bin/bash \
-          -u "$(id -u):$(id -g)" \
-          -v "$(pwd):/outpwd" \
-          wheel-310p:v1 \
-          -c "cp -r /workspace/vllm-ascend/dist /outpwd"
-          ls dist
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Repair wheels with auditwheel
-        run: |
-          python3 -m pip install auditwheel patchelf
-          python3 .github/workflows/scripts/wheel/auto_exclude.py dist
-          ls dist
-
-      - name: Verify automatic platform tags
-        run: |
-          cd dist
-          for wheel in *.whl; do
-            echo "verification file: $wheel"
-            auditwheel show "$wheel"
-          done
-
-      - name: Generate variant wheels
-        env:
-          WHEEL_FILE: dist
-          PROJECT_TOML: .github/workflows/scripts/wheel/pyproject.toml
-          OUTPUT_DIR: dist/variants
-          VARIANT_LABEL: 310p
-        run: |
-          pip install build git+https://github.com/wheelnext/variantlib.git@67a62d53fb8b5a91334d9632bc7d1546ee67349e --quiet
-          mkdir -p dist/variants
-          python3 .github/workflows/scripts/wheel/make_variant.py \
-            -c .github/workflows/scripts/wheel/config.json \
-            -l "${VARIANT_LABEL}"
-          echo "Generated variant wheels:"
-          ls dist/variants/
-
-      - name: Stage per-platform wheels
-        env:
-          PLATFORM: 310p
-        run: |
-          # Reuse the non-variant wheel built for this platform as the plain wheel
-          # published to the per-platform pip directory (platforms/ on the mirror).
-          mkdir -p "dist/platforms/${PLATFORM}"
-          cp dist/*.whl "dist/platforms/${PLATFORM}/"
-          echo "Staged plain wheels for platform ${PLATFORM}:"
-          ls "dist/platforms/${PLATFORM}/"
-
-      - name: Archive wheel
-        uses: actions/upload-artifact@v7
-        with:
-          name: vllm-ascend-310p-${{ matrix.os }}-py${{ matrix.python-version }}-wheel
-          path: dist/
-
-
-  build_and_release_wheel_a5:
-    needs: [validate-tag]
-    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
-    name: build and release wheel (A5)
-    strategy:
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        python-version: ["3.10", "3.11", "3.12"]
-
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: checkout vllm-ascend
-        if: ${{ github.event_name != 'workflow_dispatch' }}
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          submodules: recursive
-
-      - name: checkout vllm-ascend ${{ inputs.tag }}
-        if: ${{ github.event_name == 'workflow_dispatch' }}
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          submodules: recursive
-          ref: ${{ inputs.tag }}
-
-      - name: Free up disk space
-        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
-        with:
-          tool-cache: true
-          docker-images: false
-
-      - name: Build wheel
-        run: |
-          ls
-          docker build -f ./.github/workflows/dockerfiles/Dockerfile.buildwheel.a5 \
-          --build-arg PY_VERSION=${{ matrix.python-version }} \
-          --build-arg MAX_JOBS=2 \
-          -t wheel-a5:v1 .
-          docker run --rm \
-          --entrypoint /bin/bash \
-          -u "$(id -u):$(id -g)" \
-          -v "$(pwd):/outpwd" \
-          wheel-a5:v1 \
-          -c "cp -r /workspace/vllm-ascend/dist /outpwd"
-          ls dist
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Repair wheels with auditwheel
-        run: |
-          python3 -m pip install auditwheel patchelf
-          python3 .github/workflows/scripts/wheel/auto_exclude.py dist
-          ls dist
-
-      - name: Verify automatic platform tags
-        run: |
-          cd dist
-          for wheel in *.whl; do
-            echo "verification file: $wheel"
-            auditwheel show "$wheel"
-          done
-
-      - name: Generate variant wheels
-        env:
-          WHEEL_FILE: dist
-          PROJECT_TOML: .github/workflows/scripts/wheel/pyproject.toml
-          OUTPUT_DIR: dist/variants
-          VARIANT_LABEL: "950"
-        run: |
-          pip install build git+https://github.com/wheelnext/variantlib.git@67a62d53fb8b5a91334d9632bc7d1546ee67349e --quiet
-          mkdir -p dist/variants
-          python3 .github/workflows/scripts/wheel/make_variant.py \
-            -c .github/workflows/scripts/wheel/config.json \
-            -l "${VARIANT_LABEL}"
-          echo "Generated variant wheels:"
-          ls dist/variants/
-
-      - name: Stage per-platform wheels
-        env:
-          PLATFORM: "950"
-        run: |
-          # Reuse the non-variant wheel built for this platform as the plain wheel
-          # published to the per-platform pip directory (platforms/ on the mirror).
-          mkdir -p "dist/platforms/${PLATFORM}"
-          cp dist/*.whl "dist/platforms/${PLATFORM}/"
-          echo "Staged plain wheels for platform ${PLATFORM}:"
-          ls "dist/platforms/${PLATFORM}/"
-
-      - name: Archive wheel
-        uses: actions/upload-artifact@v7
-        with:
-          name: vllm-ascend-a5-${{ matrix.os }}-py${{ matrix.python-version }}-wheel
-          path: dist/
-
-
   generate_and_upload_variant_index:
     name: generate and upload variant index
-    needs: [build_and_release_wheel, build_and_release_wheel_a3, build_and_release_wheel_310p, build_and_release_wheel_a5]
-    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-24.04
+    needs: build_and_release_wheel
+    runs-on: linux-cpu-4
+    container:
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Download all wheel artifacts
         uses: actions/download-artifact@v8
@@ -549,11 +256,6 @@ jobs:
           echo "Per-platform plain wheels:"
           find all-wheels/platforms -name '*.whl' | sort
 
-      - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.12"
-
       - name: Generate combined variant index
         run: |
           pip install git+https://github.com/wheelnext/variantlib.git@67a62d53fb8b5a91334d9632bc7d1546ee67349e --quiet
@@ -561,11 +263,16 @@ jobs:
           echo "Generated index files:"
           ls combined-variants/
 
-      - name: Install OBS SDK
+      - name: Verify the PR matrix artifacts
+        if: github.event_name == 'pull_request'
+        shell: bash
         run: |
-          pip install esdk-obs-python --quiet
+          test "$(find combined-variants -name '*.whl' | wc -l)" -eq 8
+          test "$(find all-wheels/platforms -name '*.whl' | wc -l)" -eq 8
+          ls combined-variants/*.json
 
       - name: Upload variant wheels and index to OBS
+        if: github.event_name != 'pull_request'
         env:
           OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY_ID }}
           OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_ACCESS_KEY }}
@@ -591,6 +298,7 @@ jobs:
           EOF
 
       - name: Upload per-platform wheels to OBS
+        if: github.event_name != 'pull_request'
         env:
           OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY_ID }}
           OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_ACCESS_KEY }}

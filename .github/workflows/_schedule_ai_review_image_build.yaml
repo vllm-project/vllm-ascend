@@ -1,5 +1,9 @@
 name: 'Image build ai-review'
 on:
+  # Temporary runner validation for the migration PR.
+  pull_request:
+    paths:
+      - '.github/workflows/_schedule_ai_review_image_build.yaml'
   # No daily schedule: the image only carries Node + the dsh CLI and
   # changes deliberately, not on a clock. Editing the Dockerfile triggers a
   # rebuild; this workflow can also be dispatched manually.
@@ -22,7 +26,9 @@ jobs:
 
   build:
     name: vllm-ascend ai-review image build
-    runs-on: ubuntu-latest
+    runs-on: linux-amd64-cpu-4
+    container:
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
     - uses: actions/checkout@v7
       with:
@@ -39,14 +45,8 @@ jobs:
         flavor:
           latest=false
 
-    - name: Build - Set up QEMU
-      uses: docker/setup-qemu-action@v4
-
-    - name: Build - Set up Docker Buildx
-      uses: docker/setup-buildx-action@v4
-
     - name: Publish - Login to Quay Container Registry
-      if: ${{ github.repository_owner == 'vllm-project' }}
+      if: github.event_name != 'pull_request' && github.repository_owner == 'vllm-project'
       uses: docker/login-action@v4
       with:
         registry: quay.io
@@ -59,8 +59,10 @@ jobs:
         # ai-review only runs on the amd64 CPU pool
         platforms: 'linux/amd64'
         context: .
+        # TODO: Remove the mirror override once the image builders can reach Docker Hub.
+        build-contexts: ubuntu:22.04=docker-image://mirror.gcr.io/library/ubuntu:22.04
         file: .github/workflows/dockerfiles/Dockerfile.ai-review
-        push: true
+        push: ${{ github.event_name != 'pull_request' && github.repository_owner == 'vllm-project' }}
         labels: ${{ steps.meta.outputs.labels }}
         tags: ${{ steps.meta.outputs.tags }}
         provenance: false
