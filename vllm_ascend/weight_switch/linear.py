@@ -16,6 +16,7 @@
 #
 """Parallel-domain-agnostic full-weight switching for linear methods."""
 
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal
 
@@ -535,15 +536,26 @@ class WeightSwitchMixin:
 
         if state.handles:
             raise RuntimeError("Weight all-gather is still pending; wait before launching another one.")
-        for part in state.gather_parts.values():
-            _, handle = all_gather_async(
-                part.gather_input,
-                config.group,
-                output=part.gather_output,
-                async_op=async_op,
-            )
-            if handle is not None:
-                state.handles.append(handle)
+        try:
+            for part in state.gather_parts.values():
+                _, handle = all_gather_async(
+                    part.gather_input,
+                    config.group,
+                    output=part.gather_output,
+                    async_op=async_op,
+                )
+                if handle is not None:
+                    state.handles.append(handle)
+        except BaseException:
+            # A later launch can fail after an earlier async operation owns its output.
+            # Drain and clear those handles before exposing the original failure.
+            try:
+                if state.handles:
+                    with suppress(Exception):
+                        self.wait_weight_all_gather(state)
+            finally:
+                state.handles.clear()
+            raise
 
     @staticmethod
     def wait_weight_all_gather(state: WeightSwitchState) -> None:
