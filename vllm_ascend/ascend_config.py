@@ -910,8 +910,8 @@ class AscendConfig:
     pcp_decode_balance_flatten_guard_tau: float = Field(default=0.10, ge=0.0, allow_inf_nan=False, strict=True)
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
-    # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
-    # FULL graphs wait on descriptor-specific external events at consumers.
+    # Overlap Engram table lookups with model computation. For head-sharded
+    # tables, hashing and DP/TP exchanges stay on the main stream.
     # Default to overlap on A5 only; explicit settings override this policy.
     multistream_engram_overlap: bool = dataclasses.field(
         default_factory=lambda: (

@@ -514,9 +514,10 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     (`window_size: 1000` and `step_interval: 3000`) documented in the
     [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
 
-    `multistream_engram_overlap` uses an auxiliary NPU stream to overlap Engram
-    preparation (hash calculation, table lookups, and DP/TP exchanges) with
-    model computation.
+    `multistream_engram_overlap` runs Engram table lookups on an auxiliary
+    NPU stream while the model computes earlier layers. For head-sharded
+    tables, hashing and DP/TP exchanges run on the main stream. HIXL stages
+    remote reads before forward and uses external events for FULL replay.
 
     Prefill and Decode form separate DP groups on different servers, so both
     can use RPC port `12321`. Within each group, all ranks must use the same

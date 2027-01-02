@@ -333,6 +333,7 @@ def _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacte
 
     model = DeepseekV41Model.__new__(DeepseekV41Model)
     torch.nn.Module.__init__(model)
+    model.has_engram = False
     model.config = SimpleNamespace()
     model.hc_mult = 1
     model.use_sequence_parallel = False
@@ -362,8 +363,6 @@ def _forward_replay_model(model):
         torch.arange(4),
         None,
         inputs_embeds=torch.ones(4, 1),
-        engram_lookups={},
-        engram_mask=torch.empty(0, dtype=torch.bool),
     )
 
 

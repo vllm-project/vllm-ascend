@@ -16,27 +16,6 @@ from vllm_ascend.ops.triton import engram_lookback
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
-class EngramModel(torch.nn.Module):
-    token_lookback_depth = 3
-
-    def __init__(self):
-        super().__init__()
-        self.buffers_for_graph = {
-            "engram_lookups": {0: torch.zeros(8, 9)},
-            "engram_mask": torch.zeros(8, dtype=torch.bool),
-        }
-        self.prepare_engram_inputs = Mock(return_value=self.buffers_for_graph)
-
-    def prime_engram_v2_graph_inputs(self, num_tokens):
-        return self.buffers_for_graph
-
-    def prepare_engram_graph_inputs(self, num_tokens):
-        return self.buffers_for_graph
-
-    def forward(self, **kwargs):
-        return kwargs
-
-
 @pytest.fixture
 def state(monkeypatch, request):
     def init(self, config, model, encoder_cache, device):
@@ -50,7 +29,8 @@ def state(monkeypatch, request):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=getattr(request, "param", 1))
     )
-    return deepseek_v41.EngramModelState(config, EngramModel(), None, torch.device("cpu"))
+    model = SimpleNamespace(token_lookback_depth=3, model=SimpleNamespace(hixl_engram=None))
+    return deepseek_v41.EngramModelState(config, model, None, torch.device("cpu"))
 
 
 def batch():
@@ -66,7 +46,7 @@ def batch():
     )
 
 
-def test_history_preparation_defers_lookup_and_excludes_padding(state, monkeypatch):
+def test_history_preparation_excludes_padding(state, monkeypatch):
     # CPU-only CI uses a Triton stub without numeric helpers.
     monkeypatch.setattr(deepseek_v41, "triton", SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()))
     launch = Mock()
@@ -77,74 +57,38 @@ def test_history_preparation_defers_lookup_and_excludes_padding(state, monkeypat
         all_token_ids=SimpleNamespace(gpu=torch.arange(32).reshape(4, 8)),
         num_computed_tokens=SimpleNamespace(gpu=torch.tensor([5, 0, 2, 0])),
     )
-    inputs = state.prepare_inputs(batch(), reqs)
-    state.model.prepare_engram_inputs.assert_not_called()
+    step = batch()
+    inputs = state.prepare_inputs(step, reqs)
     assert inputs["lookback_token_ids"] is state.lookback_token_ids
     assert state.lookback_token_ids.shape == (4, 3)
     assert state.lookback_token_ids.dtype == torch.int32
     args, kwargs = launch.call_args
     assert args[0] is state.lookback_token_ids
-    assert args[2] is reqs.num_computed_tokens.gpu
-    assert args[3] is reqs.all_token_ids.gpu
-    assert args[5] == 2
+    assert args[2] is step.query_start_loc
+    assert args[3] is step.positions
+    assert args[4] is reqs.all_token_ids.gpu
+    assert args[6] == 2
     assert kwargs == {"DEPTH": 3, "BLOCK_DEPTH": 4}
 
-    # Eager model entry is inside the runner's forward context.
-    state.model(**inputs)
-    call = state.model.prepare_engram_inputs.call_args
-    assert call.kwargs["input_ids"].numel() == 3
-    assert call.kwargs["positions"].numel() == 3
-    assert call.kwargs["padded_tokens"] == 8
-    torch.testing.assert_close(call.kwargs["query_start_loc"], torch.tensor([0, 1, 3], dtype=torch.int32))
-    assert call.kwargs["lookback_token_ids"] is state.lookback_token_ids
-    assert "block_table" not in call.kwargs
-    # The eager hook consumes the pending preparation before any subsequent forward.
-    assert not state.has_pending_engram
-    state.model(**inputs)
-    state.model.prepare_engram_inputs.assert_called_once()
+    assert set(inputs) == {"lookback_token_ids"}
 
 
-def test_idle_rank_defers_collective_without_reading_request_history(state, monkeypatch):
-    from vllm_ascend.worker.v2 import aclgraph_utils as graph_mod
-
+def test_idle_rank_masks_all_tokens_without_reading_request_history(state, monkeypatch):
     kernel = Mock()
     monkeypatch.setattr(engram_lookback, "_gather_lookback_kernel", kernel)
     state.kvpp_is_dummy_run = True
     state.lookback_token_ids.fill_(42)
     inputs = state.prepare_inputs(batch(), None)
-    state.model.prepare_engram_inputs.assert_not_called()
     assert torch.all(state.lookback_token_ids == -1)
-    assert state.has_pending_engram
-    assert state._engram_inputs["force_dummy"] is True
-
-    parent_replay = Mock()
-
-    def replay(_self, model, model_inputs):
-        assert model_inputs["engram_mask"] is state.model.buffers_for_graph["engram_mask"]
-        parent_replay()
-
-    manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
-    manager.use_breakable_cg = True
-    manager.model_runner = SimpleNamespace(model_state=state, device_metadata=Mock())
-    monkeypatch.setattr(graph_mod.ModelCudaGraphManager, "run_pw_graph", replay)
-
-    manager.run_pw_graph(state.model, inputs)
-
-    state.model.prepare_engram_inputs.assert_called_once()
-    assert state.model.prepare_engram_inputs.call_args.kwargs["query_start_loc"] is None
-    assert state.model.prepare_engram_inputs.call_args.kwargs["force_dummy"] is True
-    assert not state.has_pending_engram
-    parent_replay.assert_called_once_with()
-    assert inputs["engram_mask"] is state.model.buffers_for_graph["engram_mask"]
+    assert set(inputs) == {"lookback_token_ids"}
 
 
-def test_capture_discards_pending_lookup_and_resets_history(state):
+def test_capture_resets_and_reuses_history(state):
     state.kvpp_is_dummy_run = True
-    state.prepare_inputs(batch(), None)
+    inputs = state.prepare_inputs(batch(), None)
     state.lookback_token_ids.fill_(42)
     result = state.prepare_dummy_inputs(2, 8)
-    state.model(**result)
-    state.model.prepare_engram_inputs.assert_not_called()
+    assert result["lookback_token_ids"] is inputs["lookback_token_ids"]
     assert torch.all(state.lookback_token_ids == -1)
     assert result["lookback_token_ids"] is state.lookback_token_ids
 
@@ -156,16 +100,12 @@ def test_model_selects_ascend_state():
     assert model.get_model_state_cls() is deepseek_v41.EngramModelState
 
 
-def test_eager_hook_forwards_lookup_events(state):
+def test_hixl_preparation_owns_lookup_events(state):
+    state.engram_model.hixl_engram = Mock()
     state.kvpp_is_dummy_run = True
-    events = {0: object()}
-    state.model.prepare_engram_inputs.return_value = dict(state.model.buffers_for_graph, engram_pending=events)
-    inputs = state.prepare_inputs(batch(), None)
-    result = state.model(**inputs)
-    assert result["engram_pending"] is events
-    assert not state.has_pending_engram
-    assert "engram_pending" not in state.model(**inputs)
-    state.model.prepare_engram_inputs.assert_called_once()
+    step = batch()
+    assert state.prepare_inputs(step, None) == {}
+    state.engram_model.hixl_engram.prepare.assert_called_once_with(step, state.lookback_token_ids, None, dummy=True)
 
 
 @pytest.mark.parametrize("state", [1, 2, 4], indirect=True)
@@ -201,7 +141,7 @@ def test_replay_metadata_follows_local_segments_and_preserves_global_history(sta
         expected = np.pad(expected, (0, local_capacity - mapping.size))
     torch.testing.assert_close(result["replay_start"], torch.from_numpy(expected))
     assert state._replay_start_np.tolist() == [11, 22, 33, 44]
-    assert state.lookback_token_ids.shape == (4, 3)
+    assert state.lookback_token_ids.shape == (local_capacity, 3)
 
 
 def test_full_graph_replay_metadata_is_padded_and_inactive_without_replay(monkeypatch):

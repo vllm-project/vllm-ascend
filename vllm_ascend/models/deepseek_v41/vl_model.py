@@ -260,46 +260,9 @@ class AscendDeepseekV41ForCausalLM(
         # length to the vocabulary embedding that performs PCP token exchange.
         self.language_model.model.embed_tokens.set_embedding_num_tokens_padded(num_tokens_padded)
 
-    def prepare_engram_graph_inputs(self, padded_tokens=None):
-        return self.language_model.prepare_engram_graph_inputs(padded_tokens)
-
     def get_model_state_cls(self):
         # The registry selects this wrapper even for text-only serving.
-        # MRV2 needs the language model's lookback history and graph events.
         return self.language_model.get_model_state_cls()
-
-    def prime_engram_v2_graph_inputs(self, padded_tokens):
-        return self.language_model.prime_engram_v2_graph_inputs(padded_tokens)
-
-    def retire_engram_lookups(self, *, reset_events=False):
-        self.language_model.retire_engram_lookups(reset_events=reset_events)
-
-    def prepare_engram_inputs(
-        self,
-        input_ids,
-        positions,
-        padded_tokens=None,
-        lookback_token_ids=None,
-        query_start_loc=None,
-        slot_mapping=None,
-        block_table=None,
-        *,
-        token_indices=None,
-        force_dummy=False,
-        cg_mode=None,
-    ):
-        return self.language_model.prepare_engram_inputs(
-            input_ids,
-            positions,
-            padded_tokens,
-            lookback_token_ids,
-            query_start_loc,
-            slot_mapping,
-            block_table,
-            token_indices=token_indices,
-            force_dummy=force_dummy,
-            cg_mode=cg_mode,
-        )
 
     @property
     def decoder_replay_layers(self):
@@ -309,10 +272,6 @@ class AscendDeepseekV41ForCausalLM(
     def token_lookback_depth(self) -> int:
         """What the runner sizes the prompt lookback buffer from."""
         return self.language_model.token_lookback_depth
-
-    @property
-    def supports_engram_graph_producer(self) -> bool:
-        return self.language_model.supports_engram_graph_producer
 
     def forward(
         self,
@@ -366,7 +325,3 @@ class AscendDeepseekV41ForCausalLM(
 
         loaded_language = self.language_model.load_weights(language_weights())
         return loaded_vision | {f"language_model.{name}" for name in loaded_language}
-
-    @property
-    def engram_cache_layer_name(self) -> str | None:
-        return self.language_model.engram_cache_layer_name

@@ -53,7 +53,7 @@ test_cases:
       - "--speculative-config"
       - '{"num_speculative_tokens": 5, "method": "dspark", "enforce_eager": true, "enable_adaptive_verification": false}'
       - "--compilation-config"
-      - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+      - '{"cudagraph_mode": "PIECEWISE"}'
       - "--async-scheduling"
       - "--additional-config"
       - '{"enable_cpu_binding": true, "enable_fused_mc2": 1, "enable_flashcomm1": true, "enable_shared_expert_dp": true}'

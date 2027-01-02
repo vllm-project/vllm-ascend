@@ -9,7 +9,7 @@ import socket
 import sys
 import threading
 import types
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -509,9 +509,11 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
         and n.items[0].context_expr.func.id == "ExitStack"
     )
     tree = ast.fix_missing_locations(ast.Module(body=[block], type_ignores=[]))
-    swa = object()
+    swa = types.SimpleNamespace(prefix="swa")
     attn = types.SimpleNamespace(dsa_attn=types.SimpleNamespace(swa_cache_layer=swa))
-    layer = types.SimpleNamespace(engram=types.SimpleNamespace(embed_tokens=None), self_attn=attn)
+    layer = types.SimpleNamespace(
+        engram=types.SimpleNamespace(embed_tokens=None, init_staging=lambda *args: None), self_attn=attn
+    )
     model_obj = types.SimpleNamespace(
         engram_layout=types.SimpleNamespace(primes=[[[32]]]),
         engram_weight_root="unused",
@@ -532,6 +534,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     context: dict[str, object] = {}
     vc = types.SimpleNamespace(
         additional_config={},
+        model_config=types.SimpleNamespace(enable_sleep_mode=False),
         load_config=types.SimpleNamespace(load_format="real"),
         quant_config=object(),
         scheduler_config=types.SimpleNamespace(max_num_batched_tokens=64),
@@ -542,6 +545,8 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     embedding_options = []
 
     class Embedding:
+        edp_row_sharded = False
+
         def __init__(self, *args, **kwargs):
             embedding_options.append(kwargs)
 
@@ -550,6 +555,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
 
     ns = dict(
         ExitStack=ExitStack,
+        nullcontext=nullcontext,
         self=model_obj,
         config=config,
         vllm_config=vc,
@@ -572,14 +578,14 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
         EngramSharedInitError=type("EngramSharedInitError", (RuntimeError,), {}),
         get_rotation_path=lambda _: "rotation",
         load_engram_rotation_block=lambda *args: rotation,
-        create_engram_hash_state=lambda *args, **kwargs: "hash",
+        AscendNgramHashState=lambda *args: types.SimpleNamespace(register_hash_warmup=lambda **kw: None),
         make_decoder_replay=lambda *args: replay,
         prefix="model",
         rollback_shared_engram=lambda fn: fn(),
     )
     exec(compile(tree, str(path), "exec"), ns)
     torch.testing.assert_close(model_obj.engram_rotation, rotation)
-    assert model_obj.engram_hash == "hash" and model_obj.decoder_replay_layers is replay
+    assert model_obj.engram_swa_prefix == "swa" and model_obj.decoder_replay_layers is replay
     assert context == {}
     assert len(embedding_options) == 1
     options = embedding_options[0]

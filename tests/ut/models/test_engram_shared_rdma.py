@@ -64,9 +64,13 @@ def test_gathered_layer_slice_preserves_row_stride(rdma, remote):
     cls = next(
         node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "AscendParallelEngramEmbedding"
     )
-    method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "embed_gathered")
+    methods: list[ast.stmt] = [
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name in {"embed_gathered", "gather_rows"}
+    ]
     namespace = {"torch": torch}
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"), namespace)
     indices = torch.arange(24).reshape(4, 2, 3)[:, 1, :]
     assert not indices.is_contiguous()
     cpu_ids = indices.clone() if remote else None
@@ -78,6 +82,7 @@ def test_gathered_layer_slice_preserves_row_stride(rdma, remote):
         out.copy_(received.unsqueeze(-1))
 
     embedding = SimpleNamespace(part_n_hash_cols=3, dim=1, n_hash_cols=3, dp_size=1, tp_size=1, lookup=lookup)
+    embedding.gather_rows = namespace["gather_rows"].__get__(embedding)
     actual = namespace["embed_gathered"](embedding, indices, 4, cpu_ids=cpu_ids)
     torch.testing.assert_close(actual.float(), indices.unsqueeze(-1).float())
 

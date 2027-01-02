@@ -1340,6 +1340,11 @@ class FlashModelState(AscendModelState):
             )
         return metadata
 
+    def prepare_dummy_inputs(self, num_reqs, num_tokens):
+        inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
+        inputs.update(self.prepare_engram_dummy_inputs(num_reqs, num_tokens))
+        return inputs
+
     def prepare_engram_dummy_inputs(self, num_reqs, num_tokens):
         if self._graph_hashes is None:
             return {}
@@ -1368,9 +1373,10 @@ class FlashModelState(AscendModelState):
 
     def prepare_inputs(self, input_batch, req_states):
         if not self._can_fuse_rope_hash(input_batch):
-            return super().prepare_inputs(input_batch, req_states)
-        # Parent prepare_inputs performs only RoPE preparation followed by the
-        # Engram hook. Compute both here before either result is consumed.
+            inputs = super().prepare_inputs(input_batch, req_states)
+            inputs.update(self.prepare_engram_inputs(input_batch, req_states))
+            return inputs
+        # Prepare both RoPE and Engram in the fused kernel.
         model_inputs = self.prepare_engram_inputs(input_batch, req_states, rope_state=self.rope_state)
         model_inputs["positions"] = self.rope_state.get_positions(input_batch.num_tokens_after_padding)
         return model_inputs

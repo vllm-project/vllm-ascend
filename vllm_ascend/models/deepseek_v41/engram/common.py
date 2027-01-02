@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Gating and token-eligibility helpers for the Ascend Engram port.
-
-The bucket layout and the hashing itself come from upstream, so a checkpoint
-lands on the same rows here as it does on the accelerators upstream supports;
-the Ascend token history lives in ``hash_state`` next to the SWA slot cache,
-which is where upstream keeps it too.
-"""
+"""Gating and token eligibility for Ascend Engram."""
 
 from functools import lru_cache
 from pathlib import Path
@@ -104,15 +98,6 @@ def engram_enabled(text_config) -> bool:
     """Whether the checkpoint declares Engram n-gram layers."""
 
     return bool(getattr(text_config, "engram_layer_ids", None))
-
-
-def valid_engram_token_mask(
-    input_ids: torch.Tensor,
-    image_token_id: int,
-    image_pad_token_id: int,
-) -> torch.Tensor:
-    """Exclude the complete V4.1 image region from n-gram history."""
-    return (input_ids != image_token_id) & (input_ids != image_pad_token_id)
 
 
 def engram_gate(

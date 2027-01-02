@@ -969,6 +969,7 @@ def test_v41_target_emits_input_residual_for_selected_aux_layers():
 
     model = DeepseekV41Model.__new__(DeepseekV41Model)
     torch.nn.Module.__init__(model)
+    model.has_engram = False
     model.config = SimpleNamespace()
     model.decoder_replay_layers = None
     model.hc_mult = 2
@@ -1007,8 +1008,6 @@ def test_v41_target_emits_input_residual_for_selected_aux_layers():
             ids,
             torch.tensor([0, 1]),
             None,
-            engram_lookups={},
-            engram_mask=torch.empty(0, dtype=torch.bool),
         )
     embedded = model.embed_tokens(ids)
     torch.testing.assert_close(output, embedded + 3)

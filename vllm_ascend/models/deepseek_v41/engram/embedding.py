@@ -800,6 +800,10 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 self.lookup(gathered, out)
             else:
                 self.lookup(gathered, out, cpu_ids=cpu_ids)
+        return self.gather_rows(out, num_tokens)
+
+    def gather_rows(self, out: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        """Restore local tokens and checkpoint head order after lookup."""
         if self.dp_size > 1:
             out = exchange_engram_rows(out, num_tokens)
         else:
