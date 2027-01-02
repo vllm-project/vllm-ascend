@@ -12,7 +12,7 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _core
 
 from vllm_ascend.hisparse.backend import initialize_worker_dma
-from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
+from vllm_ascend.hisparse.host_pool import A2SharedHostRegion, AscendHiSparseOffloadManager, uses_memfabric_pd
 
 
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
@@ -111,7 +111,11 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
 
     def _copy_pages(self, transfers):
         mapping = None
-        if self.shared_host_region is not None and not self.is_host_writer:
+        if (
+            self.shared_host_region is not None
+            and not isinstance(self.shared_host_region, A2SharedHostRegion)
+            and not self.is_host_writer
+        ):
             mapping = self.shared_host_region.base_tensor._hisparse_registration
         with self.backend.host_to_device_dma(mapping):
             super()._restore_pages(transfers)

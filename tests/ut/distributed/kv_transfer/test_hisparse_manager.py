@@ -86,6 +86,7 @@ def test_registered_connector_factory_does_not_replace_core_methods(monkeypatch)
 def test_manager_shared_source_retains_one_backing(monkeypatch, tp_size, rank):
     import vllm.distributed as distributed
 
+    from vllm_ascend.device import device_config
     from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
 
     backing = torch.full((256,), -1, dtype=torch.int8)
@@ -101,6 +102,7 @@ def test_manager_shared_source_retains_one_backing(monkeypatch, tp_size, rank):
 
     monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", allocate)
     monkeypatch.setattr(distributed, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(device_config, "get_ascend_device_type", lambda: device_config.AscendDeviceType.A3)
     manager = AscendHiSparseOffloadManager(64, shared=tp_size > 1)
     assert manager.shared_region is (region if tp_size > 1 else None)
     assert manager.is_host_writer is (rank == 0)
@@ -151,6 +153,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
     from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+    from vllm_ascend.device import device_config
     from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
     from vllm_ascend.platform import NPUPlatform
 
@@ -228,6 +231,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     mte = Mock(side_effect=allocate_shared)
     monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", mte)
     monkeypatch.setattr(host_pool, "allocate_mapped_host", allocate_private)
+    monkeypatch.setattr(device_config, "get_ascend_device_type", lambda: device_config.AscendDeviceType.A3)
     monkeypatch.setattr(runtime, "check_hisparse_host_memory", lambda size: None)
     monkeypatch.setattr(distributed, "get_tp_group", lambda: tp_group)
     monkeypatch.setattr(runtime.HiSparseHostPool, "allocate", runtime.HiSparseHostPool.allocate)
