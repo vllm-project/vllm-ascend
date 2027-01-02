@@ -1,0 +1,8 @@
+pr: 28314
+entries:
+  - category: feature
+    text: >-
+      With a DICE-enabled vLLM build, you can set `draft_sample_method="dice"`
+      in `--speculative-config` for single-chain DSpark and DFlash on Ascend.
+      Keep `rejection_sample_method="standard"` and entropy verification disabled.
+      The default draft sampling method is unchanged.

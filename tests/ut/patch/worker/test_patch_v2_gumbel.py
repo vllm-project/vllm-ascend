@@ -18,6 +18,29 @@ from vllm.v1.worker.gpu.spec_decode.dspark import speculator as dspark_speculato
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 
 
+@pytest.mark.parametrize("reduced", [False, True])
+def test_dice_uses_target_stream_before_draft_temperature(monkeypatch, reduced):
+    from vllm_ascend.worker.v2.sample import gumbel
+
+    draw = MagicMock(return_value=torch.tensor([1]))
+    monkeypatch.setattr(gumbel, "gumbel_sample", draw)
+    logits = torch.tensor([[1.25, 1.5, -1.5]], dtype=torch.bfloat16)
+    bias = torch.tensor([[0.01, 4.0, 0.0]])
+    ids = torch.tensor([3, 9, 7]) if reduced else None
+    mapping, temp, seeds, pos = torch.tensor([0]), torch.tensor([0.4]), torch.tensor([7]), torch.tensor([12])
+    sampled = gumbel.sample_dice_draft(
+        logits, mapping, temp, seeds, pos, use_fp64=False, noise_token_ids=ids, bias=bias
+    )
+    assert sampled is draw.return_value
+    draw.assert_called_once()
+    args, kwargs = draw.call_args
+    torch.testing.assert_close(args[0], (logits.float() + bias).to(logits.dtype), rtol=0, atol=0)
+    assert args[1:] == (mapping, temp, seeds, pos)
+    assert kwargs["apply_temperature"] is True
+    assert kwargs["is_drafting"] is False
+    assert kwargs["noise_token_ids"] is ids
+
+
 def test_dspark_sample_logits_is_not_patched():
     # The upstream sampler must stay untouched: tests build a DraftLogitsCache
     # instead of relying on an Ascend compatibility shim for raw tensors.
