@@ -141,6 +141,23 @@ class TestDeviceInfo(unittest.TestCase):
         )
 
     @patch("vllm_ascend.cpu_binding.execute_command")
+    def test_get_npu_map_info_handles_empty_or_malformed_output(self, mock_execute_command):
+        for name, output in (
+            ("empty", ""),
+            ("missing_header", "Error: npu-smi failed\n"),
+        ):
+            with self.subTest(case=name):
+                mock_execute_command.return_value = (output, 1)
+                with self.assertRaises(RuntimeError):
+                    self.device_info.get_npu_map_info()
+
+        mock_execute_command.return_value = (
+            "NPU ID  Chip ID  Chip Logic ID  Chip Name\ntruncated\n0 0 0 Ascend\n",
+            0,
+        )
+        self.assertEqual(self.device_info.get_npu_map_info(), {"0": {"0": "0"}})
+
+    @patch("vllm_ascend.cpu_binding.execute_command")
     def test_get_running_npus(self, mock_execute_command):
         mock_execute_command.side_effect = [
             ("| NPU Chip | Process id |\n| 0 1 | 1236 | vllm | 56000 |", 0),
