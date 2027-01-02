@@ -1073,7 +1073,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return []
         if not getattr(self.m_store, "requires_exists_before_put", True):
             return keys
-        exists = getattr(self.m_store, "exists", None)
+        # Prefer the save-time probe so lease-free backends (e.g. Mooncake
+        # batch_probe_key) do not grant read leases during save dedup.
+        exists = (
+            self.m_store.exists_for_save
+            if callable(getattr(type(self.m_store), "exists_for_save", None))
+            else getattr(self.m_store, "exists", None)
+        )
         if not callable(exists):
             exists = getattr(self.m_store, "batch_is_exist", None)
         if not callable(exists):
@@ -1293,7 +1299,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if not keys:
             return set()
         unique_keys = list(dict.fromkeys(keys))
-        return set(self._probe_pool_missing_keys(unique_keys, self.m_store.batch_is_exist, "Pool"))
+        # Lease-free save probe when the backend provides one.
+        exists = (
+            self.m_store.exists_for_save
+            if callable(getattr(type(self.m_store), "exists_for_save", None))
+            else self.m_store.batch_is_exist
+        )
+        return set(self._probe_pool_missing_keys(unique_keys, exists, "Pool"))
 
     def _build_shared_save_data(self) -> dict[int, SharedBlockData]:
         """Build shared block data once and attach to all layer save tasks.

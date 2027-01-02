@@ -566,6 +566,28 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.m_store.batch_put_start.assert_called_once_with(["model@6831@0", "model@6832@0"], [60, 60])
         self.assertEqual(request.transfer.save_block_keys, [None, "model@6831@0", "model@6832@0"])
 
+    def test_layerwise_save_filters_use_mooncake_exists_for_save(self):
+        states = {"committed": 1, "absent": 0, "failed": -1}
+        for entry in ("_filter_pool_existing_keys", "_pool_keys_missing"):
+            with self.subTest(entry=entry):
+                worker = self._make_worker()
+                backend = mooncake_backend.MooncakeBackend.__new__(mooncake_backend.MooncakeBackend)
+                backend._lazy_init = False
+                backend._store_initialized = True
+                backend._store_init_lock = threading.Lock()
+                backend._prefetch_conf = mooncake_backend.SsdPrefetchConf(
+                    enabled=True, options=object(), knobs={}, use_dict_setup=False
+                )
+                backend.store = MagicMock()
+                backend.store.batch_probe_key.side_effect = lambda keys: [states[key] for key in keys]
+                worker.m_store = backend
+
+                missing = getattr(worker, entry)(["committed", "absent", "failed"])
+
+                self.assertEqual(set(missing), {"absent", "failed"})
+                backend.store.batch_probe_key.assert_called_once_with(["committed", "absent", "failed"])
+                backend.store.batch_is_exist.assert_not_called()
+
     def test_full_remote_hit_loads_last_block_even_when_vllm_keeps_one_token(self):
         worker = self._make_worker()
         request = ReqMeta(
