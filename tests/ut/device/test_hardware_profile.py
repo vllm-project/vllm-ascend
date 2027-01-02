@@ -60,6 +60,7 @@ _STANDARD_CAPABILITIES = frozenset(
 _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A2: _STANDARD_CAPABILITIES
     | {
+        HardwareCapability.TRITON_BI_DSA,
         HardwareCapability.CANN_MEGAMOE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.NATIVE_INT8_SPARSE,
@@ -76,6 +77,7 @@ _EXPECTED_CAPABILITIES = {
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {
+        HardwareCapability.TRITON_BI_DSA,
         HardwareCapability.GMM1_SITU_QUANT_MSD,
         HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW,
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
@@ -194,6 +196,12 @@ _EXPECTED_WEIGHT_FORMATS = {
     AscendDeviceType._310P: _STANDARD_WEIGHT_FORMATS,
     AscendDeviceType.A5: _FP8_WEIGHT_FORMATS,
 }
+
+
+@pytest.mark.parametrize("device", list(AscendDeviceType))
+def test_bi_dsa_rejection(device):
+    profile = get_hardware_profile(device)
+    assert (profile.bi_dsa_unsupported_reason is not None) == (device == AscendDeviceType.A5)
 
 
 @pytest.mark.parametrize(
