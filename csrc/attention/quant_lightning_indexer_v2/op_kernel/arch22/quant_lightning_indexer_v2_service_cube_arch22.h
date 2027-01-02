@@ -24,6 +24,11 @@
 
 namespace QLIV2Kernel {
 using namespace QLIV2Common;
+struct S2BlockDesc {
+    uint16_t gmOff;
+    uint16_t realSize;
+};
+
 struct MmInfo {
     int64_t s2L0LoopId;
     int64_t s1gL0LoopId;
@@ -46,6 +51,10 @@ public:
     __aicore__ inline void AllocEventID();
     __aicore__ inline void FreeEventID();
     __aicore__ inline void ComputeMm1(const QLIV2Common::RunInfo& runInfo);
+    __aicore__ inline void InitMode2BitmapGm(const GlobalTensor<int32_t>& mode2BitmapGm, bool enabled);
+    __aicore__ inline void SyncMode2Bitmap(uint32_t bitmapSlot);
+    __aicore__ inline bool ShouldSkipMode2Tile(uint32_t bitmapSlot, uint32_t s2Idx);
+    __aicore__ inline uint16_t GetMode2SubMask(uint32_t bitmapSlot, uint32_t s2Idx);
     // D3b（B1+B2 冒烟版）：候选驱动 per-token M=32 QK —— K 源为 AIV gather 的 GM staging，
     // 结果写候选分数区（256/tile）。**未接 ring 握手**：仅验证 cube 结构与形状，不参与最终输出。
     __aicore__ inline void InitCandMm1Tensor(const GlobalTensor<int8_t>& stagingKeyGm,
@@ -140,6 +149,11 @@ private:
     GlobalTensor<Q_T> queryGm_;
     GlobalTensor<half> weightGm_;
     GlobalTensor<float> mm1ResGm_;
+    GlobalTensor<int32_t> mode2BitmapGm_;
+    bool mode2BitmapValid_ = false;
+    bool mode2SkipEnable_[2] = {false, false};
+    const S2BlockDesc* curBlks_ = nullptr;
+    int64_t curBlkCnt_ = 0;
     // D3b: 候选驱动（K staging / 候选分数区 / 当前 tile 的基址与 W 行偏移）
     GlobalTensor<int8_t> candStagingKeyGm_;
     GlobalTensor<float> candScoreGm_;
@@ -225,6 +239,57 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::InitMm1GlobalTensor(const GlobalTens
 }
 
 template <typename QLIV2T>
+__aicore__ inline void QLIV2Matmul<QLIV2T>::InitMode2BitmapGm(const GlobalTensor<int32_t>& mode2BitmapGm, bool enabled)
+{
+    mode2BitmapGm_ = mode2BitmapGm;
+    mode2BitmapValid_ = enabled;
+}
+
+template <typename QLIV2T>
+__aicore__ inline void QLIV2Matmul<QLIV2T>::SyncMode2Bitmap(uint32_t bitmapSlot)
+{
+    if (!mode2BitmapValid_) {
+        mode2SkipEnable_[bitmapSlot] = false;
+        return;
+    }
+    uint32_t base0 = (bitmapSlot * 2U) * ConstInfo::MODE2_BITMAP_STRIDE_I32;
+    uint32_t base1 = (bitmapSlot * 2U + 1U) * ConstInfo::MODE2_BITMAP_STRIDE_I32;
+    AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::ENTIRE_DATA_CACHE, AscendC::DcciDst::CACHELINE_OUT>(
+        mode2BitmapGm_[base0]);
+    mode2SkipEnable_[bitmapSlot] =
+        (mode2BitmapGm_.GetValue(base0) != 0) && (mode2BitmapGm_.GetValue(base1) != 0);
+}
+
+template <typename QLIV2T>
+__aicore__ inline bool QLIV2Matmul<QLIV2T>::ShouldSkipMode2Tile(uint32_t bitmapSlot, uint32_t s2Idx)
+{
+    if (!mode2SkipEnable_[bitmapSlot] || s2Idx >= ConstInfo::MODE2_MAX_TILES) {
+        return false;
+    }
+    uint32_t off = ConstInfo::MODE2_BITMAP_DATA_OFF + (s2Idx >> 1);
+    uint32_t base0 = (bitmapSlot * 2U) * ConstInfo::MODE2_BITMAP_STRIDE_I32;
+    uint32_t base1 = (bitmapSlot * 2U + 1U) * ConstInfo::MODE2_BITMAP_STRIDE_I32;
+    uint32_t packed = static_cast<uint32_t>(mode2BitmapGm_.GetValue(base0 + off)) |
+                      static_cast<uint32_t>(mode2BitmapGm_.GetValue(base1 + off));
+    uint16_t subMask = static_cast<uint16_t>((packed >> ((s2Idx & 1U) << 4)) & 0xFFFFU);
+    return subMask == 0U;
+}
+
+template <typename QLIV2T>
+__aicore__ inline uint16_t QLIV2Matmul<QLIV2T>::GetMode2SubMask(uint32_t bitmapSlot, uint32_t s2Idx)
+{
+    if (!mode2SkipEnable_[bitmapSlot] || s2Idx >= ConstInfo::MODE2_MAX_TILES) {
+        return 0xFFFFU;
+    }
+    uint32_t off = ConstInfo::MODE2_BITMAP_DATA_OFF + (s2Idx >> 1);
+    uint32_t base0 = (bitmapSlot * 2U) * ConstInfo::MODE2_BITMAP_STRIDE_I32;
+    uint32_t base1 = (bitmapSlot * 2U + 1U) * ConstInfo::MODE2_BITMAP_STRIDE_I32;
+    uint32_t packed = static_cast<uint32_t>(mode2BitmapGm_.GetValue(base0 + off)) |
+                      static_cast<uint32_t>(mode2BitmapGm_.GetValue(base1 + off));
+    return static_cast<uint16_t>((packed >> ((s2Idx & 1U) << 4)) & 0xFFFFU);
+}
+
+template <typename QLIV2T>
 __aicore__ inline void QLIV2Matmul<QLIV2T>::ProcessWs(uint64_t s1gL0RealSize, uint64_t s1gL1Offset, uint64_t sL1SlotIdx,
                                                       const MmInfo& mmInfo, const QLIV2Common::RunInfo& runInfo)
 {
@@ -249,7 +314,7 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::ProcessWs(uint64_t s1gL0RealSize, ui
     }
 
     FixpResToGm(s1gL0RealSize / constInfo_.gSize, mmInfo.s2L0RealSize, s1gL1Offset / constInfo_.gSize,
-                mmInfo.s2L0LoopId * S2_BASIC_BLOCK_L0, runInfo);
+                mmInfo.s2GmOffset, runInfo);
     SetFlag<HardEvent::FIX_M>(FIX_M_EVENT + (l0cBufIdx_ & (DOUBLE_BUF_NUM - 1)));
     l0cBufIdx_++;
 }
@@ -286,10 +351,9 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::ProcessQk(uint64_t s1gL0RealSize, ui
             WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT + curKIdx);
             const uint64_t s2Tail =
                 runInfo.s2Idx * constInfo_.s2BaseSize + static_cast<uint64_t>(runInfo.actualSingleProcessSInnerSize);
-            prefetchNextK =
-                mmInfo.s2L0RealSize == S2_BASIC_BLOCK_L0 &&
-                ((myGmOffsetK % constInfo_.kCacheBlockSize) + 2 * S2_BASIC_BLOCK_L0 <= constInfo_.kCacheBlockSize) &&
-                (myGmOffsetK + 2 * S2_BASIC_BLOCK_L0 <= s2Tail);
+            prefetchNextK = (curBlks_ != nullptr)
+                                ? (mmInfo.s2L0LoopId + 1 < curBlkCnt_)
+                                : (mmInfo.s2L0RealSize == S2_BASIC_BLOCK_L0 && myGmOffsetK + S2_BASIC_BLOCK_L0 < s2Tail);
             }
         } else {
             WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + curKIdx);
@@ -328,7 +392,16 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::ProcessQk(uint64_t s1gL0RealSize, ui
             if (prefetchNextK) {
                 const uint64_t nextKIdx = keyL1BufIdx_ & (DOUBLE_BUF_NUM - 1);
                 WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + nextKIdx);
-                KeyNd2NzForPA(S2_BASIC_BLOCK_L0, myGmOffsetK + S2_BASIC_BLOCK_L0, runInfo, nextKIdx);
+                if (curBlks_ != nullptr) {
+                    const S2BlockDesc& nb = curBlks_[mmInfo.s2L0LoopId + 1];
+                    KeyNd2NzForPA(nb.realSize, runInfo.s2Idx * constInfo_.s2BaseSize + nb.gmOff, runInfo, nextKIdx);
+                } else {
+                    const uint64_t nextOff = myGmOffsetK + S2_BASIC_BLOCK_L0;
+                    const uint64_t s2Tail2 = runInfo.s2Idx * constInfo_.s2BaseSize +
+                                             static_cast<uint64_t>(runInfo.actualSingleProcessSInnerSize);
+                    const uint64_t nextSz = (nextOff + S2_BASIC_BLOCK_L0 > s2Tail2) ? (s2Tail2 - nextOff) : S2_BASIC_BLOCK_L0;
+                    KeyNd2NzForPA(nextSz, nextOff, runInfo, nextKIdx);
+                }
                 SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT + nextKIdx);
                 kPrefetched_ = true;
             }
@@ -363,11 +436,17 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::CalcMmInfo(MmInfo& mmInfo, uint64_t 
     }
 
     if (mmInfo.s1gL0LoopId == 0) {
-        mmInfo.s2GmOffset = mmInfo.s2L0LoopId * S2_BASIC_BLOCK_L0;
-        mmInfo.s2L0RealSize = mmInfo.s2GmOffset + S2_BASIC_BLOCK_L0 > runInfo.actualSingleProcessSInnerSize ?
-                                  runInfo.actualSingleProcessSInnerSize - mmInfo.s2GmOffset :
-                                  S2_BASIC_BLOCK_L0;
+        if (curBlks_ != nullptr) {
+            mmInfo.s2GmOffset = curBlks_[mmInfo.s2L0LoopId].gmOff;
+            mmInfo.s2L0RealSize = curBlks_[mmInfo.s2L0LoopId].realSize;
+        } else {
+            mmInfo.s2GmOffset = mmInfo.s2L0LoopId * S2_BASIC_BLOCK_L0;
+            mmInfo.s2L0RealSize = mmInfo.s2GmOffset + S2_BASIC_BLOCK_L0 > runInfo.actualSingleProcessSInnerSize ?
+                                      runInfo.actualSingleProcessSInnerSize - mmInfo.s2GmOffset :
+                                      S2_BASIC_BLOCK_L0;
+        }
     } else {
+        mmInfo.s2GmOffset = lastMmInfo.s2GmOffset;
         mmInfo.s2L0RealSize = lastMmInfo.s2L0RealSize;
     }
 }
@@ -381,11 +460,51 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::ComputeMm1(const QLIV2Common::RunInf
         WeightDmaCopy(runInfo.actMBaseSize, runInfo);
     }
     int64_t loopIdx = 0;
-    int64_t s2L0LoopCnt = CeilDiv(runInfo.actualSingleProcessSInnerSize, S2_BASIC_BLOCK_L0); // 2048取128
     int64_t s1L0LoopCnt = CeilDiv(runInfo.actMBaseSize, S1G_BASIC_BLOCK_L0);                 // 256取128
     int64_t s1gL1Offset[2] = {0, static_cast<int64_t>(S1G_BASIC_BLOCK_L0)};
     int64_t s1gL0RealSize[2] = {s1L0LoopCnt > 1 ? static_cast<int64_t>(S1G_BASIC_BLOCK_L0) : runInfo.actMBaseSize,
                                 runInfo.actMBaseSize - s1gL1Offset[1]};
+    S2BlockDesc blks[16];
+    int64_t s2L0LoopCnt = CeilDiv(runInfo.actualSingleProcessSInnerSize, S2_BASIC_BLOCK_L0);
+    curBlks_ = nullptr;
+    curBlkCnt_ = 0;
+    if (!candMode_ && runInfo.activeSubMask != 0xFFFFU) {
+        uint32_t actS2 = runInfo.actualSingleProcessSInnerSize;
+        uint16_t mask = runInfo.activeSubMask;
+        int64_t blkCnt = 0;
+        if (mask != 0U) {
+            for (uint32_t sub = 0; sub < 16U; sub++) {
+                uint32_t off = sub << 7;
+                if (off >= actS2 || blkCnt >= 16) break;
+                if ((static_cast<uint32_t>(mask) >> sub) & 1U) {
+                    uint32_t sz = (off + 128U > actS2) ? (actS2 - off) : 128U;
+                    blks[blkCnt].gmOff = static_cast<uint16_t>(off);
+                    blks[blkCnt].realSize = static_cast<uint16_t>(sz);
+                    blkCnt++;
+                }
+            }
+        }
+        if (blkCnt == 0) {
+            if (runInfo.isFirstS2InnerLoop) {
+                WaitFlag<HardEvent::M_MTE1>(PIN_MTE1_EVENT);
+                LoadAllWeightRowsToL0a();
+                for (int64_t qi = 0; qi < s1L0LoopCnt; qi++) {
+                    LoadQueryToL0a(s1gL1Offset[qi], runInfo.actMBaseSize, s1gL0RealSize[qi], Q_SLOT_BASE + qi);
+                }
+                curBlks_ = nullptr;
+                curBlkCnt_ = 0;
+                SetFlag<HardEvent::M_MTE1>(PIN_MTE1_EVENT);
+            }
+            if (runInfo.isLastS2InnerLoop) {
+                SetFlag<HardEvent::MTE1_MTE2>(QW_MTE1_MTE2_EVENT + (qwL1Mte2BufIdx_ & (DOUBLE_BUF_NUM - 1)));
+                qwL1Mte2BufIdx_++;
+            }
+            return;
+        }
+        curBlks_ = blks;
+        curBlkCnt_ = blkCnt;
+        s2L0LoopCnt = blkCnt;
+    }
     MmInfo mmInfo[2];
     CalcMmInfo(mmInfo[loopIdx & 1], loopIdx, s1L0LoopCnt, mmInfo[(loopIdx + 1) & 1], runInfo);
 
@@ -464,6 +583,23 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::KeyNd2NzForPA(uint64_t s2L1RealSize,
                              static_cast<uint64_t>(constInfo_.keyStride0) :
                              static_cast<uint64_t>(constInfo_.kCacheBlockSize) * constInfo_.kHeadNum *
                                  constInfo_.headDim;
+    uint64_t s2Align16 = (s2L1RealSize + 15ULL) & ~15ULL;
+    if (constInfo_.kCacheBlockSize == 128U && (s2GmOffset & 127ULL) == 0ULL) {
+        uint64_t s2BlkId0 = s2GmOffset >> 7;
+        uint64_t keyOff0 = static_cast<uint64_t>(
+            blkTableGm_.GetValue(static_cast<uint64_t>(runInfo.bIdx) * constInfo_.maxBlockNumPerBatch + s2BlkId0)) * blkStride;
+        Nd2NzParams nd2nzPara;
+        nd2nzPara.ndNum = 1;
+        nd2nzPara.nValue = s2L1RealSize;
+        nd2nzPara.dValue = constInfo_.headDim;
+        nd2nzPara.srcDValue = constInfo_.headDim;
+        nd2nzPara.dstNzC0Stride = s2Align16;
+        nd2nzPara.dstNzNStride = 1;
+        nd2nzPara.srcNdMatrixStride = 0;
+        nd2nzPara.dstNzMatrixStride = 0;
+        DataCopy(keyL1_[dstSlot * KEY_BUFFER_OFFSET], keyGm_[keyOff0], nd2nzPara);
+        return;
+    }
     while (s2L1Offset < s2L1RealSize) {
         uint64_t s2BlkId = (s2L1Offset + s2GmOffset) / constInfo_.kCacheBlockSize;
         uint64_t s2BlkOffset = (s2L1Offset + s2GmOffset) % constInfo_.kCacheBlockSize;
