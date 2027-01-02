@@ -113,6 +113,13 @@ def prepare_lora_indices(
         lora_context.split_lora_indices = token_indices
 
 
+def _permute_lora_indices(indices: torch.Tensor, reversed_permutation_mapping: torch.Tensor) -> torch.Tensor:
+    # AllToAll dispatch keeps every routed row. The reverse map already gives
+    # the destination of each slot, so there is no need to sort it for a gather.
+    destinations = reversed_permutation_mapping.reshape(-1).to(device=indices.device, dtype=torch.long)
+    return indices.new_empty(destinations.shape).scatter_(0, destinations, indices)
+
+
 def preprocess_lora_indices(
     lora_context,
     *,
@@ -133,8 +140,7 @@ def preprocess_lora_indices(
     if split_indices is None:
         return
     expanded = split_indices.repeat_interleave(topk_ids.shape[1])
-    permutation = torch.argsort(reversed_permutation_mapping.reshape(-1).long())
-    lora_context.permuted_lora_indices = expanded[permutation]
+    lora_context.permuted_lora_indices = _permute_lora_indices(expanded, reversed_permutation_mapping)
 
 
 def postprocess_lora_indices(
@@ -155,8 +161,7 @@ def postprocess_lora_indices(
     exchanged = getattr(lora_context, "exchanged_lora_indices", None)
     if exchanged is None:
         return
-    permutation = torch.argsort(reversed_permutation_mapping.reshape(-1).long())
-    lora_context.exchanged_lora_indices = exchanged[permutation]
+    lora_context.exchanged_lora_indices = _permute_lora_indices(exchanged, reversed_permutation_mapping)
 
 
 def all2all_lora_indices(
