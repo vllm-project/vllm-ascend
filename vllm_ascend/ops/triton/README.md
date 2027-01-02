@@ -82,6 +82,7 @@ calls shared normalization, activation and attention-gate operators directly.
 
 | Module | Functional area |
 | --- | --- |
+| [strided_page_copy.py](strided_page_copy.py) | Selected BF16/FP32 cache-page snapshots; [operator contract and experimental evidence](docs/strided_page_copy.md) |
 | [mistral/mla_q.py](mistral/mla_q.py) | Mistral MLA query preparation; [operator document](docs/mistral_mla_q.md) |
 | [mistral/mla_k_rope.py](mistral/mla_k_rope.py) | Mistral MLA key RoPE; [operator document](docs/mistral_mla_k_rope.md) |
 | [mistral/indexer_q.py](mistral/indexer_q.py) | Mistral Indexer query/weight preparation; [operator document](docs/mistral_indexer_q.md) |
