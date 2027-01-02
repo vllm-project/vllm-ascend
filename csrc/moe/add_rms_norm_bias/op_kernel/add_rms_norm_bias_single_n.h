@@ -78,13 +78,14 @@ private:
         LocalTensor<float> tmpLocal = ubLocal[ubFactor * 3];
 
         DataCopyCustom<T>(x1Local, x1Gm, numCol);
-        event_t eventMTE2V1 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+        event_t eventMTE2V1 = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>());
         SetFlag<HardEvent::MTE2_V>(eventMTE2V1);
         DataCopyCustom<T>(x2Local, x2Gm, numCol);
-        event_t eventMTE2V2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+        event_t eventMTE2V2 = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>());
         SetFlag<HardEvent::MTE2_V>(eventMTE2V2);
         WaitFlag<HardEvent::MTE2_V>(eventMTE2V1);
         WaitFlag<HardEvent::MTE2_V>(eventMTE2V2);
+        GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(eventMTE2V1);
         Add(x1Local, x1Local, x2Local, numCol);
         PipeBarrier<PIPE_V>();
 
@@ -140,6 +141,7 @@ private:
         Cast(x1Local, xFp32Local, RoundMode::CAST_NONE, numCol);
         PipeBarrier<PIPE_V>();
         WaitFlag<HardEvent::MTE2_V>(eventMTE2V2);
+        GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(eventMTE2V2);
         Mul(x1Local, x1Local, x2Local, numCol);
 
         if (!this->nullptrBeta) {
@@ -166,13 +168,14 @@ private:
         LocalTensor<float> tmpLocal = ubLocal[ubFactor * 3];
 
         DataCopyCustom<T>(x1Local, x1Gm, numCol);
-        event_t eventMTE2V1 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+        event_t eventMTE2V1 = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>());
         SetFlag<HardEvent::MTE2_V>(eventMTE2V1);
         DataCopyCustom<T>(x2Local, x2Gm, numCol);
-        event_t eventMTE2V2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+        event_t eventMTE2V2 = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>());
         SetFlag<HardEvent::MTE2_V>(eventMTE2V2);
         WaitFlag<HardEvent::MTE2_V>(eventMTE2V1);
         WaitFlag<HardEvent::MTE2_V>(eventMTE2V2);
+        GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(eventMTE2V1);
         Add(x1Local, x1Local, x2Local, numCol);
         PipeBarrier<PIPE_V>();
 
@@ -223,6 +226,7 @@ private:
         Muls(x1Local, x1Local, rstdValue, numCol);
         PipeBarrier<PIPE_V>();
         WaitFlag<HardEvent::MTE2_V>(eventMTE2V2);
+        GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(eventMTE2V2);
         Mul(x1Local, x1Local, x2Local, numCol);
         if (!this->nullptrBeta) {
             event_t eventVMTE2Beta = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE2));

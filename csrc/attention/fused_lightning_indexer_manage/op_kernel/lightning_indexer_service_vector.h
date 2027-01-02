@@ -626,9 +626,11 @@ __aicore__ inline void LIVector<LIT>::ProcessVec(const LICommon::RunInfo &info)
     }
     LocalTensor<float> reduceOutBuff = reduceOutBuf_.Get<float>();
     LocalTensor<float> brcBuf = brcBuf_.Get<float>();
-    event_t scoreMte3ToV[2] = {
-        static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_V)),
-        static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_V))};
+    event_t scoreMte3ToV[2] = {};
+    if (!info.causal) {
+        scoreMte3ToV[0] = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>());
+        scoreMte3ToV[1] = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>());
+    }
     bool scoreWritePending[2] = {false, false};
     // LD输出S1方向偏移，保证2个Vector输出的内容连续
     uint32_t ldS1Offset = (blockId_ % 2 == 0) ? s1BaseSize_ / 2 - cuS1ProcNumPerAiv : 0;
@@ -768,9 +770,6 @@ __aicore__ inline void LIVector<LIT>::ProcessVec(const LICommon::RunInfo &info)
             // 中间结果保存
             bool needCopyWsGm = info.isAllLoopEnd || isS2End;
 
-            // Later output paths allocate their own MTE3->V events.  Retire
-            // the score events first so FetchEventID cannot recycle a still
-            // pending ID on the final/workspace-producing iteration.
             if (needCopyOutGm || needCopyWsGm) {
                 for (uint32_t pendingIndex = 0U; pendingIndex < 2U;
                      ++pendingIndex) {
@@ -900,6 +899,9 @@ __aicore__ inline void LIVector<LIT>::ProcessVec(const LICommon::RunInfo &info)
          ++scoreBufferIndex) {
         if (scoreWritePending[scoreBufferIndex]) {
             WaitFlag<HardEvent::MTE3_V>(scoreMte3ToV[scoreBufferIndex]);
+        }
+        if (!info.causal) {
+            GetTPipePtr()->ReleaseEventID<HardEvent::MTE3_V>(scoreMte3ToV[scoreBufferIndex]);
         }
     }
 
