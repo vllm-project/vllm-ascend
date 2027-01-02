@@ -530,7 +530,132 @@ def _rearrange_decode_qkv(
     )
 
 
+def _gdn_weight_is_nd_contiguous_bf16(weight: torch.Tensor) -> bool:
+    """Return True for a plain ND contiguous BF16 weight tensor."""
+    if not isinstance(weight, torch.Tensor) or weight.ndim != 2 or weight.is_meta:
+        return False
+    if weight.dtype != torch.bfloat16 or not weight.is_contiguous():
+        return False
+    if weight.device.type == "npu":
+        from vllm_ascend.utils import is_internal_npu_format
+
+        if is_internal_npu_format(weight):
+            return False
+    return True
+
+
+def _gdn_fused_in_proj_structurally_eligible(attn: nn.Module) -> bool:
+    """Check init-time conditions for keeping qkvz/ba weights in ND.
+
+    Called from the patched GDN __init__ before upstream linear post-load
+    processing may convert weights to FRACTAL_NZ. Runtime-only conditions
+    (ND layout, contiguousness, materialized device) stay in
+    _gdn_fused_in_proj_eligible.
+    """
+    if getattr(attn, "gqa_interleaved_layout", True) or hasattr(attn, "in_proj_qkv"):
+        return False
+    if getattr(attn, "use_packed_gdn", False) or getattr(attn, "disable_tp_for_ba_proj", False):
+        return False
+    vllm_config = getattr(attn, "vllm_config", None)
+    if getattr(vllm_config, "lora_config", None) is not None:
+        return False
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    qkvz = getattr(attn, "in_proj_qkvz", None)
+    ba = getattr(attn, "in_proj_ba", None)
+    if qkvz is None or ba is None:
+        return False
+    if hasattr(qkvz, "base_layer") or hasattr(ba, "base_layer"):
+        return False
+    if getattr(qkvz, "bias", None) is not None or getattr(ba, "bias", None) is not None:
+        return False
+    # Upstream LinearBase installs UnquantizedLinearMethod for non-quantized
+    # MergedColumnParallelLinear; AscendUnquantizedLinearMethod is its subclass.
+    if not isinstance(getattr(qkvz, "quant_method", None), UnquantizedLinearMethod):
+        return False
+    if not isinstance(getattr(ba, "quant_method", None), UnquantizedLinearMethod):
+        return False
+    qkvz_weight = getattr(qkvz, "weight", None)
+    ba_weight = getattr(ba, "weight", None)
+    if qkvz_weight is None or ba_weight is None:
+        return False
+    if not (
+        qkvz_weight.ndim == 2
+        and ba_weight.ndim == 2
+        and qkvz_weight.dtype == torch.bfloat16
+        and ba_weight.dtype == torch.bfloat16
+        and qkvz_weight.shape[1] == ba_weight.shape[1]
+    ):
+        return False
+    # Check distributed runtime state last so lightweight constructor UTs
+    # without initialized PCP groups can still exercise the patched __init__.
+    if get_pcp_group().world_size > 1:
+        return False
+    from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
+
+    return isinstance(get_offloader(), NoopOffloader)
+
+
+def _mark_gdn_fused_in_proj_skip_nz(attn: nn.Module) -> None:
+    """Keep qkvz/ba ND at init so post-load NZ conversion cannot preempt fusion."""
+    if not _gdn_fused_in_proj_structurally_eligible(attn):
+        return
+    attn.in_proj_qkvz.skip_weight_nz_conversion = True
+    attn.in_proj_ba.skip_weight_nz_conversion = True
+
+
+def _gdn_fused_in_proj_eligible(attn: nn.Module) -> bool:
+    """Whether the non-packed Qwen3.5 qkvz/ba projections can share one GEMM."""
+    if not _gdn_fused_in_proj_structurally_eligible(attn):
+        return False
+    qkvz_weight = attn.in_proj_qkvz.weight
+    ba_weight = attn.in_proj_ba.weight
+    if not (_gdn_weight_is_nd_contiguous_bf16(qkvz_weight) and _gdn_weight_is_nd_contiguous_bf16(ba_weight)):
+        return False
+    return qkvz_weight.device == ba_weight.device
+
+
 class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
+    @torch.no_grad()
+    def process_weights_after_loading(self) -> None:
+        """Fuse non-packed qkvz/ba weights into a single contiguous projection.
+
+        Qwen3.5 non-interleaved GDN runs two BF16 GEMMs on the same hidden
+        states (8192 + 32 output rows on Qwen3.5-2B). Concatenating the weights
+        along the output axis keeps both parameter names and views intact for
+        checkpoint loading and weight reload, while letting forward() issue one
+        8224-column GEMM.
+        """
+        if not _gdn_fused_in_proj_eligible(self):
+            return
+        qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
+        qkvz_weight, ba_weight = qkvz.weight, ba.weight
+        split = int(qkvz_weight.shape[0])
+        expected_shape = (split + int(ba_weight.shape[0]), int(qkvz_weight.shape[1]))
+        fused = getattr(self, "_gdn_fused_in_proj_weight", None)
+        if (
+            fused is None
+            or fused.shape != expected_shape
+            or fused.dtype != qkvz_weight.dtype
+            or fused.device != qkvz_weight.device
+            or not fused.is_contiguous()
+        ):
+            fused = torch.cat([qkvz_weight.detach(), ba_weight.detach()], dim=0).contiguous()
+            self._gdn_fused_in_proj_weight = fused
+        else:
+            # Weight reload: refresh shared storage only when the offloader or
+            # reload path rebound the registered parameters to other buffers.
+            ba_offset = ba_weight.data_ptr() - qkvz_weight.data_ptr()
+            expected_ba_offset = split * fused.stride(0) * fused.element_size()
+            if qkvz_weight.data_ptr() != fused.data_ptr() or ba_offset != expected_ba_offset:
+                fused[:split].copy_(qkvz_weight)
+                fused[split:].copy_(ba_weight)
+        qkvz.weight.data = fused[:split]
+        ba.weight.data = fused[split:]
+        qkvz.skip_weight_nz_conversion = True
+        ba.skip_weight_nz_conversion = True
+        self._gdn_fused_in_proj_split = split
+
     @torch.no_grad()
     def _pack_conv_weights(self) -> None:
         """Refresh the kernel-layout convolution parameter in place."""
@@ -761,11 +886,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             b = b.contiguous()
             a = a.contiguous()
         elif not self.gqa_interleaved_layout:
-            mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+            fused_weight = getattr(self, "_gdn_fused_in_proj_weight", None)
+            if fused_weight is not None:
+                split = self._gdn_fused_in_proj_split
+                projected = torch.ops.vllm.unquantized_gemm(hidden_states, fused_weight, None)
+                mixed_qkvz = projected[:, :split]
+                ba = projected[:, split:]
+            else:
+                mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                ba, _ = self.in_proj_ba(hidden_states)
             num_tokens = mixed_qkvz.size(0)
             qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
             z_size = self.value_dim // self.tp_size
-            ba, _ = self.in_proj_ba(hidden_states)
             # A single token already provides contiguous QKV/B/A views.
             if (
                 num_tokens > 1
