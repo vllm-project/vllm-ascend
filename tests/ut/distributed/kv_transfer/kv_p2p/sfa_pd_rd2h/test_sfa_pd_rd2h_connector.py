@@ -29,6 +29,10 @@ from vllm_ascend.distributed.kv_transfer import register_connector  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.connector import (  # noqa: E402
     SfaRemoteD2HConnector,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (  # noqa: E402
+    DSparkContextDescriptor,
+    DSparkContextReceiver,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import (  # noqa: E402
     BATCH_KV_TRANSFER_PARAMS,
     MF_META_ACK,
@@ -46,16 +50,21 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.read_thread import (
     MembPullReadThread,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler import (  # noqa: E402
+    METASERVER_MAX_RETRY_DELAY_SECONDS,
+    METASERVER_MAX_TOTAL_RETRIES,
+    METASERVER_RETRY_DELAY_SECONDS,
     SFAPDRD2HProducerScheduler,
     SFAPDRD2HScheduler,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.send_thread import (  # noqa: E402
+    PD_READ_TIMEOUT_SECONDS,
     MembPullSendingThread,
     ProducerSendState,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker import (  # noqa: E402
     SFAPDRD2HConsumerWorker,
     SFAPDRD2HProducerWorker,
+    _resolve_pd_read_timeout_s,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import (  # noqa: E402
     CopySfaTopkSlotAllocator,
@@ -985,6 +994,190 @@ def test_pd_read_wait_rejects_missing_layer_mapping():
         worker.wait_for_layer_send(1)
 
 
+def test_resolve_pd_read_timeout_s_validates_config():
+    default_cfg = SimpleNamespace(kv_transfer_config=SimpleNamespace(kv_connector_extra_config={}))
+    assert _resolve_pd_read_timeout_s(default_cfg) == PD_READ_TIMEOUT_SECONDS
+    custom_cfg = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_connector_extra_config={"pd_read_timeout_s": 45})
+    )
+    assert _resolve_pd_read_timeout_s(custom_cfg) == 45.0
+    for invalid in (0, -5, float("inf"), float("nan")):
+        bad_cfg = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_connector_extra_config={"pd_read_timeout_s": invalid})
+        )
+        with pytest.raises(ValueError, match="pd_read_timeout_s"):
+            _resolve_pd_read_timeout_s(bad_cfg)
+
+
+def test_send_thread_times_out_stalled_peer_read_and_releases_storage_event():
+    layer_name = "model.layers.0.self_attn"
+    context = MagicMock()
+    dealer = MagicMock()
+    dealer.poll.return_value = False
+    context.socket.return_value = dealer
+    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.send_thread.zmq.Context", return_value=context):
+        thread = MembPullSendingThread(
+            ready_event=threading.Event(),
+            state=ProducerSendState(
+                last_layer_idx=0,
+                main_group_idx=0,
+                indexer_group_idx=1,
+                block_sizes=(16, 16),
+                layer_metadata={
+                    layer_name: LayerMetadata(
+                        tensor_group_idx=[0, 0],
+                        kv_caches_base_addr=[1000, 2000],
+                        block_len=[10, 20],
+                        block_size_scale=[1, 1],
+                        main_tensor_count=2,
+                        has_indexer=False,
+                    )
+                },
+                layer_storage_slots={0: (0,)},
+                p_session="p-session",
+            ),
+            device_id=0,
+            pd_read_timeout_s=5.0,
+        )
+    thread._mf_meta_sent_paths.add("tcp://127.0.0.1:1234")
+    thread._peer_engine_ids["tcp://127.0.0.1:1234"] = "decode-0"
+    req_meta = SfaPDProducerReqMeta(
+        local_block_ids=[[1], []],
+        token_ids=[],
+        remote_block_ids=[],
+        remote_block_size=[],
+        remote_engine_id="decode-0",
+        remote_host="127.0.0.1",
+        remote_port=1234,
+        remote_te_rpc_port=None,
+        remote_layer_metadata=None,
+        metaserver=None,
+        remote_tp_size=None,
+        remote_pcp_size=None,
+        remote_dcp_size=None,
+        chunk_finish=True,
+        local_transed_tokens=0,
+        local_computed_tokens=16,
+    )
+    now = [100.0]
+    with patch(
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.send_thread.time.monotonic",
+        side_effect=lambda: now[0],
+    ):
+        thread._process_send_task(
+            SendTask(send_request={"req-0": req_meta}, layer_idx=0, layer_name=layer_name),
+            msgspec.msgpack.Encoder(),
+        )
+        assert not thread.storage_send_done_events[0].is_set()
+        thread._drain_read_replies(msgspec.msgpack.Decoder(type=tuple))
+        assert not thread.storage_send_done_events[0].is_set()
+        assert thread.get_storage_error(0) is None
+
+        now[0] = 105.5
+        thread._drain_read_replies(msgspec.msgpack.Decoder(type=tuple))
+
+    assert thread.storage_send_done_events[0].is_set()
+    assert thread._pending_reads_by_layer == {}
+    assert thread._pending_read_paths_by_layer == {}
+    assert thread._pending_read_start_times == {}
+    storage_error = thread.get_storage_error(0)
+    assert storage_error is not None
+    assert "Timed out waiting for D to read layer 0" in storage_error
+
+
+def test_send_thread_run_loop_unblocks_producer_wait_on_peer_timeout():
+    layer_name = "model.layers.0.self_attn"
+    context = MagicMock()
+    dealer = MagicMock()
+    # First poll succeeds for MF_META_ACK; subsequent polls return False (peer crashed).
+    dealer.poll.side_effect = [True] + [False] * 1000
+    dealer.recv_multipart.return_value = [msgspec.msgpack.encode((MF_META_ACK, SFAPD_PROTOCOL_VERSION))]
+    context.socket.return_value = dealer
+    module = "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.send_thread"
+    with (
+        patch(f"{module}.zmq.Context", return_value=context),
+        patch(f"{module}.torch.npu.set_device"),
+    ):
+        thread = MembPullSendingThread(
+            ready_event=threading.Event(),
+            state=ProducerSendState(
+                last_layer_idx=0,
+                main_group_idx=0,
+                indexer_group_idx=1,
+                block_sizes=(16, 16),
+                layer_metadata={
+                    layer_name: LayerMetadata(
+                        tensor_group_idx=[0, 0],
+                        kv_caches_base_addr=[1000, 2000],
+                        block_len=[10, 20],
+                        block_size_scale=[1, 1],
+                        main_tensor_count=2,
+                        has_indexer=False,
+                    )
+                },
+                layer_storage_slots={0: (0,)},
+                p_session="p-session",
+            ),
+            device_id=0,
+            pd_read_timeout_s=0.05,
+        )
+        thread.start()
+        assert thread.ready_event.wait(timeout=2.0)
+        try:
+            worker = SFAPDRD2HProducerWorker.__new__(SFAPDRD2HProducerWorker)
+            worker.kv_send_layer_thread = thread
+            worker.layer_storage_slots = {0: (0,)}
+            worker.pd_read_timeout_s = 2.0
+
+            req_meta = SfaPDProducerReqMeta(
+                local_block_ids=[[1], []],
+                token_ids=[],
+                remote_block_ids=[],
+                remote_block_size=[],
+                remote_engine_id="decode-0",
+                remote_host="127.0.0.1",
+                remote_port=1234,
+                remote_te_rpc_port=None,
+                remote_layer_metadata=None,
+                metaserver=None,
+                remote_tp_size=None,
+                remote_pcp_size=None,
+                remote_dcp_size=None,
+                chunk_finish=True,
+                local_transed_tokens=0,
+                local_computed_tokens=16,
+            )
+            thread.mark_layer_pending(0)
+            thread.send_queue.put(SendTask(send_request={"req-0": req_meta}, layer_idx=0, layer_name=layer_name))
+
+            with pytest.raises(RuntimeError, match="Timed out waiting for D to read layer 0"):
+                worker.wait_for_layer_send(0)
+            assert thread.storage_send_done_events[0].is_set()
+        finally:
+            thread.stop(timeout=2.0)
+
+
+def test_producer_wait_for_pd_read_completion_times_out_if_event_never_sets():
+    event = threading.Event()
+    send_thread = MagicMock()
+    send_thread.get_storage_send_event.return_value = event
+    send_thread.get_storage_error.return_value = None
+    send_thread.is_alive.return_value = True
+    worker = SFAPDRD2HProducerWorker.__new__(SFAPDRD2HProducerWorker)
+    worker.kv_send_layer_thread = send_thread
+    worker.layer_storage_slots = {0: (0,)}
+    worker.pd_read_timeout_s = 0.05
+
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match="Timed out waiting for D to read physical KV storage slot 0 for layer 0"):
+        worker.wait_for_layer_send(0)
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 2.0
+    send_thread._fail_layer.assert_called_once()
+    assert send_thread._fail_layer.call_args.args[0] == 0
+
+
 def test_save_kv_layer_requires_send_thread_without_marking_dispatched():
     worker = SFAPDRD2HProducerWorker.__new__(SFAPDRD2HProducerWorker)
     worker._backend = BACKEND_MEMFABRIC
@@ -1087,7 +1280,48 @@ def test_metaserver_treats_legacy_http_error_as_delivered():
         "http://metaserver",
         json={"request_id": "req-0"},
     )
-    assert client_cls.call_args.kwargs["timeout"] is None
+    timeout = client_cls.call_args.kwargs["timeout"]
+    assert isinstance(timeout, httpx.Timeout)
+    assert timeout.connect is not None and timeout.connect > 0
+    assert timeout.read is not None and timeout.read > 0
+    assert timeout.write is not None and timeout.write > 0
+    assert timeout.pool is not None and timeout.pool > 0
+
+
+@pytest.mark.parametrize("status_code", [400, 404, 502, 503])
+def test_metaserver_raises_on_non_legacy_http_errors(status_code):
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    request = httpx.Request("POST", "http://metaserver")
+    response = httpx.Response(status_code, request=request)
+    client = MagicMock()
+    client.post.return_value = response
+
+    with (
+        patch("vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler.httpx.Client") as client_cls,
+        pytest.raises(httpx.HTTPStatusError),
+    ):
+        client_cls.return_value.__enter__.return_value = client
+        scheduler._access_metaserver("http://metaserver", {"request_id": "req-0"})
+
+    client.post.assert_called_once_with(
+        "http://metaserver",
+        json={"request_id": "req-0"},
+    )
+
+
+def test_metaserver_does_not_replay_on_read_timeout():
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    client = MagicMock()
+    client.post.side_effect = httpx.ReadTimeout("read timed out")
+
+    with (
+        patch("vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler.httpx.Client") as client_cls,
+        pytest.raises(httpx.ReadTimeout),
+    ):
+        client_cls.return_value.__enter__.return_value = client
+        scheduler._access_metaserver("http://metaserver", {"request_id": "req-0"})
+
+    client.post.assert_called_once()
 
 
 def test_metaserver_retries_transport_errors():
@@ -1151,6 +1385,293 @@ def test_metaserver_callback_clears_completed_future():
     )
 
     assert "req-0" not in scheduler._metaserver_futures
+
+
+def test_metaserver_retries_are_bounded_with_exponential_backoff_and_fail_load():
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    scheduler.main_group_idx = 0
+    scheduler.indexer_group_idx = 1
+    scheduler._dspark_context_groups = ()
+    scheduler._request_trackers = {"req-0-12345678": ([10, 11], [20])}
+    scheduler._dspark_context_requests = {}
+    scheduler._reqs_need_recv = {"req-0-12345678"}
+    scheduler._dspark_pending_recv = set()
+    scheduler._deferred_finished_req_ids = set()
+    scheduler._deferred_finished_timestamps = {}
+    scheduler._copy_sfa_slot_allocator = CopySfaTopkSlotAllocator(1)
+    slot = scheduler._copy_sfa_slot_allocator.bind("req-0-12345678")
+    scheduler._copy_sfa_bindings = {"req-0-12345678": (slot, 0, 0, 128, False)}
+    scheduler._d2h_pending_releases = {}
+    scheduler._metaserver_lock = threading.Lock()
+    scheduler._shutdown_event = threading.Event()
+    scheduler._metaserver_futures = {}
+    scheduler._metaserver_retry_timers = {}
+    scheduler._metaserver_delivered_requests = set()
+    scheduler._cancelled_metaserver_requests = set()
+    scheduler._failed_recv_req_ids = set()
+    scheduler._pending_worker_failed_req_ids = set()
+    scheduler._pending_aborted_recv_req_ids = set()
+
+    scheduled_delays: list[float] = []
+
+    def _make_timer(delay: float, fn: object, kwargs: object = None) -> MagicMock:
+        scheduled_delays.append(delay)
+        return MagicMock()
+
+    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler.threading.Timer") as timer_cls:
+        timer_cls.side_effect = _make_timer
+        for retry_round in range(METASERVER_MAX_TOTAL_RETRIES):
+            failed_future: Future[None] = Future()
+            scheduler._metaserver_futures["req-0-12345678"] = failed_future
+            failed_future.set_exception(httpx.ConnectError("connection refused"))
+            scheduler._on_metaserver_done(
+                failed_future,
+                request_id="req-0-12345678",
+                url="http://metaserver",
+                message={"request_id": "req-0"},
+                retry_round=retry_round,
+            )
+            assert "req-0-12345678" in scheduler._metaserver_retry_timers
+            assert "req-0-12345678" not in scheduler._failed_recv_req_ids
+
+        # Exhausting total retry rounds stops scheduling timers and records failure.
+        scheduler._metaserver_retry_timers.clear()
+        final_future: Future[None] = Future()
+        scheduler._metaserver_futures["req-0-12345678"] = final_future
+        final_future.set_exception(httpx.ConnectError("connection refused"))
+        scheduler._on_metaserver_done(
+            final_future,
+            request_id="req-0-12345678",
+            url="http://metaserver",
+            message={"request_id": "req-0"},
+            retry_round=METASERVER_MAX_TOTAL_RETRIES,
+        )
+
+    expected_delays = [
+        min(METASERVER_RETRY_DELAY_SECONDS * (2**i), METASERVER_MAX_RETRY_DELAY_SECONDS)
+        for i in range(METASERVER_MAX_TOTAL_RETRIES)
+    ]
+    assert scheduled_delays == expected_delays
+    assert "req-0-12345678" not in scheduler._metaserver_retry_timers
+    assert "req-0-12345678" in scheduler._failed_recv_req_ids
+
+    meta = scheduler.build_connector_meta(MagicMock())
+    assert "req-0-12345678" in meta.failed_recv_req_ids
+    assert "req-0-12345678" not in scheduler._request_trackers
+    assert scheduler._copy_sfa_slot_allocator.can_bind("req-next")
+
+    worker = SFAPDRD2HConsumerWorker.__new__(SFAPDRD2HConsumerWorker)
+    worker.tp_rank = 0
+    worker.tp_size = 1
+    worker.request_map = {}
+    worker._dest_blocks_by_req = {}
+    worker._cpu_blocks_by_req = {}
+    worker.copy_sfa_slots_by_req = {}
+    worker._copy_sfa_tail_by_req = {}
+    worker._pending_done = set()
+    worker._terminal_ext_ids = set()
+    worker._invalid_block_ids = set()
+    worker._d2h_pending_release_req_ids = set()
+    worker._metaserver_failed_ext_ids = set()
+    worker._aborted_recv_req_ids = set()
+    worker.start_load_kv(meta)
+    done_sending, done_recving = worker.get_finished()
+    assert done_sending == set()
+    assert done_recving == {"req-0-12345678"}
+    assert worker.get_block_ids_with_load_errors() == {10, 11, 20}
+    assert "req-0-12345678" not in worker.copy_sfa_slots_by_req
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.HTTPStatusError(
+            "not found",
+            request=httpx.Request("POST", "http://metaserver"),
+            response=httpx.Response(404, request=httpx.Request("POST", "http://metaserver")),
+        ),
+        httpx.ReadTimeout("read timed out"),
+    ],
+)
+def test_metaserver_terminal_error_does_not_schedule_retry(error):
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    scheduler._metaserver_lock = threading.Lock()
+    scheduler._shutdown_event = threading.Event()
+    scheduler._metaserver_retry_timers = {}
+    scheduler._cancelled_metaserver_requests = set()
+    scheduler._failed_recv_req_ids = set()
+    failed_future: Future[None] = Future()
+    scheduler._metaserver_futures = {"req-0": failed_future}
+    failed_future.set_exception(error)
+
+    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler.threading.Timer") as timer_cls:
+        scheduler._on_metaserver_done(
+            failed_future,
+            request_id="req-0",
+            url="http://metaserver",
+            message={"request_id": "req-0"},
+        )
+
+    timer_cls.assert_not_called()
+    assert "req-0" not in scheduler._metaserver_retry_timers
+    assert "req-0" in scheduler._failed_recv_req_ids
+
+
+def _make_dspark_abort_scheduler(*, max_num_seqs: int = 1, expiry_s: float = 300.0):
+    scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
+    scheduler.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs))
+    scheduler.block_size = [128, 128, 128]
+    scheduler.main_group_idx = 0
+    scheduler.indexer_group_idx = 1
+    scheduler._dspark_context_groups = (2,)
+    scheduler._request_trackers = {}
+    scheduler._dspark_context_requests = {}
+    scheduler._reqs_need_recv = set()
+    scheduler._dspark_pending_recv = set()
+    scheduler._deferred_finished_req_ids = set()
+    scheduler._deferred_finished_timestamps = {}
+    scheduler._deferred_finished_expiry_seconds = expiry_s
+    scheduler._copy_sfa_slot_allocator = CopySfaTopkSlotAllocator(max_num_seqs)
+    scheduler._copy_sfa_bindings = {}
+    scheduler._d2h_pending_releases = {}
+    scheduler._metaserver_lock = threading.Lock()
+    scheduler._shutdown_event = threading.Event()
+    scheduler._metaserver_futures = {}
+    scheduler._metaserver_retry_timers = {}
+    scheduler._metaserver_delivered_requests = set()
+    scheduler._cancelled_metaserver_requests = set()
+    scheduler._failed_recv_req_ids = set()
+    scheduler._pending_worker_failed_req_ids = set()
+    scheduler._pending_aborted_recv_req_ids = set()
+    return scheduler
+
+
+def _seed_dspark_request(scheduler: SFAPDRD2HScheduler, req_id: str) -> DSparkContextDescriptor:
+    ext_id = get_external_request_id(req_id)
+    descriptor = DSparkContextDescriptor(ext_id, "gen-1", 6, (2, 22, 38, 58, 74), 4)
+    slot = scheduler._copy_sfa_slot_allocator.bind(req_id)
+    scheduler._request_trackers[req_id] = ([1], [2])
+    scheduler._dspark_context_requests[req_id] = (descriptor, {2: (3,)})
+    scheduler._reqs_need_recv.add(req_id)
+    scheduler._dspark_pending_recv.add(req_id)
+    scheduler._copy_sfa_bindings[req_id] = (slot, 0, 0, 6, False)
+    return descriptor
+
+
+def test_aborted_dspark_request_on_retry_timer_cancels_and_releases_slots_immediately():
+    scheduler = _make_dspark_abort_scheduler(max_num_seqs=1)
+    req_id = "req-abort-12345678"
+    descriptor = _seed_dspark_request(scheduler, req_id)
+    retry_timer = MagicMock()
+    # Retry timer active with no in-flight HTTP call -> metaserver was never delivered.
+    scheduler._metaserver_retry_timers[req_id] = retry_timer
+
+    next_req = SimpleNamespace(
+        request_id="req-next-12345678",
+        kv_transfer_params={"do_remote_prefill": True},
+        prompt_token_ids=[1] * 128,
+    )
+    assert scheduler.get_num_new_matched_tokens(next_req, 0) == (None, False)
+
+    delay_free, _ = scheduler.request_finished_all_groups(SimpleNamespace(request_id=req_id), ([1], [2], [3]))
+    assert delay_free is False
+    retry_timer.cancel.assert_called_once_with()
+    assert req_id in scheduler._cancelled_metaserver_requests
+    assert req_id not in scheduler._dspark_context_requests
+    assert req_id not in scheduler._dspark_pending_recv
+    assert req_id not in scheduler._deferred_finished_req_ids
+    assert scheduler._copy_sfa_slot_allocator.get(req_id) is None
+    assert scheduler.get_num_new_matched_tokens(next_req, 0) == (128, True)
+
+    meta = scheduler.build_connector_meta(MagicMock())
+    assert req_id in meta.aborted_recv_req_ids
+
+    receiver = DSparkContextReceiver(max_requests=1)
+    receiver.register_request(descriptor)
+    worker = SFAPDRD2HConsumerWorker.__new__(SFAPDRD2HConsumerWorker)
+    worker.tp_rank = 0
+    worker.tp_size = 1
+    worker.request_map = {descriptor.request_id: req_id}
+    worker._dest_blocks_by_req = {descriptor.request_id: ([1], [2])}
+    worker._dspark_draft_blocks_by_req = {descriptor.request_id: {2: (3,)}}
+    worker._cpu_blocks_by_req = {req_id: 1}
+    worker.copy_sfa_slots_by_req = {req_id: 0}
+    worker._copy_sfa_tail_by_req = {}
+    worker._pending_done = set()
+    worker._terminal_ext_ids = set()
+    worker._invalid_block_ids = set()
+    worker._dspark_context_receiver = receiver
+    worker._dspark_pending_recv = {req_id}
+    worker._deferred_finished_req_ids = set()
+    worker._d2h_pending_release_req_ids = set()
+    worker._metaserver_failed_ext_ids = set()
+    worker._aborted_recv_req_ids = set()
+    worker.start_load_kv(meta)
+    assert worker.get_finished({req_id}) == (set(), {req_id})
+    assert receiver.get_descriptor(descriptor.request_id) is None
+
+
+def test_aborted_dspark_request_stops_retrying_when_inflight_metaserver_fails():
+    scheduler = _make_dspark_abort_scheduler(max_num_seqs=1)
+    req_id = "req-inflight-12345678"
+    _seed_dspark_request(scheduler, req_id)
+    in_flight_future: Future[None] = Future()
+    scheduler._metaserver_futures[req_id] = in_flight_future
+
+    delay_free, _ = scheduler.request_finished_all_groups(SimpleNamespace(request_id=req_id), ([1], [2], [3]))
+    assert delay_free is True
+    assert req_id in scheduler._deferred_finished_req_ids
+
+    in_flight_future.set_exception(httpx.ConnectError("connection refused"))
+    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler.threading.Timer") as timer_cls:
+        scheduler._on_metaserver_done(
+            in_flight_future,
+            request_id=req_id,
+            url="http://metaserver",
+            message={"request_id": "req-inflight"},
+        )
+    timer_cls.assert_not_called()
+    assert req_id not in scheduler._metaserver_retry_timers
+    assert req_id in scheduler._failed_recv_req_ids
+
+    next_req = SimpleNamespace(
+        request_id="req-next-12345678",
+        kv_transfer_params={"do_remote_prefill": True},
+        prompt_token_ids=[1] * 128,
+    )
+    assert scheduler.get_num_new_matched_tokens(next_req, 0) == (128, True)
+    assert req_id not in scheduler._dspark_context_requests
+    assert scheduler._copy_sfa_slot_allocator.get(req_id) is None
+
+
+def test_expired_deferred_dspark_request_releases_slots_to_prevent_deadlock():
+    scheduler = _make_dspark_abort_scheduler(max_num_seqs=1, expiry_s=60.0)
+    req_id = "req-stale-12345678"
+    _seed_dspark_request(scheduler, req_id)
+    scheduler._metaserver_delivered_requests.add(req_id)
+
+    now = [1000.0]
+    next_req = SimpleNamespace(
+        request_id="req-next-12345678",
+        kv_transfer_params={"do_remote_prefill": True},
+        prompt_token_ids=[1] * 128,
+    )
+    with patch(
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler.time.monotonic",
+        side_effect=lambda: now[0],
+    ):
+        delay_free, _ = scheduler.request_finished_all_groups(SimpleNamespace(request_id=req_id), ([1], [2], [3]))
+        assert delay_free is True
+        assert scheduler.get_num_new_matched_tokens(next_req, 0) == (None, False)
+
+        now[0] = 1061.0
+        assert scheduler.get_num_new_matched_tokens(next_req, 0) == (128, True)
+
+    assert req_id not in scheduler._dspark_context_requests
+    assert req_id not in scheduler._deferred_finished_req_ids
+    assert scheduler._copy_sfa_slot_allocator.get(req_id) is None
+    meta = scheduler.build_connector_meta(MagicMock())
+    assert req_id in meta.aborted_recv_req_ids
 
 
 @pytest.mark.parametrize(

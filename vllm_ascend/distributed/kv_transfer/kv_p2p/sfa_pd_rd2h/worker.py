@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import os
 import threading
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -50,6 +51,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.read_thread import (
     MembPullReadThread,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.send_thread import (
+    PD_READ_TIMEOUT_SECONDS,
     MembPullSendingThread,
     ProducerSendState,
 )
@@ -108,6 +110,19 @@ def _resolve_memfabric_transfer_protocol(vllm_config: VllmConfig) -> str | None:
     """
     extra = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
     return extra.get("memfabric_transfer_protocol")
+
+
+def _resolve_pd_read_timeout_s(vllm_config: VllmConfig) -> float:
+    """Read the optional P-side KV read completion timeout in seconds."""
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    extra = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
+    raw = extra.get("pd_read_timeout_s")
+    if raw is None:
+        return PD_READ_TIMEOUT_SECONDS
+    timeout_s = float(raw)
+    if timeout_s <= 0 or not math.isfinite(timeout_s):
+        raise ValueError(f"kv_connector_extra_config.pd_read_timeout_s must be positive, got {raw!r}")
+    return timeout_s
 
 
 def _validate_tcp_port(port: int, *, description: str) -> None:
@@ -172,6 +187,8 @@ class SFAPDRD2HConsumerWorker:
         # rank has finished the same request. This is scheduler readiness state,
         # not a per-layer barrier.
         self._terminal_ext_ids: set[str] = set()
+        self._metaserver_failed_ext_ids: set[str] = set()
+        self._aborted_recv_req_ids: set[str] = set()
         self._dspark_context_receiver: DSparkContextReceiver | None = None
         self._dspark_pending_recv: set[str] = set()
         self._deferred_finished_req_ids: set[str] = set()
@@ -288,6 +305,18 @@ class SFAPDRD2HConsumerWorker:
             if not hasattr(self, "copy_sfa_slots_by_req"):
                 self.copy_sfa_slots_by_req = {}
             self.copy_sfa_slots_by_req.setdefault(req_id, int(pool_slot))
+        for req_id in getattr(metadata, "failed_recv_req_ids", ()) or ():
+            ext_id = get_external_request_id(req_id)
+            self.request_map.setdefault(ext_id, req_id)
+            failed_ext_ids = getattr(self, "_metaserver_failed_ext_ids", None)
+            if failed_ext_ids is None:
+                failed_ext_ids = self._metaserver_failed_ext_ids = set()
+            failed_ext_ids.add(ext_id)
+        for req_id in getattr(metadata, "aborted_recv_req_ids", ()) or ():
+            aborted_req_ids = getattr(self, "_aborted_recv_req_ids", None)
+            if aborted_req_ids is None:
+                aborted_req_ids = self._aborted_recv_req_ids = set()
+            aborted_req_ids.add(req_id)
 
     def save_kv_layer(
         self,
@@ -321,9 +350,10 @@ class SFAPDRD2HConsumerWorker:
             getattr(self, "_d2h_pending_release_req_ids", set()).discard(req_id)
             self._pending_done.discard(ext_id)
             self._terminal_ext_ids.discard(ext_id)
+            getattr(self, "_metaserver_failed_ext_ids", set()).discard(ext_id)
         # Drop any partial contributor-completion state so a dead contributor or a
         # retried external id cannot complete a later request on stale arrivals.
-        if self._mf_read_thread is not None:
+        if getattr(self, "_mf_read_thread", None) is not None:
             self._mf_read_thread.discard_requests(ext_ids)
 
     def _gather_tp_read_status(
@@ -351,6 +381,13 @@ class SFAPDRD2HConsumerWorker:
             local_done = self._mf_read_thread.get_and_clear_done()
             local_failed = self._mf_read_thread.get_and_clear_failed()
             self._terminal_ext_ids.update(local_done | local_failed)
+        metaserver_failed_this_step: set[str] = set()
+        metaserver_failed = getattr(self, "_metaserver_failed_ext_ids", None)
+        if metaserver_failed:
+            metaserver_failed_this_step = set(metaserver_failed)
+            local_failed.update(metaserver_failed_this_step)
+            self._terminal_ext_ids.update(metaserver_failed_this_step)
+            metaserver_failed.clear()
 
         local_terminal = set(self._terminal_ext_ids)
         receiver = getattr(self, "_dspark_context_receiver", None)
@@ -412,6 +449,32 @@ class SFAPDRD2HConsumerWorker:
                     self._pending_done,
                 )
         # else: read thread not up yet -> nothing finished (done_recving empty).
+
+        if metaserver_failed_this_step:
+            completed_metaserver_failed = {
+                internal
+                for ext_id in metaserver_failed_this_step & finished_on_all
+                if (internal := self.request_map.get(ext_id)) is not None
+            }
+            if completed_metaserver_failed:
+                self._cleanup_request_state(completed_metaserver_failed)
+
+        aborted_recv = getattr(self, "_aborted_recv_req_ids", None)
+        if aborted_recv:
+            still_in_flight: set[str] = set()
+            cleaned_aborted: set[str] = set()
+            for req_id in list(aborted_recv):
+                try:
+                    self._cleanup_request_state({req_id})
+                except RuntimeError:
+                    # Keep queued until any in-flight direct transfer finishes
+                    # so blocks are never recycled mid-DMA.
+                    still_in_flight.add(req_id)
+                else:
+                    cleaned_aborted.add(req_id)
+            aborted_recv.clear()
+            aborted_recv.update(still_in_flight)
+            done_recving.update(cleaned_aborted)
 
         # Purge scheduler-finished req state AFTER resolving this step's
         # done signals against request_map. Doing it at the top would pop
@@ -697,6 +760,7 @@ class SFAPDRD2HProducerWorker:
         # boundaries, including the last -> first transition of a reuse ring.
         self.layer_storage_slots: dict[int, tuple[int, ...]] = {}
         self.current_layer = 0
+        self.pd_read_timeout_s = _resolve_pd_read_timeout_s(vllm_config)
         self.kv_send_layer_thread: MembPullSendingThread | None = None
         # Layers whose PD send was already dispatched at scatter time by
         # on_kv_cache_written; save_kv_layer skips these at layer end.
@@ -914,6 +978,7 @@ class SFAPDRD2HProducerWorker:
             ready_event=ready_event,
             state=send_state,
             device_id=torch.npu.current_device(),
+            pd_read_timeout_s=self.pd_read_timeout_s,
         )
         self.kv_send_layer_thread.start()
         if not ready_event.wait(timeout=CONNECTOR_THREAD_STARTUP_TIMEOUT_SECONDS):
@@ -1158,10 +1223,24 @@ class SFAPDRD2HProducerWorker:
         event: threading.Event | None,
         error_getter: Callable[[], str | None],
         description: str,
+        on_timeout: Callable[[str], None] | None = None,
     ) -> None:
         if event is None or self.kv_send_layer_thread is None:
             return
-        while not event.wait(timeout=PD_READ_WAIT_LOG_INTERVAL_SECONDS):
+        timeout_s = getattr(self, "pd_read_timeout_s", PD_READ_TIMEOUT_SECONDS)
+        start_time = time.monotonic()
+        deadline = start_time + timeout_s if timeout_s is not None and timeout_s > 0 else None
+        completed = False
+        while True:
+            wait_timeout = PD_READ_WAIT_LOG_INTERVAL_SECONDS
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                wait_timeout = min(wait_timeout, remaining)
+            if event.wait(timeout=wait_timeout):
+                completed = True
+                break
             error = error_getter()
             if error is not None:
                 raise RuntimeError(f"D failed to read {description}: {error}")
@@ -1171,11 +1250,23 @@ class SFAPDRD2HProducerWorker:
                 raise RuntimeError(
                     f"SFAPD P-side send thread stopped while waiting for D to read {description}{detail}"
                 )
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             logger.info("Waiting for D to read %s; keep waiting", description)
 
+        if not completed and event.wait(timeout=0):
+            completed = True
         error = error_getter()
         if error is not None:
             raise RuntimeError(f"D failed to read {description}: {error}")
+        if not completed:
+            elapsed = time.monotonic() - start_time
+            timeout_error = (
+                f"Timed out waiting for D to read {description} after {elapsed:.1f}s (timeout={timeout_s:.1f}s)"
+            )
+            if on_timeout is not None:
+                on_timeout(timeout_error)
+            raise RuntimeError(timeout_error)
 
     def wait_for_layer_send(self, layer_idx: int) -> None:
         """Block until D has read layer ``layer_idx``'s KV (buffer-reuse gate).
@@ -1195,6 +1286,7 @@ class SFAPDRD2HProducerWorker:
                     self.kv_send_layer_thread.get_storage_send_event(slot_id),
                     lambda slot_id=slot_id: self.kv_send_layer_thread.get_storage_error(slot_id),
                     f"physical KV storage slot {slot_id} for layer {layer_idx}",
+                    on_timeout=lambda err, layer_idx=layer_idx: self.kv_send_layer_thread._fail_layer(layer_idx, err),
                 )
 
     def wait_for_layer_reuse(self, stage_local_layer_idx: int) -> None:

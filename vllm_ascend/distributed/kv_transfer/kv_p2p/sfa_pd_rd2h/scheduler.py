@@ -12,7 +12,9 @@ P (``kv_producer``): build metadata for layer-wise READ_READY notifications.
 
 from __future__ import annotations
 
+import math
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -53,6 +55,13 @@ if TYPE_CHECKING:
 
 METASERVER_MAX_RETRIES = 3
 METASERVER_RETRY_DELAY_SECONDS = 1.0
+METASERVER_MAX_RETRY_DELAY_SECONDS = 30.0
+METASERVER_MAX_TOTAL_RETRIES = 5
+METASERVER_CONNECT_TIMEOUT_SECONDS = 5.0
+METASERVER_READ_TIMEOUT_SECONDS = 300.0
+METASERVER_WRITE_TIMEOUT_SECONDS = 10.0
+METASERVER_POOL_TIMEOUT_SECONDS = 5.0
+DEFERRED_FINISHED_EXPIRY_SECONDS = 300.0
 
 
 class _SendReqInfo:
@@ -302,9 +311,15 @@ class SFAPDRD2HScheduler:
         self._dspark_pending_recv: set[str] = set()
         self._d2h_pending_releases: dict[str, int] = {}
         self._deferred_finished_req_ids: set[str] = set()
+        self._deferred_finished_timestamps: dict[str, float] = {}
+        self._deferred_finished_expiry_seconds = self._resolve_deferred_finished_expiry_seconds(vllm_config)
+        self._failed_recv_req_ids: set[str] = set()
+        self._pending_worker_failed_req_ids: set[str] = set()
+        self._pending_aborted_recv_req_ids: set[str] = set()
         self.executor = ThreadPoolExecutor(32)
         self._metaserver_futures = {}
         self._metaserver_retry_timers = {}
+        self._metaserver_delivered_requests: set[str] = set()
         self._cancelled_metaserver_requests: set[str] = set()
         self._metaserver_lock = threading.Lock()
         self._shutdown_event = threading.Event()
@@ -334,6 +349,8 @@ class SFAPDRD2HScheduler:
         # (main MLA) / HBM (indexer). Async relative to engine execution.
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_prefill"):
+            self._sweep_expired_deferred_requests()
+            self._reclaim_failed_metaserver_requests(defer_unseeded=True)
             if getattr(self, "_dspark_context_groups", ()):
                 contexts = self._dspark_context_requests
                 # Remote-prefill waiters do not count against RUNNING. Bound
@@ -464,6 +481,12 @@ class SFAPDRD2HScheduler:
         if metaserver is not None and not params.get("do_virtual", False):
             with self._metaserver_lock:
                 self._cancelled_metaserver_requests.discard(request.request_id)
+                delivered = getattr(self, "_metaserver_delivered_requests", None)
+                if delivered is not None:
+                    delivered.discard(request.request_id)
+                failed = getattr(self, "_failed_recv_req_ids", None)
+                if failed is not None:
+                    failed.discard(request.request_id)
             self._submit_metaserver_request(
                 request_id=request.request_id,
                 url=metaserver,
@@ -481,6 +504,7 @@ class SFAPDRD2HScheduler:
         )
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
+        self._sweep_expired_deferred_requests()
         meta = SfaPDConsumerMetadata()
         context_requests = getattr(self, "_dspark_context_requests", {})
         for req_id in list(self._reqs_need_recv):
@@ -514,6 +538,15 @@ class SFAPDRD2HScheduler:
                     dspark_draft_group_ids=(self._dspark_context_groups if req_id in context_requests else ()),
                     dspark_draft_block_ids_by_group=context_requests.get(req_id, (None, None))[1],
                 )
+        self._reclaim_failed_metaserver_requests(defer_unseeded=False)
+        pending_failed = getattr(self, "_pending_worker_failed_req_ids", None)
+        if pending_failed:
+            meta.failed_recv_req_ids.update(pending_failed)
+            pending_failed.clear()
+        pending_aborted = getattr(self, "_pending_aborted_recv_req_ids", None)
+        if pending_aborted:
+            meta.aborted_recv_req_ids.update(pending_aborted)
+            pending_aborted.clear()
         for req_id, pool_slot in getattr(self, "_d2h_pending_releases", {}).items():
             meta.add_d2h_release(req_id, pool_slot)
         self._reqs_need_recv.clear()
@@ -528,9 +561,21 @@ class SFAPDRD2HScheduler:
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         if request.request_id in self._dspark_pending_recv:
+            if self._is_undelivered_metaserver_request(request.request_id):
+                # Rendezvous never reached P (already failed or waiting on a
+                # retry timer with no in-flight HTTP call). Cancel retries and
+                # release connector slots immediately so aborted requests cannot
+                # saturate max_num_seqs or the slot allocator.
+                self._cleanup_finished_request(request.request_id)
+                self._record_pending_aborted_recv(request.request_id)
+                return False, None
             # Let the existing rendezvous and reads drain naturally. vLLM
             # retains the KV blocks; retain the connector's destinations too.
             self._deferred_finished_req_ids.add(request.request_id)
+            timestamps = getattr(self, "_deferred_finished_timestamps", None)
+            if timestamps is None:
+                timestamps = self._deferred_finished_timestamps = {}
+            timestamps.setdefault(request.request_id, time.monotonic())
             return True, None
         allocator = getattr(self, "_copy_sfa_slot_allocator", None)
         binding = getattr(self, "_copy_sfa_bindings", {}).get(request.request_id)
@@ -548,6 +593,9 @@ class SFAPDRD2HScheduler:
         except RuntimeError:
             offload_enabled = False
         if offload_enabled and allocator is not None and binding is not None:
+            # Cancel any idle metaserver retry timer for an aborted request
+            # even while its Copy-SFA row awaits delayed D2H release.
+            self._cancel_idle_metaserver_retry(request.request_id)
             # Terminal requests keep both their vLLM blocks and the
             # request-owned Copy-SFA row until every worker has retired any
             # D2H batch that can still reference the row. Entries are
@@ -588,18 +636,29 @@ class SFAPDRD2HScheduler:
         self._request_trackers.pop(request_id, None)
         getattr(self, "_dspark_context_requests", {}).pop(request_id, None)
         self._reqs_need_recv.discard(request_id)
-        self._dspark_pending_recv.discard(request_id)
-        self._deferred_finished_req_ids.discard(request_id)
+        getattr(self, "_dspark_pending_recv", set()).discard(request_id)
+        getattr(self, "_deferred_finished_req_ids", set()).discard(request_id)
+        getattr(self, "_deferred_finished_timestamps", {}).pop(request_id, None)
+        getattr(self, "_d2h_pending_releases", {}).pop(request_id, None)
         copy_sfa_bindings = getattr(self, "_copy_sfa_bindings", None)
         if copy_sfa_bindings is not None:
             copy_sfa_bindings.pop(request_id, None)
         allocator = getattr(self, "_copy_sfa_slot_allocator", None)
         if allocator is not None:
             allocator.release(request_id)
-        with self._metaserver_lock:
+        lock = getattr(self, "_metaserver_lock", None)
+        if lock is None:
+            return
+        with lock:
             self._cancelled_metaserver_requests.add(request_id)
             future = self._metaserver_futures.pop(request_id, None)
             timer = self._metaserver_retry_timers.pop(request_id, None)
+            delivered = getattr(self, "_metaserver_delivered_requests", None)
+            if delivered is not None:
+                delivered.discard(request_id)
+            failed = getattr(self, "_failed_recv_req_ids", None)
+            if failed is not None:
+                failed.discard(request_id)
         if future is not None:
             future.cancel()
         if timer is not None:
@@ -608,6 +667,96 @@ class SFAPDRD2HScheduler:
     # ------------------------------------------------------------------
     # helpers
     # ------------------------------------------------------------------
+    @staticmethod
+    def _resolve_deferred_finished_expiry_seconds(vllm_config: VllmConfig) -> float:
+        kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+        extra = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
+        raw = extra.get("deferred_finished_expiry_s")
+        if raw is None:
+            return DEFERRED_FINISHED_EXPIRY_SECONDS
+        expiry_s = float(raw)
+        if expiry_s <= 0 or not math.isfinite(expiry_s):
+            raise ValueError(f"kv_connector_extra_config.deferred_finished_expiry_s must be positive, got {raw!r}")
+        return expiry_s
+
+    def _record_pending_worker_failed(self, request_id: str) -> None:
+        pending = getattr(self, "_pending_worker_failed_req_ids", None)
+        if pending is None:
+            pending = self._pending_worker_failed_req_ids = set()
+        pending.add(request_id)
+
+    def _record_pending_aborted_recv(self, request_id: str) -> None:
+        pending = getattr(self, "_pending_aborted_recv_req_ids", None)
+        if pending is None:
+            pending = self._pending_aborted_recv_req_ids = set()
+        pending.add(request_id)
+
+    def _is_undelivered_metaserver_request(self, request_id: str) -> bool:
+        lock = getattr(self, "_metaserver_lock", None)
+        if lock is None:
+            return False
+        with lock:
+            has_inflight_future = request_id in getattr(self, "_metaserver_futures", {})
+            has_retry_timer = request_id in getattr(self, "_metaserver_retry_timers", {})
+            delivered = request_id in getattr(self, "_metaserver_delivered_requests", ())
+            failed = request_id in getattr(self, "_failed_recv_req_ids", ())
+        return failed or (has_retry_timer and not has_inflight_future and not delivered)
+
+    def _cancel_idle_metaserver_retry(self, request_id: str) -> None:
+        lock = getattr(self, "_metaserver_lock", None)
+        if lock is None:
+            return
+        timer = None
+        with lock:
+            if request_id not in getattr(self, "_metaserver_futures", {}):
+                timer = getattr(self, "_metaserver_retry_timers", {}).pop(request_id, None)
+                if timer is not None:
+                    self._cancelled_metaserver_requests.add(request_id)
+        if timer is not None:
+            timer.cancel()
+
+    def _sweep_expired_deferred_requests(self) -> None:
+        timestamps = getattr(self, "_deferred_finished_timestamps", None)
+        if not timestamps:
+            return
+        expiry_s = getattr(self, "_deferred_finished_expiry_seconds", DEFERRED_FINISHED_EXPIRY_SECONDS)
+        if expiry_s is None or expiry_s <= 0:
+            return
+        now = time.monotonic()
+        expired = [req_id for req_id, ts in list(timestamps.items()) if now - ts >= expiry_s]
+        for req_id in expired:
+            elapsed = now - timestamps.get(req_id, now)
+            logger.warning(
+                "Expiring abandoned deferred SFA PD request %s after %.1fs (expiry=%.1fs); releasing connector slots",
+                req_id,
+                elapsed,
+                expiry_s,
+            )
+            self._cleanup_finished_request(req_id)
+            self._record_pending_aborted_recv(req_id)
+
+    def _reclaim_failed_metaserver_requests(self, *, defer_unseeded: bool) -> None:
+        lock = getattr(self, "_metaserver_lock", None)
+        failed_set = getattr(self, "_failed_recv_req_ids", None)
+        if lock is None or not failed_set:
+            return
+        deferred = getattr(self, "_deferred_finished_req_ids", ())
+        unseeded = getattr(self, "_reqs_need_recv", ()) if defer_unseeded else ()
+        to_reclaim: list[str] = []
+        with lock:
+            for req_id in list(failed_set):
+                if req_id in unseeded and req_id not in deferred:
+                    continue
+                failed_set.discard(req_id)
+                to_reclaim.append(req_id)
+        for req_id in to_reclaim:
+            was_aborted = req_id in deferred
+            self._cleanup_finished_request(req_id)
+            if was_aborted:
+                self._record_pending_aborted_recv(req_id)
+            else:
+                self._record_pending_worker_failed(req_id)
+
     @staticmethod
     def _resolve_copy_sfa_hot_tokens() -> int:
         try:
@@ -632,9 +781,18 @@ class SFAPDRD2HScheduler:
         return CopySfaTopkSlotAllocator(copy_sfa_pool_capacity(max_num_seqs))
 
     def _access_metaserver(self, url: str, message: dict[str, Any]):
+        # The metaserver proxy may hold the HTTP response open until remote
+        # prefill completes, so bound the read timeout to the request lifetime
+        # while keeping connect/write/pool timeouts tight.
+        timeout = httpx.Timeout(
+            connect=METASERVER_CONNECT_TIMEOUT_SECONDS,
+            read=METASERVER_READ_TIMEOUT_SECONDS,
+            write=METASERVER_WRITE_TIMEOUT_SECONDS,
+            pool=METASERVER_POOL_TIMEOUT_SECONDS,
+        )
         with httpx.Client(
             limits=httpx.Limits(max_connections=100000),
-            timeout=None,
+            timeout=timeout,
         ) as client:
             retry = 0
             while retry < METASERVER_MAX_RETRIES:
@@ -642,13 +800,34 @@ class SFAPDRD2HScheduler:
                 try:
                     response = client.post(url, json=message)
                     if response.is_error:
-                        logger.warning(
-                            "Metaserver returned HTTP %d for request %s; "
-                            "treating it as delivered for legacy-proxy compatibility",
+                        if response.status_code == 500:
+                            logger.warning(
+                                "Metaserver returned HTTP %d for request %s; "
+                                "treating it as delivered for legacy-proxy compatibility",
+                                response.status_code,
+                                message.get("request_id"),
+                            )
+                            return
+                        logger.error(
+                            "Metaserver returned HTTP %d for request %s (url=%s)",
                             response.status_code,
                             message.get("request_id"),
+                            url,
+                        )
+                        raise httpx.HTTPStatusError(
+                            f"Metaserver returned HTTP {response.status_code}",
+                            request=getattr(response, "request", None),
+                            response=response,
                         )
                     return
+                except httpx.ReadTimeout as error:
+                    logger.error(
+                        "Metaserver read timed out: url=%s, request_id=%s, error=%s",
+                        url,
+                        message.get("request_id"),
+                        error,
+                    )
+                    raise
                 except httpx.RequestError as error:
                     logger.error(
                         "Metaserver transport failed: url=%s, retry=%d, error=%s: %s",
@@ -660,12 +839,23 @@ class SFAPDRD2HScheduler:
                     if retry == METASERVER_MAX_RETRIES:
                         raise
 
+    @staticmethod
+    def _is_terminal_metaserver_error(error: BaseException) -> bool:
+        if isinstance(error, httpx.ReadTimeout):
+            return True
+        if isinstance(error, httpx.HTTPStatusError):
+            status_code = getattr(getattr(error, "response", None), "status_code", None)
+            if status_code is not None and 400 <= status_code < 500:
+                return True
+        return False
+
     def _submit_metaserver_request(
         self,
         *,
         request_id: str,
         url: str,
         message: dict[str, Any],
+        retry_round: int = 0,
     ) -> None:
         if self._shutdown_event.is_set():
             return
@@ -688,6 +878,7 @@ class SFAPDRD2HScheduler:
                     request_id=request_id,
                     url=url,
                     message=message,
+                    retry_round=retry_round,
                 )
             )
 
@@ -698,6 +889,7 @@ class SFAPDRD2HScheduler:
         request_id: str,
         url: str,
         message: dict[str, Any],
+        retry_round: int = 0,
     ):
         with self._metaserver_lock:
             self._metaserver_futures.pop(request_id, None)
@@ -707,29 +899,58 @@ class SFAPDRD2HScheduler:
             if request_id in self._cancelled_metaserver_requests:
                 return
         error = future.exception()
-        if error is not None:
+        if error is None:
+            with self._metaserver_lock:
+                delivered = getattr(self, "_metaserver_delivered_requests", None)
+                if delivered is not None:
+                    delivered.add(request_id)
+            return
+
+        next_retry_round = retry_round + 1
+        is_aborted = request_id in getattr(self, "_deferred_finished_req_ids", ())
+        if is_aborted or self._is_terminal_metaserver_error(error) or next_retry_round > METASERVER_MAX_TOTAL_RETRIES:
             logger.error(
-                "Access metaserver failed for request %s; retrying in %.1f seconds: %s",
+                "Metaserver delivery permanently failed for request %s after %d round(s): %s",
                 request_id,
-                METASERVER_RETRY_DELAY_SECONDS,
+                next_retry_round,
                 error,
             )
-            timer = threading.Timer(
-                METASERVER_RETRY_DELAY_SECONDS,
-                self._submit_metaserver_request,
-                kwargs={
-                    "request_id": request_id,
-                    "url": url,
-                    "message": message,
-                },
-            )
-            timer.daemon = True
             with self._metaserver_lock:
-                if self._shutdown_event.is_set():
-                    return
-                self._metaserver_retry_timers[request_id] = timer
-            timer.start()
+                if not self._shutdown_event.is_set() and request_id not in self._cancelled_metaserver_requests:
+                    failed = getattr(self, "_failed_recv_req_ids", None)
+                    if failed is None:
+                        failed = self._failed_recv_req_ids = set()
+                    failed.add(request_id)
             return
+
+        delay = min(
+            METASERVER_RETRY_DELAY_SECONDS * (2**retry_round),
+            METASERVER_MAX_RETRY_DELAY_SECONDS,
+        )
+        logger.error(
+            "Access metaserver failed for request %s (retry %d/%d); retrying in %.1f seconds: %s",
+            request_id,
+            next_retry_round,
+            METASERVER_MAX_TOTAL_RETRIES,
+            delay,
+            error,
+        )
+        timer = threading.Timer(
+            delay,
+            self._submit_metaserver_request,
+            kwargs={
+                "request_id": request_id,
+                "url": url,
+                "message": message,
+                "retry_round": next_retry_round,
+            },
+        )
+        timer.daemon = True
+        with self._metaserver_lock:
+            if self._shutdown_event.is_set() or request_id in self._cancelled_metaserver_requests:
+                return
+            self._metaserver_retry_timers[request_id] = timer
+        timer.start()
 
     def shutdown(self) -> None:
         self._shutdown_event.set()

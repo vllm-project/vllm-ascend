@@ -197,6 +197,11 @@ class SfaPDConsumerMetadata(KVConnectorMetadata):
         # must remain reserved until the worker acknowledges that no delayed
         # D2H batch still references them.
         self.d2h_releases: dict[str, int] = {}
+        # Live requests whose metaserver rendezvous permanently failed.
+        self.failed_recv_req_ids: set[str] = set()
+        # Aborted requests whose rendezvous never reached P or whose deferred
+        # drain expired, allowing the worker to clean up and release core blocks.
+        self.aborted_recv_req_ids: set[str] = set()
 
     def add_d2h_release(self, request_id: str, pool_slot: int) -> None:
         self.d2h_releases[request_id] = pool_slot
