@@ -883,10 +883,13 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitOutputSingleCore(Co
 
     if (coreNum != 0) {
         uint64_t singleCoreSize = (totalOutputSize + (CV_RATIO * coreNum) - 1) / (CV_RATIO * coreNum);
-        uint64_t tailSize = totalOutputSize - constInfo.aivIdx * singleCoreSize;
-        uint64_t singleInitOutputSize = tailSize < singleCoreSize ? tailSize : singleCoreSize;
-        if (singleInitOutputSize > 0) {
-            matmul::InitOutput<OUTPUT_T>(this->attentionOutGm[constInfo.aivIdx * singleCoreSize], singleInitOutputSize, 0);
+        uint64_t offset = constInfo.aivIdx * singleCoreSize;
+        if (offset < totalOutputSize) {
+            uint64_t tailSize = totalOutputSize - offset;
+            uint64_t singleInitOutputSize = tailSize < singleCoreSize ? tailSize : singleCoreSize;
+            if (singleInitOutputSize > 0) {
+                matmul::InitOutput<OUTPUT_T>(this->attentionOutGm[offset], singleInitOutputSize, 0);
+            }
         }
     }
     SyncAll();
