@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "batches": [1, 2, 4, 8, 12, 16, 24, 32],
+  "misses": [100, 200, 300, 400, 500, 1024, 2048],
+  "warmup": 5,
+  "iterations": 50,
+  "seed": 41,
+  "first_pass_repeats": 1,
+  "groups": {
+    "C2": {
+      "heads": 32,
+      "required_settings": {
+        "source_capacity": 131072, "tail_tokens": 256, "tail_start": 127,
+        "miss_pattern": "random", "index_slots": "random",
+        "install_owner": "first", "record_order": "sorted"
+      }
+    },
+    "C3": {
+      "required_settings": {
+        "source_capacity": 131072, "slots": 8192, "union_tokens": 3072,
+        "layers": 1, "execution": "phased", "workers": 7
+      }
+    }
+  }
+}

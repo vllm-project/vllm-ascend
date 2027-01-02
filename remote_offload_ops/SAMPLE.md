@@ -1,0 +1,7 @@
+例子路径生成路径：
+remote_offload_msprof_baseline\PROF_000001_20260831162113998_00337555KCPGDAPQ\mindstudio_profiler_output
+
+上述路径下会有下面的两个重要的csv文件名称格式（在当前repo的根目录下）
+task_time_20260831162142.csv
+op_summary_20260831162142.csv
+

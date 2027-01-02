@@ -1,0 +1,67 @@
+{
+    "KvcacheScatterCopy": {
+        "opInfo": {
+            "computeCost": "100",
+            "engine": "DNN_VM_AICPU",
+            "flagAsync": "False",
+            "flagPartial": "False",
+            "formatAgnostic": "False",
+            "functionName": "RunCpuKernel",
+            "kernelSo": "libkvcache_scatter_copy_aicpu_kernels.so",
+            "opKernelLib": "CUSTAICPUKernel",
+            "opsFlag": "OPS_FLAG_CLOSE",
+            "subTypeOfInferShape": "1",
+            "userDefined": "True",
+            "workspaceSize": "100"
+        },
+        "input0": {
+            "name": "hbm_k_rope",
+            "type": "DT_BF16,DT_FLOAT16"
+        },
+        "input1": {
+            "name": "hbm_kv_cache",
+            "type": "DT_BF16,DT_FLOAT16"
+        },
+        "input2": {
+            "name": "dram_k_rope",
+            "type": "DT_BF16,DT_FLOAT16"
+        },
+        "input3": {
+            "name": "dram_kv_cache",
+            "type": "DT_BF16,DT_FLOAT16"
+        },
+        "input4": {
+            "name": "hbm_block_table",
+            "type": "DT_INT32"
+        },
+        "input5": {
+            "name": "dram_block_table",
+            "type": "DT_UINT64"
+        },
+        "input6": {
+            "name": "src_token_ids",
+            "type": "DT_INT32"
+        },
+        "input7": {
+            "name": "dst_slots",
+            "type": "DT_INT32"
+        },
+        "input8": {
+            "name": "copy_counts",
+            "type": "DT_INT32"
+        },
+        "input9": {
+            "name": "ready_flag",
+            "paramType": "optional",
+            "type": "DT_INT32"
+        },
+        "output0": {
+            "name": "hbm_k_rope",
+            "type": "DT_BF16,DT_FLOAT16"
+        },
+        "output1": {
+            "name": "hbm_kv_cache",
+            "type": "DT_BF16,DT_FLOAT16"
+        }
+    }
+}
