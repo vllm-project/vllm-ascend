@@ -30,8 +30,12 @@ from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
+    ACL_FORMAT_NCDHW,
+    SWAP_BLOCKS_D2H,
+    SWAP_BLOCKS_H2D,
     empty_like_preserving_npu_format,
     is_internal_npu_format,
+    swap_blocks_batch_copy,
 )
 
 _HIXL_MEMORY_ALIGNMENT = 2 * 1024 * 1024
@@ -125,7 +129,7 @@ def _npu_storage_format(tensor: Any) -> int | None:
 
     # Flattened expert weights can retain NCHW (0) or NCDHW (30) even
     # though their contiguous rows match an ND receive buffer.
-    if fmt in (0, 30) and tensor.ndim == 2 and tensor.is_contiguous() and tensor.storage_offset() == 0:
+    if fmt in (0, ACL_FORMAT_NCDHW) and tensor.ndim == 2 and tensor.is_contiguous() and tensor.storage_offset() == 0:
         return ACL_FORMAT_FRACTAL_ND
     return fmt
 
@@ -162,6 +166,10 @@ def _view_layout(view: Any) -> tuple[Any, ...]:
     )
 
 
+def _is_raw_byte_copy_view(tensor: Any) -> bool:
+    return getattr(tensor, "_eplb_raw_byte_copy", False) is True
+
+
 def _allocate_receive_buffer(layer_views: Sequence[Any]) -> list[Any]:
     """Return a receive buffer that keeps the layout of every view.
 
@@ -173,7 +181,9 @@ def _allocate_receive_buffer(layer_views: Sequence[Any]) -> list[Any]:
     check below turns a silent mismatch into an error at registration.
     """
     buffer = [
-        empty_like_preserving_npu_format(view) if hasattr(view, "data_ptr") else torch.empty_like(view)
+        torch.empty_like(view)
+        if _is_raw_byte_copy_view(view) or not hasattr(view, "data_ptr")
+        else empty_like_preserving_npu_format(view)
         for view in layer_views
     ]
     allocated = tuple(_view_layout(tensor) for tensor in buffer)
@@ -322,13 +332,21 @@ class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbC
         stream = self._stream
         p2p_ops: list[P2POp] = []
         recv_staging: list[tuple[torch.Tensor, torch.Tensor]] = []
+        raw_d2h_src: list[int] = []
+        raw_d2h_dst: list[int] = []
+        raw_d2h_sizes: list[int] = []
         buffer_indices: dict[tuple[torch.dtype, tuple[int, ...]], int] = {}
         try:
             with stream if stream is not None else contextlib.nullcontext():
                 for operation, tensor, peer_rank in self._ops:
                     cpu_tensor = self._acquire_staging_buffer(tensor, buffer_indices)
                     if operation == "send":
-                        cpu_tensor.copy_(tensor, non_blocking=True)
+                        if _is_raw_byte_copy_view(tensor) and tensor.device.type == "npu":
+                            raw_d2h_src.append(tensor.data_ptr())
+                            raw_d2h_dst.append(cpu_tensor.data_ptr())
+                            raw_d2h_sizes.append(tensor.nbytes)
+                        else:
+                            cpu_tensor.copy_(tensor, non_blocking=True)
                         p2p_ops.append(
                             P2POp(
                                 dist.isend,
@@ -347,6 +365,7 @@ class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbC
                             )
                         )
                         recv_staging.append((tensor, cpu_tensor))
+                swap_blocks_batch_copy(raw_d2h_src, raw_d2h_dst, raw_d2h_sizes, SWAP_BLOCKS_D2H)
         finally:
             self._ops.clear()
 
@@ -357,8 +376,16 @@ class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbC
         for request in batch_isend_irecv(p2p_ops):
             request.wait()
 
+        raw_h2d_src: list[int] = []
+        raw_h2d_dst: list[int] = []
+        raw_h2d_sizes: list[int] = []
         with stream if stream is not None else contextlib.nullcontext():
             for dst_tensor, src_tensor in recv_staging:
+                if _is_raw_byte_copy_view(dst_tensor) and dst_tensor.device.type == "npu":
+                    raw_h2d_src.append(src_tensor.data_ptr())
+                    raw_h2d_dst.append(dst_tensor.data_ptr())
+                    raw_h2d_sizes.append(dst_tensor.nbytes)
+                    continue
                 if is_internal_npu_format(dst_tensor):
                     # Ascend950 cannot copy CPU tensors directly into internal
                     # storage, so stage on device and convert there. The
@@ -373,6 +400,7 @@ class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbC
                         **self._destination_cast_kwargs(dst_tensor),
                     )
                 dst_tensor.copy_(src_tensor, non_blocking=True)
+            swap_blocks_batch_copy(raw_h2d_src, raw_h2d_dst, raw_h2d_sizes, SWAP_BLOCKS_H2D)
 
     def _destination_cast_kwargs(self, dst_tensor: torch.Tensor) -> dict[str, Any]:
         """Return how to rebuild an NZ source for one receive destination."""

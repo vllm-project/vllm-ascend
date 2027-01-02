@@ -20,9 +20,11 @@
 from __future__ import annotations
 
 import functools
+import importlib
 import json
 import math
 import os
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import lru_cache
@@ -68,6 +70,12 @@ REGISTERED_ASCEND_OPS = {}
 
 ACL_FORMAT_FRACTAL_ND = 2
 ACL_FORMAT_FRACTAL_NZ = 29
+ACL_FORMAT_NCDHW = 30
+
+# Direction codes shared with csrc/torch_binding.cpp::swap_blocks_batch.
+SWAP_BLOCKS_H2D = 0
+SWAP_BLOCKS_D2H = 1
+SWAP_BLOCKS_D2D = 2
 
 # Physical KV rows per page accepted by the bundled DeepGEMM paged MQA kernels.
 MQA_PAGE_ROWS = (64, 128)
@@ -572,10 +580,39 @@ def is_internal_npu_format(tensor: torch.Tensor) -> bool:
     FRACTAL_NZ is not a single format: a weight cast with
     ``customize_dtype``/``input_dtype`` reports a C0 variant such as
     FRACTAL_NZ_C0_16, so checking against FRACTAL_NZ alone misses it.
+    Linear formats NCHW (0), ND (2), and NCDHW (30) are not internal formats.
     """
     if tensor.device.type != "npu":
         return False
-    return int(torch_npu.get_npu_format(tensor)) not in (0, ACL_FORMAT_FRACTAL_ND)
+    return int(torch_npu.get_npu_format(tensor)) not in (
+        0,
+        ACL_FORMAT_FRACTAL_ND,
+        ACL_FORMAT_NCDHW,
+    )
+
+
+def _get_swap_blocks_batch() -> Callable[..., None]:
+    if not hasattr(torch.ops._C_ascend, "swap_blocks_batch"):
+        bootstrap_custom_op_env()
+        importlib.import_module("vllm_ascend.vllm_ascend_C")
+    return torch.ops._C_ascend.swap_blocks_batch
+
+
+def swap_blocks_batch_copy(
+    src_ptrs: Sequence[int],
+    dst_ptrs: Sequence[int],
+    sizes: Sequence[int],
+    direction: int,
+) -> None:
+    """Submit stream-ordered raw-byte block copies via ``swap_blocks_batch``."""
+    if not src_ptrs:
+        return
+    _get_swap_blocks_batch()(
+        torch.tensor(src_ptrs, dtype=torch.int64, device="cpu"),
+        torch.tensor(dst_ptrs, dtype=torch.int64, device="cpu"),
+        torch.tensor(sizes, dtype=torch.int64, device="cpu"),
+        direction,
+    )
 
 
 def empty_like_preserving_npu_format(tensor: torch.Tensor) -> torch.Tensor:

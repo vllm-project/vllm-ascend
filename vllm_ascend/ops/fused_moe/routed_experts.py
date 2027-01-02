@@ -62,10 +62,15 @@ from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
+    SWAP_BLOCKS_D2D,
+    SWAP_BLOCKS_D2H,
+    SWAP_BLOCKS_H2D,
     _should_trans_nz,
     empty_like_preserving_npu_format,
+    is_internal_npu_format,
     maybe_trans_nz,
     npu_stream_switch,
+    swap_blocks_batch_copy,
     transpose_expert_weight_last_two_dims,
 )
 
@@ -420,6 +425,75 @@ class EplbExpertTensorList(list[torch.Tensor]):
         return NotImplemented
 
 
+def _copy_stacked_internal_tensor(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Copy raw bytes for a stacked internal-format NPU tensor slice."""
+    dst_type = dst.device.type
+    src_type = src.device.type
+    if dst.shape != src.shape or dst.dtype != src.dtype or not dst.is_contiguous() or not src.is_contiguous():
+        raise RuntimeError(
+            "EplbStackedInternalTensor.copy_ requires contiguous tensors with matching shape and dtype, "
+            f"got dst=({tuple(dst.shape)}, {dst.dtype}, contiguous={dst.is_contiguous()}) and "
+            f"src=({tuple(src.shape)}, {src.dtype}, contiguous={src.is_contiguous()})."
+        )
+    if dst_type == "npu" and src_type == "npu":
+        if dst.device != src.device:
+            raise RuntimeError(
+                "EplbStackedInternalTensor.copy_ requires matching NPU devices for D2D copies, "
+                f"got {dst.device} and {src.device}."
+            )
+        direction = SWAP_BLOCKS_D2D
+    elif dst_type == "cpu" and src_type == "npu":
+        direction = SWAP_BLOCKS_D2H
+    elif dst_type == "npu" and src_type == "cpu":
+        direction = SWAP_BLOCKS_H2D
+    else:
+        raise RuntimeError(
+            f"EplbStackedInternalTensor.copy_ only supports NPU/CPU transfers, got {src.device} -> {dst.device}."
+        )
+    if dst.nbytes == 0 or (direction == SWAP_BLOCKS_D2D and dst.data_ptr() == src.data_ptr()):
+        return
+    swap_blocks_batch_copy((src.data_ptr(),), (dst.data_ptr(),), (dst.nbytes,), direction)
+
+
+class EplbStackedInternalTensor(torch.Tensor):
+    """Stacked internal-format NPU tensor view for upstream EPLB contracts.
+
+    On Ascend 950 (``allow_internal_format=False``), ``torch.empty_like``
+    silently downgrades internal-format tensors (such as 3D ``FRACTAL_NZ_C0_16``
+    expert weights) to ``ND``, and ``Tensor.copy_`` rejects sliced row views of
+    stacked internal-format tensors. Wrapping the live weight via
+    ``as_subclass`` preserves zero-copy storage aliasing while intercepting
+    ``torch.empty_like`` and ``Tensor.copy_`` through ``__torch_function__``
+    without monkey-patching upstream EPLB routines.
+    """
+
+    _eplb_raw_byte_copy = True
+
+    @classmethod
+    def wrap(cls, tensor: torch.Tensor) -> "EplbStackedInternalTensor":
+        return tensor.as_subclass(cls)
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is torch.empty_like and args:
+            source = args[0]
+            if not kwargs and len(args) == 1:
+                if source.device.type != "npu":
+                    return torch.empty_like(source.as_subclass(torch.Tensor)).as_subclass(cls)
+                return empty_like_preserving_npu_format(source).as_subclass(cls)
+            return torch.empty_like(source.as_subclass(torch.Tensor), *args[1:], **kwargs)
+        if func is torch.Tensor.copy_ and len(args) >= 2:
+            dst, src = args[0], args[1]
+            if isinstance(dst, torch.Tensor) and isinstance(src, torch.Tensor):
+                if dst.device.type == "npu" or src.device.type == "npu":
+                    _copy_stacked_internal_tensor(dst, src)
+                else:
+                    dst.as_subclass(torch.Tensor).copy_(src.as_subclass(torch.Tensor), *args[2:], **kwargs)
+                return dst
+        return super().__torch_function__(func, types, args, kwargs)
+
+
 class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     """Ascend-owned routed expert container.
 
@@ -511,6 +585,13 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 )
             if not is_weak_contiguous(weight):
                 raise ValueError("Every Ascend EPLB weight view must be weakly contiguous.")
+            if is_internal_npu_format(weight) and weight.is_contiguous():
+                if weight.storage_offset() != 0 or weight.untyped_storage().nbytes() != weight.nbytes:
+                    raise ValueError(
+                        "Stacked internal-format Ascend EPLB weights must have offset-0 tightly packed storage."
+                    )
+                flattened_weights.append(EplbStackedInternalTensor.wrap(weight))
+                continue
             try:
                 flattened_weights.append(weight.view(self.local_num_experts, -1))
             except RuntimeError as exc:

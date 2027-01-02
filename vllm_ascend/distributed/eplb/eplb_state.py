@@ -38,6 +38,7 @@ from vllm_ascend import ascend_config
 from vllm_ascend.ascend_forward_context import current_loop_pass
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
+from vllm_ascend.distributed.eplb.explicit_transfer import packed_model_state, register_packed_rows
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
@@ -282,6 +283,7 @@ def _raise_if_async_worker_stopped(state: Any) -> None:
 class AscendEplbState(_eplb_state.EplbState):
     """Keep Ascend routing and load-recording state around upstream EPLB."""
 
+    _use_packed_rows = False
     cuda_device_index: int | None
     device_index: int | None
     async_worker: threading.Thread | None
@@ -294,6 +296,15 @@ class AscendEplbState(_eplb_state.EplbState):
     ) -> None:
         self._configured_policy = policy
         super().__init__(parallel_config, device)
+        config = parallel_config.eplb_config
+        self._use_packed_rows = (
+            config.communicator == "torch_gloo"
+            and (config.policy or "stair") == "stair"
+            and config.use_async
+            and config.rebalance
+        )
+        if self._use_packed_rows:
+            self.model_state_cls = packed_model_state(self.model_state_cls)
         if policy is not None:
             self.policy = policy
         self.static_mode = False
@@ -537,6 +548,9 @@ class AscendEplbState(_eplb_state.EplbState):
 
     def _propagate_shared_tensors(self, model, num_unpadded_tokens_tensors) -> None:
         super()._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
+        # add_model calls this after the final uint8 views and before empty_like.
+        if self._use_packed_rows and not self.static_mode:
+            register_packed_rows(model)
         if get_current_hardware_profile().moe_comm_policy is not MoECommPolicy.CAPACITY_AND_WORLD_SIZE:
             return
         if self.should_record_tensor is None:

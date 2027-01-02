@@ -1,0 +1,9 @@
+pr: 29445
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Ascend EPLB support for stacked internal-format NPU expert weights
+      on Ascend 950. Asynchronous STAIR with Gloo can now migrate compact
+      `FRACTAL_NZ_C0_16` expert weights as byte rows and batch the copies
+      back to the model. Other supported internal formats retain their NPU
+      layout during migration. EPLB recognizes `NCDHW` scales as linear.
