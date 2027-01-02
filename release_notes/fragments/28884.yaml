@@ -1,0 +1,7 @@
+pr: 28884
+entries:
+  - category: feature
+    text: >-
+      Ascend A3 can now use FlashAttention-NPU for BF16 and FP16 dense MLA
+      prefill, including chunked requests. Eligible models select FA3
+      automatically when the package is installed.

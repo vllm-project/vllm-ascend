@@ -35,7 +35,13 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.attention.a3_mla_sink import A3MLAAdapter, A3MLAConfig, get_a3_mla_ops, supports_a3_mla
+from vllm_ascend.attention.a3_mla_sink import (
+    A3MLAAdapter,
+    A3MLAConfig,
+    get_a3_mla_ops,
+    select_a3_mla_prefill,
+    supports_a3_mla,
+)
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
@@ -1467,10 +1473,13 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.use_flashmla: bool = self.use_quant_flashmla or self._can_use_flashmla(
             dflash_draft_window=dflash_draft_window
         )
+        is_a3 = get_ascend_device_type() == AscendDeviceType.A3
+        self.fa3_prefill = select_a3_mla_prefill(self, is_a3=is_a3)
+
         self.a3_mla_adapter = None
         if supports_a3_mla(
             self,
-            is_a3=get_ascend_device_type() == AscendDeviceType.A3,
+            is_a3=is_a3,
             is_draft=is_replicated_draft_model_tag(),
             supports_pd_layout=lambda config: use_component_major_mla_pd_layout(config, impl=self),
             dflash_draft_window=dflash_draft_window,
@@ -2089,9 +2098,69 @@ class AscendMLAImpl(MLAAttentionImpl):
             toks=toks,
         )
 
+    @property
+    def _concat_prefill_rope(self) -> bool:
+        return self.fa3_prefill is not None or self.head_padding > 0
+
+    def _prefill_attention(
+        self,
+        query: torch.Tensor,
+        q_pe: torch.Tensor,
+        k_nope: torch.Tensor,
+        k_pe: torch.Tensor,
+        value: torch.Tensor,
+        meta: AscendMLAPrefillMetadata,
+        chunk_idx: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Current tokens attend causally. Every cached chunk is fully visible.
+        causal = chunk_idx is None
+        context = meta.chunked_context
+        key = torch.cat((k_nope, k_pe), dim=-1) if self._concat_prefill_rope else k_nope
+        if self.fa3_prefill is not None:
+            # Varlen schedules internally from the cumulative lengths built for this batch.
+            cu_k, max_k = meta.query_start_loc, meta.max_query_len
+            if chunk_idx is not None:
+                assert context is not None
+                cu_k, max_k = context.cu_seq_lens[chunk_idx], context.max_seq_lens[chunk_idx]
+            return self.fa3_prefill(
+                query,
+                key,
+                value.contiguous(),
+                meta.query_start_loc,
+                cu_k,
+                meta.max_query_len,
+                max_k,
+                softmax_scale=self.scale,
+                causal=causal,
+                return_attn_probs=True,
+            )
+
+        kv_ends = meta.actual_seq_lengths_q
+        if chunk_idx is not None:
+            assert context is not None
+            kv_ends = context.chunk_actual_seq_lengths_kv_list[chunk_idx]
+        rope = {}
+        if self.head_padding == 0 and self.qk_rope_head_dim > 0:
+            rope = {"query_rope": q_pe, "key_rope": k_pe.contiguous()}
+        return torch_npu.npu_fused_infer_attention_score(
+            query,
+            key.contiguous(),
+            value.contiguous(),
+            num_heads=self.num_heads,
+            num_key_value_heads=self.num_heads,
+            input_layout="TND",
+            atten_mask=meta.attn_mask if causal else None,
+            sparse_mode=3 if causal else 0,
+            scale=self.scale,
+            softmax_lse_flag=True,
+            actual_seq_lengths=meta.actual_seq_lengths_q,
+            actual_seq_lengths_kv=kv_ends,
+            **rope,
+        )
+
     def _compute_prefill_context(
         self,
-        q_nope: torch.Tensor,
+        query: torch.Tensor,
         q_pe: torch.Tensor,
         kv_c_and_k_pe_cache: tuple[torch.Tensor],
         rope_dim: int,
@@ -2111,7 +2180,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         if iters == 0:
             return prefix_output, prefix_lse
 
-        num_tokens = q_nope.size(0)
+        num_tokens = query.size(0)
         D = self.v_head_dim
         H = self.num_heads
 
@@ -2123,22 +2192,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         lse_list = [prefix_lse.reshape(num_tokens * H)]
         lse_anchor = None
         has_context = False
-
-        if self.head_padding > 0:
-            query = torch.cat((q_nope, q_pe), dim=-1)
-
-        common_kwargs = {
-            "num_heads": self.num_heads,
-            "num_key_value_heads": self.num_heads,
-            "input_layout": "TND",
-            "atten_mask": None,
-            "sparse_mode": 0,
-            "scale": self.scale,
-            "antiquant_mode": 0,
-            "antiquant_scale": None,
-            "softmax_lse_flag": True,
-            "actual_seq_lengths": actual_seq_lengths_q,
-        }
 
         for i in range(iters):
             kv_c_normed, k_pe = self._load_context_chunk(kv_c_and_k_pe_cache, attn_metadata, i, rope_dim, q_pe.dtype)
@@ -2153,28 +2206,12 @@ class AscendMLAImpl(MLAAttentionImpl):
             k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
             k_pe = k_pe.expand((*k_nope.shape[:-1], -1))
 
-            actual_seq_lengths_kv = prefill_metadata.chunked_context.chunk_actual_seq_lengths_kv_list[i]
-            common_kwargs["actual_seq_lengths_kv"] = actual_seq_lengths_kv
-
-            if self.head_padding > 0:
-                key = torch.cat((k_nope, k_pe), dim=-1)
-            else:
-                # mla_nope_chunked_ctx: with qk_rope_head_dim == 0 the rope
-                # operands are empty and FIA rejects them, same as the decode
-                # and non-chunked prefill paths.
-                if self.qk_rope_head_dim > 0:
-                    common_kwargs["query_rope"] = q_pe
-                    common_kwargs["key_rope"] = k_pe.contiguous()
-                query = q_nope
-                key = k_nope
-
-            chunk_out, chunk_lse = torch_npu.npu_fused_infer_attention_score(
-                query, key.contiguous(), v.contiguous(), **common_kwargs
-            )
+            chunk_out, chunk_lse = self._prefill_attention(query, q_pe, k_nope, k_pe, v, prefill_metadata, i)
 
             if chunk_lse.dim() == 2:
                 chunk_lse = chunk_lse.transpose(0, 1).unsqueeze(-1)
-            if self.head_padding > 0 or self.qk_rope_head_dim == 0:
+            if self._concat_prefill_rope or self.qk_rope_head_dim == 0:
+                actual_seq_lengths_kv = prefill_metadata.chunked_context.chunk_actual_seq_lengths_kv_list[i]
                 _mask_empty_context_lse(chunk_lse, actual_seq_lengths_q, actual_seq_lengths_kv)
             chunk_out = chunk_out.to(torch.float32)
             chunk_lse = chunk_lse.to(torch.float32)
@@ -2215,62 +2252,25 @@ class AscendMLAImpl(MLAAttentionImpl):
         num_tokens = q_nope.size(0)
         prefill_meta = attn_metadata.prefill
 
-        actual_seq_lengths_q = prefill_meta.actual_seq_lengths_q
-        actual_seq_lengths_kv = actual_seq_lengths_q.copy()
-
         # FIA with TND layout only supports bfloat16, convert if needed
         original_dtype = q_nope.dtype
-        need_dtype_convert = original_dtype != torch.bfloat16
-        if need_dtype_convert:
+        if self.fa3_prefill is None and original_dtype != torch.bfloat16:
             q_nope = q_nope.to(torch.bfloat16)
             q_pe = q_pe.to(torch.bfloat16)
             k_nope = k_nope.to(torch.bfloat16)
             k_pe = k_pe.to(torch.bfloat16)
             value = value.to(torch.bfloat16)
 
-        attn_output = torch.empty(num_tokens, self.num_heads, self.v_head_dim, dtype=q_nope.dtype, device=q_nope.device)
-        attn_lse = torch.empty(self.num_heads, num_tokens, dtype=torch.float32, device=q_nope.device)
-
-        common_kwargs = {
-            "num_heads": self.num_heads,
-            "num_key_value_heads": self.num_heads,
-            "input_layout": "TND",
-            "atten_mask": prefill_meta.attn_mask,
-            "sparse_mode": 3,
-            "scale": self.scale,
-            "antiquant_mode": 0,
-            "antiquant_scale": None,
-            "block_table": None,
-            "block_size": 0,
-            "softmax_lse_flag": True,
-            "actual_seq_lengths": actual_seq_lengths_q,
-            "actual_seq_lengths_kv": actual_seq_lengths_kv,
-        }
-
-        if self.head_padding > 0:
-            query = torch.cat((q_nope, q_pe), dim=-1)
-            key = torch.cat((k_nope, k_pe), dim=-1)
-        else:
-            if self.qk_rope_head_dim > 0:
-                common_kwargs["query_rope"] = q_pe
-                common_kwargs["key_rope"] = k_pe.contiguous()
-            query, key = q_nope, k_nope
-
-        attn_output, attn_lse = torch_npu.npu_fused_infer_attention_score(
-            query, key.contiguous(), value.contiguous(), **common_kwargs
-        )
-
+        query = torch.cat((q_nope, q_pe), dim=-1) if self._concat_prefill_rope else q_nope
+        attn_output, attn_lse = self._prefill_attention(query, q_pe, k_nope, k_pe, value, prefill_meta)
         attn_output, attn_lse = self._compute_prefill_context(
-            q_nope, q_pe, kv_c_and_k_pe_cache, self.qk_rope_head_dim, attn_metadata, attn_output, attn_lse
+            query, q_pe, kv_c_and_k_pe_cache, self.qk_rope_head_dim, attn_metadata, attn_output, attn_lse
         )
 
         attn_output = attn_output.reshape([num_tokens, self.num_heads * self.v_head_dim])
 
         # Convert back to original dtype if needed
-        if need_dtype_convert:
-            attn_output = attn_output.to(original_dtype)
-
-        return attn_output
+        return attn_output.to(original_dtype)
 
     def _exec_kv_no_rope(
         self,

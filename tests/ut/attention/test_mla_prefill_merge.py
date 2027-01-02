@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import torch
 
-from vllm_ascend.attention import mla_v1
+from vllm_ascend.attention import a3_mla_sink, mla_v1
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 
@@ -55,6 +55,96 @@ def _prepare_update(lses, previous_anchor):
 
 
 class TestMLAPrefillMerge(unittest.TestCase):
+    def test_fa3_prefill_selection(self):
+        impl = SimpleNamespace(
+            fa_quant_layer=False,
+            dtype=torch.bfloat16,
+            qk_head_dim=192,
+            v_head_dim=128,
+            use_pcp=False,
+            sliding_window=None,
+        )
+        select = a3_mla_sink.select_a3_mla_prefill
+        with patch.object(a3_mla_sink, "import_module") as load:
+            self.assertIsNone(select(impl, is_a3=False))
+            for field, value in (
+                ("fa_quant_layer", True),
+                ("dtype", torch.float32),
+                ("qk_head_dim", 128),
+                ("v_head_dim", 192),
+                ("use_pcp", True),
+                ("sliding_window", 256),
+            ):
+                with self.subTest(field=field), patch.object(impl, field, value):
+                    self.assertIsNone(select(impl, is_a3=True))
+            load.assert_not_called()
+            load.return_value = SimpleNamespace()
+            self.assertIsNone(select(impl, is_a3=True))
+            load.return_value.flash_attn_varlen_func = torch.empty
+            for impl.dtype in (torch.float16, torch.bfloat16):
+                self.assertIs(select(impl, is_a3=True), torch.empty)
+
+    def test_fa3_current_and_history(self):
+        impl = AscendMLAImpl.__new__(AscendMLAImpl)
+        impl.num_heads = 2
+        impl.head_padding = 0
+        impl.fa_quant_layer = False
+        impl.qk_nope_head_dim = 128
+        impl.v_head_dim = 128
+        impl.qk_rope_head_dim = 64
+        impl.scale = 192**-0.5
+        cu_q = torch.tensor([0, 2, 5], dtype=torch.int32)
+        cu_k = torch.tensor([[0, 4, 4]], dtype=torch.int32)
+        meta = SimpleNamespace(
+            query_start_loc=cu_q,
+            actual_seq_lengths_q=[2, 5],
+            max_query_len=3,
+            chunked_context=SimpleNamespace(
+                seq_tot=[4],
+                cu_seq_lens=cu_k,
+                max_seq_lens=[4],
+                chunk_actual_seq_lengths_kv_list=[[4, 4]],
+            ),
+        )
+        q = torch.randn(5, 2, 192, dtype=torch.float16)
+        k = torch.randn_like(q)
+        v = torch.randn(5, 2, 128, dtype=q.dtype)
+        history_nope = torch.randn(4, 2, 128, dtype=q.dtype)
+        history_pe = torch.randn(4, 1, 64, dtype=q.dtype)
+        history_v = torch.randn(4, 2, 128, dtype=q.dtype)
+        history_k = torch.cat((history_nope, history_pe.expand(-1, 2, -1)), dim=-1)
+        history_kv = torch.cat((history_nope, history_v), dim=-1).flatten(1)
+        impl.kv_b_proj = lambda x: (x,)
+
+        def varlen(query, key, value, q_offsets, k_offsets, max_q, max_k, *, causal, softmax_scale, return_attn_probs):
+            torch.testing.assert_close(query, q)
+            torch.testing.assert_close(key, k if causal else history_k)
+            torch.testing.assert_close(value, v if causal else history_v)
+            torch.testing.assert_close(q_offsets, cu_q)
+            torch.testing.assert_close(k_offsets, cu_q if causal else cu_k[0])
+            self.assertEqual((max_q, max_k), (3, 3 if causal else 4))
+            self.assertTrue(return_attn_probs)
+            self.assertEqual(softmax_scale, impl.scale)
+            tokens, heads = query.shape[:2]
+            output = query.new_full((tokens, heads, value.size(-1)), 10 if causal else 30)
+            # Leave finite LSEs even for empty history so missing masking changes the result.
+            return output, torch.zeros(heads, tokens, dtype=torch.float32)
+
+        impl.fa3_prefill = varlen
+        q_nope, q_pe = q.split((128, 64), dim=-1)
+        k_nope, k_pe = k.split((128, 64), dim=-1)
+        metadata = SimpleNamespace(prefill=meta)
+        with (
+            patch.object(impl, "_load_context_chunk", return_value=(history_kv, history_pe)),
+            patch.object(attention_utils, "torch_npu", SimpleNamespace(npu_attention_update=_cpu_update)),
+        ):
+            out = impl._forward_prefill(q_nope, q_pe, k_nope, k_pe, v, (None, None), metadata)
+
+        # Only the first request has history. Equal LSEs give both chunks equal weight.
+        expected = q.new_full((5, 2 * 128), 10)
+        expected[:2] = 20
+        torch.testing.assert_close(out, expected)
+
     def _run(
         self,
         outputs,
@@ -76,6 +166,7 @@ class TestMLAPrefillMerge(unittest.TestCase):
         impl.qk_rope_head_dim = rope_dim
         impl.head_padding = int(heads == 3)
         impl.scale = 1.0
+        impl.fa3_prefill = None
         impl.fa_quant_layer = False
         impl.use_quant_flashmla = False
         impl.get_context_block_table = lambda meta: torch.zeros(1, 1, dtype=torch.int32)

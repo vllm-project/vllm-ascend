@@ -23,6 +23,7 @@ def _build_impl(rope_dim: int) -> AscendMLAImpl:
     impl.qk_nope_head_dim = QK_NOPE_HEAD_DIM
     impl.qk_rope_head_dim = rope_dim
     impl.v_head_dim = V_HEAD_DIM
+    impl.fa3_prefill = None
     impl.head_padding = 0
     impl.scale = 1.0
     impl.fa_quant_layer = False

@@ -33,7 +33,7 @@ def supports_a3_mla_window() -> bool:
         return False
 
 
-def get_a3_mla_ops():
+def _load_a3_mla_module():
     """Select before cache allocation, following the A5 package availability policy."""
     try:
         module = import_module(OPERATOR_MODULE)
@@ -52,6 +52,25 @@ def get_a3_mla_ops():
             exc,
         )
         return None
+    return module
+
+
+def select_a3_mla_prefill(impl, *, is_a3: bool) -> Callable | None:
+    """Select varlen independently of the decode backend and its cache layout."""
+    if (
+        not is_a3
+        or impl.fa_quant_layer
+        or impl.dtype not in (torch.bfloat16, torch.float16)
+        or (impl.qk_head_dim, impl.v_head_dim) != (192, 128)
+        or impl.use_pcp
+        or impl.sliding_window is not None
+    ):
+        return None
+    return getattr(_load_a3_mla_module(), "flash_attn_varlen_func", None)
+
+
+def get_a3_mla_ops():
+    module = _load_a3_mla_module()
     attention = getattr(module, "flash_attn_with_kvcache", None)
     metadata = getattr(module, "get_scheduler_metadata", None)
     if callable(attention) and callable(metadata):
