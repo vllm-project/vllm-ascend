@@ -21,6 +21,23 @@ from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
 
 
+def is_glm5_dspark_config(source) -> bool:
+    """Interpret legacy and nested GLM-5 dense-MLA DSpark export tags."""
+    if not isinstance(source, dict):
+        return False
+    source_architectures = source.get("architectures") or ()
+    layer_config = source.get("transformer_layer_config") or {}
+    is_legacy_glm_mla = "Glm5DSparkForCausalLM" in source_architectures
+    # speculators #1053 exports dense MLA layers as deepseek_v3; existing checkpoints may
+    # keep the old nested glm5_dspark tag after re-saving.
+    is_speculators_glm_mla = (
+        "DSparkDraftModel" in source_architectures
+        and isinstance(layer_config, dict)
+        and layer_config.get("model_type") in ("deepseek_v3", "glm5_dspark")
+    )
+    return is_legacy_glm_mla or is_speculators_glm_mla
+
+
 class Glm5DSparkMLAAttention(DeepseekV2MLAAttention):
     """Reuse the patched dense MLA attention, not the Qwen GQA backbone."""
 
