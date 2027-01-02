@@ -767,7 +767,7 @@ def _local_lengths_small_batch(
     tl.store(visible_lengths + row, local, row < ROWS)
 
 
-@triton.jit(do_not_specialize=["REQUESTS", "ROWS"])
+@triton.jit(do_not_specialize=["REQUESTS", "ROWS", "STEPS"])
 def _local_lengths(
     seq_lens,
     query_ends,
@@ -779,7 +779,7 @@ def _local_lengths(
     RANK: tl.constexpr,
     INTERLEAVE: tl.constexpr,
     BLOCK: tl.constexpr,
-    STEPS: tl.constexpr,
+    STEPS,
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     length = tl.load(seq_lens + offsets, offsets < REQUESTS, 0)
@@ -788,6 +788,8 @@ def _local_lengths(
     tl.store(key_lengths + offsets, local, offsets < REQUESTS)
     # Upper_bound on device query ends also handles empty requests. Values
     # change on graph replay without rebuilding or copying a CPU row map.
+    # STEPS only bounds the loop; keeping it runtime lets request counts that
+    # differ only in bit_length() reuse one compilation (#29413).
     lower = tl.full((BLOCK,), 0, tl.int32)
     upper = tl.full((BLOCK,), 0, tl.int32) + REQUESTS
     for _ in range(STEPS):
