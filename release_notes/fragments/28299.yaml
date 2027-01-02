@@ -1,0 +1,7 @@
+pr: 28299
+entries:
+  - category: feature
+    text: >-
+      Users can now run `vllm bench forward` with MTP, EAGLE3, DSpark, and
+      DFlash speculative decoding on Ascend NPUs, including target-plus-draft
+      timing and target-only timing with `--exclude-drafter`.

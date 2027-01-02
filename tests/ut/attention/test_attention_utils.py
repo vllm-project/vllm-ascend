@@ -183,6 +183,15 @@ def test_select_seq_lens_spec_decode(
     torch.testing.assert_close(seq_lens, expected)
 
 
+def test_select_seq_lens_parallel_drafting_capture_uses_cpu_bound(monkeypatch) -> None:
+    common = _common_attn_metadata().replace(seq_lens_cpu_upper_bound=CPU_SEQ_LENS[:NUM_REQS])
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+
+    seq_lens = _select_seq_lens(common, None, _spec_config("dflash", True), _vllm_config("qwen3"))
+
+    torch.testing.assert_close(seq_lens, CPU_SEQ_LENS[:NUM_REQS])
+
+
 @pytest.mark.parametrize(
     ("method", "model_type", "parallel_drafting", "expected"),
     [
