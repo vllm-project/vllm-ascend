@@ -1,0 +1,56 @@
+name: Merge queue Ruff and mypy
+
+on:
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # Report the required check on the merge group SHA.
+  ci-gate:
+    runs-on: linux-cpu-8
+    timeout-minutes: 15
+    container:
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lint-main
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run Ruff on changed Python files
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 -m pip install --no-deps 'ruff==0.14.0'
+          # Match the top-level exclusions in .pre-commit-config.yaml.
+          git diff --no-renames --name-only --diff-filter=AM -z "$BASE_SHA" HEAD -- \
+            '*.py' '*.pyi' \
+            ':(top,exclude).agents/**' \
+            ':(top,exclude).claude/**' \
+            ':(top,exclude).gemini/**' > "$RUNNER_TEMP/paths"
+          xargs -0 -r ruff check --output-format github -- < "$RUNNER_TEMP/paths"
+          xargs -0 -r ruff format --check -- < "$RUNNER_TEMP/paths"
+
+      - name: Read the verified vLLM commit
+        id: pin
+        run: |
+          vllm=$(cat .github/vllm-main-verified.commit)
+          [[ "$vllm" =~ ^[0-9a-f]{40}$ ]]
+          echo "vllm=$vllm" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: vllm-project/vllm
+          ref: ${{ steps.pin.outputs.vllm }}
+          path: vllm-empty
+          persist-credentials: false
+      - name: Run mypy on the merged tree
+        run: |
+          python3 -m pip install --no-deps 'msgspec==0.22.0'
+          PYTHONPATH="$GITHUB_WORKSPACE/vllm-empty:${PYTHONPATH:-}" python3 .github/workflows/scripts/run_mypy_parallel.py
