@@ -12,13 +12,18 @@ set(PYTHON_SUPPORTED_VERSIONS "3.9" "3.10" "3.11" "3.12")
 
 find_package(pybind11 REQUIRED)
 
-append_cmake_prefix_path("torch" "torch.utils.cmake_prefix_path")
+# Importing torch during configuration can initialize the NPU backend.
+run_python(TORCH_PACKAGE_DIR
+  "from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec('torch').origin).parent.as_posix())"
+  "Failed to locate Torch CMake prefix")
+list(APPEND CMAKE_PREFIX_PATH "${TORCH_PACKAGE_DIR}/share/cmake")
 set(VLLM_ASCEND_INSTALL_PATH "${CMAKE_INSTALL_PREFIX}")
 
 find_package(Torch REQUIRED)
 
 run_python(TORCH_VERSION
-  "import torch; print(torch.__version__)" "Failed to locate torch path")
+  "from importlib.metadata import version; print(version('torch'))"
+  "Failed to read Torch version")
 set(TORCH_REQUIRED_VERSION "2.13.0+cpu")
 if(NOT "${TORCH_VERSION}" VERSION_EQUAL "${TORCH_REQUIRED_VERSION}")
   message(FATAL_ERROR "Expected PyTorch version ${TORCH_REQUIRED_VERSION}, but found ${TORCH_VERSION}")
