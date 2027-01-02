@@ -1279,8 +1279,17 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         )
     else:
         from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
+        from vllm_ascend.ops.layernorm import (
+            AscendMixer2RMSNormGated,
+            get_ascend_eka_mixer2_rms_norm_gated_cls,
+        )
 
         REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] = AscendGatedDeltaNetAttention
+        if AscendMixer2RMSNormGated is not None:
+            REGISTERED_ASCEND_OPS["Mixer2RMSNormGated"] = AscendMixer2RMSNormGated
+        ascend_eka_mixer2_cls = get_ascend_eka_mixer2_rms_norm_gated_cls()
+        if ascend_eka_mixer2_cls is not None:
+            REGISTERED_ASCEND_OPS["EkaMixer2RMSNormGated"] = ascend_eka_mixer2_cls
 
         # Bailing KDA imports fla_npu, which is optional on 310P.
         # vLLM 0.36.0 predates the Bailing KDA interface introduced in vllm#75175.
@@ -1290,13 +1299,23 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
             REGISTERED_ASCEND_OPS["BailingMoeV3KimiDeltaAttention"] = AscendBailingMoeV3KimiDeltaAttention
 
     for name, op_cls in REGISTERED_ASCEND_OPS.items():
-        registered_cls = CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)
-        if name == "TPAwareRMSNorm":
-            # Lookup uses the class name, while custom_ops uses the upstream RMSNorm switch.
-            registered_cls.name = "rms_norm"
+        _register_oot_op(name, op_cls)
 
     # NOTE: Keep this at last to ensure all custom actions are registered
     _ASCEND_CUSTOMOP_IS_REIGISTERED = True
+
+
+def _register_oot_op(name: str, op_cls: type) -> type:
+    from vllm.model_executor.custom_op import CustomOp
+
+    registered_cls = CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)
+    if name == "TPAwareRMSNorm":
+        # Lookup uses the class name, while custom_ops uses the upstream RMSNorm switch.
+        registered_cls.name = "rms_norm"
+    elif name == "Mixer2RMSNormGated":
+        # Lookup uses the class name, while custom_ops uses the upstream Mixer2 switch.
+        registered_cls.name = "mixer2_gated_rms_norm"
+    return registered_cls
 
 
 def register_ascend_fla_customop():
