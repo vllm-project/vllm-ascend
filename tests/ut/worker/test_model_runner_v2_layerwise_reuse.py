@@ -88,7 +88,7 @@ def test_real_allocator_aliases_only_planned_slots(monkeypatch, reuse_enabled, z
         return torch.zeros(size, dtype=torch.int8, device=device)
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    raw = attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
+    raw = attn_utils._allocate_kv_cache(config, specs, shared_layers={}, device=torch.device("cpu"))
     assert len(allocations) == (1 if shares else 2)
     if shares:
         assert allocations == [size]
