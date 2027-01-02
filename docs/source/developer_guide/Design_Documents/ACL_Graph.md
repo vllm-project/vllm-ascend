@@ -89,6 +89,23 @@ The important design point is that Ascend full graph support depends on backend-
 
 If ordering is not preserved, the parameter update for iteration *i* can be observed by the replay of iteration *i-1*, or the replay of iteration *i* can start before its own parameter update has completed. In practice, this means the attention operator may run with mismatched runtime metadata, which can cause incorrect results, precision issues, or even hangs. The code keeps a narrower path for the main full-graph eagle case, but the general design assumption is the same: replay must not overtake pending parameter update work.
 
+### Execution identity for fixed-address banks
+
+`ACLGraphWrapper` keys captured graphs by `BatchDescriptor` (token geometry) by default. When several independent fixed-address banks share the same token geometry (for example separate staging/KV/output banks), the geometry alone does not describe ownership of the mutable parameter resources.
+
+Pass `execution_identity_fn` to derive a stable execution identity from the forward context:
+
+```python
+wrapper = ACLGraphWrapper(
+    runnable=model,
+    vllm_config=vllm_config,
+    runtime_mode=CUDAGraphMode.FULL,
+    execution_identity_fn=lambda ctx: ctx.bank_id,
+)
+```
+
+The cache key becomes `(batch_descriptor, execution_identity_fn(forward_context))`, so each bank owns a separate `ACLGraphEntry` together with its graph events, workspaces, task handles and attention parameters. Address checks and update/replay ordering stay unchanged. When `execution_identity_fn` is omitted, the batch descriptor remains the only key and single-bank behavior is unchanged.
+
 ## Full vs Piecewise on Ascend
 
 Upstream docs already define full graph and piecewise graph semantically. On Ascend, the practical difference is driven by backend support and resource cost.
