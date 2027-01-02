@@ -311,6 +311,44 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t QSFAVectorService<TEMPLATE_A
     int64_t token0Idx, int64_t token1Idx, const RunInfo &runInfo, ConstInfo &constInfo)
 {
     if constexpr (IS_VEC_S2PHYADDR) {
+        if constexpr (NO_ROPE && IsSameType<Q_T, bfloat16_t>::value && IsSameType<KV_T, fp8_e4m3fn_t>::value) {
+            constexpr uint32_t combineBytes = qsfa_a5::kNoRopePackedBytes;
+            static_assert(sizeof(KV_T) == 1 && dVTemplateTypeInput >= combineBytes,
+                "FP8 NoPE KV row must fit in aligned UB stride");
+            constexpr uint8_t rightPadding = static_cast<uint8_t>(dVTemplateTypeInput - combineBytes);
+            DataCopyPadExtParams<KV_T> padParams{true, 0, rightPadding, 0};
+
+            if (token0Idx >= 0 && token1Idx >= 0) {
+                // Fast path for physically adjacent rows (e.g., contiguous token pools).
+                if (token1Idx == token0Idx + static_cast<int64_t>(combineBytes)) {
+                    DataCopyExtParams intriParams{2, combineBytes, 0, 0, 0};
+                    DataCopyPad(kvInUb[startRow * dVTemplateTypeInput], keyGm[token0Idx], intriParams, padParams);
+                    return 2;
+                }
+                // Merge non-overlapping pairs within 2 GiB using a strided 2-block DMA.
+                // Both rows are valid and attention is invariant to KV order within a block.
+                const int64_t low = token0Idx < token1Idx ? token0Idx : token1Idx;
+                const int64_t high = token0Idx < token1Idx ? token1Idx : token0Idx;
+                const int64_t stride = high - low - static_cast<int64_t>(combineBytes);
+                if (stride >= 0 && stride < INT32_MAX) {
+                    DataCopyExtParams intriParams{2, combineBytes, static_cast<uint32_t>(stride), 0, 0};
+                    DataCopyPad(kvInUb[startRow * dVTemplateTypeInput], keyGm[low], intriParams, padParams);
+                    return 2;
+                }
+                DataCopyExtParams intriParams{1, combineBytes, 0, 0, 0};
+                DataCopyPad(kvInUb[startRow * dVTemplateTypeInput], keyGm[token0Idx], intriParams, padParams);
+                DataCopyPad(kvInUb[(startRow + 1) * dVTemplateTypeInput], keyGm[token1Idx], intriParams, padParams);
+                return 2;
+            }
+
+            const int64_t singleOffset = token0Idx >= 0 ? token0Idx : token1Idx;
+            if (singleOffset >= 0) {
+                DataCopyExtParams intriParams{1, combineBytes, 0, 0, 0};
+                DataCopyPad(kvInUb[startRow * dVTemplateTypeInput], keyGm[singleOffset], intriParams, padParams);
+                return 1;
+            }
+            return 0;
+        }
         uint32_t combineBytes = constInfo.dSizeVInput * sizeof(KV_T);
         CopyInSingleKv(kvInUb, startRow, token0Idx, combineBytes);
         CopyInSingleKv(kvInUb, startRow + 1, token1Idx, combineBytes);

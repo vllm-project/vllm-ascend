@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _make_case(heads, rope_dim, query_tokens, count):
+def _make_case(heads, rope_dim, query_tokens, count, *, ordered=False):
     generator = torch.Generator().manual_seed(20261029)
     page_size, nope_dim, tile_size = 128, 512, 128
     length = 4096 if count == 2048 else 128
@@ -35,7 +35,9 @@ def _make_case(heads, rope_dim, query_tokens, count):
     )
     indices = torch.full((query_tokens, 1, 2048), -1, dtype=torch.int32)
     # All selected tokens are visible to every query in this chunk.
-    selected = torch.randperm(length - query_tokens + 1, generator=generator)[:count]
+    selected = (
+        torch.arange(count) if ordered else torch.randperm(length - query_tokens + 1, generator=generator)[:count]
+    )
     indices[:, 0, :count] = selected.to(torch.int32)
     scale = (nope_dim + rope_dim) ** -0.5
     kv_npu = cache.npu()
@@ -178,3 +180,44 @@ def test_packed_query_changed_input_graph_replay(heads, rope_dim):
     graph.replay()
     torch.npu.synchronize()
     _check_reference(result, changed_query, key, value, inputs["scale_value"], True)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="A5 FP8 NoPE physical KV gather")
+@pytest.mark.parametrize("heads", [16, 32, 64])
+def test_nope_physical_kv_rows(heads):
+    # Logical pages 0, 1, 2 map to physical pages 0, 2, 1.
+    # In particular 127/128 are separated, but 127/256 are contiguous.
+    rows = [
+        [],
+        [0],
+        [1, 2],
+        [127, 128, 129],
+        [127, 256, 257, 258],
+        [258, 127, 257, 0],
+        [3, 2, 7, 7, 0, 5, 9],
+        list(range(15)),
+        list(range(16)),
+        list(range(17)),
+        list(range(127)),
+        list(range(128)),
+        list(range(129)),
+        list(range(129, -1, -1)),
+        list(range(2048)),
+    ]
+    inputs, key, value = _make_case(heads, 0, len(rows), 2048, ordered=True)
+    table = inputs["block_table"].cpu()
+    table[0, 1:3] = torch.tensor([2, 1], dtype=torch.int32)
+    inputs["block_table"].copy_(table)
+    indices = inputs["sparse_indices"].cpu().fill_(-1)
+    for i, row in enumerate(rows):
+        indices[i, 0, : len(row)] = torch.tensor(row, dtype=torch.int32)
+    inputs["sparse_indices"].copy_(indices)
+    op = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm
+    output, maximum, total = op(**inputs, return_softmax_lse=True)
+    torch.testing.assert_close(op(**inputs, return_softmax_lse=False)[0], output, rtol=0, atol=0)
+    query = inputs["query"].cpu()
+    for i, row in enumerate(rows):
+        logical = torch.tensor(row, dtype=torch.long)
+        physical = table[0, logical // 128].long() * 128 + logical % 128
+        result = (output[i : i + 1], maximum[:, i : i + 1], total[:, i : i + 1])
+        _check_reference(result, query[i : i + 1], key[physical], value[physical], inputs["scale_value"], True)
