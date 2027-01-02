@@ -1,0 +1,7 @@
+pr: 28899
+entries:
+  - category: performance
+    text: >-
+      Interactive variable-length verification now captures up to eight additional
+      graph sizes between 32 and 128 tokens to reduce padding. Other modes keep their
+      existing capture sizes.

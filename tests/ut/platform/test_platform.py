@@ -1282,6 +1282,27 @@ def test_platform_startup_log_directory(tmp_path, monkeypatch, use_custom_path):
 
 
 class TestNPUPlatform(TestBase):
+    @pytest.mark.skipif(
+        not hasattr(Platform, "get_varlen_decode_cudagraph_capture_grid"),
+        reason="vLLM predates the platform hook for variable-length decode graphs",
+    )
+    def test_interactive_varlen_decode_grid(self):
+        for cap in (0, 1, 31, 32, 34, 36, 37, 64, 71, 72, 127, 128, 288, 4096):
+            for dense in (False, True):
+                with self.subTest(cap=cap, dense=dense):
+                    original = Platform.get_varlen_decode_cudagraph_capture_grid(cap, dense)
+                    actual = NPUPlatform.get_varlen_decode_cudagraph_capture_grid(cap, dense)
+                    if not dense or cap <= 32:
+                        self.assertEqual(actual, original)
+                        continue
+                    self.assertEqual(actual, sorted(set(actual)))
+                    self.assertEqual(actual[-1], cap)
+                    self.assertTrue(set(original).issubset(actual))
+                    self.assertLessEqual(len(actual) - len(original), 8)
+                    for lo, hi in zip(actual, actual[1:]):
+                        if 32 <= lo < 128:
+                            self.assertLessEqual(hi - lo, 4 if lo < 64 else 8)
+
     @staticmethod
     def mock_vllm_config():
         mock_vllm_config = MagicMock()

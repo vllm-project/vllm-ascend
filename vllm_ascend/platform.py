@@ -281,6 +281,21 @@ class NPUPlatform(Platform):
         return True
 
     @classmethod
+    def get_varlen_decode_cudagraph_capture_grid(cls, max_tokens: int, dense_head: bool = False) -> list[int]:
+        """Refine small interactive verification batches without changing the token cap."""
+        grid = super().get_varlen_decode_cudagraph_capture_grid(max_tokens, dense_head)
+        if not dense_head or max_tokens <= 32:
+            return grid
+
+        # The dense head already covers 1..32. Halve the next two stride
+        # intervals so that an underfilled verify batch need not advance a
+        # full 8 or 16 rows. Add at most eight ACL graphs, irrespective of
+        # the configured maximum, and retain all upstream capture points.
+        midpoints_32_to_64 = range(36, min(64, max_tokens), 8)
+        midpoints_64_to_128 = range(72, min(128, max_tokens), 16)
+        return sorted(set(grid).union(midpoints_32_to_64, midpoints_64_to_128))
+
+    @classmethod
     def use_custom_op_collectives(cls) -> bool:
         return True
 
