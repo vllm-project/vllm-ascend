@@ -58,7 +58,16 @@ def register_connector():
     # Override vLLM KV offloading specs with Ascend NPU handlers. The
     # scheduler-side managers stay upstream; only worker-side transfers use
     # torch.npu streams and the Ascend batched memcpy op.
+    from vllm.platforms import PlatformEnum
+    from vllm.v1.kv_offload.cpu.platforms.factory import DeviceRuntimeFactory
     from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+
+    DeviceRuntimeFactory._registry.pop(PlatformEnum.OOT, None)
+    DeviceRuntimeFactory.register(
+        PlatformEnum.OOT,
+        "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu",
+        "NPURuntime",
+    )
 
     for name, class_name in (
         ("CPUOffloadingSpec", "NPUOffloadingSpec"),
