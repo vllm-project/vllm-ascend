@@ -1,0 +1,8 @@
+pr: 27549
+entries:
+  - category: bugfix
+    text: >-
+      Fixes #27424: with EPLB redundant experts, models whose checkpoints store
+      MoE experts as fused tensors (e.g. Qwen3-VL-30B-A3B, Qwen3.6-35B-A3B)
+      corrupted every output from the first token at any EP size; fixed by
+      gathering fused rows into EPLB slot order at load.
