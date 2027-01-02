@@ -1,0 +1,4 @@
+pr: 28393
+entries:
+  - category: bugfix
+    text: AscendStore can reuse the remaining cached prefix when the KV pool evicts a block that is still available in local HBM.
