@@ -74,6 +74,7 @@ class PrepareAndFinalize(ABC):
         router_logits: torch.Tensor,
         replace_allreduce: bool = False,
         quant_type: QuantType = QuantType.NONE,
+        pre_quantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.npu.Event | None] | None = None,
     ) -> MoEPrepareOutput:
         """
         Prepare tensors before MoE computation. May involve:
@@ -142,6 +143,7 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
         router_logits: torch.Tensor,
         replace_allreduce: bool = False,
         quant_type=QuantType.NONE,
+        pre_quantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.npu.Event | None] | None = None,
     ) -> MoEPrepareOutput:
         """
         Preparation steps:
@@ -341,6 +343,7 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
         router_logits: torch.Tensor,
         replace_allreduce: bool = False,
         quant_type=QuantType.NONE,
+        pre_quantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.npu.Event | None] | None = None,
     ) -> MoEPrepareOutput:
         """
         Preparation steps:
@@ -568,6 +571,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         router_logits: torch.Tensor,
         replace_allreduce: bool = False,
         quant_type=QuantType.NONE,
+        pre_quantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.npu.Event | None] | None = None,
     ) -> MoEPrepareOutput:
         """
         Preparation steps:
@@ -577,6 +581,13 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             MoEPrepareOutput with global tensors.
         """
         if self._use_ep_sequence_parallel():
+            if pre_quantized_w8a8 is not None:
+                return self._prepare_with_ep_group(
+                    hidden_states,
+                    router_logits,
+                    quant_type,
+                    pre_quantized_w8a8=pre_quantized_w8a8,
+                )
             return self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
 
         output = self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
@@ -589,11 +600,25 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         return output
 
     def _prepare_with_ep_group(
-        self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        quant_type=QuantType.NONE,
+        pre_quantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.npu.Event | None] | None = None,
     ) -> MoEPrepareOutput:
         pertoken_scale = None
         if quant_type == QuantType.W8A8:
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
+            if pre_quantized_w8a8 is not None and pre_quantized_w8a8[0].shape == hidden_states.shape:
+                xq, pertoken_scale, quant_ready_evt = pre_quantized_w8a8
+                if quant_ready_evt is not None:
+                    stream = torch.npu.current_stream()
+                    stream.wait_event(quant_ready_evt)
+                    # Keep both shared-stream buffers alive even if routing exits before the shared MLP waits.
+                    xq.record_stream(stream)
+                    pertoken_scale.record_stream(stream)
+                hidden_states = xq
+            else:
+                hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
         elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
             hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
                 hidden_states,

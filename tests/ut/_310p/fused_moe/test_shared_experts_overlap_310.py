@@ -49,12 +49,12 @@ def test_early_work_matches_serial_and_preserves_join(batch, with_gate):
     x = torch.randn(batch, 8)
     expected = executor.part2(x, executor.apply_activation(executor.part1(x)))
     prepared = PreparedSharedExpertExecution(x, x, None)
-    router, combine = object(), object()
+    router, combine, stream = object(), object(), object()
     milestones = RoutedMoEMilestones(routed_combine_start=combine)
     with ExitStack() as stack:
         for module in ("vllm_ascend.ops.fused_moe.shared_experts", "vllm_ascend._310p.fused_moe.shared_experts"):
             stack.enter_context(patch(module + ".npu_stream_switch", side_effect=lambda *a, **kw: nullcontext()))
-            stack.enter_context(patch(module + ".shared_experts_calculation_stream", return_value=object()))
+            stack.enter_context(patch(module + ".shared_experts_calculation_stream", return_value=stream))
         wait = stack.enter_context(patch.object(executor, "_wait_for_milestone"))
         activation = stack.enter_context(patch.object(executor, "apply_activation", wraps=executor.apply_activation))
         gate = Mock(wraps=executor.layer.expert_gate) if with_gate else None
@@ -65,7 +65,7 @@ def test_early_work_matches_serial_and_preserves_join(batch, with_gate):
         activation.assert_called_once()
         if gate is not None:
             gate.assert_called_once_with(x)
-        wait.assert_called_once_with(router, "router_output_ready")
+        wait.assert_called_once_with(router, "router_output_ready", stream=stream)
         actual = executor._finish_linear_wrapped_mlp(submitted, milestones)
         assert wait.call_args.args == (combine, "routed_combine_start")
         # Finishing must reuse activation/gate and must not evaluate them twice.

@@ -144,12 +144,15 @@ class MoECommMethod(ABC):
         router_logits: torch.Tensor,
         replace_allreduce: bool = False,
         quant_type: QuantType = QuantType.NONE,
+        pre_quantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.npu.Event | None] | None = None,
     ) -> MoEPrepareOutput:
+        kwargs = {"pre_quantized_w8a8": pre_quantized_w8a8} if pre_quantized_w8a8 is not None else {}
         return self.prepare_finalize.prepare(
             hidden_states=hidden_states,
             router_logits=router_logits,
             replace_allreduce=replace_allreduce,
             quant_type=quant_type,
+            **kwargs,
         )
 
     def finalize(
@@ -309,9 +312,23 @@ class DeepGemmFusedMC2CommImpl(MC2CommImpl):
     def _get_prepare_finalize(self):
         return PrepareAndFinalizeWithAll2All(self.moe_config)
 
-    def prepare(self, hidden_states, router_logits, replace_allreduce=False, quant_type=QuantType.NONE):
+    def prepare(
+        self,
+        hidden_states,
+        router_logits,
+        replace_allreduce=False,
+        quant_type=QuantType.NONE,
+        pre_quantized_w8a8=None,
+    ):
         # The fused kernel dispatches the rank's own rows, including zero on an idle rank.
-        return super().prepare(hidden_states, router_logits, replace_allreduce=True, quant_type=quant_type)
+        kwargs = {"pre_quantized_w8a8": pre_quantized_w8a8} if pre_quantized_w8a8 is not None else {}
+        return super().prepare(
+            hidden_states,
+            router_logits,
+            replace_allreduce=True,
+            quant_type=quant_type,
+            **kwargs,
+        )
 
     def fused_experts(self, fused_experts_input: MoEFusedExpertsInput, quant_method=None):
         layer = cast(torch.nn.Module, fused_experts_input.layer)
