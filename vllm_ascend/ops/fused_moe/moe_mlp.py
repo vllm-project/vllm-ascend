@@ -117,8 +117,11 @@ def _unified_apply_activation(
                 weights = quant_method.get_mlp_weights(mlp_compute_input.layer)
                 if isinstance(weights, tuple):
                     w1, _ = weights
-                    _, _, hidden_size = w1.shape
-                    hidden_states = hidden_states.view(-1, hidden_size)
+                else:
+                    w1 = weights.w1
+                if isinstance(w1, list):
+                    w1 = w1[0]
+                hidden_states = hidden_states.view(-1, w1.shape[-1])
         hidden_states = AscendSwigluOAIAndMul.swiglu_oai_forward(hidden_states)
     elif activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
         hidden_states = DeviceOperator.clipped_swiglu(

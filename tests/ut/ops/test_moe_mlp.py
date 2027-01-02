@@ -382,6 +382,18 @@ class TestUnquantizedFusedMoEMethod(unittest.TestCase):
         method._lora_routing = None
         return method
 
+    def test_get_mlp_weights_returns_moe_weights(self):
+        method = self._make_method()
+        w1 = torch.randn(2, 8, 16)
+        w2 = torch.randn(2, 16, 8)
+        layer = SimpleNamespace(w13_weight=w1, w2_weight=w2)
+
+        weights = method.get_mlp_weights(layer)
+
+        self.assertIsInstance(weights, MoEWeights)
+        self.assertIs(weights.w1, w1)
+        self.assertIs(weights.w2, w2)
+
     def test_apply_gmm1_transposes_and_runs_grouped_matmul(self):
         method = self._make_method()
         layer = SimpleNamespace(
@@ -573,7 +585,7 @@ class TestApplyMoeMlp(unittest.TestCase):
 class TestUnifiedApplyActivation(unittest.TestCase):
     def _quant_method(self):
         quant_method = MagicMock()
-        quant_method.get_mlp_weights.return_value = (torch.randn(2, 8, 16), torch.randn(2, 16, 8))
+        quant_method.get_mlp_weights.return_value = MoEWeights(w1=torch.randn(2, 8, 16), w2=torch.randn(2, 16, 8))
         return quant_method
 
     def test_gelu_variants_match_torch_reference(self):
@@ -654,6 +666,59 @@ class TestUnifiedApplyActivation(unittest.TestCase):
             )
         self.assertEqual(out, "out")
         mock_act.assert_called_once()
+
+    def test_swigluoai_accepts_split_eplb_expert_weights(self):
+        num_experts, hidden_size, intermediate_size = 2, 16, 4
+        # W8A8 loading transposes stacked weights to [experts, hidden, 2 * intermediate]
+        # (w13) and [experts, intermediate, hidden] (w2) before splitting them into
+        # the 2-D per-expert matrices used by EPLB.
+        w13_weight = torch.randint(-8, 8, (num_experts, 2 * intermediate_size, hidden_size), dtype=torch.int8)
+        w2_weight = torch.randint(-8, 8, (num_experts, hidden_size, intermediate_size), dtype=torch.int8)
+        expected_w13 = [weight.clone() for weight in w13_weight.transpose(1, 2).unbind(dim=0)]
+        layer = SimpleNamespace(
+            w13_weight=w13_weight,
+            w13_weight_scale=torch.ones(num_experts, 2 * intermediate_size, 1),
+            w13_weight_offset=torch.zeros(num_experts, 2 * intermediate_size, 1),
+            w2_weight=w2_weight,
+            w2_weight_scale=torch.ones(num_experts, hidden_size, 1),
+            w2_weight_offset=torch.zeros(num_experts, hidden_size, 1),
+        )
+        quant_method = AscendW8A8DynamicFusedMoEMethod.__new__(AscendW8A8DynamicFusedMoEMethod)
+        quant_method.use_expert_weight_list = True
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_ascend_config",
+                return_value=SimpleNamespace(enable_fused_mc2=0),
+            ),
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.torch_npu.npu_format_cast",
+                side_effect=lambda weight, _: weight,
+            ),
+            patch("torch.npu.empty_cache"),
+        ):
+            quant_method.process_weights_after_loading(layer)
+
+        self.assertEqual(len(layer.w13_weight_list), num_experts)
+        for actual, expected in zip(layer.w13_weight_list, expected_w13):
+            self.assertEqual(actual.ndim, 2)
+            self.assertEqual(tuple(actual.shape), (hidden_size, 2 * intermediate_size))
+            self.assertTrue(torch.equal(actual, expected))
+
+        weights = quant_method.get_mlp_weights(layer)
+        self.assertIs(weights.w1, layer.w13_weight_list)
+        self.assertIs(weights.w2, layer.w2_weight_list)
+
+        hidden_states = torch.randn(2, 2 * intermediate_size)
+        with patch(f"{MOE_MLP}.AscendSwigluOAIAndMul.swiglu_oai_forward", return_value="out") as mock_act:
+            out = _unified_apply_activation(
+                _mlp_compute_input(layer=layer, activation=MoEActivation.SWIGLUOAI),
+                hidden_states,
+                quant_method,
+            )
+
+        self.assertEqual(out, "out")
+        mock_act.assert_called_once()
+        self.assertEqual(mock_act.call_args.args[0].shape, hidden_states.shape)
 
 
 if __name__ == "__main__":
