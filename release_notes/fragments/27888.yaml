@@ -1,0 +1,4 @@
+pr: 27888
+entries:
+  - category: bugfix
+    text: Models that apply router weights on expert inputs now produce the correct expert result on the AllGather and All2AllV MoE backends. All2AllV now combines with neutral weights, while AllGather and 310P preserve their local-expert masks.
