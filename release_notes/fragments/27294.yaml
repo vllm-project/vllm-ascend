@@ -1,0 +1,10 @@
+pr: 27294
+entries:
+  - category: performance
+    text: >-
+      Faster Qwen3-Next attention on Ascend 910B4: the per-head q/k RMSNorm now
+      runs through a CANN-native npu_rms_norm custom op instead of the in-graph
+      GemmaRMSNorm lowering, with the same fp32 weight-offset semantics. The
+      fast path is enabled automatically when torch_npu/npu_rms_norm is
+      available and falls back to the previous path otherwise; no configuration
+      change is required.
