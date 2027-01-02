@@ -100,9 +100,9 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
-    # TODO(vllm-project/vllm#71940): [PATCH] Inherit both tree fields from InputBatch once available.
-    spec_tree_parents: torch.Tensor | None = None
-    spec_tree_path: torch.Tensor | None = None
+    if vllm_version_is("0.36.0"):
+        spec_tree_parents: torch.Tensor | None = None
+        spec_tree_path: torch.Tensor | None = None
 
     @classmethod
     def make_dummy(
@@ -166,15 +166,15 @@ class AscendInputBatch(InputBatch):
             input_batch.is_prefilling_np = np.ones(input_batch.num_reqs, dtype=np.bool_)
             input_batch.has_prefill = True
             input_batch.decode_graph_eligible = False
-        # Capture bypasses the runner's prepare_attn hook.
-        # TODO(vllm-project/vllm#71940): [PATCH] Drop this lookup once make_dummy sets spec_tree_parents.
-        chain = getattr(input_buffers, "spec_tree_chain", None)
         base_fields = {field.name: getattr(input_batch, field.name) for field in fields(InputBatch)}
+        # Capture bypasses the runner's prepare_attn hook. Main already
+        # includes the parent field, so replace it in the constructor kwargs.
+        chain = getattr(input_buffers, "spec_tree_chain", None)
+        if chain is not None:
+            base_fields["spec_tree_parents"] = chain[: input_batch.num_reqs_after_padding]
         return cls(
             **base_fields,
             seq_lens_np=seq_lens_np,
             attn_state=AscendAttentionState.PrefillNoCache if is_prefill else AscendAttentionState.DecodeOnly,
             is_dummy=True,
-            # TODO(vllm-project/vllm#71940): [PATCH] Remove before base_fields supplies this same keyword.
-            spec_tree_parents=chain[: input_batch.num_reqs_after_padding] if chain is not None else None,
         )

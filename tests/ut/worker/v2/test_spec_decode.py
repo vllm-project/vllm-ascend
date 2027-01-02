@@ -15,6 +15,7 @@ from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.ngram.config import NgramSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.suffix.config import SuffixSpeculatorConfig
 
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import spec_decode as v2_spec_decode
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
@@ -46,7 +47,7 @@ def _make_config(method: str, speculator_class: str | None, *, custom_method: st
             method=method,
             enforce_eager=None,
             custom_method=custom_method,
-            speculator_config=SimpleNamespace(speculator_class=speculator_class),
+            speculator_config=SimpleNamespace(speculator_class=speculator_class, drafts_trees=False),
         ),
     )
 
@@ -126,7 +127,8 @@ def test_draft_compilation_config_respects_enforce_eager(monkeypatch, enforce_ea
     assert draft_compilation.cudagraph_mode == target_compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
     assert draft_compilation.cudagraph_capture_sizes == target_compilation.cudagraph_capture_sizes == [6, 12, 24]
     assert draft_compilation.static_forward_context is target_compilation.static_forward_context
-    assert draft_compilation.static_all_moe_layers is target_compilation.static_all_moe_layers
+    if vllm_version_is("0.36.0"):
+        assert draft_compilation.static_all_moe_layers is target_compilation.static_all_moe_layers
 
 
 def test_init_speculator_requires_speculative_config():
@@ -388,7 +390,11 @@ def custom_speculators(monkeypatch):
     class DummyBaseSpeculator:
         pass
 
+    class DummyDraftModelSpeculator(DummyBaseSpeculator):
+        pass
+
     base_mod.BaseSpeculator = DummyBaseSpeculator
+    base_mod.DraftModelSpeculator = DummyDraftModelSpeculator
     monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.spec_decode.speculator", base_mod)
 
     class CustomNoReqStates(DummyBaseSpeculator):

@@ -7,9 +7,11 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.model_executor.layers.fused_moe.runner import moe_runner
+from vllm.utils.torch_utils import LayerName, _resolve_layer_name
 
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.ops.fused_moe.router import fused_topk_router as router_module
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture
@@ -48,13 +50,17 @@ def test_compiled_moe_ops_refresh_shared_routing_ids(monkeypatch, cpu_moe_forwar
             return hidden_states + ids.to(hidden_states.dtype).unsqueeze(1)
 
     layers = {f"routing_cache_layer_{i}": Layer(i) for i in range(num_layers)}
-    monkeypatch.setattr(moe_runner, "get_layer_from_name", layers.__getitem__)
+    if vllm_version_is("0.36.0"):
+        from vllm.utils.torch_utils import _encode_layer_name
+
+        names = [_encode_layer_name(name) for name in layers]
+    else:
+        names = [LayerName(name) for name in layers]
+    monkeypatch.setattr(moe_runner, "get_layer_from_name", lambda name: layers[_resolve_layer_name(name)])
 
     def forward(hidden_states, input_ids):
         for i in range(num_layers):
-            hidden_states = torch.ops.vllm.moe_forward(
-                hidden_states, hidden_states, None, input_ids, f"routing_cache_layer_{i}", 0
-            )
+            hidden_states = torch.ops.vllm.moe_forward(hidden_states, hidden_states, None, input_ids, names[i], 0)
         return hidden_states
 
     graphs = []

@@ -422,12 +422,11 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
-        # TODO(vllm-project/vllm#71940): [PATCH] Drop when vLLM installs NPU-compatible tree inputs and sampler.
-        # Non-tree speculators may also define spec_tree_parents with value None.
-        if getattr(self.speculator, "spec_tree_parents", None) is not None:
+        # MegaTree uses Ascend's gather and sampler for packed GDN rows.
+        if getattr(self.speculator, "tree_parents_by_req", None) is not None:
             from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
 
-            self.spec_tree = AscendSpecTreeInputs(self.speculator.spec_tree_parents, self.input_buffers)
+            self.spec_tree = AscendSpecTreeInputs(self.speculator.tree_parents_by_req, self.input_buffers)
             self.rejection_sampler = TreeRejectionSampler(
                 self.sampler, self.max_num_reqs, self.spec_tree.parents.shape[1], self.device
             )
@@ -1450,8 +1449,8 @@ class NPUModelRunner(GPUModelRunner):
 
     def sample(self, hidden_states, input_batch, grammar_output):
         result = self._sample_impl(hidden_states, input_batch, grammar_output)
-        # TODO(vllm-project/vllm#71940): [PATCH] Remove this wrapper when sample_tokens calls commit_spec_tree directly.
-        if self.spec_tree is not None:
+        # On main, GPUModelRunner.sample_tokens commits before postprocessing.
+        if self.spec_tree is not None and vllm_version_is("0.36.0"):
             self.speculator.commit_spec_tree(input_batch, result[1])
         return result
 

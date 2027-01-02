@@ -23,10 +23,12 @@ def mega_mhc_moe(
     image_token_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import get_layer_from_name
+    from vllm.utils.torch_utils import LayerName
 
     from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc_into
+    from vllm_ascend.utils import vllm_version_is
 
-    runner = get_layer_from_name(layer_name)
+    runner = get_layer_from_name(layer_name if vllm_version_is("0.36.0") else LayerName(layer_name))
     mx = runner.mega_mhc_mx_output(x, image_token_mask)
     fp8, mx_scale = mx[:2] if mx is not None else (None, None)
     fp4, fp4_scale = mx[2:] if mx is not None and len(mx) == 4 else (None, None)

@@ -52,7 +52,7 @@ from vllm_ascend.patch.worker.patch_deepseek_v2 import _should_skip_indexer_init
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
-from vllm_ascend.utils import should_reuse_topk
+from vllm_ascend.utils import should_reuse_topk, vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -927,7 +927,8 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     coda = model.loop_layout.coda_start
     assert indexer_slots == [0, anchor, coda]
     assert len(text.indexer_types) == 6
-    order = [0, 1] + [2, 3] * cycles + [coda, coda + 1]
+    # Only positional dispatch expands the physical registrations per cycle.
+    order = [0, 1] + [2, 3] * (cycles if vllm_version_is("0.36.0") else 1) + [coda, coda + 1]
     assert value.compilation_config.static_all_moe_layers == [f"model.layers.{index}.mlp.experts" for index in order]
 
 

@@ -13,9 +13,11 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 from vllm.model_executor.layers.activation import SiluAndMulWithClamp
+from vllm.utils.torch_utils import LayerName
 
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture
@@ -936,7 +938,7 @@ def test_mega_mhc_only_writes_unchanged_expert_rows(tp_size, blocked_by, allowed
 
 
 @pytest.mark.parametrize("use_direct_write", [False, True])
-def test_moe_runner_consumes_one_indexed_layer(use_direct_write, monkeypatch):
+def test_moe_runner_dispatches_layer_name(use_direct_write, monkeypatch):
     from vllm_ascend.ops.fused_moe import fused_moe
 
     x = torch.empty((2, 64), dtype=torch.bfloat16)
@@ -962,6 +964,8 @@ def test_moe_runner_consumes_one_indexed_layer(use_direct_write, monkeypatch):
         _maybe_reduce_final_output=lambda y, *_: y,
         _maybe_add_zero_expert_output=lambda y: y,
     )
+    if not vllm_version_is("0.36.0"):
+        runner._encode_layer_name = fused_moe.AscendMoERunner._encode_layer_name.__get__(runner)
     runner._maybe_fused_muls_add = fused_moe.AscendMoERunner._maybe_fused_muls_add.__get__(runner)
     lookup = MagicMock(return_value=runner)
 
@@ -974,7 +978,12 @@ def test_moe_runner_consumes_one_indexed_layer(use_direct_write, monkeypatch):
     fused_moe.AscendMoERunner.forward(
         runner, x, x, shared_experts_input=x, prequantized_mx=mx if use_direct_write else None, image_token_mask=mask
     )
-    lookup.assert_called_once_with(encoded_name)
+    if vllm_version_is("0.36.0"):
+        lookup.assert_called_once_with(encoded_name)
+    elif use_direct_write:
+        lookup.assert_not_called()
+    else:
+        lookup.assert_called_once_with(LayerName(runner.layer_name))
     if use_direct_write:
         runner._forward_entry.assert_not_called()
         assert runner._forward_impl.call_args.kwargs["image_token_mask"] is mask
@@ -1091,7 +1100,8 @@ def test_mega_mhc_and_moe_share_one_graph_op(activation_format, monkeypatch):
 
     runner = MagicMock(side_effect=run_moe)
     runner.mega_mhc_mx_output.return_value = mx if use_direct_write else None
-    monkeypatch.setattr(moe_runner, "get_layer_from_name", lambda _: runner)
+    lookup = MagicMock(return_value=runner)
+    monkeypatch.setattr(moe_runner, "get_layer_from_name", lookup)
     monkeypatch.setitem(
         sys.modules, "vllm_ascend.models.deepseek_v41.mega_mhc", SimpleNamespace(mega_mhc_into=producer)
     )
@@ -1108,6 +1118,7 @@ def test_mega_mhc_and_moe_share_one_graph_op(activation_format, monkeypatch):
         torch.ops.vllm_ascend.dsv41_mega_mhc_moe.default
     ) == 1
     outputs = graph(*args)
+    lookup.assert_called_once_with("dsv41" if vllm_version_is("0.36.0") else LayerName("dsv41"))
     runner.mega_mhc_mx_output.assert_called_once()
     torch.testing.assert_close(runner.mega_mhc_mx_output.call_args.args[1], image_mask)
     assert calls == ["mhc", "moe"]

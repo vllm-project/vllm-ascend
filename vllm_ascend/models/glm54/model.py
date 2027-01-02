@@ -19,6 +19,7 @@ from vllm_ascend.models.glm54.attention import use_loop_indices
 from vllm_ascend.models.glm54.config import validate_glm54_config
 from vllm_ascend.models.glm54.layout import expand_glm54_config, normalize_glm54_weight_name, remap_glm54_weight_name
 from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, register_mrope, use_model_rope
+from vllm_ascend.utils import vllm_version_is
 
 
 def map_glm54_checkpoint_weight(name, tensor, quant_config):
@@ -124,7 +125,8 @@ class Glm54Model(DeepseekV2Model):
             sources[physical] = layer
             return layer
 
-        first_moe_entry = len(vllm_config.compilation_config.static_all_moe_layers)
+        if vllm_version_is("0.36.0"):
+            first_moe_entry = len(vllm_config.compilation_config.static_all_moe_layers)
         context = self.compilation_config.static_forward_context
         previous_layers = set(context)
         self.start_layer, self.end_layer, self.layers = deepseek_v2.make_layers(
@@ -140,7 +142,8 @@ class Glm54Model(DeepseekV2Model):
             ["hidden_states", "residual"], self.hidden_size
         )
         self.aux_hidden_state_layers = ()
-        expand_loop_moe_calls(vllm_config.compilation_config, first_moe_entry, layout)
+        if vllm_version_is("0.36.0"):
+            expand_loop_moe_calls(vllm_config.compilation_config, first_moe_entry, layout)
         self.damp_gates = nn.ModuleList(DampGate(self.hidden_size) for _ in range(layout.cycles))
         register_mrope(self, self.config, self.device)
 

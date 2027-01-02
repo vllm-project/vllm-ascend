@@ -439,7 +439,7 @@ mooncake_client --host=192.0.2.11 --port=50052 \
           --kv-transfer-config "$KV_CONFIG"
         )
 
-        python -m vllm.entrypoints.openai.api_server "${CMD_ARGS[@]}" > log_${ROLE}.log 2>&1
+        python -m vllm.entrypoints.launchers.api_server.entry "${CMD_ARGS[@]}" > log_${ROLE}.log 2>&1
 
         echo "vLLM started. Log file: log_${ROLE}.log"
         ```
@@ -552,7 +552,7 @@ mooncake_client --host=192.0.2.11 --port=50052 \
       --kv-transfer-config "$KV_CONFIG"
     )
 
-    python -m vllm.entrypoints.openai.api_server "${CMD_ARGS[@]}" > log_mix.log 2>&1
+    python -m vllm.entrypoints.launchers.api_server.entry "${CMD_ARGS[@]}" > log_mix.log 2>&1
 
     echo "vLLM started. Log file: log_mix.log"
     ```
@@ -1136,7 +1136,7 @@ In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deploymen
       --kv-transfer-config "$KV_CONFIG"
     )
 
-    python -m vllm.entrypoints.openai.api_server "${CMD_ARGS[@]}" > log_${ROLE}.log 2>&1
+    python -m vllm.entrypoints.launchers.api_server.entry "${CMD_ARGS[@]}" > log_${ROLE}.log 2>&1
 
     echo "vLLM started. Log file: log_${ROLE}.log"
     ```
@@ -1231,7 +1231,7 @@ In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deploymen
       --kv-transfer-config "$KV_CONFIG"
     )
 
-    python -m vllm.entrypoints.openai.api_server "${CMD_ARGS[@]}" > log_mix.log 2>&1
+    python -m vllm.entrypoints.launchers.api_server.entry "${CMD_ARGS[@]}" > log_mix.log 2>&1
 
     echo "vLLM started. Log file: log_mix.log"
     ```
@@ -1645,7 +1645,7 @@ hccn_tool -i <local_npu_id> -ping -g address <remote_npu_ip>
 #### Step 5: Run AscendStoreConnector (Yuanrong Backend)
 
 ```bash
-python3 -m vllm.entrypoints.openai.api_server \
+python3 -m vllm.entrypoints.launchers.api_server.entry \
     --model /xxxxx/Qwen2.5-7B-Instruct \
     --port 8100 \
     --trust-remote-code \

@@ -32,7 +32,7 @@ from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
-from vllm.v1.worker.gpu.input_batch import InputBuffers
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import TargetDependentARSpeculator
@@ -48,6 +48,7 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -219,12 +220,14 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         # vLLM #53869 supplies PCP slot mappings during graph capture.
         pcp_manager: Any = None,
         pp_handler: PPHandler | None = None,
+        update_input_batch_hook: Callable[[InputBatch], None] | None = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
-        # vLLM main supplies a handler for layout-aware PP capture.
-        capture_kwargs: dict[str, Any] = {"pp_handler": pp_handler}
+        capture_kwargs: dict[str, Any] = {}
+        if not vllm_version_is("0.36.0"):
+            capture_kwargs["update_input_batch_hook"] = update_input_batch_hook
         try:
             with communicator_switch():
                 super().capture(
@@ -239,6 +242,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
                     lora_capture_hook=lora_capture_hook,
                     progress_bar_desc=progress_bar_desc,
+                    pp_handler=pp_handler,
                     **capture_kwargs,
                 )
                 # Draft warmup can overwrite global and rank-local lengths still in use on the target stream.

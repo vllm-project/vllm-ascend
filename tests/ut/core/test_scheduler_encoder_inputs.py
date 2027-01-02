@@ -89,6 +89,22 @@ def _image_request(
     )
 
 
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="vLLM #77406 changed first decode step admission")
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize(("tokens", "max_tokens", "admitted"), [(29, 1, True), (30, 1, False), (29, 2, False)])
+def test_final_prefill_admission_keeps_lookahead(scheduler_cls, tokens, max_tokens, admitted):
+    # Two usable blocks fit 29 prompt tokens and 3 lookahead tokens, but no decode step.
+    scheduler = _make_scheduler(scheduler_cls, num_blocks=3)
+    scheduler.scheduler_reserve_full_isl = True
+    scheduler.max_num_scheduled_tokens = 20
+    scheduler.num_spec_tokens = 3
+    scheduler.num_lookahead_tokens = 3
+    scheduler._decode_step_tokens = 1 + scheduler.num_spec_tokens + scheduler.num_lookahead_tokens
+    request = create_request(1, num_tokens=tokens, max_tokens=max_tokens, block_size=BLOCK_SIZE)
+    scheduler.add_request(request)
+    assert (request.request_id in scheduler.schedule().num_scheduled_tokens) is admitted
+
+
 @pytest.mark.skipif(vllm_version_is("0.36.0"), reason="vLLM #65923 added per-group sync load recovery")
 @pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
 @pytest.mark.parametrize("local_blocks", [0, 1])

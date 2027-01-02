@@ -22,11 +22,7 @@ import torch
 
 @pytest.fixture
 def sampler_310v2():
-    """Build RejectionSampler310V2 with NPU / parent init mocked out."""
-
-    def _parent_init(self, sampler, spec_config, device, **kwargs):
-        del sampler, device, kwargs
-        self.num_speculative_steps = int(getattr(spec_config, "num_speculative_tokens", 1))
+    """Build RejectionSampler310V2 with its real chain sampler and mocked NPU."""
 
     with (
         patch("vllm_ascend._310p.worker.v2.rejection_sampler.torch.npu.Stream", MagicMock),
@@ -35,10 +31,6 @@ def sampler_310v2():
             "vllm_ascend._310p.worker.v2.rejection_sampler.is_pin_memory_available",
             return_value=False,
         ),
-        patch(
-            "vllm.v1.worker.gpu.spec_decode.rejection_sampler.RejectionSampler.__init__",
-            _parent_init,
-        ),
     ):
         from vllm_ascend._310p.worker.v2.rejection_sampler import RejectionSampler310V2
 
@@ -46,6 +38,8 @@ def sampler_310v2():
         spec = MagicMock()
         spec.num_speculative_tokens = 1
         spec.method = "mtp"
+        spec.rejection_sample_method = "standard"
+        spec.enable_adaptive_verification = False
 
         return RejectionSampler310V2(mock_sampler, spec, device=torch.device("cpu"))
 
@@ -78,7 +72,6 @@ def test_temperature_step_copies_into_preallocated_buffers(sampler_310v2):
         seq_lens_np=np.array([16], dtype=np.int32),
         prefill_len_np=np.array([0], dtype=np.int32),
     )
-    # The mocked parent __init__ skips the real attribute wiring.
     rs.sampler = SimpleNamespace(
         apply_sampling_params=lambda *args, **kwargs: logits,
         _temperature_np=np.array([1.0]),

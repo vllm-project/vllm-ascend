@@ -14,6 +14,7 @@ from vllm.v1.metrics.reader import Counter, Vector
 
 from tests.e2e.conftest import VllmRunner
 from tests.e2e.pull_request.utils import ACCEPTANCE_LENGTH_RTOL, PROMPTS_SHORT
+from vllm_ascend.utils import vllm_version_is
 
 TARGET_MODEL = "Qwen/Qwen3.8-27B"
 DRAFT_MODEL = "niannianxu/Qwen3.8-27B-LiLiCorr-block8-epoch0"
@@ -80,7 +81,7 @@ class LiLiCorrGraphProbeWorker:
             assert speculator.vllm_config.compilation_config.mode == CompilationMode.VLLM_COMPILE
             assert speculator.model.model.lilicorr.do_not_compile
 
-        manager = speculator.query_cudagraph_manager
+        manager = speculator.query_cudagraph_manager if vllm_version_is("0.36.0") else speculator.cudagraph_manager
         manager._test_replay_count = 0
         manager._test_padded_replay_count = 0
         prepare = speculator._prepare_graph_replay
@@ -102,7 +103,8 @@ class LiLiCorrGraphProbeWorker:
         return bool(manager.graphs)
 
     def read_draft_graph_replays(self) -> tuple[int, int]:
-        manager = self.model_runner.speculator.query_cudagraph_manager
+        speculator = self.model_runner.speculator
+        manager = speculator.query_cudagraph_manager if vllm_version_is("0.36.0") else speculator.cudagraph_manager
         return manager._test_replay_count, manager._test_padded_replay_count
 
 

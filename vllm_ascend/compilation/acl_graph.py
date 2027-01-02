@@ -20,7 +20,7 @@ from vllm.platforms import current_platform
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
-from ..utils import super_kernel_scope, weak_ref_tensors
+from ..utils import super_kernel_scope, vllm_version_is, weak_ref_tensors
 from .updatable_graph import (
     ContextSource,
     SharedSource,
@@ -117,7 +117,8 @@ class ACLGraphWrapper:
         self.is_debugging_mode = envs.VLLM_LOGGING_LEVEL == "DEBUG"
         self._runnable_str = str(runnable) if self.is_debugging_mode else None
 
-        self.graph_pool = current_platform.get_global_graph_pool()
+        if vllm_version_is("0.36.0"):
+            self.graph_pool = current_platform.get_global_graph_pool()
 
         if cudagraph_options is None:
             cudagraph_options = CUDAGraphOptions()
@@ -201,7 +202,9 @@ class ACLGraphWrapper:
                 get_offloader().sync_prev_onload()
                 forward_context.capturing = True
                 try:
-                    with torch.npu.graph(aclgraph, pool=self.graph_pool):
+                    # A recapture may follow a GPUModelRunner.release_graphs() pool reset.
+                    pool = self.graph_pool if vllm_version_is("0.36.0") else current_platform.get_global_graph_pool()
+                    with torch.npu.graph(aclgraph, pool=pool):
                         # `output` is managed by pytorch's aclgraph pool
                         with super_kernel_scope("full_model", self.enable_super_kernel):
                             output = self.runnable(*args, **kwargs)

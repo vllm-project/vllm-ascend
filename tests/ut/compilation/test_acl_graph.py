@@ -31,6 +31,7 @@ from vllm_ascend.compilation.acl_graph import (
     ACLGraphWrapper,
 )
 from vllm_ascend.compilation.updatable_graph import ContextSource, GraphUpdateTask, SharedSource, UpdatableGraph
+from vllm_ascend.utils import vllm_version_is
 
 
 class TestACLGraphWrapper(TestBase):
@@ -100,7 +101,10 @@ class TestACLGraphWrapper(TestBase):
 
                 self.assertEqual(wrapper.runnable, self.mock_runnable)
                 self.assertEqual(wrapper.vllm_config, self.mock_vllm_config)
-                self.assertEqual(wrapper.graph_pool, self.mock_graph_pool)
+                if vllm_version_is("0.36.0"):
+                    self.assertEqual(wrapper.graph_pool, self.mock_graph_pool)
+                else:
+                    mock_current_platform.get_global_graph_pool.assert_not_called()
                 self.assertEqual(wrapper.runtime_mode, CUDAGraphMode.FULL)
                 self.assertEqual(wrapper.is_debugging_mode, expected_debug)
                 self.assertIsInstance(wrapper.aclgraph_options, CUDAGraphOptions)
@@ -603,6 +607,10 @@ class TestACLGraphWrapper(TestBase):
         test_tensor = torch.tensor([1, 2, 3])
 
         # Call the wrapper
+        if not vllm_version_is("0.36.0"):
+            # A pool reset between wrapper construction and capture must take effect.
+            self.mock_graph_pool = MagicMock()
+            mock_current_platform.get_global_graph_pool.return_value = self.mock_graph_pool
         result = wrapper(test_tensor, "arg2")
 
         # Verify patch was called to disable gc

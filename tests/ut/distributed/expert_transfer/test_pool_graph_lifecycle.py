@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCu
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExpertPool
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager, LayerOffloadBinding
+from vllm_ascend.utils import vllm_version_is
 
 
 def make_manager():
@@ -35,18 +36,28 @@ def make_state(rows, drafts, prefilling):
     )
 
 
-def make_graph(model, *, width=6):
+def make_graph(model, *, width=6, captured=None):
     graph = object.__new__(ModelCudaGraphManager)
     graph.model_runner = SimpleNamespace(model=model, model_state=SimpleNamespace(kvpp_is_dummy_run=False))
-    captured = BatchExecutionDescriptor(
-        cg_mode=CUDAGraphMode.FULL, num_tokens=2 * width, num_reqs=2, uniform_token_count=width
-    )
-    graph._graphs_captured = True
+    if captured is None:
+        captured = BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL, num_tokens=2 * width, num_reqs=2, uniform_token_count=width
+        )
     graph._lora_dispatch_map = {}
-    graph._capture_descs = {CUDAGraphMode.FULL: [captured]}
-    graph._decode_descs = {(width, 0, 1): [captured] * 3}
-    graph._candidates = {(n, 0): [captured] for n in range(1, 2 * width + 1)}
+    if vllm_version_is("0.36.0"):
+        graph._capture_descs = {CUDAGraphMode.FULL: [captured]}
+        key = (captured.uniform_token_count, captured.num_active_loras, captured.num_ubatches)
+        graph._decode_descs = {key: [captured] * 3}
+        graph._candidates = {(n, captured.num_active_loras): [captured] for n in range(1, captured.num_tokens + 1)}
+    else:
+        graph.plan = None
+        graph.ubatch_runner = None
+        graph.lora_capture_cases = [captured.num_active_loras]
+        graph._capture_descriptors = lambda: iter([captured])
     expert_offload.prepare_graph_capture(graph, lambda: False)
+    if not vllm_version_is("0.36.0"):
+        graph.prepare_capture()
+    graph._graphs_captured = True
     return graph
 
 
@@ -163,7 +174,6 @@ def test_pool_dispatch_preserves_optional_arguments_and_eager_shape(eligible):
 def test_pool_dispatch_forwards_lora_query_bound_and_microbatches(max_query_len, want_full):
     manager, model = make_manager()
     manager.prepare_batch(make_state([6], [5], [False]))
-    graph = make_graph(model)
     captured = BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.FULL,
         num_tokens=12,
@@ -173,8 +183,7 @@ def test_pool_dispatch_forwards_lora_query_bound_and_microbatches(max_query_len,
         num_active_loras=3,
         num_ubatches=2,
     )
-    graph._decode_descs = {(6, 3, 2): [captured] * 3}
-    graph._candidates = {(6, 3): [captured]}
+    graph = make_graph(model, captured=captured)
     actual = graph.dispatch(1, 6, 6, 3, max_query_len=max_query_len, num_ubatches=2)
     assert actual.cg_mode == (CUDAGraphMode.FULL if want_full else CUDAGraphMode.NONE)
     assert actual.num_active_loras == 3

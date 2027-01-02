@@ -34,8 +34,12 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
             self.draft_tokens = self.draft_tokens.new_zeros((self.max_num_reqs, budget))
 
         self._parents = torch.full((self.max_num_reqs, budget + 1), -1, dtype=torch.int32, device=device)
-        # TODO(vllm-project/vllm#71962): [PATCH] Reuse LiteTree parent storage when it supports per-request updates.
-        self.spec_tree_parents = torch.arange(-1, budget, dtype=torch.int32, device=device).repeat(self.max_num_reqs, 1)
+        # DFlash2 does not set drafts_trees. Keep MegaTree's parent table
+        # separate from the upstream spec_tree_parents opt-in so only Ascend
+        # gathers parents and remaps the target positions before RoPE.
+        self.tree_parents_by_req = torch.arange(-1, budget, dtype=torch.int32, device=device).repeat(
+            self.max_num_reqs, 1
+        )
 
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
@@ -99,10 +103,9 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
         )
         if not dummy_run and num_speculative_tokens != 0:
             # TODO(vllm-project/vllm#71962): [PATCH] Keep request indexing until LiteTree supports batched parents.
-            self.spec_tree_parents[input_batch.idx_mapping] = self._parents[: input_batch.num_reqs]
+            self.tree_parents_by_req[input_batch.idx_mapping] = self._parents[: input_batch.num_reqs]
         return tokens
 
-    # TODO(vllm-project/vllm#71940): [PATCH] Keep this BaseSpeculator hook when sample_tokens takes over the call.
     def commit_spec_tree(self, input_batch: InputBatch, num_sampled: torch.Tensor) -> None:
         self.model_state.commit_tree_step(input_batch, num_sampled)
 

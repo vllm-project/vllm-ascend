@@ -52,6 +52,10 @@ class TestRequest(SimpleNamespace):
     prefill_progress_report_interval: int = 0
     has_failed_kv_load: bool = False
 
+    if not vllm_version_is("0.36.0"):
+        pending_spec_decode_steps = None
+        take_spec_decode_stats = NativeRequest.take_spec_decode_stats
+
     def is_finished(self):
         return self.status.is_finished(self.status)
 
@@ -259,6 +263,7 @@ def enqueue(scheduler, request_id="miss", *, marked=True, hits=0, output_tokens=
         aux_objects=None,
         has_encoder_inputs=False,
         num_output_tokens=output_tokens,
+        max_tokens=128,
         client_index=2,
         trace_headers={"trace": "test"},
         num_preemptions=int(bool(output_tokens)),

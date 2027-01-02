@@ -893,7 +893,14 @@ class RecomputeScheduler(Scheduler):
                 }
                 if not vllm_version_is("0.36.0"):
                     allocate_kwargs["full_sequence_must_fit"] = self.scheduler_reserve_full_isl or load_kv_async
-                    allocate_kwargs["num_decode_step_tokens"] = self._decode_step_tokens
+                    num_decode_step_tokens = self._decode_step_tokens
+                    if (
+                        not load_kv_async
+                        and request.num_output_tokens + self.num_sampled_tokens_per_step >= request.max_tokens
+                    ):
+                        # The final prefill still allocates lookahead, but no decode step follows.
+                        num_decode_step_tokens = self.num_lookahead_tokens
+                    allocate_kwargs["num_decode_step_tokens"] = num_decode_step_tokens
                 new_blocks = self.kv_cache_manager.allocate_slots(request, num_new_tokens, **allocate_kwargs)
 
                 if new_blocks is None:

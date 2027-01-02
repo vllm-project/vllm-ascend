@@ -6,6 +6,7 @@ import torch
 from vllm.model_executor.layers.fused_moe import MoERunner, RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from vllm.model_executor.models.utils import WeightsMapper
 
 from tests.ut.base import TestBase
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
@@ -14,7 +15,7 @@ from vllm_ascend.quantization.configs.fp8_config import (
     AscendFp8Config,
     _use_native_fp8,
 )
-from vllm_ascend.utils import NATIVE_FP8_METHOD
+from vllm_ascend.utils import NATIVE_FP8_METHOD, vllm_version_is
 
 
 class TestAscendDeepseekV4FP8Config(TestBase):
@@ -123,6 +124,13 @@ class TestAscendFp8Config(TestBase):
         config = self.build_config(ignored_layers=["visual.merger.linear_fc1"])
         method = config.get_quant_method(MagicMock(spec=LinearBase), "visual.merger.linear_fc1")
         self.assertIsInstance(method, AscendUnquantizedLinearMethod)
+
+        if not vllm_version_is("0.36.0"):
+            config = self.build_config(ignored_layers=["model.vision_tower"])
+            config.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix={"model.vision_tower.": "vision_tower."}))
+            method = config.get_quant_method(MagicMock(spec=LinearBase), "vision_tower.mlp.down_proj")
+            self.assertIsInstance(method, AscendUnquantizedLinearMethod)
+            self.assertFalse(config._is_layer_skipped("vision_tower_extra.mlp.down_proj"))
 
     def test_official_visual_layer_name_is_skipped(self):
         # Qwen/Qwen3.8-27B-FP8 stores exact names, not globs such as visual.merger.*.

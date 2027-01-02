@@ -18,6 +18,7 @@ from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.compilation import breakable_aclgraph
 from vllm_ascend.device.hardware_profile import MoECommPolicy
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import aclgraph_utils
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     AutoRegressiveAclGraphManager,
@@ -37,7 +38,10 @@ def _parent_init(
     **kwargs,
 ):
     """Mock the parent graph manager initialization."""
-    self._capture_descs = {}
+    if vllm_version_is("0.36.0"):
+        self._capture_descs = {}
+    else:
+        self.plan = None
     self.cudagraph_mode = cudagraph_mode
 
 
@@ -66,7 +70,13 @@ def test_target_capture_orders_pcp_input_reuse(case):
         speculator.prefill_cudagraph_manager.needs_capture.return_value = case != "no_graphs"
     manager.model_runner = SimpleNamespace(speculator=speculator)
 
+    update_input_batch = MagicMock()
+
     def capture(*args, **kwargs):
+        if vllm_version_is("0.36.0"):
+            assert "update_input_batch_hook" not in kwargs
+        else:
+            assert kwargs["update_input_batch_hook"] is update_input_batch
         manager.capture_stream = capture_stream
 
     with (
@@ -74,7 +84,17 @@ def test_target_capture_orders_pcp_input_reuse(case):
         patch.object(aclgraph_utils, "communicator_switch", return_value=nullcontext()),
         patch.object(torch, "npu", create=True) as npu,
     ):
-        manager.capture(torch.nn.Identity(), SimpleNamespace(), None, None, None, [], None, pcp_manager=pcp_manager)
+        manager.capture(
+            torch.nn.Identity(),
+            SimpleNamespace(),
+            None,
+            None,
+            None,
+            [],
+            None,
+            pcp_manager=pcp_manager,
+            update_input_batch_hook=update_input_batch,
+        )
 
     wait_stream = npu.current_stream.return_value.wait_stream
     if case == "shared":
@@ -91,12 +111,15 @@ def test_full_capture_static_kernel_warmup(static_kernel, npugraph_ex, expect_pr
     desc = cudagraph_utils.BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=1, num_reqs=1)
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
     manager.device = torch.device("cpu")
-    manager._capture_descs = {CUDAGraphMode.FULL: [desc]}
+    if vllm_version_is("0.36.0"):
+        manager._capture_descs = {CUDAGraphMode.FULL: [desc]}
+        manager.pool = None
+    else:
+        manager.plan = cudagraph_utils.CudaGraphPlan([], [desc], [0])
     manager._max_full_descs_to_capture = None
     manager._capture_mem_samples = None
     manager.ubatch_runner = None
     manager.graphs = {}
-    manager.pool = None
     manager.vllm_config = MagicMock()
     manager.compilation_config = manager.vllm_config.compilation_config
     manager.max_num_reqs = 1
@@ -113,6 +136,7 @@ def test_full_capture_static_kernel_warmup(static_kernel, npugraph_ex, expect_pr
         ) as prepare,
         patch.object(cudagraph_utils, "graph_capture"),
         patch.object(cudagraph_utils, "capture_pool"),
+        patch.object(cudagraph_utils.current_platform, "get_global_graph_pool", return_value=None),
         patch.object(cudagraph_utils, "current_stream"),
         patch.object(cudagraph_utils, "get_offloader"),
         patch.object(cudagraph_utils, "is_global_first_rank", return_value=False),
@@ -152,14 +176,17 @@ def _native_parent_init(self, config, device, mode, decode_query_lens, *, decode
             model_config=SimpleNamespace(max_model_len=max_num_reqs),
             cache_config=SimpleNamespace(use_kda_recoverssm=False),
         ),
-        _capture_descs={},
-        _decode_descs={},
-        _candidates={},
         _graphs_captured=True,
         _maybe_ubatch_twin=lambda _: None,
         _resolve_effective_loras=lambda count: count,
     )
-    CudaGraphManager._init_candidates(manager)
+    if vllm_version_is("0.36.0"):
+        manager._capture_descs = {}
+        manager._decode_descs = {}
+        manager._candidates = {}
+        CudaGraphManager._init_candidates(manager)
+    else:
+        manager.plan = None
     self.__dict__.update(vars(manager))
 
 
@@ -304,7 +331,14 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
                 decode_request_sizes=request_sizes,
             )
 
-    assert {desc.num_tokens for desc in manager._capture_descs.get(CUDAGraphMode.FULL, [])} == full_tokens
+        if vllm_version_is("0.36.0"):
+            capture_descs = manager._capture_descs
+        else:
+            # Plan after the draft routing context exits, just like runtime.
+            assert manager.plan is None
+            capture_descs = manager.prepare_capture().capture_descs
+
+    assert {desc.num_tokens for desc in capture_descs.get(CUDAGraphMode.FULL, [])} == full_tokens
 
     for reqs in request_sizes:
         tokens = reqs * query_len

@@ -5,8 +5,12 @@
 Adapted from vLLM #60339, merge 190df0b90007eead441d97d3abf6270f84f2c63e.
 """
 
+from typing import TYPE_CHECKING
+
 import torch
 from vllm.triton_utils import tl, triton
+
+from vllm_ascend.utils import vllm_version_is
 
 # Preserve the existing 256-lane clear tile and four-warp reduction geometry.
 _OBSERVE_RESET_BLOCK = 256
@@ -39,7 +43,7 @@ def _suffix_observe_kernel(
     num_rejected_ptr,
     stats_ptr,
     last_bucket_ptr,
-    last_valid_ptr,
+    num_drafted_ptr,
     num_reqs,
     K: tl.constexpr,
     K_PO2: tl.constexpr,
@@ -52,7 +56,7 @@ def _suffix_observe_kernel(
     b = tl.arange(0, REQS_PO2)
     req = tl.load(idx_mapping_ptr + b, mask=b < num_reqs, other=0).to(tl.int64)
     previous_bucket = tl.load(last_bucket_ptr + req)
-    valid = tl.load(last_valid_ptr + req)
+    valid = tl.load(num_drafted_ptr + req)
     sampled = tl.load(num_sampled_ptr + b, mask=b < num_reqs, other=0)
     rejected = tl.load(num_rejected_ptr + b, mask=b < num_reqs, other=0)
     accepted = sampled - 1  # Exclude the target model's bonus token.
@@ -116,13 +120,13 @@ def _suffix_clear_observed_kernel(
     tl.store(last_bucket_ptr + req, INVALID_BUCKET, mask=(b < num_reqs) & (sampled > 0) & (bucket >= 0))
 
 
-def launch_suffix_observe(
+def _launch_suffix_observe(
     idx_mapping_ptr: torch.Tensor,
     num_sampled_ptr: torch.Tensor,
     num_rejected_ptr: torch.Tensor,
     stats_ptr: torch.Tensor,
     last_bucket_ptr: torch.Tensor,
-    last_valid_ptr: torch.Tensor,
+    num_drafted_ptr: torch.Tensor,
     K: int,
     K_PO2: int,
     **launch_options,
@@ -142,7 +146,7 @@ def launch_suffix_observe(
         num_rejected_ptr,
         stats_ptr,
         last_bucket_ptr,
-        last_valid_ptr,
+        num_drafted_ptr,
         num_reqs,
         **launch_options,
     )
@@ -154,3 +158,32 @@ def launch_suffix_observe(
         BLOCK=_OBSERVE_RESET_BLOCK,
         num_warps=_OBSERVE_NUM_WARPS,
     )
+
+
+# TODO: Drop the old suffix ABI when the release includes vLLM #74924.
+if not TYPE_CHECKING and vllm_version_is("0.36.0"):
+
+    def launch_suffix_observe(
+        idx_mapping_ptr: torch.Tensor,
+        num_sampled_ptr: torch.Tensor,
+        num_rejected_ptr: torch.Tensor,
+        stats_ptr: torch.Tensor,
+        last_bucket_ptr: torch.Tensor,
+        last_valid_ptr: torch.Tensor,
+        K: int,
+        K_PO2: int,
+        **launch_options,
+    ) -> None:
+        _launch_suffix_observe(
+            idx_mapping_ptr,
+            num_sampled_ptr,
+            num_rejected_ptr,
+            stats_ptr,
+            last_bucket_ptr,
+            num_drafted_ptr=last_valid_ptr,
+            K=K,
+            K_PO2=K_PO2,
+            **launch_options,
+        )
+else:
+    launch_suffix_observe = _launch_suffix_observe

@@ -1382,14 +1382,18 @@ class TestNPUWorker(TestBase):
         from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeupManager
 
         graph_manager = MagicMock(spec=["release_graphs"])
-        model_runner = SimpleNamespace(cudagraph_manager=graph_manager)
+        model_runner = SimpleNamespace(cudagraph_manager=graph_manager, release_graphs=MagicMock())
         saver = AclGraphSleepWakeupManager(MagicMock(), lambda: model_runner)
         with patch(
             "vllm_ascend.device_allocator.sleep_mem_optimized.AclGraphSleepWakeupManager.reset_graph"
         ) as mock_reset_graph:
             saver.sleep()
         mock_reset_graph.assert_called_once()
-        graph_manager.release_graphs.assert_called_once_with()
+        if vllm_version_is("0.36.0"):
+            graph_manager.release_graphs.assert_called_once_with()
+        else:
+            model_runner.release_graphs.assert_called_once_with()
+            graph_manager.release_graphs.assert_not_called()
 
     def test_hccl_sleep_wakeup_manager_sleep_waits_and_destroys(self):
         from vllm_ascend.device_allocator.sleep_mem_optimized import HcclSleepWakeupManager

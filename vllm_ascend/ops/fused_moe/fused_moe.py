@@ -33,7 +33,7 @@ from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack, get_layer_from_name
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import LayerName, direct_register_custom_op
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
@@ -62,7 +62,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     SubmittedSharedExpertGateUp,
     shared_expert_gate_add_is_local,
 )
-from vllm_ascend.utils import super_kernel_scope
+from vllm_ascend.utils import super_kernel_scope, vllm_version_is
 
 
 def _ascend_moe_forward_shared_sp_fake(
@@ -303,6 +303,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         ):
             return None
         return backend.mx_activation_output(x)
+
+    # Keep the version check outside the compiled forward.
+    if not vllm_version_is("0.36.0"):
+
+        def _encode_layer_name(self) -> LayerName:
+            return LayerName(self.layer_name)
 
     def forward(
         self,

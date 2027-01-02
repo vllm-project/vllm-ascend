@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -25,7 +25,7 @@ from vllm_ascend.ascend_forward_context import (
     select_draft_moe_comm_routes,
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
-from vllm_ascend.utils import is_drafter_moe_model
+from vllm_ascend.utils import is_drafter_moe_model, vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
     model_capture_wrapper,
@@ -78,27 +78,44 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             decode_request_sizes=decode_request_sizes,
         )
 
-        self._exclude_alltoall_full_graphs(vllm_config)
+        # The draft routing context ends before main builds its capture plan.
+        self._draft_routing_config = get_mrv2_draft_routing_config() or vllm_config
+        if vllm_version_is("0.36.0"):
+            self._exclude_alltoall_full_graphs(vllm_config)
 
         # Upstream constructs graph managers without a speculator reference.
         # AscendTargetDependentARSpeculator attaches it after construction so replay
         # can consume current draft metadata and update graph parameters.
         self.speculator: Any = None
 
+    def _uses_alltoall(self, num_tokens: int) -> bool:
+        # Prefill descriptors can contain several tokens per request.
+        # AllToAll synchronizes on the host and cannot run in FULL graphs.
+        default_route, layer_routes = select_draft_moe_comm_routes(
+            num_tokens, self._draft_routing_config, CUDAGraphMode.FULL
+        )
+        routes = layer_routes.values() if layer_routes else (default_route,)
+        return MoECommType.ALLTOALL in routes
+
+    if not vllm_version_is("0.36.0"):
+
+        def _capture_descriptors(self) -> Iterator[BatchExecutionDescriptor]:
+            # Filter before vLLM builds both capture and dispatch indices.
+            for desc in super()._capture_descriptors():
+                if (
+                    desc.cg_mode == CUDAGraphMode.FULL
+                    and is_drafter_moe_model(self.vllm_config)
+                    and self._uses_alltoall(desc.num_tokens)
+                ):
+                    continue
+                yield desc
+
     def _exclude_alltoall_full_graphs(self, vllm_config: VllmConfig) -> None:
         full_mode = CUDAGraphMode.FULL
         full_descs = self._capture_descs.get(full_mode, [])
         if not full_descs or not is_drafter_moe_model(vllm_config):
             return
-        draft_config = get_mrv2_draft_routing_config() or vllm_config
-        # Prefill descriptors can contain several tokens per request.
-        # AllToAll synchronizes on the host and cannot run in FULL graphs.
-        rejected = set()
-        for num_tokens in {desc.num_tokens for desc in full_descs}:
-            default_route, layer_routes = select_draft_moe_comm_routes(num_tokens, draft_config, full_mode)
-            routes = layer_routes.values() if layer_routes else (default_route,)
-            if MoECommType.ALLTOALL in routes:
-                rejected.add(num_tokens)
+        rejected = {n for n in {desc.num_tokens for desc in full_descs} if self._uses_alltoall(n)}
         if not rejected:
             return
         eligible = [desc for desc in full_descs if desc.num_tokens not in rejected]
