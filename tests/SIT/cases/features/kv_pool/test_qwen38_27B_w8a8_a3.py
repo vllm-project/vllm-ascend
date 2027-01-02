@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Qwen3.8-27B W8A8 A3 KV pool case: layerwise memcache, no MTP."""
+"""Qwen3.8-27B W8A8 A3 KV pool case: layerwise memcache on the HBM -> DRAM -> SSD pool, no MTP."""
 
 from __future__ import annotations
 
 import os
+import shutil
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -19,13 +21,18 @@ from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManag
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
-    build_pool_accuracy_prompt,
+    build_pool_watch_prompts,
     expected_hit_token_count,
     expected_pool_hit_tokens,
     extract_pool_answer,
     resolve_model_path,
     run_pool_ab,
     run_pool_hit_sequence,
+)
+from tests.SIT.cases.features.kv_pool.memcache_ssd import (
+    assert_memcache_ssd_tier3,
+    build_ssd_pressure_prompt,
+    make_memcache_ssd_hit_probe,
 )
 
 QWEN38_MODEL = os.environ.get("QWEN38_DENSE_MODEL", "Eco-Tech/Qwen3.8-27B-w8a8")
@@ -46,8 +53,17 @@ QWEN_TP_SIZE = 2
 QWEN_REPLICAS = 1
 SECRET_ACC_MAX_TOKENS = 32
 
-MEMCACHE_ENV = {
-    "meta": {"ock.mmc.log_level": "error"},
+QWEN_POOL_SSD_PRESSURE_PROMPTS = 8
+QWEN_POOL_SSD_PRESSURE_SETTLE_SECONDS = 10.0
+QWEN_POOL_SSD_EVICT_HIGH = 70
+QWEN_POOL_SSD_EVICT_LOW = 60
+
+MEMCACHE_ENV: dict[str, dict[str, Any]] = {
+    "meta": {
+        "ock.mmc.log_level": "error",
+        "ock.mmc.evict_threshold_high": QWEN_POOL_SSD_EVICT_HIGH,
+        "ock.mmc.evict_threshold_low": QWEN_POOL_SSD_EVICT_LOW,
+    },
     "local": {
         "ock.mmc.log_level": "error",
         "ock.mmc.local_service.world_size": 256,
@@ -56,18 +72,36 @@ MEMCACHE_ENV = {
     },
 }
 
+MEMCACHE_UBSIO_MEM_GB = 10
 
-def _build_memcache_config() -> MemcacheKVPoolConfig:
+
+def _build_memcache_config(underfs_root: str, metrics_url: str) -> MemcacheKVPoolConfig:
+    config = {
+        "meta": {
+            **MEMCACHE_ENV["meta"],
+            "ock.mmc.meta_service.metrics_url": metrics_url,
+            "ock.mmc.storage.prefetch.enabled": True,
+            "ock.mmc.storage.pending_wait.timeout": 30000,
+        },
+        "local": {
+            **MEMCACHE_ENV["local"],
+            "ock.mmc.local_service.storage.enabled": True,
+            "ubsio.mem.size_in_gb": MEMCACHE_UBSIO_MEM_GB,
+            "ubsio.wcache.evict_water_level": 0,
+            "ubsio.underfs.file_system_type": "local",
+            "ubsio.underfs.root_path": underfs_root,
+        },
+    }
     return MemcacheKVPoolConfig(
         standalone_dram_size=f"{QWEN_TP_SIZE * 15}GB",
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
-        config=MEMCACHE_ENV,
+        config=config,
     )
 
 
 @contextmanager
-def _qwen_leg(use_pool: bool, case_name: str):
+def _qwen_leg(use_pool: bool, case_name: str, underfs_root: str, metrics_url: str):
     with ExitStack() as stack:
         kwargs: dict[str, Any] = dict(
             tensor_parallel_size=QWEN_TP_SIZE,
@@ -86,15 +120,20 @@ def _qwen_leg(use_pool: bool, case_name: str):
             compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY"},
         )
         if use_pool:
-            manager = stack.enter_context(SingleNodeMemcacheManager(_build_memcache_config(), case_name))
+            manager = stack.enter_context(
+                SingleNodeMemcacheManager(_build_memcache_config(underfs_root, metrics_url), case_name)
+            )
             stack.enter_context(patch.dict(os.environ, manager.server_envs))
             kwargs["kv_transfer_config"] = {
                 "kv_connector": "AscendStoreConnector",
                 "kv_role": "kv_both",
+                "kv_load_failure_policy": "fail",
                 "kv_connector_extra_config": {
                     "backend": "memcache",
                     "lookup_rpc_port": "1",
                     "use_layerwise": True,
+                    # The layerwise scheduler must wait for the SSD->DRAM rewarm.
+                    "use_scheduler_lookup": True,
                 },
             }
         yield stack.enter_context(VllmRunner(QWEN38_MODEL, **kwargs))
@@ -120,9 +159,17 @@ def _qwen_leg(use_pool: bool, case_name: str):
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_qwen38_27B_w8a8_memcache_align() -> None:
+def test_qwen38_27B_w8a8_memcache_align(tmp_path: Path) -> None:
+    underfs_root = str(tmp_path / "underfs")
+    os.makedirs(underfs_root, exist_ok=True)
+    metrics_url = f"http://127.0.0.1:{get_open_port()}"
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(QWEN38_MODEL), trust_remote_code=True)
-    prompt_ids = build_pool_accuracy_prompt(tokenizer, QWEN_POOL_PROMPT_TOKENS, QWEN_POOL_MAX_MODEL_LEN)
+    accuracy_ids, prompt_ids = build_pool_watch_prompts(tokenizer, QWEN_POOL_PROMPT_TOKENS, QWEN_POOL_MAX_MODEL_LEN)
+    case_tag = "nightly-qwen38-27B-w8a8-align"
+    pressure_batches = [
+        [build_ssd_pressure_prompt(QWEN_POOL_PROMPT_TOKENS, index, f"{case_tag}-hit")]
+        for index in range(QWEN_POOL_SSD_PRESSURE_PROMPTS)
+    ]
     state: dict[str, int] = {}
 
     def accuracy(runner: Any) -> None:
@@ -165,12 +212,22 @@ def test_qwen38_27B_w8a8_memcache_align() -> None:
         answer = runner.model.generate([prompt], SamplingParams(temperature=0, max_tokens=32), use_tqdm=False)
         assert answer[0].outputs[0].text.strip() == "5959", answer
 
-        planted_outputs = runner.generate_greedy([prompt_ids], max_tokens=SECRET_ACC_MAX_TOKENS)
+        planted_outputs = runner.generate_greedy([accuracy_ids], max_tokens=SECRET_ACC_MAX_TOKENS)
         planted_answer = extract_pool_answer(planted_outputs[0][1])
         assert planted_answer == POOL_SECRET, planted_answer
         print(f"[kv_pool_acc] planted answer_len={len(planted_answer)}", flush=True)
 
     def hit(runner: Any) -> dict[str, Any]:
+        ssd_probe = make_memcache_ssd_hit_probe(
+            runner,
+            metrics_url,
+            underfs_root,
+            pressure_batches=pressure_batches,
+            pressure_settle_seconds=QWEN_POOL_SSD_PRESSURE_SETTLE_SECONDS,
+            reset_local_cache=True,
+            reference_prompt_ids=prompt_ids,
+            tag=case_tag,
+        )
         summary = run_pool_hit_sequence(
             runner,
             block_size=state["block_size"],
@@ -178,10 +235,13 @@ def test_qwen38_27B_w8a8_memcache_align() -> None:
             prompt_ids=prompt_ids,
             replicas=QWEN_REPLICAS,
             lcm_block_size=QWEN_POOL_LCM_BLOCK_SIZE,
-            min_hit_tokens=expected_pool_hit_tokens(QWEN_POOL_PROMPT_TOKENS, QWEN_POOL_LCM_BLOCK_SIZE),
+            min_hit_tokens=expected_pool_hit_tokens(len(prompt_ids), QWEN_POOL_LCM_BLOCK_SIZE),
+            max_tokens=SECRET_ACC_MAX_TOKENS,
             reset_local_cache=True,
             answer_secret=POOL_SECRET,
-            tag="nightly-qwen38-27B-w8a8-align",
+            storage_probe=ssd_probe,
+            check_cold_miss=True,
+            tag=case_tag,
         )
         pool_hit = int(summary["r3"])
         local_hit = expected_hit_token_count(
@@ -196,23 +256,39 @@ def test_qwen38_27B_w8a8_memcache_align() -> None:
         summary["hit_outputs"] = summary["hit_outputs"][:1]
         return summary
 
-    run_pool_ab(
-        case_name="nightly_qwen38_27B_w8a8_memcache_align",
-        pool_first=True,
-        build_leg=_qwen_leg,
-        accuracy=accuracy,
-        hit=hit,
-        prompt_ids=prompt_ids,
-        token_identity=False,
-        # Perf: 64K tokens per request, both legs reuse the 66-block shared
-        # prefix (59,136 = 90.2%) and recompute the same unique 6,400-token
-        # tail. The seed request ends one block after the prefix so the hybrid
-        # checkpoint lands at the shared boundary; the probe asserts both legs
-        # report the same per-request hit count before timing is compared.
-        perf_prompt_tokens=QWEN_POOL_PERF_PROMPT_TOKENS,
-        perf_shared_tokens=QWEN_POOL_PERF_SHARED_TOKENS,
-        perf_seed_block_tokens=QWEN_POOL_LCM_BLOCK_SIZE,
-        perf_reset_local=True,
-        perf_seed_concurrency=True,
-        perf_assert_equal_hits=True,
-    )
+    def verify_tier3(runner: Any) -> None:
+        assert_memcache_ssd_tier3(
+            runner,
+            metrics_url=metrics_url,
+            underfs_root=underfs_root,
+            prompt_tokens=QWEN_POOL_PROMPT_TOKENS,
+            readback_prompt_ids=prompt_ids,
+            expected_hit_tokens=expected_pool_hit_tokens(len(prompt_ids), QWEN_POOL_LCM_BLOCK_SIZE),
+            replicas=QWEN_REPLICAS,
+            reset_local_cache=True,
+            answer_secret=POOL_SECRET,
+            max_tokens=SECRET_ACC_MAX_TOKENS,
+            max_pressure_prompts=QWEN_POOL_SSD_PRESSURE_PROMPTS,
+            settle_seconds=QWEN_POOL_SSD_PRESSURE_SETTLE_SECONDS,
+            tag=case_tag,
+        )
+
+    try:
+        run_pool_ab(
+            case_name="nightly_qwen38_27B_w8a8_memcache_align",
+            pool_first=True,
+            build_leg=lambda use_pool, name: _qwen_leg(use_pool, name, underfs_root, metrics_url),
+            accuracy=accuracy,
+            hit=hit,
+            prompt_ids=prompt_ids,
+            token_identity=False,
+            perf_prompt_tokens=QWEN_POOL_PERF_PROMPT_TOKENS,
+            perf_shared_tokens=QWEN_POOL_PERF_SHARED_TOKENS,
+            perf_seed_block_tokens=QWEN_POOL_LCM_BLOCK_SIZE,
+            perf_reset_local=True,
+            perf_seed_concurrency=True,
+            perf_assert_equal_hits=True,
+            after_perf=verify_tier3,
+        )
+    finally:
+        shutil.rmtree(underfs_root, ignore_errors=True)

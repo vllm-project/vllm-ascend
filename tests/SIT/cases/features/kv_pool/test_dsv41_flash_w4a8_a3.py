@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""DSV4.1-Flash A3 KV pool cases: two-node PD memcache and single-node DP4 x TP4 colocation."""
+"""DSV4.1-Flash A3 KV pool cases.
+
+Two-node PD memcache and single-node DP4 x TP4 colocation on the HBM -> DRAM -> SSD pool.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +15,7 @@ import time
 import urllib.request
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -36,13 +40,18 @@ from tests.e2e.pull_request.kv_pool_watch import (
     WatchSetupError,
     assert_hit_tokens_at_least,
     build_pool_accuracy_prompt,
+    build_pool_watch_prompts,
     expected_hit_token_count,
-    expected_pool_hit_tokens,
     extract_pool_answer,
     resolve_model_path,
     run_pool_ab,
     run_pool_hit_sequence,
     snapshot_metrics,
+)
+from tests.SIT.cases.features.kv_pool.memcache_ssd import (
+    assert_memcache_ssd_tier3,
+    build_ssd_pressure_prompt,
+    make_memcache_ssd_hit_probe,
 )
 
 DSV41_MODEL = os.environ.get("DEEPSEEK_V41_MODEL_PATH", "Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8")
@@ -550,42 +559,64 @@ def test_dsv41_flash_pd_memcache_64k() -> None:
     _run_pd_case("nightly_dsv41_flash_pd_memcache_64k")
 
 
-COLOCATION_LCM_BLOCK_SIZE = 128
+COLOCATION_LCM_BLOCK_SIZE = 16384
 COLOCATION_SEED_BLOCK_TOKENS = 128
-
-# Accuracy/hit input: 64K tokens plus a 4-token tail, DP4 x TP4 colocation.
 COLOCATION_PROMPT_TOKENS = 64 * 1024 + 4
-# Perf input: 64K tokens per request at a 90% prefix hit. 461 of 512 pages are
-# shared (59,008 = 90.04%) and every request recomputes its own 51-page tail.
-COLOCATION_PERF_PROMPT_TOKENS = 64 * 1024
-COLOCATION_PERF_SHARED_TOKENS = 461 * 128  # 59,008
+COLOCATION_PERF_SHARED_TOKENS = 4 * COLOCATION_LCM_BLOCK_SIZE  # 65,536
+COLOCATION_PERF_TAIL_TOKENS = COLOCATION_PERF_SHARED_TOKENS // 9  # 7,281
+COLOCATION_PERF_PROMPT_TOKENS = COLOCATION_PERF_SHARED_TOKENS + COLOCATION_PERF_TAIL_TOKENS  # 72,817
 COLOCATION_MAX_NUM_BATCHED_TOKENS = 16384
 COLOCATION_MAX_MODEL_LEN = max(COLOCATION_PROMPT_TOKENS, COLOCATION_PERF_PROMPT_TOKENS) + 128
 COLOCATION_REPLICAS = 4
 SECRET_ACC_MAX_TOKENS = 32
 
-MEMCACHE_ENV = {
-    "meta": {"ock.mmc.log_level": "error"},
+COLOCATION_SSD_PRESSURE_PROMPTS = 64
+COLOCATION_SSD_PRESSURE_SETTLE_SECONDS = 10.0
+
+MEMCACHE_ENV: dict[str, dict[str, Any]] = {
+    "meta": {
+        "ock.mmc.log_level": "error",
+        "ock.mmc.evict_threshold_high": PD_SSD_EVICT_HIGH,
+        "ock.mmc.evict_threshold_low": PD_SSD_EVICT_LOW,
+    },
     "local": {
         "ock.mmc.log_level": "error",
         "ock.mmc.local_service.world_size": 256,
         "ock.mmc.local_service.protocol": "device_sdma",
-        "ock.mmc.local_service.dram.size": "6GB",
+        "ock.mmc.local_service.dram.size": "1GB",
     },
 }
 
+MEMCACHE_UBSIO_MEM_GB = 10
 
-def _build_memcache_config() -> MemcacheKVPoolConfig:
+
+def _build_memcache_config(underfs_root: str, metrics_url: str) -> MemcacheKVPoolConfig:
+    config = {
+        "meta": {
+            **MEMCACHE_ENV["meta"],
+            "ock.mmc.meta_service.metrics_url": metrics_url,
+            "ock.mmc.storage.prefetch.enabled": True,
+            "ock.mmc.storage.pending_wait.timeout": 30000,
+        },
+        "local": {
+            **MEMCACHE_ENV["local"],
+            "ock.mmc.local_service.storage.enabled": True,
+            "ubsio.mem.size_in_gb": MEMCACHE_UBSIO_MEM_GB,
+            "ubsio.wcache.evict_water_level": 0,
+            "ubsio.underfs.file_system_type": "local",
+            "ubsio.underfs.root_path": underfs_root,
+        },
+    }
     return MemcacheKVPoolConfig(
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
-        config=MEMCACHE_ENV,
-        standalone_dram_size="96GB",  # 16 workers x 6GB
+        config=config,
+        standalone_dram_size="16GB",
     )
 
 
 @contextmanager
-def _colocation_leg(use_pool: bool, case_name: str):
+def _colocation_leg(use_pool: bool, case_name: str, underfs_root: str, metrics_url: str):
     with ExitStack() as stack:
         kwargs: dict[str, Any] = dict(
             data_parallel_size=4,
@@ -596,6 +627,7 @@ def _colocation_leg(use_pool: bool, case_name: str):
             max_num_batched_tokens=COLOCATION_MAX_NUM_BATCHED_TOKENS,
             gpu_memory_utilization=0.92,
             enable_expert_parallel=True,
+            distributed_executor_backend="mp",
             quantization="ascend",
             tokenizer_mode="deepseek_v41",
             block_size=128,
@@ -607,15 +639,19 @@ def _colocation_leg(use_pool: bool, case_name: str):
             engram_config={"cpu_offload": True, "dp_shared_memory": True},
         )
         if use_pool:
-            manager = stack.enter_context(SingleNodeMemcacheManager(_build_memcache_config(), case_name))
+            manager = stack.enter_context(
+                SingleNodeMemcacheManager(_build_memcache_config(underfs_root, metrics_url), case_name)
+            )
             stack.enter_context(patch.dict(os.environ, manager.server_envs))
             kwargs["kv_transfer_config"] = {
                 "kv_connector": "AscendStoreConnector",
                 "kv_role": "kv_both",
+                "kv_load_failure_policy": "fail",
                 "kv_connector_extra_config": {
                     "backend": "memcache",
                     "lookup_rpc_port": "1",
-                    "use_layerwise": False,
+                    "use_layerwise": True,
+                    "use_scheduler_lookup": True,
                 },
             }
         yield stack.enter_context(
@@ -647,18 +683,44 @@ def _colocation_leg(use_pool: bool, case_name: str):
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_dsv41_flash_memcache_colocation() -> None:
+def test_dsv41_flash_memcache_colocation(tmp_path: Path) -> None:
+    underfs_root = str(tmp_path / "underfs")
+    os.makedirs(underfs_root, exist_ok=True)
+    metrics_url = f"http://127.0.0.1:{get_open_port()}"
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(DSV41_MODEL), trust_remote_code=True)
-    prefix = build_pool_accuracy_prompt(tokenizer, COLOCATION_PROMPT_TOKENS, COLOCATION_MAX_MODEL_LEN, secret="7391")
+    accuracy_ids, prefix = build_pool_watch_prompts(
+        tokenizer, COLOCATION_PROMPT_TOKENS, COLOCATION_MAX_MODEL_LEN, secret="7391"
+    )
+    case_tag = "nightly-dsv41-flash-colocation"
+    pressure_batches = [
+        [
+            build_ssd_pressure_prompt(
+                COLOCATION_PROMPT_TOKENS,
+                batch * COLOCATION_REPLICAS + replica,
+                f"{case_tag}-hit",
+            )
+            for replica in range(COLOCATION_REPLICAS)
+        ]
+        for batch in range(COLOCATION_SSD_PRESSURE_PROMPTS // COLOCATION_REPLICAS)
+    ]
 
     def accuracy(runner: Any) -> list[float]:
-        outputs = runner.generate_greedy([prefix], max_tokens=SECRET_ACC_MAX_TOKENS)
+        outputs = runner.generate_greedy([accuracy_ids], max_tokens=SECRET_ACC_MAX_TOKENS)
         answer = extract_pool_answer(outputs[0][1])
         assert answer == "7391", answer
         print(f"[kv_pool_acc] secret answer={answer}", flush=True)
         return [1.0]
 
     def hit(runner: Any) -> dict[str, Any]:
+        ssd_probe = make_memcache_ssd_hit_probe(
+            runner,
+            metrics_url,
+            underfs_root,
+            pressure_batches=pressure_batches,
+            pressure_settle_seconds=COLOCATION_SSD_PRESSURE_SETTLE_SECONDS,
+            reference_prompt_ids=prefix,
+            tag=case_tag,
+        )
         summary = run_pool_hit_sequence(
             runner,
             block_size=128,
@@ -666,30 +728,47 @@ def test_dsv41_flash_memcache_colocation() -> None:
             prompt_ids=prefix,
             replicas=COLOCATION_REPLICAS,
             lcm_block_size=COLOCATION_LCM_BLOCK_SIZE,
-            # Pool-side reusable tokens: whole pages minus the trailing page the
-            # engine never exposes.
-            min_hit_tokens=expected_pool_hit_tokens(len(prefix), COLOCATION_LCM_BLOCK_SIZE),
+            max_tokens=SECRET_ACC_MAX_TOKENS,
             answer_secret="7391",
-            tag="nightly-dsv41-flash-colocation",
+            storage_probe=ssd_probe,
+            check_cold_miss=True,
+            tag=case_tag,
         )
         summary["hit_outputs"] = summary["hit_outputs"][:1]
         return summary
 
-    run_pool_ab(
-        case_name="nightly_dsv41_flash_memcache_colocation",
-        pool_first=True,
-        build_leg=_colocation_leg,
-        accuracy=accuracy,
-        hit=hit,
-        prompt_ids=prefix,
-        token_identity=False,
-        acceptance_ratio=None,
-        # Perf: 64K tokens per request, both legs reuse the same 59,008-token
-        # prefix (90.04%) and recompute the same unique tail. The seed ends one
-        # page after the prefix so the pool's last reusable page sits at the
-        # shared boundary.
-        perf_prompt_tokens=COLOCATION_PERF_PROMPT_TOKENS,
-        perf_shared_tokens=COLOCATION_PERF_SHARED_TOKENS,
-        perf_seed_block_tokens=COLOCATION_SEED_BLOCK_TOKENS,
-        perf_assert_equal_hits=True,
-    )
+    def verify_tier3(runner: Any) -> None:
+        assert_memcache_ssd_tier3(
+            runner,
+            metrics_url=metrics_url,
+            underfs_root=underfs_root,
+            prompt_tokens=COLOCATION_PROMPT_TOKENS,
+            readback_prompt_ids=prefix,
+            expected_hit_tokens=expected_hit_token_count(len(prefix), 128, COLOCATION_LCM_BLOCK_SIZE),
+            replicas=COLOCATION_REPLICAS,
+            answer_secret="7391",
+            max_tokens=SECRET_ACC_MAX_TOKENS,
+            max_pressure_prompts=COLOCATION_SSD_PRESSURE_PROMPTS,
+            settle_seconds=COLOCATION_SSD_PRESSURE_SETTLE_SECONDS,
+            tag=case_tag,
+        )
+
+    try:
+        run_pool_ab(
+            case_name="nightly_dsv41_flash_memcache_colocation",
+            pool_first=True,
+            build_leg=lambda use_pool, name: _colocation_leg(use_pool, name, underfs_root, metrics_url),
+            accuracy=accuracy,
+            hit=hit,
+            prompt_ids=prefix,
+            token_identity=False,
+            acceptance_ratio=None,
+            perf_prompt_tokens=COLOCATION_PERF_PROMPT_TOKENS,
+            perf_shared_tokens=COLOCATION_PERF_SHARED_TOKENS,
+            perf_seed_block_tokens=COLOCATION_SEED_BLOCK_TOKENS,
+            wave_hits=True,
+            perf_assert_equal_hits=True,
+            after_perf=verify_tier3,
+        )
+    finally:
+        shutil.rmtree(underfs_root, ignore_errors=True)
