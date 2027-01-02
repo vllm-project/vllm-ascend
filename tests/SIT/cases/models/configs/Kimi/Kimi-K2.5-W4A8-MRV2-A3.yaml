@@ -48,7 +48,7 @@ env_common: &env_common
   VLLM_TORCH_PROFILER_WITH_STACK: "0"
   VLLM_ASCEND_BALANCE_SCHEDULING: "1"
   HCCL_BUFFSIZE: "1536"
-  VLLM_ASCEND_ENABLE_FUSED_MC2: "1"
+  # Legacy fused-MC2 env var removed upstream; the 0.30.0 image ignores it.
   VLLM_ENGINE_READY_TIMEOUT_S: "7200"
   SERVER_PORT: "8000"
   # Overridable model path / ModelScope repo id; no host-specific absolute path.
