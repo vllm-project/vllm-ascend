@@ -1405,6 +1405,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
         )
 
         two_covariance = 2.0 * covariance
+        if not np.all(np.isfinite(two_covariance)):
+            return None
         scaled_variances = variances[None, :] / (replicas**2)
         base_risks = cls.expert_risk(means, variances, z_score)
         per_replica_risks = base_risks[None, :] / replicas
@@ -1414,7 +1416,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
             num_candidates, total_slots
         )
 
-        # Zero-initialized so unplaced slots read index 0 before masking, matching scalar np.where(..., 0).
+        # Preserve zero padding for incomplete rows that fall back to scalar placement.
         placement: npt.NDArray[np.int64] = np.zeros((num_candidates, num_ranks, slots_per_rank), dtype=np.int64)
         rank_sizes: npt.NDArray[np.int64] = np.zeros((num_candidates, num_ranks), dtype=np.int64)
         rank_means: npt.NDArray[np.float64] = np.zeros((num_candidates, num_ranks), dtype=np.float64)
@@ -1426,7 +1428,13 @@ class StairEplbPolicy(AbstractEplbPolicy):
         candidate_ids = np.arange(num_candidates)
         candidate_ids_2d = candidate_ids[:, None]
         rank_ids_2d = np.arange(num_ranks)[None, :]
-        slot_ids = np.arange(slots_per_rank)[None, None, :]
+        # Cache the flat gather index when a slot is filled. The last element
+        # supplies zero for empty slots, so expert 0 remains a valid expert.
+        row_offsets: npt.NDArray[np.intp] = candidate_ids * num_experts
+        covariance_buffer = np.empty(replicas.size + 1, dtype=np.float64)
+        covariance_buffer[-1] = 0.0
+        scaled_covariance_rows = covariance_buffer[:-1].reshape(replicas.shape)
+        covariance_indices = np.full(placement.shape, replicas.size, dtype=np.intp)
 
         for step in range(total_slots):
             experts = replica_order[:, step]
@@ -1439,15 +1447,9 @@ class StairEplbPolicy(AbstractEplbPolicy):
 
             expert_variances_scaled = scaled_variances[candidate_ids, experts][:, None]
             # Keep full slot width S for bit-exact NumPy pairwise reduction order.
-            existing_mask = slot_ids < rank_sizes[:, :, None]
             expert_replicas = replicas[candidate_ids, experts][:, None]
-            scaled_covariance_rows = two_covariance[experts] / (expert_replicas * replicas)
-            covariance_increments = np.take_along_axis(
-                scaled_covariance_rows,
-                placement.reshape(num_candidates, total_slots),
-                axis=1,
-            ).reshape(num_candidates, num_ranks, slots_per_rank)
-            covariance_increments *= existing_mask
+            np.divide(two_covariance[experts], expert_replicas * replicas, out=scaled_covariance_rows)
+            covariance_increments = covariance_buffer[covariance_indices]
             variance_increments = expert_variances_scaled + covariance_increments.sum(axis=2)
             updated_variances = rank_variances + variance_increments
             updated_scales = (
@@ -1475,7 +1477,9 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 active_experts = experts
             active_pairs = active_candidates, active_ranks
             active_slots = rank_sizes[active_pairs]
-            placement[active_candidates, active_ranks, active_slots] = active_experts
+            placed_slots = active_candidates, active_ranks, active_slots
+            placement[placed_slots] = active_experts
+            covariance_indices[placed_slots] = row_offsets[active_candidates] + active_experts
             placed_has_expert[active_candidates, active_ranks, active_experts] = True
             rank_sizes[active_pairs] = active_slots + 1
             rank_means[active_pairs] = updated_means[active_pairs]

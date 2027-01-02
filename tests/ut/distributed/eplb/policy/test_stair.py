@@ -1161,6 +1161,24 @@ class TestStairLoadStatistics(unittest.TestCase):
                     np.testing.assert_array_equal(batched.placement.source_slot_ids, scalar.placement.source_slot_ids)
                     self.assertEqual(batched.predicted_imbalance, scalar.predicted_imbalance)
 
+    def test_batched_covariance_keeps_expert_zero_distinct_from_empty_slots(self):
+        # Expert 0 has nonzero covariance. Each candidate scales a different expert.
+        loads = np.array([[5, 0, 6, 2, 4], [2, 9, 9, 6, 3], [3, 5, 8, 9, 2]], dtype=np.float64)
+        moments = StairEplbPolicy.weighted_moments(loads, np.ones(3, dtype=np.int64))
+        candidates = [np.array([2, 1, 1, 1, 1]), np.array([1, 1, 2, 1, 1]), np.array([1, 2, 1, 1, 1])]
+
+        result = StairEplbPolicy._batched_lpt_placements_unlimited(
+            *moments, candidates, num_ranks=2, z_score=1.0, slots_per_rank=3
+        )
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        placements, dead_end = result
+        self.assertFalse(dead_end.any())
+        np.testing.assert_array_equal(
+            placements, [[[2, 4, 0], [3, 1, 0]], [[3, 2, 4], [1, 0, 2]], [[2, 0, 1], [3, 1, 4]]]
+        )
+
     def test_batched_unlimited_falls_back_on_greedy_dead_end(self):
         current = np.array([[0, 1, 2], [3, 4, 0]])
         samples = np.array([[0.0, 1.0, 0.0, 3.0, 16.0]])
