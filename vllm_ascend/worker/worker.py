@@ -1017,27 +1017,24 @@ class NPUWorker(GPUWorker):
                 handle.wait()
             self._pp_send_work = []
 
-        intermediate_tensors = None
-        forward_pass = scheduler_output.total_num_scheduled_tokens > 0
-        if forward_pass and not get_pp_group().is_first_rank:
-            if enable_sp(self.vllm_config):
-                all_gather_group = None
-            else:
-                all_gather_group = get_tp_group()
-            tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
-                all_gather_group=all_gather_group
-            )
-            assert tensor_dict is not None
-            intermediate_tensors = AsyncIntermediateTensors(
-                tensor_dict,
-                comm_handles=comm_handles,
-                comm_postprocess=comm_postprocess,
-            )
+        received = None
+        num_tokens = scheduler_output.total_num_scheduled_tokens
+        if num_tokens > 0 and not get_pp_group().is_first_rank:
+            all_gather_group = None if enable_sp(self.vllm_config) else get_tp_group()
+            received = get_pp_group().irecv_tensor_dict(all_gather_group=all_gather_group)
+            assert received[0] is not None
 
-        if (profiler := self.profiler) is not None:  # type: ignore[has-type]
-            profiler.step()
-
-        output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        # A model can defer auxiliary receives until its target forward completes.
+        # Keep the communication work alive across the entire step, including errors.
+        transport = vars(self.model_runner).get("pp_step_transport")
+        if transport is not None and num_tokens > 0:
+            step = transport(self.model_runner, num_tokens, received)
+        else:
+            step = nullcontext(AsyncIntermediateTensors(*received) if received is not None else None)
+        with step as intermediate_tensors:
+            if (profiler := self.profiler) is not None:  # type: ignore[has-type]
+                profiler.step()
+            output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
         if self.model_runner.is_pooling_model and output is None:
             output = self.model_runner.pool()  # type: ignore
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):

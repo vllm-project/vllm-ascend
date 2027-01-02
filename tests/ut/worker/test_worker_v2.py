@@ -260,6 +260,39 @@ class TestNPUWorkerV2(TestBase):
         mock_ec_shutdown.assert_called_once_with()
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
+    @patch("vllm_ascend.worker.worker.enable_sp", return_value=True)
+    @patch("vllm_ascend.worker.worker.get_pp_group")
+    def test_execute_model_pp_step_transport_wraps_forward(self, get_pp_group, _enable_sp, get_ascend_config):
+        get_ascend_config.return_value.msmonitor_use_daemon = False
+        worker = self._make_worker_for_lifecycle_test()
+        worker.profiler = None
+        worker._pp_send_work = []
+        runner = worker.model_runner
+        runner.is_pooling_model = False
+        calls = MagicMock()
+        runner.pp_step_transport = calls.transport
+        runner.execute_model = calls.forward
+        calls.forward.return_value = None
+        inputs = IntermediateTensors({})
+        calls.transport.return_value.__enter__.return_value = inputs
+        received = ({"hidden_states": object()}, [object()], [])
+        get_pp_group.return_value.irecv_tensor_dict.return_value = received
+        batch = SimpleNamespace(total_num_scheduled_tokens=16384)
+
+        for first in (True, False):
+            get_pp_group.return_value.is_first_rank = first
+            calls.reset_mock()
+            worker.execute_model(batch)
+            expected = [
+                call.transport(runner, 16384, None if first else received),
+                call.transport().__enter__(),
+                call.forward(batch, inputs),
+                call.transport().__exit__(None, None, None),
+            ]
+            self.assertEqual(calls.mock_calls, expected)
+        get_pp_group.return_value.irecv_tensor_dict.assert_called_once_with(all_gather_group=None)
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.enable_sp", return_value=False)
     @patch("vllm_ascend.worker.worker.get_pp_group")
     @patch("vllm_ascend.worker.worker.get_tp_group")

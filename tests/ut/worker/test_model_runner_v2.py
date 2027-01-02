@@ -962,6 +962,34 @@ def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights,
     ] + (["prepare_verify"] if with_kda else [])
 
 
+@pytest.mark.parametrize("aux_layers", [(), (2, 4)])
+def test_load_model_registers_pp_step_transport(aux_layers):
+    from vllm.model_executor.models.interfaces import EagleModelMixin
+
+    runner = _make_runner()
+    runner.use_pp = True
+    runner.pp_handler = SimpleNamespace()
+    runner.use_aux_hidden_state_outputs = True
+    decoder = EagleModelMixin()
+    decoder.make_pp_step_transport = Mock()
+
+    def parent_load(*args):
+        runner.model.model = decoder
+
+    with (
+        patch.object(GPUModelRunner, "load_model", side_effect=parent_load),
+        patch("vllm_ascend.worker.v2.model_runner.get_pd_dspark_aux_layer_ids", return_value=aux_layers),
+    ):
+        runner.load_model()
+
+    if aux_layers:
+        decoder.make_pp_step_transport.assert_not_called()
+        assert getattr(runner, "pp_step_transport", None) is None
+    else:
+        decoder.make_pp_step_transport.assert_called_once_with(runner.vllm_config)
+        assert runner.pp_step_transport is decoder.make_pp_step_transport.return_value
+
+
 def test_load_model_skips_dump_in_eager_mode():
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
