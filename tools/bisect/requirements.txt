@@ -1,0 +1,4 @@
+-r build_analyzer/requirements.txt
+packaging
+psutil
+PyYAML
