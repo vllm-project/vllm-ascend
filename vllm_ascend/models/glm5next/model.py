@@ -15,6 +15,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.logger import logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -80,6 +81,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.device.device_op import DeviceOperator, MhcPostCombInputs
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
 from vllm_ascend.ops.head_parallel import get_head_parallel_size
 from vllm_ascend.utils import pad_sequence_parallel_tokens
@@ -115,6 +117,28 @@ def _is_linear_attn(config: Glm5NextTextConfig) -> bool:
 def _validate_supported_config(config: Glm5NextTextConfig) -> None:
     if config.index_topk is not None and not config.index_kpool_always_select_tail:
         raise NotImplementedError("GLM-5.3 sparse indexer requires index_kpool_always_select_tail=True")
+
+
+def _log_mega_mhc_status(layers) -> None:
+    mhc_layers = [layer for layer in layers if getattr(layer, "mhc", False)]
+    if not mhc_layers:
+        return
+    eligible_count = sum(bool(getattr(layer, "_use_mega_mhc", False)) for layer in mhc_layers)
+    logger.info(
+        "MegaMhc eligible for %d/%d GLM mHC layers at startup. "
+        "Execution also requires BF16 inputs and cached FP32 norm weights.",
+        eligible_count,
+        len(mhc_layers),
+    )
+    fallback_reasons = sorted(
+        {
+            getattr(layer, "_mega_mhc_fallback_reason", None) or "unsatisfied runtime prerequisites"
+            for layer in mhc_layers
+            if not getattr(layer, "_use_mega_mhc", False)
+        }
+    )
+    if fallback_reasons:
+        logger.info("MegaMhc legacy fallback reasons: %s", "; ".join(fallback_reasons))
 
 
 class Glm5NextMLP(nn.Module):
@@ -394,6 +418,8 @@ class Glm5NextDecoderLayer(nn.Module):
             self.mhc_num_residual_streams = config.hc_mult
             self.mhc_tau = _MHC_TAU
             self.hc_eps = config.hc_eps
+            if config.hc_sinkhorn_iters < 0:
+                raise ValueError("hc_sinkhorn_iters must be non-negative")
             self.mhc_sinkhorn_iterations = config.hc_sinkhorn_iters
             self.mhc_post_mult_value = _MHC_POST_MULT_VALUE
 
@@ -402,6 +428,8 @@ class Glm5NextDecoderLayer(nn.Module):
             mix_hc = (2 + n) * n
 
             self.n = n
+            # The model probes the shared CANN contract once for all local layers.
+            self._use_mega_mhc = False
 
             # attn hc
             self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, d_model, dtype=torch.float32))
@@ -465,8 +493,8 @@ class Glm5NextDecoderLayer(nn.Module):
             return hidden_states, residual, None, None
 
         # mHC start. `post`/`comb` carry the previous layer's deferred
-        # hc_post inputs (its ffn-pre outputs); apply the existing HcPost and
-        # HcPre kernels before attention. Layer 0 has no incoming state.
+        # hc_post inputs (its ffn-pre outputs) into the next attention pre.
+        # Layer 0 has no incoming state.
         x = hidden_states
         if post is None:
             if self.layer_idx == 0:
@@ -477,8 +505,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 self.hc_attn_fn,
                 self.hc_attn_scale,
                 self.hc_attn_base,
-                norm_weight=self.input_layernorm.weight.data,
-                norm_eps=self.input_layernorm.variance_epsilon,
+                norm=self.input_layernorm,
             )
         else:
             residual, post, comb, x = self.hc_post_pre(
@@ -489,8 +516,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 self.hc_attn_fn,
                 self.hc_attn_scale,
                 self.hc_attn_base,
-                norm_weight=self.input_layernorm.weight.data,
-                norm_eps=self.input_layernorm.variance_epsilon,
+                norm=self.input_layernorm,
             )
 
         # Attention needs the full token sequence; mHC above ran on the SP
@@ -515,8 +541,7 @@ class Glm5NextDecoderLayer(nn.Module):
             self.hc_ffn_fn,
             self.hc_ffn_scale,
             self.hc_ffn_base,
-            norm_weight=self.post_attention_layernorm.weight.data,
-            norm_eps=self.post_attention_layernorm.variance_epsilon,
+            norm=self.post_attention_layernorm,
             norm_linear=self.mlp.gate_up_proj if self._fuse_mhc_dense_norm_quant else None,
         )
 
@@ -542,8 +567,7 @@ class Glm5NextDecoderLayer(nn.Module):
         hc_fn: torch.Tensor,
         hc_scale: torch.Tensor,
         hc_base: torch.Tensor,
-        norm_weight: torch.Tensor | None = None,
-        norm_eps: float = 0.0,
+        norm: RMSNorm | None = None,
         norm_linear: MergedColumnParallelLinear | None = None,
     ):
         layer_input, post_mix, res_mix = torch.ops._C_ascend.npu_hc_pre_v2(
@@ -552,15 +576,17 @@ class Glm5NextDecoderLayer(nn.Module):
             hc_scale,
             hc_base,
             self.n,
-            self.mhc_sinkhorn_iterations,
+            # TODO: Pass zero directly once HcPre handles the unsigned (iters - 1) loop.
+            # One iteration matches mhc_pre_torch's initial normalization at zero repeats.
+            1 if self.mhc_sinkhorn_iterations == 0 else self.mhc_sinkhorn_iterations,
             self.rms_norm_eps,
             self.hc_eps,
         )
         # HcPre uses 2 * sigmoid for post mixing; retain the model's scale.
         if self.mhc_post_mult_value != 2.0:
             post_mix = post_mix * (self.mhc_post_mult_value / 2.0)
-        if norm_weight is not None:
-            layer_input = maybe_fused_rms_norm_quant(layer_input, norm_weight, norm_eps, norm_linear)
+        if norm is not None:
+            layer_input = maybe_fused_rms_norm_quant(layer_input, norm.weight.data, norm.variance_epsilon, norm_linear)
         return post_mix.unsqueeze(-1), res_mix, layer_input
 
     def hc_post(
@@ -583,20 +609,25 @@ class Glm5NextDecoderLayer(nn.Module):
         hc_fn: torch.Tensor,
         hc_scale: torch.Tensor,
         hc_base: torch.Tensor,
-        norm_weight: torch.Tensor | None = None,
-        norm_eps: float = 0.0,
+        norm: RMSNorm | None = None,
         norm_linear: MergedColumnParallelLinear | None = None,
     ):
-        residual = self.hc_post(x, residual, post, comb)
-        post, comb, layer_input = self.hc_pre(
+        mixes = MhcPostCombInputs(post, comb, self.n, self.mhc_post_mult_value, self._use_mega_mhc, norm_linear)
+        outputs, _, _ = DeviceOperator.megamhc(
+            x,
             residual,
+            mixes,
             hc_fn,
             hc_scale,
             hc_base,
-            norm_weight=norm_weight,
-            norm_eps=norm_eps,
-            norm_linear=norm_linear,
+            norm,
+            self.rms_norm_eps,
+            self.hc_eps,
+            self.mhc_sinkhorn_iterations,
+            hc_post=self.hc_post,
+            hc_pre=self.hc_pre,
         )
+        residual, layer_input, post, comb, _ = outputs
         return residual, post, comb, layer_input
 
 
@@ -665,6 +696,9 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         # The active slice is fixed after construction; cache it so forward
         # doesn't rebuild the slice (a fresh list) every step.
         self._active_layers = self.layers[self.start_layer : self.end_layer]
+        if self._active_layers and config.mhc:
+            self._mhc_dtype = vllm_config.model_config.dtype
+            self._mega_mhc_probe_device: torch.device | None = None
 
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -683,6 +717,32 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
         world_size = get_tensor_model_parallel_world_size()
         assert config.num_attention_heads % world_size == 0, "num_attention_heads must be divisible by world_size"
+
+    def process_weights_after_loading(self) -> None:
+        """Probe once on the loaded weights' device and refresh norm buffers on every reload."""
+        if not self._active_layers or not self.config.mhc:
+            return
+        first = self._active_layers[0]
+        device = first.hc_attn_fn.device
+        if device != self._mega_mhc_probe_device:
+            reason = DeviceOperator.cann_megamhc_fallback_reason(
+                hc_mult=first.n,
+                hidden_size=first.hidden_size,
+                iterations=first.mhc_sinkhorn_iterations,
+                norm_eps=first.rms_norm_eps,
+                hc_eps=first.hc_eps,
+                dtype=self._mhc_dtype,
+                device=device,
+            )
+            self._mega_mhc_probe_device = device
+            for layer in self._active_layers:
+                layer._mega_mhc_fallback_reason = reason
+                layer._use_mega_mhc = reason is None
+            _log_mega_mhc_status(self._active_layers)
+        for layer in self._active_layers:
+            if layer._use_mega_mhc:
+                DeviceOperator.prepare_mhc_norm(layer.input_layernorm)
+                DeviceOperator.prepare_mhc_norm(layer.post_attention_layernorm)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)

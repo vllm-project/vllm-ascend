@@ -1,0 +1,6 @@
+pr: 22681
+entries:
+  - category: performance
+    text: GLM-5.3-Flash on Ascend A5 automatically fuses mHC Post, Pre and RMSNorm for eligible BF16 inputs with 20 Sinkhorn iterations. Inference keeps the existing path when the installed CANN extension lacks this support. Startup logs report eligibility and fallback reasons.
+    model: glm-5.3-flash
+    hardware: [A5]
