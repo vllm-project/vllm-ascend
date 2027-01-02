@@ -551,6 +551,7 @@ def test_ascend_connector_worker_accepts_aligned_mamba_states(
 def test_offloading_connector_is_registered_with_ascend_adapter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import vllm_ascend.distributed.kv_transfer as kv_transfer_mod
     from vllm_ascend.distributed.kv_transfer import register_connector
 
     registrations: dict[str, tuple[str, str]] = {}
@@ -570,16 +571,41 @@ def test_offloading_connector_is_registered_with_ascend_adapter(
         "register_connector",
         classmethod(capture_registration),
     )
+
+    try:
+        from vllm.platforms import PlatformEnum
+        from vllm.v1.kv_offload.cpu.platforms.factory import DeviceRuntimeFactory
+    except ImportError:
+        has_runtime_factory = False
+    else:
+        has_runtime_factory = True
+        monkeypatch.setattr(DeviceRuntimeFactory, "_registry", dict(DeviceRuntimeFactory._registry))
+
     register_connector()
 
     assert registrations["OffloadingConnector"] == (
         "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector",
         "AscendOffloadingConnector",
     )
-    assert set(OffloadingSpecFactory._registry) == {
-        "CPUOffloadingSpec",
-        "TieringOffloadingSpec",
-    }
+    if has_runtime_factory:
+        from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.runtime import NPURuntime
+
+        assert PlatformEnum.OOT in DeviceRuntimeFactory._registry
+        assert DeviceRuntimeFactory._registry[PlatformEnum.OOT]() is NPURuntime
+        assert OffloadingSpecFactory._registry == {}
+
+        # Legacy fallback when DeviceRuntimeFactory is unavailable.
+        monkeypatch.setattr(kv_transfer_mod, "_register_kv_offload_runtime", lambda: False)
+        register_connector()
+        assert set(OffloadingSpecFactory._registry) == {
+            "CPUOffloadingSpec",
+            "TieringOffloadingSpec",
+        }
+    else:
+        assert set(OffloadingSpecFactory._registry) == {
+            "CPUOffloadingSpec",
+            "TieringOffloadingSpec",
+        }
 
 
 def test_ascend_offloading_connector_layout_requirement() -> None:

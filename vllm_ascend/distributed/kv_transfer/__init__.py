@@ -54,22 +54,41 @@ def _register_with_class_name_alias(name: str, module_path: str, class_name: str
         KVConnectorFactory.register_connector(class_name, module_path, class_name)
 
 
-def register_connector():
-    # Override vLLM KV offloading specs with Ascend NPU handlers. The
-    # scheduler-side managers stay upstream; only worker-side transfers use
-    # torch.npu streams and the Ascend batched memcpy op.
-    from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+def _register_kv_offload_runtime() -> bool:
+    """Register Ascend NPURuntime with upstream vLLM when DeviceRuntimeFactory exists."""
+    try:
+        from vllm.platforms import PlatformEnum
+        from vllm.v1.kv_offload.cpu.platforms.factory import DeviceRuntimeFactory
+    except ImportError:
+        return False
 
-    for name, class_name in (
-        ("CPUOffloadingSpec", "NPUOffloadingSpec"),
-        ("TieringOffloadingSpec", "NPUTieringOffloadingSpec"),
-    ):
-        OffloadingSpecFactory._registry.pop(name, None)
-        OffloadingSpecFactory.register_spec(
-            name,
-            "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu",
-            class_name,
-        )
+    DeviceRuntimeFactory._registry.pop(PlatformEnum.OOT, None)
+    DeviceRuntimeFactory.register(
+        PlatformEnum.OOT,
+        "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.runtime",
+        "NPURuntime",
+    )
+    return True
+
+
+def register_connector():
+    # Prefer registering Ascend NPURuntime with upstream DeviceRuntimeFactory so
+    # upstream CPUOffloadingSpec / TieringOffloadingSpec and CPUOffloadingWorker
+    # are reused directly. Fall back to overriding offloading specs on older
+    # vLLM releases (e.g. v0.36.0) that predate DeviceRuntimeFactory.
+    if not _register_kv_offload_runtime():
+        from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+
+        for name, class_name in (
+            ("CPUOffloadingSpec", "NPUOffloadingSpec"),
+            ("TieringOffloadingSpec", "NPUTieringOffloadingSpec"),
+        ):
+            OffloadingSpecFactory._registry.pop(name, None)
+            OffloadingSpecFactory.register_spec(
+                name,
+                "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu",
+                class_name,
+            )
 
     # override multi_connector as ascend_multi_connector
     if "MultiConnector" in KVConnectorFactory._registry:
