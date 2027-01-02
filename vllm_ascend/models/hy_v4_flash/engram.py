@@ -90,6 +90,7 @@ def uses_decode_fusions(config):
 _CANN_ENGRAM_MAX_TOKENS = 512
 _CANN_RMS_ALIGNMENT = 32
 _ACL_HOST_REG_READONLY = 0x8
+_ACL_ERROR_RT_FEATURE_NOT_SUPPORT = 207000
 
 
 class _ReadOnlyHostLibrary:
@@ -99,7 +100,18 @@ class _ReadOnlyHostLibrary:
         self._library = library
 
     def aclrtHostRegisterV2(self, pointer, size, flags):
-        return self._library.aclrtHostRegisterV2(pointer, size, flags | _ACL_HOST_REG_READONLY)
+        rc = self._library.aclrtHostRegisterV2(pointer, size, flags | _ACL_HOST_REG_READONLY)
+        if rc == _ACL_ERROR_RT_FEATURE_NOT_SUPPORT and not (flags & _ACL_HOST_REG_READONLY):
+            retry_rc = self._library.aclrtHostRegisterV2(pointer, size, flags)
+            if retry_rc == 0:
+                logger.warning(
+                    "HYV4 Engram read-only host registration unsupported (rc=%d); "
+                    "registered host buffer without _ACL_HOST_REG_READONLY (flags=0x%x)",
+                    rc,
+                    flags,
+                )
+            return retry_rc
+        return rc
 
     def __getattr__(self, name):
         return getattr(self._library, name)

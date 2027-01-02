@@ -2156,6 +2156,32 @@ def test_readonly_registration_is_private_to_hy4_instance(buffer_cls):
     unregister.assert_called_once_with(2)
 
 
+@pytest.mark.parametrize("buffer_cls", [engram.ReadOnlyHostUvaBuffer, engram.ReadOnlySharedUvaBuffer])
+@pytest.mark.parametrize(
+    "results, extra_flags, expected_rc, expected_flags",
+    [
+        ([207000, 0], 0, 0, [0x2 | 0x8, 0x2]),
+        ([207000, 207000], 0, 207000, [0x2 | 0x8, 0x2]),
+        ([207000], 0x8, 207000, [0x2 | 0x8]),
+        ([507899], 0, 507899, [0x2 | 0x8]),
+        ([207001], 0, 207001, [0x2 | 0x8]),
+    ],
+)
+def test_readonly_registration_fallback_when_unsupported(
+    buffer_cls, results, extra_flags, expected_rc, expected_flags, caplog
+):
+    register = Mock(side_effect=results)
+    library = SimpleNamespace(aclrtHostRegisterV2=register)
+    buffer = buffer_cls.__new__(buffer_cls)
+    buffer.lib = library
+    flags = 0x2 | extra_flags
+    with caplog.at_level("WARNING"):
+        assert buffer.lib.aclrtHostRegisterV2(1, 64, flags) == expected_rc
+    assert [call.args for call in register.call_args_list] == [(1, 64, f) for f in expected_flags]
+    warned = any("without _ACL_HOST_REG_READONLY" in rec.message for rec in caplog.records)
+    assert warned is (results == [207000, 0])
+
+
 @pytest.mark.parametrize(
     "tp,fusable,route,storage",
     [
