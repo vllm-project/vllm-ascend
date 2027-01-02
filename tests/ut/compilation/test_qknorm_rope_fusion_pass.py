@@ -148,4 +148,67 @@ def test_hardware_without_the_kernel_keeps_only_qk_patterns(pass_module):
     qkv_shapes, qk_shapes = register_patterns(pass_module, [QWEN3_8B_TP1], AscendDeviceType.A5)
 
     assert qkv_shapes == []
-    assert qk_shapes == sorted(2 * [(*QWEN3_8B_TP1, eps) for eps in EPSILONS])
+    assert qk_shapes == sorted(4 * [(*QWEN3_8B_TP1, eps) for eps in EPSILONS])
+
+
+def test_qk_pattern_key_is_distinct_for_infer_num_heads(pass_module):
+    """Explicit num_heads and -1 variants must have distinct keys so both register."""
+    vllm_config = make_vllm_config()
+    with patch.object(pass_module, "get_rope_dim", return_value=128):
+        for cls in (pass_module.QKNormRopeFusionPattern, pass_module.QKNormRopeFusionPatternWithBias):
+            keys = {
+                cls(
+                    vllm_config=vllm_config,
+                    head_dim=128,
+                    num_heads=32,
+                    num_kv_heads=8,
+                    eps=1e-6,
+                    infer_num_heads=infer,
+                ).pattern_key()
+                for infer in (False, True)
+            }
+            assert len(keys) == 2, f"expected distinct keys for {cls.__name__}, got {keys}"
+
+
+def test_qk_pattern_uses_neg1_when_infer_num_heads_enabled(pass_module):
+    """infer_num_heads=True must pass -1 to view so Qwen3/Qwen3-MoE FX graphs match."""
+    vllm_config = make_vllm_config()
+    for infer_num_heads, expected_q, expected_k in ((False, 32, 8), (True, -1, -1)):
+        view_shapes = []
+
+        class _FakeTensor:
+            def __init__(self, shape):
+                self.shape = shape
+
+            def view(self, *args):
+                view_shapes.append(args)
+                return self
+
+        qkv = MagicMock()
+        qkv.split.return_value = (
+            _FakeTensor((5, 4096)),
+            _FakeTensor((5, 1024)),
+            _FakeTensor((5, 1024)),
+        )
+        fake_npu = MagicMock()
+        fake_npu.npu_rms_norm.side_effect = lambda x, w, eps: (x, None)
+        fake_vllm = MagicMock()
+        fake_vllm.npu_rotary_embedding.return_value = ("q_rope", "k_rope")
+
+        with (
+            patch.object(pass_module, "get_rope_dim", return_value=128),
+            patch.object(torch.ops, "npu", fake_npu, create=True),
+            patch.object(torch.ops, "vllm", fake_vllm, create=True),
+        ):
+            pat = pass_module.QKNormRopeFusionPattern(
+                vllm_config=vllm_config,
+                head_dim=128,
+                num_heads=32,
+                num_kv_heads=8,
+                eps=1e-6,
+                infer_num_heads=infer_num_heads,
+            )
+            pat.get_pattern()(qkv, None, None, None, None)
+
+        assert view_shapes[0] == (5, expected_q, 128)
+        assert view_shapes[1] == (5, expected_k, 128)

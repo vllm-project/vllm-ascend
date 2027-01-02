@@ -34,7 +34,7 @@ if HAS_TRITON:
 
 
 class QKNormRopeFusionPattern(BasePattern):
-    def __init__(self, vllm_config, head_dim, num_heads, num_kv_heads, eps=1e-6):
+    def __init__(self, vllm_config, head_dim, num_heads, num_kv_heads, eps=1e-6, infer_num_heads: bool = False):
         super().__init__(vllm_config, eps)
         self.head_dim = head_dim
         self.num_heads = num_heads
@@ -43,6 +43,13 @@ class QKNormRopeFusionPattern(BasePattern):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.device = vllm_config.device_config.device if vllm_config.device_config else None
         self.rope_dim = get_rope_dim(vllm_config)
+        self.infer_num_heads = infer_num_heads
+
+    def pattern_key(self) -> str:
+        return (
+            f"{self.__class__.__name__}_{self.eps}_{self.infer_num_heads}"
+            f"_hd{self.head_dim}_nh{self.num_heads}_nkv{self.num_kv_heads}_rd{self.rope_dim}"
+        )
 
     def get_inputs(self):
         T = 5
@@ -64,10 +71,12 @@ class QKNormRopeFusionPattern(BasePattern):
         ):
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-            q_by_head = q.view(*q.shape[:-1], q.shape[-1] // self.head_dim, self.head_dim)
+            q_num_heads = -1 if self.infer_num_heads else q.shape[-1] // self.head_dim
+            q_by_head = q.view(*q.shape[:-1], q_num_heads, self.head_dim)
             q_norm_out, _ = torch.ops.npu.npu_rms_norm(q_by_head, q_weight, self.eps)
 
-            k_by_head = k.view(*k.shape[:-1], k.shape[-1] // self.head_dim, self.head_dim)
+            k_num_heads = -1 if self.infer_num_heads else k.shape[-1] // self.head_dim
+            k_by_head = k.view(*k.shape[:-1], k_num_heads, self.head_dim)
             k_norm_out, _ = torch.ops.npu.npu_rms_norm(k_by_head, k_weight, self.eps)
 
             q_flat = q_norm_out.view(q.shape)
@@ -108,7 +117,7 @@ class QKNormRopeFusionPattern(BasePattern):
 
 
 class QKNormRopeFusionPatternWithBias(BasePattern):
-    def __init__(self, vllm_config, head_dim, num_heads, num_kv_heads, eps=1e-6):
+    def __init__(self, vllm_config, head_dim, num_heads, num_kv_heads, eps=1e-6, infer_num_heads: bool = False):
         super().__init__(vllm_config, eps)
         self.head_dim = head_dim
         self.num_heads = num_heads
@@ -117,6 +126,13 @@ class QKNormRopeFusionPatternWithBias(BasePattern):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.device = vllm_config.device_config.device if vllm_config.device_config else None
         self.rope_dim = get_rope_dim(vllm_config)
+        self.infer_num_heads = infer_num_heads
+
+    def pattern_key(self) -> str:
+        return (
+            f"{self.__class__.__name__}_{self.eps}_{self.infer_num_heads}"
+            f"_hd{self.head_dim}_nh{self.num_heads}_nkv{self.num_kv_heads}_rd{self.rope_dim}"
+        )
 
     def get_inputs(self):
         T = 5
@@ -143,11 +159,13 @@ class QKNormRopeFusionPatternWithBias(BasePattern):
         ):
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-            q_by_head = q.view(*q.shape[:-1], q.shape[-1] // self.head_dim, self.head_dim)
+            q_num_heads = -1 if self.infer_num_heads else q.shape[-1] // self.head_dim
+            q_by_head = q.view(*q.shape[:-1], q_num_heads, self.head_dim)
             q_norm_out, _ = torch.ops.npu.npu_rms_norm(q_by_head, q_weight, self.eps)
             q_normed = q_norm_out + q_bias
 
-            k_by_head = k.view(*k.shape[:-1], k.shape[-1] // self.head_dim, self.head_dim)
+            k_num_heads = -1 if self.infer_num_heads else k.shape[-1] // self.head_dim
+            k_by_head = k.view(*k.shape[:-1], k_num_heads, self.head_dim)
             k_norm_out, _ = torch.ops.npu.npu_rms_norm(k_by_head, k_weight, self.eps)
             k_normed = k_norm_out + k_bias
 
@@ -322,21 +340,24 @@ class QKNormRopeFusionPass(VllmInductorPass):
             if layer.head_size != 128:
                 logger.debug("QKNorm and Rope fusion not enabled: head_dim %d is not equal of 128", layer.head_size)
                 continue
-            QKNormRopeFusionPattern(
-                vllm_config=vllm_config,
-                head_dim=layer.head_size,
-                num_heads=layer.num_heads,
-                num_kv_heads=layer.num_kv_heads,
-                eps=epsilon,
-            ).register(self.pattern_match_passes)
+            for infer_num_heads in (False, True):
+                QKNormRopeFusionPattern(
+                    vllm_config=vllm_config,
+                    head_dim=layer.head_size,
+                    num_heads=layer.num_heads,
+                    num_kv_heads=layer.num_kv_heads,
+                    eps=epsilon,
+                    infer_num_heads=infer_num_heads,
+                ).register(self.pattern_match_passes)
 
-            QKNormRopeFusionPatternWithBias(
-                vllm_config=vllm_config,
-                head_dim=layer.head_size,
-                num_heads=layer.num_heads,
-                num_kv_heads=layer.num_kv_heads,
-                eps=epsilon,
-            ).register(self.pattern_match_passes)
+                QKNormRopeFusionPatternWithBias(
+                    vllm_config=vllm_config,
+                    head_dim=layer.head_size,
+                    num_heads=layer.num_heads,
+                    num_kv_heads=layer.num_kv_heads,
+                    eps=epsilon,
+                    infer_num_heads=infer_num_heads,
+                ).register(self.pattern_match_passes)
 
         if not HAS_TRITON:
             logger.debug("QKVNorm and Rope fusion not enabled: triton is unavailable")
