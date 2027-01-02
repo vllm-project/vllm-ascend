@@ -10,6 +10,8 @@ import torch
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
+from vllm_ascend.ops.triton.sfa_dcp_slots import try_build_replicated_slots
+
 
 def as_byte_view(x: torch.Tensor) -> torch.Tensor:
     """Return a byte view for FP8 tensors, preserving their bit patterns."""
@@ -185,8 +187,6 @@ def build_sfa_dcp_replicated_slot_mapping(
     num_input_tokens = common_attn_metadata.num_input_tokens
     num_actual_tokens = min(common_attn_metadata.num_actual_tokens, num_input_tokens)
     if num_reqs > 0 and num_actual_tokens > 0 and slot_mapping_output.device.type == "npu":
-        from vllm_ascend.ops.triton.sfa_dcp_slots import try_build_replicated_slots
-
         if try_build_replicated_slots(
             common_attn_metadata.query_start_loc,
             common_attn_metadata.positions,

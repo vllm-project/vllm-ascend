@@ -23,20 +23,26 @@ def _replicated_slots_kernel(
     TILE: tl.constexpr,
 ):
     tokens = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    # Keep pointer offsets in bounds even for masked lanes in the last tile.
     # A right-sided binary search over cumulative ends skips empty requests.
     low = tl.full((TILE,), 0, tl.int32)
     high = tl.full((TILE,), num_reqs, tl.int32)
     for _ in range(SEARCH_STEPS):
         middle = (low + high) // 2
-        end = tl.load(starts_ptr + middle + 1, middle < num_reqs, other=0)
+        search_idx = tl.minimum(middle + 1, num_reqs)
+        end = tl.load(starts_ptr + search_idx, middle < num_reqs, other=0)
         advance = (middle < num_reqs) & (end <= tokens)
         low = tl.where(advance, middle + 1, low)
         high = tl.where(advance, high, middle)
     valid = (tokens < num_actual_tokens) & (low < num_reqs)
-    position = tl.load(positions_ptr + tokens, valid, other=0).to(tl.int32)
-    page = tl.load(table_ptr + low * table_stride + position // PAGE_SIZE, valid, other=0)
+    positions_idx = tl.where(valid, tokens, 0)
+    position = tl.load(positions_ptr + positions_idx, valid, other=0).to(tl.int32)
+    table_idx = tl.where(valid, low * table_stride + position // PAGE_SIZE, 0)
+    page = tl.load(table_ptr + table_idx, valid, other=0)
     slot = page * PAGE_SIZE + position % PAGE_SIZE
-    tl.store(output_ptr + tokens, tl.where(valid, slot, -1), tokens < capacity)
+    in_bounds = tokens < capacity
+    output_idx = tl.where(in_bounds, tokens, 0)
+    tl.store(output_ptr + output_idx, tl.where(valid, slot, -1), in_bounds)
 
 
 def try_build_replicated_slots(
