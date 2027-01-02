@@ -66,7 +66,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     group_concurrent_contiguous as base_group_concurrent_contiguous,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
-from vllm_ascend.distributed.kv_transfer.utils.utils import RegisterRegions, validate_register_region_count
+from vllm_ascend.distributed.kv_transfer.utils.utils import (
+    RegisterRegions,
+    dp_rank_for_port,
+    validate_register_region_count,
+)
 from vllm_ascend.utils import enable_sfa_dcp_replicated_indexer, refresh_block_size
 
 # isort: off
@@ -347,7 +351,7 @@ def get_d2rh_zmq_port(
     tp_size = parallel_config.tensor_parallel_size
     pp_size = parallel_config.pipeline_parallel_size
     pcp_size = parallel_config.prefill_context_parallel_size
-    dp_rank = parallel_config.data_parallel_rank
+    dp_rank = dp_rank_for_port(parallel_config)
     device_index = get_parallel_device_index(tp_rank, tp_size, pp_rank, pcp_rank)
     dp_offset = get_dp_port_offset(dp_rank, tp_size, pp_size, pcp_size)
     base_port = int(kv_transfer_config.get_from_extra_config("d2rh_zmq_port", D2RH_ZMQ_PORT_BASE))
@@ -361,7 +365,7 @@ def get_scheduler_ready_zmq_port(vllm_config: VllmConfig) -> int:
     tp_size = parallel_config.tensor_parallel_size
     pp_size = parallel_config.pipeline_parallel_size
     pcp_size = parallel_config.prefill_context_parallel_size
-    dp_rank = parallel_config.data_parallel_rank
+    dp_rank = dp_rank_for_port(parallel_config)
     dp_offset = get_dp_port_offset(dp_rank, tp_size, pp_size, pcp_size)
     base_port = int(
         kv_transfer_config.get_from_extra_config("d2rh_scheduler_ready_port", SCHEDULER_READY_ZMQ_PORT_BASE)

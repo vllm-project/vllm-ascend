@@ -67,6 +67,16 @@ class TestD2RHPorts:
         assert d2rh.get_d2rh_zmq_port(config, tp_rank=1, pp_rank=1) == 39107
         assert d2rh.get_scheduler_ready_zmq_port(config) == 39204
 
+    def test_uses_serving_index_after_dense_reset(self):
+        # Non-MoE DP ranks have data_parallel_rank reset to 0 while the
+        # serving index still carries the original rank.
+        config = self._config()
+        config.parallel_config.data_parallel_rank = 0
+        config.parallel_config.data_parallel_index = 3
+
+        assert d2rh.get_d2rh_zmq_port(config, tp_rank=1, pp_rank=1) == 38115
+        assert d2rh.get_scheduler_ready_zmq_port(config) == 38212
+
 
 class TestMooncakeAgentMetadata:
     def test_metadata_carries_handshake_port(self):

@@ -43,6 +43,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots i
     copy_sfa_pool_capacity,
     copy_sfa_prefill_dest_geometry,
 )
+from vllm_ascend.distributed.kv_transfer.utils.utils import dp_rank_for_port
 from vllm_ascend.worker.dspark_utils import get_dspark_aux_layer_ids
 
 if TYPE_CHECKING:
@@ -256,26 +257,27 @@ class SFAPDRD2HScheduler:
         self._dspark_context_requests: dict[str, tuple[DSparkContextDescriptor, dict[int, tuple[int, ...]]]] = {}
 
         self.side_channel_host = get_ip()
-        # Control-plane port = kv_port + data_parallel_rank * tp_size. This MUST
-        # use the GLOBAL data_parallel_rank (unique across every D engine that
-        # may share a host), never data_parallel_rank_local (per-host, SPMD-only):
-        # the local rank restarts at 0 on each host, so single-host multi-DP
-        # engines would all collide on kv_port + 0. With the global rank, both
-        # single-host and multi-host DP get disjoint port ranges.
+        # Control-plane port = kv_port + dp_rank * tp_size. Use the serving DP
+        # index (global across every D engine that may share a host), never
+        # data_parallel_rank_local (per-host, SPMD-only): the local rank restarts
+        # at 0 on each host, so single-host multi-DP engines would all collide on
+        # kv_port + 0. The index equals the global data_parallel_rank for MoE
+        # models and survives the dense-DP rank reset, so both single-host and
+        # multi-host DP get disjoint port ranges.
         self.side_channel_port = (
             vllm_config.kv_transfer_config.kv_port
-            + vllm_config.parallel_config.data_parallel_rank * vllm_config.parallel_config.tensor_parallel_size
+            + dp_rank_for_port(vllm_config.parallel_config) * vllm_config.parallel_config.tensor_parallel_size
         )
         # Surface the DP topology behind the port so single-host / multi-host DP
         # deployments can be verified against the formula above.
         pc = vllm_config.parallel_config
         logger.info(
-            "SFAPDRD2H D DP topology: host=%s, kv_port=%d, data_parallel_rank=%d "
+            "SFAPDRD2H D DP topology: host=%s, kv_port=%d, dp_rank_for_port=%d "
             "(local=%s), data_parallel_size=%d (local=%s), tp_size=%d, "
             "TP control-plane ports=[%d..%d]",
             self.side_channel_host,
             vllm_config.kv_transfer_config.kv_port,
-            pc.data_parallel_rank,
+            dp_rank_for_port(pc),
             getattr(pc, "data_parallel_rank_local", None),
             pc.data_parallel_size,
             getattr(pc, "data_parallel_size_local", None),

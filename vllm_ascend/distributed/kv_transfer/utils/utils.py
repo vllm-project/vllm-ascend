@@ -26,6 +26,21 @@ QOS_MAX = 7
 QOS_WARNING_THRESHOLD = 4
 
 
+def dp_rank_for_port(parallel_config: Any) -> int:
+    """Return the DP shard index used to derive a side-channel base port.
+
+    Non-MoE DP ranks call ``reconfigure_for_independent_dp_rank()``, which
+    zeroes ``data_parallel_rank`` while ``data_parallel_index`` is assigned
+    before that reset and still reflects the original DP rank. MoE ranks keep
+    both equal. Prefer the serving index and fall back to the rank for configs
+    that do not set an index.
+    """
+    dp_index = getattr(parallel_config, "data_parallel_index", None)
+    if dp_index is not None:
+        return dp_index
+    return getattr(parallel_config, "data_parallel_rank", 0) or 0
+
+
 def truncate_block_hashes_fallback(request: "Request", hash_block_size: int, num_hash_lookahead_tokens: int) -> None:
     """Discard hashes invalidated by P-side truncation on vLLM versions earlier than 0.34."""
     num_valid_hashes = max(0, request.num_tokens - num_hash_lookahead_tokens) // hash_block_size

@@ -65,6 +65,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     align_memory,
     collect_storage_merged_register_regions,
     context_parallel_parameters_check,
+    dp_rank_for_port,
     get_cp_group,
     get_local_remote_block_port_mappings,
     get_transfer_mappings,
@@ -891,7 +892,7 @@ class MooncakeLayerwiseConnectorScheduler:
         # Handshake base port
         self.side_channel_port = (
             vllm_config.kv_transfer_config.kv_port
-            + vllm_config.parallel_config.data_parallel_rank * vllm_config.parallel_config.tensor_parallel_size
+            + dp_rank_for_port(vllm_config.parallel_config) * vllm_config.parallel_config.tensor_parallel_size
         )
 
         # Requests that need to start recv.
@@ -1226,7 +1227,7 @@ class MooncakeLayerwiseConnectorWorker:
         ]
         self.local_engine_id: str = " "
         self.engine_id = engine_id
-        self.dp_rank: int = vllm_config.parallel_config.data_parallel_rank
+        self.dp_rank: int = dp_rank_for_port(vllm_config.parallel_config)
         self.tp_rank: int = get_tensor_model_parallel_rank()
         self.tp_size: int = vllm_config.parallel_config.tensor_parallel_size
         self.pcp_size: int = vllm_config.parallel_config.prefill_context_parallel_size

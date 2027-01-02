@@ -1,0 +1,8 @@
+pr: 27905
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup hang with MooncakeHybridConnector when serving a non-MoE
+      model with `data_parallel_size` greater than 1: every DP worker bound the
+      same handshake port, so the server never became healthy. Each DP rank now
+      gets its own port. No configuration change is required.

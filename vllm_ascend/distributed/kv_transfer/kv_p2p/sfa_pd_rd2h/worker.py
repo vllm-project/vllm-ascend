@@ -64,6 +64,7 @@ from vllm_ascend.distributed.kv_transfer.utils.memfabric_transfer_engine import 
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     collect_storage_merged_register_regions,
+    dp_rank_for_port,
     get_transfer_timeout_value,
     validate_register_region_count,
 )
@@ -131,7 +132,7 @@ class SFAPDRD2HConsumerWorker:
         # D-side ZMQ control-plane base port; each TP rank listens on base + tp_rank.
         self.side_channel_port = (
             vllm_config.kv_transfer_config.kv_port
-            + vllm_config.parallel_config.data_parallel_rank * vllm_config.parallel_config.tensor_parallel_size
+            + dp_rank_for_port(vllm_config.parallel_config) * vllm_config.parallel_config.tensor_parallel_size
         )
         highest_side_channel_port = self.side_channel_port + vllm_config.parallel_config.tensor_parallel_size - 1
         _validate_tcp_port(
@@ -673,7 +674,7 @@ class SFAPDRD2HProducerWorker:
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.engine_id = engine_id
-        self.dp_rank = vllm_config.parallel_config.data_parallel_rank
+        self.dp_rank = dp_rank_for_port(vllm_config.parallel_config)
         self.tp_rank = get_tensor_model_parallel_rank()
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.pp_rank = get_pp_group().rank_in_group

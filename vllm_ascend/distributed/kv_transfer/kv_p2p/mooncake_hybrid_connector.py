@@ -64,6 +64,7 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     invalidate_cached_metadata,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
+    dp_rank_for_port,
     get_transfer_timeout_value,
     inject_qos,
     truncate_block_hashes_fallback,
@@ -1410,7 +1411,7 @@ class MooncakeConnectorScheduler:
         # Handshake base port
         self.side_channel_port = (
             vllm_config.kv_transfer_config.kv_port
-            + vllm_config.parallel_config.data_parallel_rank
+            + dp_rank_for_port(vllm_config.parallel_config)
             * vllm_config.parallel_config.tensor_parallel_size
             * vllm_config.parallel_config.pipeline_parallel_size
             * vllm_config.parallel_config.prefill_context_parallel_size
@@ -1782,7 +1783,7 @@ class MooncakeConnectorWorker:
         # Handshake base port
         self.side_channel_port = (
             vllm_config.kv_transfer_config.kv_port
-            + vllm_config.parallel_config.data_parallel_rank
+            + dp_rank_for_port(vllm_config.parallel_config)
             * vllm_config.parallel_config.tensor_parallel_size
             * vllm_config.parallel_config.pipeline_parallel_size
             * vllm_config.parallel_config.prefill_context_parallel_size
