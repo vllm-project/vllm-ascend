@@ -109,6 +109,8 @@ def dsa_v41_write_kv(
 ) -> None:
     """Write a V4.1 layer's KV caches without running attention or its MLP."""
     forward_context = get_forward_context()
+    if forward_context.attn_metadata is None:
+        return
     attn = forward_context.no_compile_layers[layer_name]
     metadata = attn.v41_impl._get_layer_metadata(forward_context.attn_metadata)
     wait_for_kv_layer_from_connector(layer_name)

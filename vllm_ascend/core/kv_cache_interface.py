@@ -3,12 +3,12 @@
 
 import inspect
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
-from typing_extensions import Self
+from typing_extensions import Self  # noqa: UP035
 from vllm.config import CacheConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
@@ -28,9 +28,13 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    get_group_layout,
     legacy_allocation_blocks,
     legacy_block_table_width,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
 UNIFIED_BLNHC_MODEL_TYPES = ("step5", "step5_vl", "step5_mtp")
 
@@ -114,9 +118,8 @@ def declared_kwarg(owner: type, name: str, value: Any) -> dict[str, Any]:
 # replay". Both of this project's spellings for the target are listed: missing
 # the one a checkpoint declares is a switch that can never be turned on.
 #
-# The DSpark draft is deliberately left out. Its SWA cache is a different class
-# (``DeepseekV41DSparkSWACache``) that does not carry the field, so a draft
-# checkpoint would pass a gate that then replays nothing.
+# The DSpark draft architecture is deliberately left out so draft-only
+# checkpoints do not pass the target-model bounded-replay gate.
 BOUNDED_REPLAY_ARCHITECTURES = frozenset(
     {
         "DeepseekV41ForCausalLM",  # this repository's registry key
@@ -630,3 +633,225 @@ class AscendCircularBufferSpec(CircularBufferSpec):
 
     def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
         return all(isinstance(spec, AscendCircularBufferSpec) for spec in kv_cache_specs.values())
+
+
+@dataclass(frozen=True)
+class PartialKVHandoffDescriptor:
+    """Model-agnostic descriptor for partial-KV prefix handoffs across P/R/D stages."""
+
+    transferable_group_ids: tuple[int, ...]
+    rebuild_group_ids: tuple[int, ...]
+    transferable_layer_names: tuple[str, ...]
+    block_size: int
+    strict_outbound: bool = False
+
+    def __post_init__(self) -> None:
+        if isinstance(self.block_size, bool) or not isinstance(self.block_size, int) or self.block_size <= 0:
+            raise ValueError(f"PartialKVHandoffDescriptor.block_size must be a positive int, got {self.block_size!r}.")
+        if not isinstance(self.strict_outbound, bool):
+            raise ValueError(
+                f"PartialKVHandoffDescriptor.strict_outbound must be a bool, got {self.strict_outbound!r}."
+            )
+        for field_name, group_ids in (
+            ("transferable_group_ids", self.transferable_group_ids),
+            ("rebuild_group_ids", self.rebuild_group_ids),
+        ):
+            if not group_ids:
+                raise ValueError(f"PartialKVHandoffDescriptor.{field_name} must be non-empty.")
+            if any(isinstance(gid, bool) or not isinstance(gid, int) or gid < 0 for gid in group_ids):
+                raise ValueError(f"PartialKVHandoffDescriptor.{field_name} must contain non-negative ints.")
+            if len(set(group_ids)) != len(group_ids):
+                raise ValueError(f"PartialKVHandoffDescriptor.{field_name} contains duplicate IDs: {group_ids!r}.")
+        overlap = set(self.transferable_group_ids).intersection(self.rebuild_group_ids)
+        if overlap:
+            raise ValueError(f"PartialKVHandoffDescriptor transferable and rebuild groups must be disjoint: {overlap}.")
+        if not self.transferable_layer_names:
+            raise ValueError("PartialKVHandoffDescriptor.transferable_layer_names must be non-empty.")
+        if any(not isinstance(name, str) or not name for name in self.transferable_layer_names):
+            raise ValueError("PartialKVHandoffDescriptor.transferable_layer_names must contain non-empty strings.")
+        if len(set(self.transferable_layer_names)) != len(self.transferable_layer_names):
+            raise ValueError("PartialKVHandoffDescriptor.transferable_layer_names contains duplicate layer names.")
+
+    def align_tokens(self, num_tokens: int) -> int:
+        """Align a non-negative token count down to this handoff's block boundary."""
+        if isinstance(num_tokens, bool) or not isinstance(num_tokens, int) or num_tokens < 0:
+            raise ValueError(f"Expected a non-negative integer token count, got {num_tokens!r}.")
+        return num_tokens - (num_tokens % self.block_size)
+
+
+def get_group_prefix_replay_tokens(group: Any) -> int:
+    """Return a KV cache group's bounded prefix replay window."""
+    return int(getattr(group, "prefix_replay_tokens", 0) or 0)
+
+
+def _group_specs(group: Any) -> tuple[Any, ...]:
+    try:
+        layout = get_group_layout(group)
+    except AttributeError:
+        return ()
+    if layout is None:
+        return ()
+    return tuple(layout.kv_cache_specs.values()) if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
+
+
+def is_mamba_kv_group(group: Any) -> bool:
+    """Return whether a KV cache group contains recurrent Mamba state."""
+    return any(isinstance(spec, MambaSpec) for spec in _group_specs(group))
+
+
+def is_bounded_replay_rebuild_group(group: Any) -> bool:
+    """Return whether a non-Mamba KV cache group can be rebuilt by bounded SWA/circular replay."""
+    if is_mamba_kv_group(group):
+        return False
+    if get_group_prefix_replay_tokens(group) > 0:
+        return True
+    manager_config = getattr(group, "manager_config", None)
+    params = getattr(manager_config, "params", None)
+    if getattr(params, "rebuilt_by_replay", False):
+        return True
+    specs = _group_specs(group)
+    return bool(specs) and all(is_circular_kv_cache_spec(spec) for spec in specs)
+
+
+def is_non_global_kv_group(group: Any) -> bool:
+    """Return whether a KV cache group holds SWA or recurrent state omitted from partial-KV handoffs."""
+    if getattr(group, "sliding_window_reach", 0) > 0 or getattr(group, "prefix_replay_tokens", 0) > 0:
+        return True
+    return any(
+        isinstance(spec, (SlidingWindowSpec, MambaSpec)) or is_circular_kv_cache_spec(spec)
+        for spec in _group_specs(group)
+    )
+
+
+def _classify_partial_kv_groups(groups: Sequence[Any]) -> tuple[tuple[int, ...], tuple[int, ...], tuple[str, ...]]:
+    """Partition KV cache groups into transferable global vs bounded-replay rebuild groups."""
+    if not groups:
+        raise ValueError("Layer-pruned partial-KV handoff requires non-empty KV cache groups.")
+    if any(is_mamba_kv_group(group) for group in groups):
+        raise ValueError("Layer-pruned partial-KV handoff does not support recurrent Mamba KV groups.")
+
+    transferable_ids: list[int] = []
+    rebuild_ids: list[int] = []
+    transferable_layers: list[str] = []
+    for gid, group in enumerate(groups):
+        if is_bounded_replay_rebuild_group(group):
+            rebuild_ids.append(gid)
+        elif getattr(group, "layer_names", ()) and bool(group.prefix_cacheable) and not is_non_global_kv_group(group):
+            transferable_ids.append(gid)
+            transferable_layers.extend(group.layer_names)
+        else:
+            raise ValueError(
+                f"KV cache group {gid} ({getattr(group, 'layer_names', ())!r}) is neither a "
+                "prefix-cacheable global group nor a bounded-replay rebuild group."
+            )
+
+    if not transferable_ids or not rebuild_ids:
+        raise ValueError(
+            "Layer-pruned partial-KV handoff requires both transferable global groups and bounded-replay rebuild "
+            f"groups: transferable={transferable_ids}, rebuild={rebuild_ids}."
+        )
+    if not any(get_group_prefix_replay_tokens(groups[gid]) > 0 for gid in rebuild_ids):
+        raise ValueError("Layer-pruned partial-KV handoff requires a rebuild group with prefix_replay_tokens > 0.")
+    return tuple(transferable_ids), tuple(rebuild_ids), tuple(transferable_layers)
+
+
+def select_partial_kv_transfer_groups(groups: Sequence[Any]) -> list[Any]:
+    """Model-agnostically narrow KV-transfer participation to prefix-cacheable global groups."""
+    transferable_ids, _, _ = _classify_partial_kv_groups(groups)
+    transferable_set = frozenset(transferable_ids)
+    return [replace(group, enable_kv_transfer=(gid in transferable_set)) for gid, group in enumerate(groups)]
+
+
+def build_strict_partial_kv_handoff_descriptor(
+    groups: Sequence[Any],
+    *,
+    kv_cache_config: Any = None,
+    vllm_config: VllmConfig | None = None,
+) -> PartialKVHandoffDescriptor:
+    """Model-agnostically build a strict PartialKVHandoffDescriptor from KV cache groups."""
+    transferable_ids, rebuild_ids, transferable_layers = _classify_partial_kv_groups(groups)
+    block_size = (
+        _resolve_handoff_block_size(kv_cache_config, vllm_config, transferable_ids)
+        if kv_cache_config is not None
+        else math.lcm(*(int(groups[gid].block_size) for gid in transferable_ids))
+    )
+    return PartialKVHandoffDescriptor(
+        transferable_ids, rebuild_ids, transferable_layers, block_size, strict_outbound=True
+    )
+
+
+def _resolve_handoff_block_size(
+    kv_cache_config: Any, vllm_config: VllmConfig | None, transferable_group_ids: Sequence[int]
+) -> int:
+    groups = getattr(kv_cache_config, "kv_cache_groups", None) or ()
+    if vllm_config is not None and getattr(vllm_config, "cache_config", None) is not None and groups:
+        try:
+            from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+
+            block_size, _ = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+            if isinstance(block_size, int) and not isinstance(block_size, bool) and block_size > 0:
+                return block_size
+        except (AttributeError, ImportError, TypeError, ValueError):
+            pass
+    return math.lcm(*(int(groups[gid].block_size) for gid in transferable_group_ids))
+
+
+def resolve_partial_kv_handoff_descriptor(
+    kv_cache_config: "KVCacheConfig | Any",
+    vllm_config: VllmConfig | None = None,
+) -> PartialKVHandoffDescriptor | None:
+    """Resolve or derive a model-agnostic PartialKVHandoffDescriptor from KVCacheConfig."""
+    explicit = getattr(kv_cache_config, "partial_kv_handoff", None)
+    if isinstance(explicit, PartialKVHandoffDescriptor):
+        return explicit
+
+    groups = getattr(kv_cache_config, "kv_cache_groups", None) or ()
+    if not groups:
+        return None
+
+    raw_transfer_ids = getattr(kv_cache_config, "transfer_group_ids", None)
+    transfer_ids = (
+        tuple(gid for gid, group in enumerate(groups) if getattr(group, "enable_kv_transfer", True))
+        if raw_transfer_ids is None
+        else tuple(gid for gid in raw_transfer_ids if 0 <= gid < len(groups))
+    )
+    transfer_id_set = set(transfer_ids)
+
+    def _build(t_ids: tuple[int, ...], r_ids: tuple[int, ...], *, strict: bool) -> PartialKVHandoffDescriptor | None:
+        layer_names = tuple(name for gid in t_ids for name in getattr(groups[gid], "layer_names", ()))
+        if not layer_names and not strict:
+            return None
+        return PartialKVHandoffDescriptor(
+            transferable_group_ids=t_ids,
+            rebuild_group_ids=r_ids,
+            transferable_layer_names=layer_names,
+            block_size=_resolve_handoff_block_size(kv_cache_config, vllm_config, t_ids),
+            strict_outbound=strict,
+        )
+
+    # Strict partial-KV mode: KV transfer excludes at least one bounded-replay group.
+    if any(gid not in transfer_id_set and get_group_prefix_replay_tokens(g) > 0 for gid, g in enumerate(groups)):
+        rebuild_ids = tuple(gid for gid in range(len(groups)) if gid not in transfer_id_set)
+        if (
+            not transfer_ids
+            or any(get_group_prefix_replay_tokens(groups[gid]) > 0 for gid in transfer_ids)
+            or any(not is_bounded_replay_rebuild_group(groups[gid]) for gid in rebuild_ids)
+        ):
+            raise ValueError(
+                "Partial KV handoff requires separate transferable global and bounded-replay rebuild KV groups."
+            )
+        return _build(transfer_ids, rebuild_ids, strict=True)
+
+    # Full-layer hybrid model (e.g., kv_both refiner): Mamba and 0-replay hybrids are excluded.
+    if any(is_mamba_kv_group(group) for group in groups):
+        return None
+    rebuild_ids = tuple(gid for gid, group in enumerate(groups) if is_bounded_replay_rebuild_group(group))
+    if not rebuild_ids or not any(get_group_prefix_replay_tokens(groups[gid]) > 0 for gid in rebuild_ids):
+        return None
+    rebuild_id_set = set(rebuild_ids)
+    global_ids = tuple(
+        gid for gid in transfer_ids if gid not in rebuild_id_set and not is_non_global_kv_group(groups[gid])
+    )
+    if not global_ids or len(global_ids) + len(rebuild_ids) != len(groups):
+        return None
+    return _build(global_ids, rebuild_ids, strict=False)

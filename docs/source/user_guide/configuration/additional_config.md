@@ -83,6 +83,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 | `ascend_log_path`                   | str  | `"~/ascend/log/vllm_ascend"` | Deprecated: use `ascend_log_config` with `config_enabled: true` instead; this option will be removed in a future release. Directory for vLLM Ascend service log files when `ascend_log_config.config_enabled` is `false` (the default). Files are named `vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log`. Keep this path on local disk. See [Unified output directory](unified_output_directory.md#unified-output-directory) for the full logging layout and examples. |
 | `ascend_log_config`                 | dict | `{}`    | Ascend service file-log writer selection and settings. `config_enabled` selects the legacy writer or the configurable writer; the optional `file` object controls `enable`, `path`, `level`, `max_bytes`, and `backup_count`. See <a href="#ascend_log_config">ascend_log_config</a>. |
+| `layer_pruned_kv_prefill`           | bool \| dict | `False` | Enable layer-pruned global-KV prefill handoff (shorthand bool or `{"enabled": bool, "boundary_layer": int \| null}`). See <a href="#layer_pruned_kv_prefill">layer_pruned_kv_prefill</a>. |
 
 The details of each configuration option are as follows:
 
@@ -653,3 +654,33 @@ Omit the entire `tree_spec_config` key to disable MegaTree.
 Use FA3 with custom mask support and a single pipeline stage without context
 parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0
 and top_k disabled. Logit processors and output logprobs are unsupported.
+
+## <span id="layer_pruned_kv_prefill"></span>Layer-pruned global-KV prefill (`layer_pruned_kv_prefill`)
+
+Controls layer-pruned partial-KV handoff for DeepSeek-V4.1 disaggregated prefill.
+Accepts either a boolean shorthand (`false` by default) or a mapping:
+
+```json
+{
+    "layer_pruned_kv_prefill": {
+        "enabled": true,
+        "boundary_layer": null
+    }
+}
+```
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Enable strict partial-KV handoff and producer-side post-boundary layer pruning. |
+| `boundary_layer` | int \| null | `null` | Optional inclusive decoder-layer cut index. When `null`, derived as `max(kv_source_layer_ids)`. Must be at least `max(kv_source_layer_ids)`, strictly less than `num_hidden_layers - 1`, must not be an Engram layer, and requires `enabled: true`. |
+
+Startup validation enforces the following requirements and fails fast with `ValueError` otherwise:
+
+- **Supported architectures**: `DeepseekV41ForCausalLM` and `DeepseekV41ForConditionalGeneration`.
+- **KV transfer role & connector**: Requires `kv_transfer_config` with a dedicated `kv_producer` or `kv_consumer` role (`kv_both` is unsupported) and direct `kv_connector="MooncakeConnectorV2"` (`MultiConnector`, other connectors, and `transfer_backend="memfabric"` are unsupported).
+- **Bounded replay & cache layout**: Requires SWA bounded replay enabled, a positive integer `sliding_window`, and unpacked DeepSeek-V4.1 KV caches (packed A5 cache layout is unsupported).
+- **Topology & execution**: Requires `pipeline_parallel_size == 1`, `prefill_context_parallel_size == 1`, no DBO (`enable_dbo=False`), no `async_scheduling`, and no speculative decoding (MTP/Eagle/DSpark).
+- **Checkpoint loader**: Producer pruning requires an iterator-based loader and rejects direct state loaders (`sharded_state`, `runai_streamer_sharded`, `tensorizer`, `ipc_cache`, `bigtensorloader`).
+
+!!! note "Runtime handoff status"
+    Runtime runner dispatch (`global_kv_prefill=True`) and connector cut-layer handoff hooks are wired in the follow-up handoff PR. Enabling `layer_pruned_kv_prefill` currently fails at startup with `NotImplementedError` after configuration validation.
