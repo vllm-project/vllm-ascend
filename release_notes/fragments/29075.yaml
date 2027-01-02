@@ -1,0 +1,7 @@
+pr: 29075
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash eager decode on Ascend 950 avoids waiting for corrected
+      sequence lengths after DFly draft rejection. Copy completion timing
+      no longer affects the attention width.
