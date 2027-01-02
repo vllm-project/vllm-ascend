@@ -1,0 +1,4 @@
+pr: 29059
+entries:
+  - category: feature
+    text: SITU activations in non-fused MoE routed experts are now compiled with the `triton_experimental` backend. Compilation failures fall back to the eager implementation with a warning.

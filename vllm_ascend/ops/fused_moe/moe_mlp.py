@@ -25,6 +25,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.activation import AscendSwigluOAIAndMul, AscendSwigluStepAndMul
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.situ_compile import apply_situ_compiled
 
 
 def maybe_record_event() -> torch.npu.Event | None:
@@ -106,9 +107,10 @@ def _unified_apply_activation(
     activation = mlp_compute_input.activation
 
     if activation == MoEActivation.SITU:
-        hidden_states = _apply_situ(
+        beta = 1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta
+        hidden_states = apply_situ_compiled(
             hidden_states,
-            beta=1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta,
+            beta=beta,
             linear_beta=mlp_compute_input.activation_situ_linear_beta,
         )
     elif activation == MoEActivation.SWIGLUOAI:
