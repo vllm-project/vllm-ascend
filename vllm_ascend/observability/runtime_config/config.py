@@ -202,8 +202,12 @@ def dump_auto_on(dump: dict[str, Any]) -> bool:
 
 
 def manual_dump_active(raw: Any) -> bool:
-    """True when ``dump.manual_dump`` is armed (``true`` or positive int)."""
-    return raw not in (False, 0)
+    """True when ``dump.manual_dump`` is armed (``true`` or positive int).
+
+    JSON ``null`` means disabled, matching the validator's acceptance of
+    ``None``; without this, ``None not in (False, 0)`` would arm the dump.
+    """
+    return raw is not None and raw not in (False, 0)
 
 
 def manual_dump_target(raw: Any) -> int:
@@ -343,6 +347,11 @@ def validate_runtime_config(data: dict[str, Any]) -> None:
     unknown_actions = sorted(set(data["actions"]) - ACTIONS_KEYS)
     if unknown_actions:
         raise ValueError(f"actions has unknown key(s) {unknown_actions}; allowed={sorted(ACTIONS_KEYS)}")
+    actions_defaults = data["actions"].get("defaults")
+    if actions_defaults is not None and not isinstance(actions_defaults, dict):
+        # actions_default_on_trigger() calls .get() on this value outside the
+        # executor's error handling; reject non-objects at load time instead.
+        raise ValueError("actions.defaults must be an object")
     unknown_dump = sorted(set(data["dump"]) - DUMP_KEYS)
     if unknown_dump:
         raise ValueError(f"dump has unknown key(s) {unknown_dump}; allowed={sorted(DUMP_KEYS)}")
@@ -351,7 +360,11 @@ def validate_runtime_config(data: dict[str, Any]) -> None:
     auto_cd = data["dump"].get("auto_cooldown_seconds", 300)
     data["dump"]["auto_cooldown_seconds"] = int_field(auto_cd, "dump.auto_cooldown_seconds", min_value=0)
     manual_dump = data["dump"].get("manual_dump")
-    if manual_dump is not None and not isinstance(manual_dump, bool):
+    if manual_dump is None:
+        # Normalize JSON null to disabled so hot-path gates, mutual-exclusion
+        # checks and the persisted JSON all agree on "off".
+        data["dump"]["manual_dump"] = False
+    elif not isinstance(manual_dump, bool):
         if isinstance(manual_dump, int) and not isinstance(manual_dump, bool):
             if manual_dump < 0:
                 raise ValueError("dump.manual_dump must be >= 0")
@@ -371,11 +384,9 @@ def validate_runtime_config(data: dict[str, Any]) -> None:
         max_val = data["report"].get(max_key)
         if max_val is None:
             continue
-        if isinstance(max_val, bool) or not isinstance(max_val, (int, float)):
-            raise ValueError(f"report.{max_key} must be an int >= 0")
-        if int(max_val) < 0:
-            raise ValueError(f"report.{max_key} must be >= 0")
-        data["report"][max_key] = int(max_val)
+        # Same rules as dump.auto_max_times / report.max_per_req: reject
+        # bools, non-numbers, NaN/inf and truncated floats (2.7 -> 2).
+        data["report"][max_key] = int_field(max_val, f"report.{max_key}", min_value=0)
     if "max_per_req" in data["report"] and data["report"]["max_per_req"] is not None:
         data["report"]["max_per_req"] = int_field(data["report"]["max_per_req"], "report.max_per_req", min_value=1)
     level = data["ascend_log"].get("level", "INFO")
