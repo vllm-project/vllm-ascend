@@ -32,8 +32,9 @@ def apply_bad_words(
         req_idx = int(req_idx)
         if req_idx < 0 or not bool(use_bad_words[req_idx]):
             continue
+        prompt_len = int(req_states.prompt_len.np[req_idx])
         total_len = int(total_lens[req_idx])
-        past = all_token_ids_cpu[req_idx, :total_len].tolist()
+        past = all_token_ids_cpu[req_idx, prompt_len:total_len].tolist()
         if local_pos_np is not None and input_ids_cpu is not None:
             pos = int(local_pos_np[row_idx])
             if pos > 0:
