@@ -1,0 +1,4 @@
+pr: 29133
+entries:
+  - category: performance
+    text: The batch job aware scheduler spends less CPU time cancelling many waiting requests that share a job and prompt length. Scheduling priorities and configuration are unchanged.
