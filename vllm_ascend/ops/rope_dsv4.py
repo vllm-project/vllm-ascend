@@ -196,22 +196,22 @@ def get_cos_and_sin_dsa(
                     views = (buf_cos[:num_tokens], buf_sin[:num_tokens])
                     views_by_size[num_tokens] = views
 
-                # This is semantically equivalent to the previous
-                # `full_rope_cos[pos_tensor] / full_rope_sin[pos_tensor]`
-                # indexing followed by `copy_`; the change only combines the
-                # indexing and the write into the preallocated output buffers.
-                #
-                # gather_idx is built so torch.gather picks the same rows: each
-                # row contains the token index repeated along the rotary dim.
-                # pos_tensor -> reshape(-1, 1, 1, 1) gives each token its own
-                # row; expand() broadcasts that row across the rotary dim to
-                # match full_rope_* (which is [max_pos, 1, 1, rotary_dim]),
-                # so torch.gather(..., dim=0) selects row pos_tensor[i].
-                gather_idx = (
-                    pos_tensor.to(torch.long).reshape(-1, 1, 1, 1).expand(num_tokens, 1, 1, full_rope_cos.size(-1))
-                )
-                torch.gather(full_rope_cos, 0, gather_idx, out=views[0])
-                torch.gather(full_rope_sin, 0, gather_idx, out=views[1])
+                if pos_tensor.ndim == 1:
+                    # Select whole rows directly into the cached runtime views instead of
+                    # expanding a [T, 1, 1, rotary_dim] index tensor for torch.gather, which
+                    # triggers BroadcastTo + Cast + GatherElementsV2 kernels on NPU.
+                    indices = (
+                        pos_tensor if pos_tensor.dtype in (torch.int32, torch.int64) else pos_tensor.to(torch.long)
+                    )
+                    torch.index_select(full_rope_cos, 0, indices, out=views[0])
+                    torch.index_select(full_rope_sin, 0, indices, out=views[1])
+                else:
+                    # Preserve existing gather path for non-1D position tensors.
+                    gather_idx = (
+                        pos_tensor.to(torch.long).reshape(-1, 1, 1, 1).expand(num_tokens, 1, 1, full_rope_cos.size(-1))
+                    )
+                    torch.gather(full_rope_cos, 0, gather_idx, out=views[0])
+                    torch.gather(full_rope_sin, 0, gather_idx, out=views[1])
                 batch_result[config_key][group_name] = views
             else:
                 curr_cos = full_rope_cos[pos_tensor]

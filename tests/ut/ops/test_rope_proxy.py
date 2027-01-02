@@ -402,3 +402,99 @@ def test_dspark_turboquant_context_cache_uses_rotated_basis(monkeypatch, use_tq,
         assert write_args[0] is cache
         assert write_args[1] is shared_kv
         torch.testing.assert_close(write_args[2], slot_pairs)
+
+
+@pytest.mark.parametrize("pos_mode", ["int64", "int32", "strided_int64", "int16"])
+def test_rope_use_cache_uses_index_select_for_1d_positions(monkeypatch, pos_mode):
+    state = rope_dsv4.RopeGlobalState()
+    monkeypatch.setattr(rope_dsv4, "_ROPE_STATE", state)
+    table = torch.arange(64, dtype=torch.float32).view(16, 1, 1, 4)
+    state.full_rope_cache["base"] = (table, -table)
+    state.registry_summary["base"] = {"default"}
+    state.layer_info["layer"] = ("base", ["default"])
+    target_cos = torch.empty_like(table)
+    target_sin = torch.empty_like(table)
+    state.runtime_buffer["base"] = {"default": (target_cos, target_sin)}
+
+    if pos_mode == "int32":
+        positions = torch.tensor([3, 1, 7, 0], dtype=torch.int32)
+    elif pos_mode == "int16":
+        positions = torch.tensor([3, 1, 7, 0], dtype=torch.int16)
+    elif pos_mode == "strided_int64":
+        positions = torch.tensor([3, 99, 1, 98, 7, 97, 0, 96], dtype=torch.int64)[::2]
+    else:
+        positions = torch.tensor([3, 1, 7, 0], dtype=torch.int64)
+
+    index_select_spy = Mock(wraps=torch.index_select)
+    gather_spy = Mock(wraps=torch.gather)
+    monkeypatch.setattr(torch, "index_select", index_select_spy)
+    monkeypatch.setattr(torch, "gather", gather_spy)
+
+    out_cos, out_sin = get_cos_and_sin_dsa(positions, use_cache=True)
+    assert index_select_spy.call_count == 2
+    gather_spy.assert_not_called()
+
+    cos_call, sin_call = index_select_spy.call_args_list
+    if pos_mode == "int16":
+        assert cos_call.args[2].dtype == torch.long
+        assert sin_call.args[2].dtype == torch.long
+    else:
+        assert cos_call.args[2] is positions
+        assert sin_call.args[2] is positions
+    assert cos_call.kwargs["out"] is out_cos["layer"]
+    assert sin_call.kwargs["out"] is out_sin["layer"]
+    assert out_cos["layer"].data_ptr() == target_cos.data_ptr()
+    assert out_sin["layer"].data_ptr() == target_sin.data_ptr()
+    torch.testing.assert_close(out_cos["layer"], table[positions.to(torch.long)])
+    torch.testing.assert_close(out_sin["layer"], -table[positions.to(torch.long)])
+
+
+def test_rope_use_cache_index_select_empty_and_draft_buffer(monkeypatch):
+    state = rope_dsv4.RopeGlobalState()
+    monkeypatch.setattr(rope_dsv4, "_ROPE_STATE", state)
+    table = torch.arange(32, dtype=torch.float32).view(8, 1, 1, 4)
+    state.full_rope_cache["base"] = (table, -table)
+    state.registry_summary["base"] = {"default"}
+    state.layer_info["layer"] = ("base", ["default"])
+    draft_cos = torch.empty_like(table)
+    draft_sin = torch.empty_like(table)
+    state.runtime_buffer["base"] = {"default": (torch.empty_like(table), torch.empty_like(table))}
+    state.spec_runtime_buffer["base"] = {"default": ([draft_cos], [draft_sin])}
+
+    index_select_spy = Mock(wraps=torch.index_select)
+    monkeypatch.setattr(torch, "index_select", index_select_spy)
+
+    empty_cos, empty_sin = get_cos_and_sin_dsa(torch.empty(0, dtype=torch.int32), use_cache=True)
+    assert index_select_spy.call_count == 2
+    assert empty_cos["layer"].shape == (0, 1, 1, 4)
+    assert empty_sin["layer"].shape == (0, 1, 1, 4)
+
+    positions = torch.tensor([2, 5, 1], dtype=torch.int64)
+    out_cos, out_sin = get_cos_and_sin_dsa(positions, use_cache=True, draft_index=1)
+    assert index_select_spy.call_count == 4
+    assert out_cos["layer"].data_ptr() == draft_cos.data_ptr()
+    assert out_sin["layer"].data_ptr() == draft_sin.data_ptr()
+    torch.testing.assert_close(out_cos["layer"], table[positions])
+    torch.testing.assert_close(out_sin["layer"], -table[positions])
+
+
+def test_rope_use_cache_falls_back_to_gather_for_non_1d_positions(monkeypatch):
+    state = rope_dsv4.RopeGlobalState()
+    monkeypatch.setattr(rope_dsv4, "_ROPE_STATE", state)
+    table = torch.arange(32, dtype=torch.float32).view(8, 1, 1, 4)
+    state.full_rope_cache["base"] = (table, -table)
+    state.registry_summary["base"] = {"default"}
+    state.layer_info["layer"] = ("base", ["default"])
+    state.runtime_buffer["base"] = {"default": (torch.empty_like(table), torch.empty_like(table))}
+
+    index_select_spy = Mock(wraps=torch.index_select)
+    gather_spy = Mock(wraps=torch.gather)
+    monkeypatch.setattr(torch, "index_select", index_select_spy)
+    monkeypatch.setattr(torch, "gather", gather_spy)
+
+    positions = torch.tensor([[2], [5], [1]], dtype=torch.int64)
+    out_cos, out_sin = get_cos_and_sin_dsa(positions, use_cache=True)
+    assert gather_spy.call_count == 2
+    index_select_spy.assert_not_called()
+    torch.testing.assert_close(out_cos["layer"], table[positions.squeeze(-1)])
+    torch.testing.assert_close(out_sin["layer"], -table[positions.squeeze(-1)])
