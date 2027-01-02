@@ -349,12 +349,38 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             token_len = self._floor_to_cache_transfer_granularity(prompt_token_len)
             if token_len < self.cache_transfer_granularity:
                 return None
-            return StoreLookupResult(self._get_block_key_layerwise_hit_tokens(request, token_len, num_computed_tokens))
+            return self._lookup_block_key_layerwise(request, token_len, num_computed_tokens)
 
         if self.use_layerwise_transfer:
-            return StoreLookupResult(self._get_layerwise_hit_tokens(request, prompt_token_len, num_computed_tokens))
+            return self._lookup_layerwise(request, prompt_token_len, num_computed_tokens)
 
         raise RuntimeError(f"Unsupported layerwise data plane: {self.layerwise_data_plane!r}")
+
+    def _lookup_layerwise(
+        self,
+        request: "Request",
+        token_len: int,
+        num_computed_tokens: int,
+    ) -> StoreLookupResult:
+        self._get_or_create_request_tracker(request.request_id, getattr(request, "session_id", None))
+        if self.layerwise_offload and self._requires_aligned_state:
+            # Resolve a saved checkpoint at the replayable endpoint before looking up the prefix.
+            token_len = min(token_len, self._floor_to_cache_transfer_granularity(request.num_tokens - 1))
+            if token_len <= 0:
+                return StoreLookupResult(0)
+        if self.cache_coordinator is not None:
+            if self.use_eagle:
+                final_block_start = (request.num_tokens - 1) // self.lcm_block_size * self.lcm_block_size
+                token_len = min(token_len, final_block_start)
+                if token_len <= 0:
+                    return StoreLookupResult(0)
+            result = self._lookup_with_coordinator_result(
+                request, token_len, 0 if self.layerwise_offload else num_computed_tokens
+            )
+            if self.layerwise_offload:
+                return StoreLookupResult(result.hit_length)
+            return result
+        return StoreLookupResult(self._lookup_layerwise_contiguous(request, token_len, num_computed_tokens))
 
     def _get_layerwise_hit_tokens(
         self,
@@ -362,22 +388,20 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         token_len: int,
         num_computed_tokens: int,
     ) -> int:
-        self._get_or_create_request_tracker(request.request_id, getattr(request, "session_id", None))
-        if self.layerwise_offload and self._requires_aligned_state:
-            # Resolve a saved checkpoint at the replayable endpoint before looking up the prefix.
-            token_len = min(token_len, self._floor_to_cache_transfer_granularity(request.num_tokens - 1))
-            if token_len <= 0:
-                return 0
-        if self.cache_coordinator is not None:
-            if self.use_eagle:
-                final_block_start = (request.num_tokens - 1) // self.lcm_block_size * self.lcm_block_size
-                token_len = min(token_len, final_block_start)
-                if token_len <= 0:
-                    return 0
-            return self._lookup_with_coordinator(
-                request, token_len, 0 if self.layerwise_offload else num_computed_tokens
-            )
-        return self._lookup_layerwise_contiguous(request, token_len, num_computed_tokens)
+        return self._lookup_layerwise(request, token_len, num_computed_tokens).hit_length
+
+    def _lookup_block_key_layerwise(
+        self,
+        request: "Request",
+        token_len: int,
+        num_computed_tokens: int,
+    ) -> StoreLookupResult:
+        if self.block_key_hybrid:
+            # Block-key hybrid save masks only retain prompt replay checkpoints,
+            # so defer shared_prefix_boundary emission until block-key chunk
+            # checkpoint retention is implemented in a follow-up.
+            return StoreLookupResult(self._lookup_with_coordinator(request, token_len))
+        return StoreLookupResult(self._lookup_block_key_contiguous(request, token_len, num_computed_tokens))
 
     def _get_block_key_layerwise_hit_tokens(
         self,
@@ -385,9 +409,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         token_len: int,
         num_computed_tokens: int,
     ) -> int:
-        if self.block_key_hybrid:
-            return self._lookup_with_coordinator(request, token_len)
-        return self._lookup_block_key_contiguous(request, token_len, num_computed_tokens)
+        return self._lookup_block_key_layerwise(request, token_len, num_computed_tokens).hit_length
 
     def _query_blocks(self, group_id: int, hashes: Sequence[BlockHash | str]) -> list[bool]:
         keys = [self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(h)) for h in hashes]

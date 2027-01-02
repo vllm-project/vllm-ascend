@@ -1277,14 +1277,14 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             )
             return present
 
-        hit = coordinator.find_reachable_hit_tokens(
+        hit, shared_prefix_boundary = coordinator.find_reachable_hit_with_boundary(
             block_hashes,
             token_len,
             query_group_hits,
             log_context="KV pool coordinator lookup",
             hbm_hit_tokens=hbm_hit_tokens,
         )
-        return StoreLookupResult(hit)
+        return StoreLookupResult(hit, shared_prefix_boundary=shared_prefix_boundary)
 
     def lookup_scheduler(
         self,

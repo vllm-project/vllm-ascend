@@ -5,6 +5,7 @@ import threading
 from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
+import msgspec
 import vllm.envs as envs
 import zmq
 from vllm.config import VllmConfig
@@ -86,7 +87,7 @@ def lookup_partial_hashes(
     # Match _skips_eagle_block_drop for dedicated Prefill so the GDN
     # checkpoint stays recoverable. Under MultiConnector, HBM/GDN use
     # the process-wide roles and this worker sees the AscendStore child role.
-    hit = coordinator.find_partial_hit_tokens(
+    hit, shared_prefix_boundary = coordinator.find_partial_hit_with_boundary(
         hashes,
         token_len,
         pool,
@@ -94,7 +95,7 @@ def lookup_partial_hashes(
         apply_eagle=kv_role != "kv_producer",
     )
     if hit <= hbm_hit_tokens:
-        return StoreLookupResult(hit)
+        return StoreLookupResult(hit, shared_prefix_boundary=shared_prefix_boundary)
     boundaries = []
     hit_index = hit // hash_block_size - 1
     for group in coordinator.cacheable_group_ids:
@@ -108,7 +109,7 @@ def lookup_partial_hashes(
                 break
         else:
             raise ValueError(f"No recoverable tail value for group {group} at {hit}")
-    return StoreLookupResult(hit, tuple(boundaries))
+    return StoreLookupResult(hit, tuple(boundaries), shared_prefix_boundary=shared_prefix_boundary)
 
 
 def validate_shared_groups(description, group_count):
@@ -164,10 +165,16 @@ def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
     return f"ipc://{base_url}/lookup_rpc_port_{rpc_port}_dp_rank{dp_index}"
 
 
+class _LookupResponse(msgspec.Struct, array_like=True):
+    hit_length: int
+    tail_key_boundaries: tuple[TailKeyBoundary, ...]
+    shared_prefix_boundary: int = 0
+
+
 class LookupKeyClient:
     def __init__(self, vllm_config: VllmConfig):
         self.encoder = MsgpackEncoder()
-        self.decoder = MsgpackDecoder(tuple[int, tuple[TailKeyBoundary, ...]])
+        self.decoder = MsgpackDecoder(_LookupResponse)
         self.ctx = zmq.Context()  # type: ignore[attr-defined]
         socket_path = get_zmq_rpc_path_lookup(vllm_config)
         self.socket = make_zmq_socket(
@@ -214,8 +221,12 @@ class LookupKeyClient:
         if resp == [RESP_ERR]:
             logger.error("KV pool lookup returned an error, reporting 0 hit tokens")
             return StoreLookupResult(0)
-        hit_length, boundaries = self.decoder.decode(resp)
-        return StoreLookupResult(hit_length, boundaries)
+        decoded = self.decoder.decode(resp)
+        return StoreLookupResult(
+            decoded.hit_length,
+            decoded.tail_key_boundaries,
+            decoded.shared_prefix_boundary,
+        )
 
     def reset(self) -> bool:
         """Ask rank 0 to drain queued puts, then ``remove_all(force=True)``."""
@@ -317,7 +328,14 @@ class LookupKeyServer:
                                 kv_group_ids,
                                 result.hit_length,
                             )
-                            response = self.encoder.encode((result.hit_length, result.tail_key_boundaries))
+                            payload: (
+                                tuple[int, tuple[TailKeyBoundary, ...]] | tuple[int, tuple[TailKeyBoundary, ...], int]
+                            ) = (
+                                (result.hit_length, result.tail_key_boundaries, result.shared_prefix_boundary)
+                                if result.shared_prefix_boundary
+                                else (result.hit_length, result.tail_key_boundaries)
+                            )
+                            response = self.encoder.encode(payload)
                         elif msg_type == DESCRIBE_SHARED_GROUPS_MSG:
                             shared = self.pool_worker.shared_pool
                             if shared is None:

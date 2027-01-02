@@ -271,7 +271,9 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         """Return one hit per logical block, requiring every physical shard."""
         ...
 
-    def _lookup_with_coordinator(self, request: "Request", token_len: int, num_computed_tokens: int = 0) -> int:
+    def _lookup_with_coordinator_result(
+        self, request: "Request", token_len: int, num_computed_tokens: int = 0
+    ) -> StoreLookupResult:
         """Probe reachable group blocks and let the cache managers select a common prefix."""
         coordinator = self.cache_coordinator
         assert coordinator is not None
@@ -298,13 +300,17 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             block_hits = self._query_blocks(group_id, allowed_hashes)
             return [block_hash for block_hash, hit in zip(allowed_hashes, block_hits) if hit]
 
-        return coordinator.find_reachable_hit_tokens(
+        hit, shared_prefix_boundary = coordinator.find_reachable_hit_with_boundary(
             request.block_hashes,
             token_len,
             query_group_hits,
             log_context=f"hit_check: req={request.request_id}",
             hbm_hit_tokens=num_computed_tokens,
         )
+        return StoreLookupResult(hit, shared_prefix_boundary=shared_prefix_boundary)
+
+    def _lookup_with_coordinator(self, request: "Request", token_len: int, num_computed_tokens: int = 0) -> int:
+        return self._lookup_with_coordinator_result(request, token_len, num_computed_tokens).hit_length
 
     def _query_contiguous_group_hits(
         self,
@@ -374,9 +380,14 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
 
         reuse_limit = self._lookup_reuse_limit(request)
         lookup_result = self._lookup_external_hit_tokens(request, num_computed_tokens, reuse_limit)
-        if lookup_result is None or not lookup_result.hit_length:
+        if lookup_result is None:
             return 0, False
         num_external_hit_tokens = lookup_result.hit_length
+        if not num_external_hit_tokens:
+            self._maybe_set_shared_prefix_boundary(
+                request, num_computed_tokens, 0, lookup_result.shared_prefix_boundary
+            )
+            return 0, False
 
         # A recoverable sparse hit does not prove that earlier eligible pages exist.
         store_skip_tokens = num_external_hit_tokens if reuse_limit is None else 0
@@ -389,6 +400,10 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
                 num_external_hit_tokens -= 1
             if len(self.cacheable_group_ids) != len(self.original_block_size):
                 num_external_hit_tokens = self._floor_to_cache_transfer_granularity(num_external_hit_tokens)
+
+        self._maybe_set_shared_prefix_boundary(
+            request, num_computed_tokens, num_external_hit_tokens, lookup_result.shared_prefix_boundary
+        )
 
         need_to_allocate = max(0, num_external_hit_tokens - num_computed_tokens)
 
@@ -423,6 +438,44 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         )
 
         return need_to_allocate, self.load_async
+
+    def _supports_shared_prefix_boundary(self) -> bool:
+        if getattr(self, "layerwise_offload", False):
+            return False
+        coord = getattr(self, "cache_coordinator", None)
+        if coord is not None:
+            supports = getattr(coord, "supports_shared_prefix_boundary", None)
+            if isinstance(supports, bool):
+                return supports
+            return bool(coord.mamba_group_ids)
+        return bool(getattr(self, "num_mamba_speculative_blocks_by_group", None))
+
+    def _maybe_set_shared_prefix_boundary(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        num_external_hit_tokens: int,
+        boundary: int,
+    ) -> None:
+        """Pin a shared-prefix junction when full-attention hits deeper than Mamba."""
+        if (
+            boundary <= 0
+            or getattr(request, "skip_reading_external_kv", False)
+            or not self._supports_shared_prefix_boundary()
+        ):
+            return
+        alignment = self.hash_block_size if self.enable_partial_hash_hits else self.cache_transfer_granularity
+        max_boundary = get_reusable_prefix_length(request.num_tokens, self.num_hash_lookahead_tokens, alignment)
+        aligned_boundary = min(boundary, max_boundary) // alignment * alignment
+        if aligned_boundary <= max(num_computed_tokens, num_external_hit_tokens):
+            return
+        current_boundary = getattr(request, "shared_prefix_boundary", 0)
+        if (
+            isinstance(current_boundary, int)
+            and not isinstance(current_boundary, bool)
+            and aligned_boundary > current_boundary
+        ):
+            request.shared_prefix_boundary = aligned_boundary
 
     def _process_hit_without_alloc(self, hit_tokens: int) -> bool:
         """Whether to process an external hit without allocating new blocks."""
@@ -1236,7 +1289,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                 self.store_scheduler,
                 self.kv_role,
             )
-        return StoreLookupResult(self._lookup_with_coordinator(request, token_len, num_computed_tokens))
+        return self._lookup_with_coordinator_result(request, token_len, num_computed_tokens)
 
     def _lookup_external_hit_tokens(
         self, request: Request, num_computed_tokens: int, reuse_limit: int | None = None

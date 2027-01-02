@@ -92,6 +92,7 @@ class TailKeyBoundary(NamedTuple):
 class StoreLookupResult:
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    shared_prefix_boundary: int = 0
 
 
 class BoundaryPut(NamedTuple):
