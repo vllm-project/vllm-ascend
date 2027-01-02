@@ -670,7 +670,11 @@ def _categorical_sample(
             NUM_FINE_BLOCKS=_NUM_FINE_BLOCKS,
             NUM_SUB_BLOCKS=_NUM_SUB_BLOCKS,
             SUB_BLOCK_SIZE=_SUB_BLOCK_SIZE,
-            NUM_BLOCKS=padded_f,
+            # TODO(#29615): A2/A3 can drop fine masses when selecting a row of
+            # fine_mass_v with two or four coarse slots. Remove the metadata
+            # padding once those shapes match the two-kernel path on both devices.
+            # The scan and valid_block_mask still use num_blocks_f.
+            NUM_BLOCKS=8 if padded_f in (2, 4) else padded_f,
             APPLY_TEMPERATURE=apply_temperature,
             IS_DRAFTING=is_drafting,
             PER_TOKEN_COL=draft_step is not None and draft_step.dim() > 0,
