@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
-import subprocess
-import sys
-import textwrap
+from contextlib import suppress
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
 
-from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
+from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager, LayerOffloadBinding
 from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import ACL_MEMCPY_HOST_TO_DEVICE
+from vllm_ascend.distributed.expert_transfer.lrc_policy import LRCExpertCachePolicy
 
 
 def test_graph_capacity_includes_speculative_and_padding_rows():
@@ -220,39 +220,32 @@ def test_partial_transfer_failure_cannot_publish_residency(
     assert binding.resident["w13_weight"][0].eq(5).all()  # The first expert really was overwritten.
 
 
-def test_graph_callback_failure_exits_even_if_callback_exceptions_are_swallowed():
-    program = textwrap.dedent("""
-        import sys
-        from contextlib import nullcontext
-        from types import SimpleNamespace
-        import torch
-        from vllm_ascend.distributed.expert_transfer.expert_offload_manager import LayerOffloadBinding
-        from vllm_ascend.distributed.expert_transfer.lrc_policy import LRCExpertCachePolicy
+def test_graph_callback_failure_exits_even_if_callback_exceptions_are_swallowed(native_runtime, monkeypatch, caplog):
+    binding = LayerOffloadBinding.__new__(LayerOffloadBinding)
+    binding.layer_name = "injected_failure"
+    binding.device = torch.device("cpu")
+    binding.manager = SimpleNamespace(graph_load_stream=native_runtime.stream)
+    binding.topk_ids_cpu = torch.tensor([4])
+    binding.slot_to_expert = (0, 1)
+    binding.lrc = LRCExpertCachePolicy(num_layers=1, num_experts=6, cache_size=2, topk=1)
+    binding.top_k = 1
+    binding.observation_tokens_cpu = torch.zeros(1, dtype=torch.int32)
+    failure = RuntimeError("injected transfer failure")
+    load = Mock(side_effect=failure)
+    monkeypatch.setattr(binding, "load_resident", load)
+    exit_worker = Mock(side_effect=SystemExit(1))
+    monkeypatch.setattr(os, "_exit", exit_worker)
+    # The vLLM logger does not propagate records to pytest's root handler.
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
 
-        binding = LayerOffloadBinding.__new__(LayerOffloadBinding)
-        binding.layer_name = "injected_failure"
-        binding.device = "cpu"
-        binding.manager = SimpleNamespace(graph_load_stream=None)
-        binding.topk_ids_cpu = torch.tensor([4])
-        binding.slot_to_expert = (0, 1)
-        binding.lrc = LRCExpertCachePolicy(num_layers=1, num_experts=6, cache_size=2, topk=1)
-        binding.top_k = 1
-        binding.observation_tokens_cpu = torch.zeros(1, dtype=torch.int32)
-        torch.npu = SimpleNamespace(set_device=lambda _: None, stream=lambda _: nullcontext())
-        def fail(*args):
-            raise RuntimeError("injected transfer failure")
-        binding.load_resident = fail
-        try:
-            binding.update_graph(1)
-        except BaseException:
-            pass  # Model torch_npu clearing callback exceptions before continuing the graph.
-        raise SystemExit(99)
-    """)
-    # Cold torch and vLLM imports can exceed 30 seconds on a loaded CPU runner.
-    result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=120)
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "terminating worker" in result.stdout + result.stderr
-    assert "injected transfer failure" in result.stdout + result.stderr
+    # torch_npu clears exceptions raised by the callback, including SystemExit.
+    with suppress(BaseException):
+        binding.update_graph(1)
+
+    load.assert_called_once()
+    exit_worker.assert_called_once_with(1)
+    assert "terminating worker" in caplog.text
+    assert "injected transfer failure" in caplog.text
 
 
 def test_lrc_graph_and_eager_share_history_and_victim_order(expert_factory, manager_factory, native_runtime):

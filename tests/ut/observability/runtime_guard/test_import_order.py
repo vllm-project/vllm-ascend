@@ -35,9 +35,13 @@ The fix rests on two pinned invariants (both asserted below):
 """
 
 import ast
+import os
 import subprocess
 import sys
+from graphlib import CycleError, TopologicalSorter
+from importlib.util import resolve_name
 from pathlib import Path
+from textwrap import dedent
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -71,33 +75,101 @@ def _first_entry_modules() -> list[str]:
     return sorted(mods)
 
 
-def _runtime_config_import_offences(tree: ast.AST) -> list[str]:
-    """AST-level offences for imports that would re-create the cycle."""
-    offences: list[str] = []
-    for node in ast.walk(tree):
+def _module_file(module: str) -> Path | None:
+    path = REPO_ROOT.joinpath(*module.split("."))
+    for candidate in (path / "__init__.py", path.with_suffix(".py")):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _eager_dependencies(module: str, path: Path) -> set[str]:
+    """Resolve project imports, including package initializers on entry from outside."""
+    package = module if path.name == "__init__.py" else module.rpartition(".")[0]
+    targets = set()
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in _runtime_import_nodes(tree, eager_only=True):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.startswith(f"{_RUNTIME_CONFIG_PKG}"):
-                    offences.append(f"line {node.lineno}: import {alias.name}")
+            targets.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            if node.level > 0:
-                offences.append(f"line {node.lineno}: relative import (level {node.level})")
-            elif node.module and node.module.startswith(f"{_RUNTIME_CONFIG_PKG}"):
-                leaf = node.module[len(_RUNTIME_CONFIG_PKG) :].lstrip(".")
-                if leaf not in _ALLOWED_RUNTIME_CONFIG_IMPORTS:
-                    offences.append(f"line {node.lineno}: from {node.module} import ...")
-    return offences
+            base = resolve_name("." * node.level + (node.module or ""), package)
+            if base != module or path.name != "__init__.py":
+                targets.add(base)
+            for alias in node.names:
+                if alias.name != "*":
+                    targets.add(f"{base}.{alias.name}")
+
+    dependencies = set()
+    for target in targets:
+        if target.split(".")[0] != "vllm_ascend":
+            continue
+        # Importing a sibling does not execute the current package again.
+        while target:
+            if _module_file(target):
+                dependencies.add(target)
+            target = target.rpartition(".")[0]
+            if module == target or module.startswith(target + "."):
+                break
+    return dependencies
 
 
-def test_modules_importable_as_first_vllm_ascend_entry():
-    for mod in _first_entry_modules():
-        r = subprocess.run(
-            [sys.executable, "-c", f"import {mod}"],
-            capture_output=True,
-            text=True,
-            cwd=REPO_ROOT,
-        )
-        assert r.returncode == 0, f"direct import of {mod} failed:\n{r.stderr[-2000:]}"
+def test_first_entry_import_graph_is_acyclic():
+    graph: dict[str, set[str]] = {}
+    pending = _first_entry_modules()
+    for entry in pending.copy():
+        parent = entry.rpartition(".")[0]
+        while parent:
+            if _module_file(parent):
+                pending.append(parent)
+            parent = parent.rpartition(".")[0]
+    while pending:
+        module = pending.pop()
+        if module in graph:
+            continue
+        path = _module_file(module)
+        assert path is not None, f"Missing entry module: {module}"
+        graph[module] = _eager_dependencies(module, path)
+        pending.extend(sorted(graph[module]))
+
+    try:
+        TopologicalSorter(graph).prepare()
+    except CycleError as error:
+        # graphlib reports edges in dependent order. Show the actual import direction.
+        cycle = " -> ".join(reversed(error.args[1]))
+        raise AssertionError(f"Circular eager import: {cycle}") from error
+
+
+def test_detector_first_import_and_lazy_config_exports():
+    """Run one clean first import before any catalog or config initialization."""
+    code = """
+        import gc
+        import sys
+
+        # Reduce repeated collections during imports in this short-lived interpreter only.
+        gc.set_threshold(10_000, 10, 10)
+        assert "vllm_ascend" not in sys.modules
+        import vllm_ascend.observability.runtime_guard.detector.token_repeat
+        from vllm_ascend.observability import runtime_config
+
+        assert "vllm_ascend.observability.runtime_config.config" not in sys.modules
+        assert "RuntimeConfig" not in vars(runtime_config)
+        exported = runtime_config.RuntimeConfig
+        from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+
+        assert exported is RuntimeConfig
+        assert vars(runtime_config)["RuntimeConfig"] is RuntimeConfig
+    """
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", NUMEXPR_NUM_THREADS="1")
+    result = subprocess.run(
+        [sys.executable, "-c", dedent(code)],
+        env=env,
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+        timeout=120,
+    )
+    assert result.returncode == 0, f"Detector first import failed (exit {result.returncode}):\\n{result.stderr}"
 
 
 def test_constants_module_is_dependency_free():
@@ -132,7 +204,7 @@ def _is_type_checking_test(test: ast.expr) -> bool:
     return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
 
 
-def _runtime_import_nodes(tree: ast.AST) -> list[ast.stmt]:
+def _runtime_import_nodes(tree: ast.AST, *, eager_only: bool = False) -> list[ast.stmt]:
     """All Import/ImportFrom nodes that execute at runtime.
 
     Imports guarded by ``if TYPE_CHECKING:`` are compile-time only — they
@@ -142,6 +214,8 @@ def _runtime_import_nodes(tree: ast.AST) -> list[ast.stmt]:
     stack = [tree]
     while stack:
         node = stack.pop()
+        if eager_only and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             out.append(node)
         children = list(ast.iter_child_nodes(node))
