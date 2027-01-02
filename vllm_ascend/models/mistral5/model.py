@@ -28,14 +28,16 @@ _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
 class NanoMoE(moe.MistralLatentMoE):
     """Use the upstream shortcut and forward with TP-only grouped experts."""
 
-    def __init__(self, config, prefix, *, wide_residual=True):
+    def __init__(self, config, prefix, *, wide_residual=True, has_shortcut=True):
         nn.Module.__init__(self)
         if not vllm_version_is("0.36.0"):
             # MistralLatentMoE.forward reads this on main; NanoExperts all-reduces internally.
             self.fuse_routed_ar_norm = False
         hidden, latent = config.hidden_size, config.moe_latent_size
-        self.shortcut_wide_residual = AscendWideResidualReadout(config.num_residual_streams) if wide_residual else None
-        self.shortcut_norm = mistral5.RMSNorm(hidden, eps=config.rms_norm_eps)
+        self.shortcut_wide_residual = (
+            AscendWideResidualReadout(config.num_residual_streams) if has_shortcut and wide_residual else None
+        )
+        self.shortcut_norm = mistral5.RMSNorm(hidden, eps=config.rms_norm_eps) if has_shortcut else None
         self.gate = moe.GateLinear(
             hidden, config.n_routed_experts, out_dtype=torch.float32, force_fp32_compute=True, prefix=f"{prefix}.gate"
         )

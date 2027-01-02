@@ -151,15 +151,15 @@ class TestMistral5Nano(unittest.TestCase):
         config.speculative_config.draft_model_config = SimpleNamespace(
             hf_text_config=SimpleNamespace(model_type="mistral5_mtp")
         )
-        Mistral5NanoConfig.verify_and_update_config(config)
+        for hidden_size in (3072, 5632):
+            with self.subTest(mtp_hidden_size=hidden_size):
+                config.model_config.hf_text_config.hidden_size = hidden_size
+                Mistral5NanoConfig.verify_and_update_config(config)
         config.model_config.enforce_eager = False
         config.compilation_config = CompilationConfig(
             cudagraph_mode=CUDAGraphMode.PIECEWISE, use_breakable_cudagraph=True
         )
         with self.assertRaisesRegex(ValueError, "piecewise graphs require speculation disabled"):
-            Mistral5NanoConfig.verify_and_update_config(config)
-        config.model_config.hf_text_config.hidden_size = 5632
-        with self.assertRaisesRegex(ValueError, "Flash requires speculation disabled"):
             Mistral5NanoConfig.verify_and_update_config(config)
         config.speculative_config = None
         config.compilation_config = CompilationConfig()
@@ -478,6 +478,23 @@ class TestMistral5Nano(unittest.TestCase):
             torch.testing.assert_close(torch.cat(shards, axis), expected.T.bfloat16(), rtol=0, atol=0)
         with self.assertRaisesRegex(ValueError, "scale group"):
             copy_expert_shard(scales, "w2", 0, 8)
+
+    def test_mtp_weight_loader_uses_draft_shortcut_config(self):
+        mtp = self._import_nano("mtp")
+        loader = SimpleNamespace(config=SimpleNamespace(latent_moe_shortcut=True), layer_offset=8, sparse=True)
+        weight = "mtp_layers.0.shortcut_moe_pre_norm.weight"
+
+        def load(_module, weights, mapper, *_args):
+            return {mapper(name) for name in weights}
+
+        with patch.object(mtp, "load_nano_weights", side_effect=load):
+            self.assertEqual(
+                mtp.AscendMistral5NanoMTP.load_weights(loader, [weight]),
+                {"model.layers.8.mlp.shortcut_norm.weight"},
+            )
+            loader.config.latent_moe_shortcut = False
+            with self.assertRaisesRegex(ValueError, "trained with shortcut MoE"):
+                mtp.AscendMistral5NanoMTP.load_weights(loader, [weight])
 
     def test_expert_loader_stages_weights_first_within_host_budget(self):
         model = self._import_nano("model")
