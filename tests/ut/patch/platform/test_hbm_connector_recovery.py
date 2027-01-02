@@ -252,6 +252,7 @@ def test_pull_uses_cached_peer_endpoint_with_or_without_ft(ft):
         encoder=Mock(),
         decoder=NS(decode=lambda _: new),
         _validate_remote_metadata=Mock(),
+        _validate_kernel_block_sizes=Mock(),
         _build_remote_transfer_layout=lambda _: ({}, {}),
     )
     assert fetch(recv, "peer", "host", 1234) is old

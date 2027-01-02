@@ -475,6 +475,51 @@ def test_build_remote_layout_rejects_remote_kv_parallel_with_remote_dcp(ordinary
         thread._build_remote_transfer_layout(groups)
 
 
+def test_pull_handshake_rejects_mismatched_layer_before_caching(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = ["layer.0", "layer.1"]
+    thread = make_thread(
+        layer_names=names,
+        spec_indices=[0, 0],
+        layer_block_sizes=[128, 128],
+        block_size_scales=[[1], [1]],
+        block_shapes=[[(1, 128, 4)]] * 2,
+        remote_metadata={},
+        remote_tp_rank_groups={},
+        remote_layer_index_pairs={},
+        encoder=msgspec.msgpack.Encoder(),
+        decoder=msgspec.msgpack.Decoder(MooncakeTransferMetadataGroups),
+    )
+    # Both layers share a TP grouping. The second still needs its own size check.
+    pp = make_pp_metadata(layer_names=names, layer_block_sizes=[128, 32], block_shapes=[[(1, 128, 4)], [(1, 32, 4)]])
+    payload = msgspec.msgpack.encode(make_metadata_groups(pp_metadata=pp))
+    monkeypatch.setattr(pull_worker, "zmq_ctx", MagicMock())
+    monkeypatch.setattr(pull_worker, "ensure_zmq_send", Mock())
+    monkeypatch.setattr(pull_worker, "ensure_zmq_recv", Mock(return_value=payload))
+
+    with pytest.raises(ValueError, match=r"kernel block size.*layer\.1.*local=128.*remote=32"):
+        thread._get_remote_metadata("engine-p", "10.0.0.1", 6000)
+
+    assert not thread.remote_metadata
+    assert not thread.remote_tp_rank_groups
+    assert not thread.remote_layer_index_pairs
+
+
+def test_pull_handshake_accepts_matching_kernel_sizes_and_mamba_state() -> None:
+    thread = make_thread(
+        layer_names=["attention", "mamba"],
+        spec_indices=[0, 1],
+        kv_cache_specs=[make_full_spec(), make_mamba_spec()],
+        layer_block_sizes=[32, 128],
+        block_size_scales=[[2], [1]],
+    )
+    pp = make_pp_metadata(layer_names=["mamba", "attention"], layer_block_sizes=[32, 64], block_size_scales=[[1], [4]])
+    groups = make_metadata_groups(pp_metadata=pp)
+    _, pairs = thread._build_remote_transfer_layout(groups)
+    thread._validate_kernel_block_sizes(groups, pairs)
+
+    assert pairs == {0: [(0, 1), (1, 0)]}
+
+
 def test_build_remote_layout_rejects_missing_local_layer() -> None:
     thread = make_thread(layer_names=["layer.0", "missing"], spec_indices=[0, 0])
     thread._get_layer_remote_tp_rank_groups = MagicMock(return_value=[[0]])  # type: ignore[method-assign]
@@ -1768,6 +1813,7 @@ def test_remote_metadata_lrus_refresh_and_recover_together(monkeypatch, missing)
     thread.encoder = Mock()
     thread.decoder = Mock()
     thread._validate_remote_metadata = Mock()
+    thread._validate_kernel_block_sizes = Mock()
     thread._build_remote_transfer_layout = Mock(return_value=({0: {(0, 0): [[0]]}}, {0: [(0, 0)]}))
     context = MagicMock()
     monkeypatch.setattr(pull_worker, "zmq_ctx", Mock(return_value=context))

@@ -845,19 +845,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 transfer_block_ids = request_block_ids_by_spec.get(cache_key)
                 if transfer_block_ids is None:
                     group_index = self.group_indices[local_layer_index]
-                    if not isinstance(spec, MambaSpec):
-                        local_kernel_block_size = (
-                            self.layer_block_sizes[local_layer_index] // self.block_size_scales[local_layer_index][0]
-                        )
-                        remote_kernel_block_size = (
-                            remote_metadata.layer_block_sizes[remote_layer_index]
-                            // remote_metadata.block_size_scales[remote_layer_index][0]
-                        )
-                        assert local_kernel_block_size == remote_kernel_block_size, (
-                            "MooncakeConnector does not support different local and remote kernel block size %s | %s.",
-                            local_kernel_block_size,
-                            remote_kernel_block_size,
-                        )
                     transfer_block_ids = self._compute_group_block_ids(
                         request_id,
                         remote_tp_rank_groups,
@@ -1667,6 +1654,25 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 f"expected {sorted(expected_tp_ranks)}, got {incomplete_tp_layouts}"
             )
 
+    def _validate_kernel_block_sizes(
+        self,
+        metadata: MooncakeTransferMetadataGroups,
+        layer_pairs_by_pp_rank: dict[int, list[tuple[int, int]]],
+    ) -> None:
+        """Compare physical pages after connector-specific layout checks, before caching the peer."""
+        for pp_rank, pairs in layer_pairs_by_pp_rank.items():
+            peer = metadata.metadata_by_pp_rank[pp_rank]
+            for local, remote in pairs:
+                if isinstance(self.kv_cache_specs[self.spec_indices[local]], MambaSpec):
+                    continue
+                local_size = self.layer_block_sizes[local] // self.block_size_scales[local][0]
+                remote_size = peer.layer_block_sizes[remote] // peer.block_size_scales[remote][0]
+                if local_size != remote_size:
+                    raise ValueError(
+                        f"Mooncake kernel block size mismatch for layer {self.layer_names[local]!r} "
+                        f"on producer PP rank {pp_rank}: local={local_size}, remote={remote_size}"
+                    )
+
     def _get_remote_metadata(
         self,
         remote_engine_id: str,
@@ -1702,6 +1708,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         transfer_metadata = self.decoder.decode(metadata_bytes)
         self._validate_remote_metadata(transfer_metadata, remote_engine_id)
         remote_tp_rank_groups, remote_layer_index_pairs = self._build_remote_transfer_layout(transfer_metadata)
+        self._validate_kernel_block_sizes(transfer_metadata, remote_layer_index_pairs)
         with self.remote_metadata_lock:
             self.remote_tp_rank_groups[remote_engine_id] = remote_tp_rank_groups
             self.remote_layer_index_pairs[remote_engine_id] = remote_layer_index_pairs
