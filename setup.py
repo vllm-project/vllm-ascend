@@ -20,6 +20,7 @@
 import importlib.util
 import logging
 import os
+import shlex
 import subprocess
 import sys
 from sysconfig import get_paths
@@ -318,6 +319,8 @@ class cmake_build_ext(build_ext):
         if envs.VLLM_ASCEND_ENABLE_BATCH_MEMCPY is not None:
             cmake_args += [f"-DVLLM_ASCEND_ENABLE_BATCH_MEMCPY={envs.VLLM_ASCEND_ENABLE_BATCH_MEMCPY}"]
 
+        # Allow benchmark builds to pass an explicit opt-in CMake feature flag.
+        cmake_args += shlex.split(os.environ.get("CMAKE_ARGS", ""))
         cmake_args += [ext.cmake_lists_dir]
         logging.info("cmake config command: %s", cmake_args)
         try:

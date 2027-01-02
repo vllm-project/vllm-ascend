@@ -26,6 +26,7 @@ endif()
 
 set(RUN_MODE "npu" CACHE STRING "cpu/sim/npu")
 set(SOC_VERSION ${SOC_VERSION})
+option(MOON_BENCHMARK_A5 "Build experimental Moon kernels for every Ascend 950 SKU" OFF)
 message(STATUS "Detected SOC version: ${SOC_VERSION}")
 
 if (NOT CMAKE_BUILD_TYPE)
@@ -55,8 +56,18 @@ ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/*.cpp)
 set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
+if(SOC_VERSION MATCHES "ascend910b|ascend910_93")
+    list(APPEND VLLM_ASCEND_CUSTOM_OP ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/sampling/small_k.cpp)
+endif()
 
-if(SOC_VERSION MATCHES "ascend950")
+# A2 distribution wheels target 910B1. Check the actual chip before enabling the route.
+if(SOC_VERSION MATCHES "^ascend910b[13]$|^ascend910_93")
+    set(BUILD_MOON_DEVICE ON)
+    list(APPEND VLLM_ASCEND_CUSTOM_OP ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/sampling/moon_device.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/sampling/moon_wide.cpp)
+endif()
+
+if(SOC_VERSION MATCHES "ascend950|ascend960")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 else()
     ascendc_library(vllm_ascend_kernels SHARED
@@ -113,6 +124,19 @@ set(
 )
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
+if(
+    (SOC_VERSION STREQUAL "ascend950pr_9579" OR
+     (MOON_BENCHMARK_A5 AND SOC_VERSION MATCHES "^ascend950(pr|dt)_"))
+    AND RUN_MODE STREQUAL "npu"
+)
+    include(cmake/moon_a5.cmake)
+endif()
+if(SOC_VERSION MATCHES "ascend910b|ascend910_93")
+    target_sources(vllm_ascend_C PRIVATE csrc/sampling/small_k.cpp)
+endif()
+if(BUILD_MOON_DEVICE)
+  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_MOON_DEVICE)
+endif()
 if(SOC_VERSION MATCHES "ascend910_93.*")
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)

@@ -20,6 +20,9 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_mla_prolog_head_padding.py: 70
   tests/e2e/pull_request/one_card/test_mm_encoder_attention_gqa.py: 60
   tests/e2e/pull_request/one_card/model_runner_v2/test_uva_prefix.py: 60
+  tests/e2e/pull_request/one_card/model_runner_v2/test_small_k_filter.py: 30
+  tests/e2e/pull_request/one_card/model_runner_v2/test_small_k_filter_a5.py: 30
+  tests/e2e/pull_request/one_card/model_runner_v2/test_moon_generation.py: 180
   tests/e2e/pull_request/one_card/test_kv_pool_accuracy.py: 420
   tests/e2e/pull_request/one_card/test_flash_attn_precision.py: 50
   tests/e2e/pull_request/one_card/test_swiglu_mx_quant.py: 20
@@ -60,6 +63,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/lora/test_qwen3_multi_loras.py: 170
   tests/e2e/pull_request/one_card/lora/test_qwen3_reranker_lora.py: 270
   tests/e2e/pull_request/one_card/lora/test_qwenvl_lora.py: 610
+  tests/e2e/pull_request/one_card/model_runner_v2/test_apply_top_k_top_p.py: 30
   tests/e2e/pull_request/one_card/model_runner_v2/test_preload.py: 180
   tests/e2e/pull_request/one_card/model_runner_v2/test_deepseek_v2_lite_w8a8_basic.py: 270
   tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_8b_dflash.py: 570
