@@ -37,6 +37,12 @@ class MemfabricBackend:
     def register_memory(self, ptr: int, size: int) -> int:
         return 0 if self._engine.register_memory(ptr, size) == 0 else -1
 
+    def unregister_memory(self, ptr: int) -> int:
+        unregister = getattr(self._engine, "unregister_memory", None)
+        if unregister is None:
+            return 0
+        return 0 if unregister(ptr) == 0 else -1
+
     def batch_transfer_sync_write(
         self,
         session_id: str,
@@ -226,14 +232,34 @@ class GlobalMemfabricTE:
         if len(ptrs) != len(sizes):
             raise ValueError(f"MemFabric registration pointer/size counts differ: {len(ptrs)} != {len(sizes)}")
         with self._register_buffer_lock:
-            if self._engine is None:
+            with self._engine_lock:
+                engine = self._engine
+            if engine is None:
                 raise RuntimeError("MemFabric transfer engine must be initialized")
             if self._is_buffer_registered:
                 return
-            for ptr, size in zip(ptrs, sizes):
-                ret = self._engine.register_memory(ptr, size)
-                if ret != 0:
-                    raise RuntimeError(f"MemFabric memory registration failed with ret_value={ret}")
+            registered_ptrs: list[int] = []
+            try:
+                for ptr, size in zip(ptrs, sizes):
+                    ret = engine.register_memory(ptr, size)
+                    if ret != 0:
+                        raise RuntimeError(f"MemFabric memory registration failed with ret_value={ret}")
+                    registered_ptrs.append(ptr)
+            except Exception:
+                for reg_ptr in reversed(registered_ptrs):
+                    try:
+                        unreg_ret = engine.unregister_memory(reg_ptr)
+                        if unreg_ret != 0:
+                            logger.warning(
+                                "MemFabric rollback unregister_memory failed for ptr=%#x (ret=%s)",
+                                reg_ptr,
+                                unreg_ret,
+                            )
+                    except Exception:
+                        logger.warning(
+                            "MemFabric rollback unregister_memory raised for ptr=%#x", reg_ptr, exc_info=True
+                        )
+                raise
             self._is_buffer_registered = True
 
 
