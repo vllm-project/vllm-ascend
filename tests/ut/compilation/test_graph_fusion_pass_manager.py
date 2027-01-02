@@ -7,7 +7,7 @@ import torch
 from vllm.config import VllmConfig
 
 from tests.ut.base import TestBase
-from vllm_ascend.ascend_config import AscendConfig, clear_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import AscendConfig, clear_ascend_config, get_ascend_config, init_ascend_config
 from vllm_ascend.compilation.graph_fusion_pass_manager import GraphFusionPassManager
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -16,6 +16,45 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 class TestGraphFusionPassManagerConfig(TestBase):
     def tearDown(self):
         clear_ascend_config()
+
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_configure_without_worker_or_model(self, mock_platform):
+        config = VllmConfig()
+        clear_ascend_config()
+        manager = GraphFusionPassManager()
+        manager.configure(config)
+
+        self.assertTrue(manager.ascend_compilation_config.fuse_qknorm_rope)
+        self.assertEqual(manager.passes, [])
+        with self.assertRaisesRegex(RuntimeError, "Ascend config is not initialized"):
+            get_ascend_config()
+
+    @patch(
+        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A3),
+    )
+    def test_standalone_graph_uses_breakable_default_without_compilation_config(self, mock_profile):
+        config = SimpleNamespace(additional_config={}, model_config=None)
+        for breakable in (False, True):
+            with self.subTest(breakable=breakable), patch("vllm.envs.VLLM_USE_BREAKABLE_CUDAGRAPH", breakable):
+                manager = GraphFusionPassManager()
+                manager.configure(config)
+                self.assertEqual(manager.ascend_compilation_config.enable_npugraph_ex, not breakable)
+
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_standalone_compilation_does_not_replace_worker_config(self, mock_platform):
+        worker = init_ascend_config(VllmConfig())
+        config = VllmConfig()
+        config.additional_config = {"ascend_compilation_config": {"fuse_qknorm_rope": "false"}}
+        manager = GraphFusionPassManager()
+        manager.configure(config)
+        self.assertFalse(manager.ascend_compilation_config.fuse_qknorm_rope)
+        self.assertIs(get_ascend_config(), worker)
+
+        config.additional_config = {"ascend_compilation_config": {"fuse_qknorm_rope": "invalid"}}
+        with self.assertRaisesRegex(ValueError, "fuse_qknorm_rope"):
+            manager.configure(config)
+        self.assertIs(get_ascend_config(), worker)
 
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_configure_consumes_validated_ascend_compilation_config(self, mock_platform):
@@ -27,11 +66,12 @@ class TestGraphFusionPassManagerConfig(TestBase):
                 "fuse_muls_add": "false",
             }
         }
-        init_ascend_config(vllm_config)
+        worker = init_ascend_config(vllm_config)
 
         manager = GraphFusionPassManager()
         manager.configure(vllm_config)
 
+        self.assertIs(manager.ascend_compilation_config, worker.ascend_compilation_config)
         self.assertFalse(manager.ascend_compilation_config.fuse_norm_quant)
         self.assertFalse(manager.ascend_compilation_config.fuse_qknorm_rope)
         self.assertFalse(manager.ascend_compilation_config.fuse_muls_add)

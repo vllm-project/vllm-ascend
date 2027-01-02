@@ -38,13 +38,12 @@ class TestACLGraphWrapper(TestBase):
         """Set up test fixtures"""
         super().setUp()
 
-        self.get_ascend_config_patcher = patch("vllm_ascend.compilation.acl_graph.get_ascend_config")
-        self.mock_get_ascend_config = self.get_ascend_config_patcher.start()
-        self.addCleanup(self.get_ascend_config_patcher.stop)
-        self.mock_get_ascend_config.return_value.ascend_compilation_config.enable_super_kernel = False
-
         self.exit_stack = contextlib.ExitStack()
         self.addCleanup(self.exit_stack.close)
+        self.mock_compilation_config = self.exit_stack.enter_context(
+            patch("vllm_ascend.compilation.acl_graph.get_ascend_compilation_config")
+        ).return_value
+        self.mock_compilation_config.enable_super_kernel = False
         self.mock_updatable_graph = self.exit_stack.enter_context(
             patch("vllm_ascend.compilation.acl_graph.UpdatableGraph")
         )
@@ -302,7 +301,7 @@ class TestACLGraphWrapper(TestBase):
                 mock_validate_cudagraph_capturing_enabled.reset_mock()
                 self.mock_runnable.reset_mock()
                 mock_compilation_counter.num_cudagraph_captured = 0
-                self.mock_get_ascend_config.return_value.ascend_compilation_config.enable_super_kernel = enabled
+                self.mock_compilation_config.enable_super_kernel = enabled
 
                 mock_npu_graph = MagicMock()
                 self.mock_updatable_graph.return_value = mock_npu_graph

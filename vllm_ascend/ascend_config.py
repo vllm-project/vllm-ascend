@@ -2521,3 +2521,26 @@ def get_ascend_config():
     if _ASCEND_CONFIG is None or not _is_ascend_config_initialized(_ASCEND_CONFIG):
         raise RuntimeError("Ascend config is not initialized. Please call init_ascend_config first.")
     return _ASCEND_CONFIG
+
+
+def get_ascend_compilation_config(vllm_config: VllmConfig) -> AscendCompilationConfig:
+    """Resolve compilation options without initializing or replacing a worker."""
+    if (
+        _INIT_VLLM_CONFIG is vllm_config
+        and _ASCEND_CONFIG is not None
+        and _is_ascend_config_initialized(_ASCEND_CONFIG)
+    ):
+        return _ASCEND_CONFIG.ascend_compilation_config
+
+    # Standalone compilation can run after vLLM has hashed its config. Full
+    # worker initialization would mutate those inputs and reset process caches.
+    from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+
+    additional = vllm_config.additional_config
+    options = additional.get("ascend_compilation_config", {}) if isinstance(additional, dict) else {}
+    config = TypeAdapter(AscendCompilationConfig).validate_python(options)
+    # Standalone graphs may omit compilation settings. Let vLLM resolve its environment default.
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    if config.enable_npugraph_ex and is_breakable_cudagraph_enabled(compilation_config):
+        return dataclasses.replace(config, enable_npugraph_ex=False)
+    return config

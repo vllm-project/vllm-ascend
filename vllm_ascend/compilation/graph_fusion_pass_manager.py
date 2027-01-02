@@ -50,11 +50,14 @@ class GraphFusionPassManager:
         self.passes.append(pass_)
 
     def configure(self, config: VllmConfig):
-        from vllm_ascend.ascend_config import get_ascend_config
+        from vllm_ascend.ascend_config import get_ascend_compilation_config
 
-        # Consume the recursively validated config rather than re-reading the
-        # raw additional_config dict (where e.g. "false" is truthy).
-        self.ascend_compilation_config = get_ascend_config().ascend_compilation_config
+        self.ascend_compilation_config = get_ascend_compilation_config(config)
+        # Standalone graphs need no model-specific patterns, which require
+        # model_config.dtype to construct their example inputs.
+        if config.model_config is None:
+            return
+
         profile = get_current_hardware_profile()
         if self.ascend_compilation_config.fuse_norm_quant and profile.supports(
             HardwareCapability.GRAPH_NORM_QUANT_FUSION

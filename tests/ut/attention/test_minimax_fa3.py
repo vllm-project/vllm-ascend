@@ -668,17 +668,7 @@ def test_graph_fusion_pass_registration(monkeypatch, method, enabled):
     )
     configure = next(n for n in cls.body if getattr(n, "name", None) == "configure")
     flags = NS(fuse_norm_quant=False, fuse_qknorm_rope=enabled, fuse_muls_add=False)
-    # configure() imports both get_ascend_config and is_mega_moe_supported
-    # from this stubbed module; keep the fused MC2 gate inactive so the
-    # registration under test is unaffected by the MegaMoe check (#25581).
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm_ascend.ascend_config",
-        NS(
-            get_ascend_config=lambda: NS(ascend_compilation_config=flags, enable_fused_mc2=0),
-            is_mega_moe_supported=lambda: False,
-        ),
-    )
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ascend_config", NS(get_ascend_compilation_config=lambda _: flags))
     fusion = Mock(return_value=object())
     monkeypatch.setitem(
         sys.modules, "vllm_ascend.compilation.passes.qknorm_rope_fusion_pass", NS(QKNormRopeFusionPass=fusion)
@@ -694,7 +684,7 @@ def test_graph_fusion_pass_registration(monkeypatch, method, enabled):
         ),
         namespace,
     )
-    config = NS(speculative_config=NS(use_dspark=lambda: method == "dspark") if method else None)
+    config = NS(model_config=NS(), speculative_config=NS(use_dspark=lambda: method == "dspark") if method else None)
     manager = NS(passes=[])
     namespace["configure"](manager, config)
     assert fusion.call_count == len(manager.passes) == int(enabled)
