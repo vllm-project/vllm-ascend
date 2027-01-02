@@ -1,0 +1,7 @@
+pr: 29414
+entries:
+  - category: bugfix
+    text: >-
+      Fixed HCCL hangs and NaN crashes (device error 507015) on PD-disaggregated
+      decode nodes running with `recompute_scheduler_enable: true` and DP-sharded
+      Engram tables when active and idle DP ranks coexist in the same step.

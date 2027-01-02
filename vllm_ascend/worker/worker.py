@@ -1037,9 +1037,14 @@ class NPUWorker(GPUWorker):
         if (profiler := self.profiler) is not None:  # type: ignore[has-type]
             profiler.step()
 
-        output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
-        if self.model_runner.is_pooling_model and output is None:
-            output = self.model_runner.pool()  # type: ignore
+        # Keep the current vLLM config scoped on active steps to match
+        # execute_dummy_batch; MRV2 uses upstream set_forward_context() which
+        # does not publish _current_vllm_config for helpers such as
+        # is_pd_decode_recompute_scheduler_enabled().
+        with set_current_vllm_config(self.vllm_config):
+            output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+            if self.model_runner.is_pooling_model and output is None:
+                output = self.model_runner.pool()  # type: ignore
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
             return output
 
