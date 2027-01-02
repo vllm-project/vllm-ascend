@@ -239,15 +239,16 @@ class NPUModelRunner(GPUModelRunner):
             # which torch_npu rejects during capture.
             if self.model_config.enforce_eager and offload_config.offload_backend == "prefetch":
                 set_offloader(create_offloader(offload_config))
-        # v0.36.0 builds pp_broadcast through a raw sibling process group in
-        # vllm/v1/worker/gpu/pp_utils.py, which bypasses the Ascend
-        # GroupCoordinator patch that applies the HCCL options on main. Recreate
-        # that group with the Ascend options and rebind the handler's broadcasts.
+        # Older v0.36.0 PP handlers keep a raw process group on each broadcast,
+        # which bypasses the Ascend GroupCoordinator patch for HCCL options.
+        # Recreate that group when the handler exposes it. Newer handlers resolve
+        # the patched PP group at send/recv time and have no per-broadcast group.
         if self.use_pp and vllm_version_is("0.36.0"):
             assert self.pp_handler is not None
             broadcasts = self.pp_handler.broadcasts  # type: ignore[attr-defined]
-            old_broadcast_group = next(iter(broadcasts.values())).group  # type: ignore[attr-defined]
-            if torch.distributed.get_backend(old_broadcast_group) == "hccl":
+            first_broadcast = next(iter(broadcasts.values()), None)
+            old_broadcast_group = getattr(first_broadcast, "group", None)
+            if old_broadcast_group is not None and torch.distributed.get_backend(old_broadcast_group) == "hccl":
                 broadcast_group, _ = torch.distributed.new_subgroups_by_enumeration(
                     get_pp_group().group_ranks,
                     timeout=get_distributed_timeout_or_none(),

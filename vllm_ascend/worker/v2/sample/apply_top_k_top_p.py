@@ -1,14 +1,21 @@
+from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.utils import vllm_version_is
 
-if TYPE_CHECKING or not vllm_version_is("0.36.0"):
-    # The GPU sample module moved between the v0.36.0 and vLLM main lanes;
-    # v0.36.0 still imports the sampler from vllm.v1.sample.ops.
+
+def _has_v1_sample_ops() -> bool:
+    try:
+        return find_spec("vllm.v1.sample.ops.topk_topp_sampler") is not None
+    except ModuleNotFoundError:
+        return False
+
+
+if TYPE_CHECKING or not _has_v1_sample_ops():
+    # The sampler module path can move independently of the package version.
     from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p_pytorch
 else:
     from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch

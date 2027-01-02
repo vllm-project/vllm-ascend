@@ -73,6 +73,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.FLASH_ATTN_NPU_3,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
         HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
+        HardwareCapability.QSA_TP_PREFILL_INDEXER,
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {
@@ -86,6 +87,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.KDA_PCP_PACKED_OUTPUT,
         HardwareCapability.KDA_PCP_AGMM,
         HardwareCapability.NATIVE_INT8_SPARSE,
+        HardwareCapability.QSA_TP_PREFILL_INDEXER,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
         HardwareCapability.RMS_NORM_DYNAMIC_QUANT,
@@ -326,6 +328,21 @@ def test_gdn_fixed_spec_recurrent_fallback_policy(device_type, expected_min_quer
 def test_qwen4exp_hc_gate_mix_row_block_threshold(device_type, expected_min_rows):
     profile = get_hardware_profile(device_type)
     assert profile.qwen4exp_hc_gate_mix_row_block_min_rows == expected_min_rows
+
+
+@pytest.mark.parametrize(
+    "device_type,expected_min_query_len",
+    [
+        (AscendDeviceType.A2, 6144),
+        (AscendDeviceType.A3, 4096),
+        (AscendDeviceType.A5, None),
+        (AscendDeviceType._310P, None),
+    ],
+)
+def test_qsa_prefill_query_sharding_hardware_threshold(device_type, expected_min_query_len):
+    profile = get_hardware_profile(device_type)
+    assert profile.qsa_prefill_query_sharding_min_query_len == expected_min_query_len
+    assert profile.supports(HardwareCapability.QSA_TP_PREFILL_INDEXER) is (expected_min_query_len is not None)
 
 
 @pytest.mark.parametrize(

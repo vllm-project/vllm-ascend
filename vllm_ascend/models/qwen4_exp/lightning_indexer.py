@@ -33,6 +33,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import INDEXER_MXFP4_KEY_BYTES, INDEXER_MXFP4_SCALE_BYTES
 
 from .c8_formats import QSAIndexerFormat, qsa_int8_c8_indexer_cache_views
+from .indexer_tp import TPIndexerPlan
 from .qsa_quantization import INDEXER_HEAD_DIM as _HEAD_DIM
 from .qsa_quantization import INDEXER_METADATA_FIELDS, INDEXER_MXFP4_PACKET_BYTES, indexer_quant_mode
 
@@ -310,6 +311,7 @@ def _prepare_request_batched_lightning_v2(
     quant_mode: int,
     decode_width: int,
     prequantized_qli_query: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    tp_plan: TPIndexerPlan | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -325,12 +327,20 @@ def _prepare_request_batched_lightning_v2(
     if quant_mode == QSAIndexerFormat.INT8_DYNAMIC.quant_mode:
         assert isinstance(compressed_key_cache, torch.Tensor)
         key_view, key_scale = qsa_int8_c8_indexer_cache_views(compressed_key_cache)
-        query_codes, query_scale, weights = (
-            prequantized_qli_query if prequantized_qli_query is not None else prepare_qli_query(query)
-        )
-        prepared_inputs = (
-            getattr(attn_metadata, "qsa_c8_qli_inputs", None) if rows == attn_metadata.num_actual_tokens else None
-        )
+        prepared_inputs = None
+        if tp_plan is not None:
+            # Q scales are independent per row and head. Quantize only the
+            # assigned rows and keep the full paged K and K scales local.
+            query = query.index_select(0, tp_plan.rows)
+            decode_width = tp_plan.max_seqlen_q
+            prepared_inputs = tp_plan.qli_inputs
+            query_codes, query_scale, weights = prepare_qli_query(query)
+        else:
+            query_codes, query_scale, weights = (
+                prequantized_qli_query if prequantized_qli_query is not None else prepare_qli_query(query)
+            )
+            if rows == attn_metadata.num_actual_tokens:
+                prepared_inputs = getattr(attn_metadata, "qsa_c8_qli_inputs", None)
         if prepared_inputs is not None:
             cu_query, compressed_lengths, residual_lengths = prepared_inputs
         else:
@@ -426,7 +436,8 @@ def qsa_select_paged_tokens_lightning_v2(
 ) -> torch.Tensor:
     """Select QSA groups with native request-batched LightningIndexerV2.
 
-    Preserve the original request batch and page table.
+    A prepared TP plan can shard pure prefill before packing. The other
+    paths preserve the original request batch and page table.
     The QSA producer must provide packed, contiguous query suffixes: local row i
     of request r has logical position seq_lens[r] - query_len[r] + i. The upstream
     QSA builder establishes this relationship. Request boundaries start at zero
@@ -484,6 +495,9 @@ def qsa_select_paged_tokens_lightning_v2(
     requests = attn_metadata.seq_lens.shape[0]
     lengths = attn_metadata.seq_lens[:requests]
     block_table = attn_metadata.block_table
+    tp_plan = getattr(attn_metadata, "qsa_tp_indexer", None) if not quant_mode or int8_quantized else None
+    if tp_plan is not None and rows != tp_plan.restore.numel():
+        tp_plan = None
     if read_block_table is not None and can_pair_mxfp4_indexer_pages(compressed_key_cache):
         keys, scales = compressed_key_cache
         states = 2 * _QLI_SMALL_PAGE_STATES
@@ -508,20 +522,24 @@ def qsa_select_paged_tokens_lightning_v2(
         quant_mode=quant_mode,
         decode_width=decode_width,
         prequantized_qli_query=prequantized_qli_query,
+        tp_plan=tp_plan,
     )
     block_topk = token_topk // compress_ratio
     ops = torch.ops.cann_ops_transformer
     metadata_op = ops.quant_lightning_indexer_metadata if quant_mode else ops.lightning_indexer_metadata
     indexer_op = ops.quant_lightning_indexer if quant_mode else ops.lightning_indexer
 
-    metadata = getattr(attn_metadata, field, None)
+    if int8_quantized and tp_plan is not None:
+        metadata = tp_plan.qli_metadata
+        block_table = tp_plan.kwargs["block_table"]
+        requests = block_table.shape[0]
+    else:
+        metadata = getattr(attn_metadata, field, None)
     prepared_rows = (
         attn_metadata.num_actual_tokens
         if int8_quantized
         else int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
     )
-    if metadata is None or rows != prepared_rows:
-        metadata = metadata_op(q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common)
     if (
         not quant_mode
         and hisparse_page_tables is not None
@@ -535,18 +553,33 @@ def qsa_select_paged_tokens_lightning_v2(
         )
     ):
         k_in, block_table = _remap_bf16_indexer_pages(k_in, block_table[:requests], hisparse_page_tables)
-    groups, _ = indexer_op(
-        q_in,
-        k_in,
-        weights,
-        *quant_args,
-        block_topk,
-        **quant_kwargs,
-        block_table=block_table[:requests],
-        metadata=metadata,
-        return_value=0,
-        **common,
-    )
+    if not quant_mode and tp_plan is not None:
+        groups = tp_plan.select_local(q_in, k_in, weights, block_topk)
+    else:
+        if metadata is None or rows != prepared_rows:
+            metadata = metadata_op(
+                q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common
+            )
+        groups, _ = indexer_op(
+            q_in,
+            k_in,
+            weights,
+            *quant_args,
+            block_topk,
+            **quant_kwargs,
+            block_table=block_table[:requests],
+            metadata=metadata,
+            return_value=0,
+            **common,
+        )
+    if tp_plan is not None:
+        groups = tp_plan.gather(groups)
+        logger.info_once(
+            "QSA %s sharded %s prefill queries across %d TP ranks.",
+            "QuantLightningIndexerV2" if int8_quantized else "LightningIndexerV2",
+            "single-request" if lengths.shape[0] == 1 else "batched",
+            tp_plan.group.world_size,
+        )
     groups = groups.squeeze(1)
     if union_only:
         if main_key is not None:

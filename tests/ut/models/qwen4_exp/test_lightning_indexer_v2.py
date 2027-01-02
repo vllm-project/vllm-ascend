@@ -366,3 +366,238 @@ def test_cross_layer_prepared_inputs_are_reused(selector, monkeypatch, fp8_quant
     # Prepared metadata/weights are reusable, but the selection output is not:
     # packing leaves row-dependent unused columns untouched.
     assert not torch.any(inputs["out"] == 123)
+
+
+def _prefill_plan(sizes, history, phases=None):
+    from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan, prepare_qsa_union_batches
+
+    offsets = torch.tensor([0, *sizes]).cumsum(0)
+    lens = torch.tensor(sizes, dtype=torch.int32) + torch.tensor(history, dtype=torch.int32)
+    table = torch.arange(len(sizes), dtype=torch.int32).view(-1, 1)
+    plan = build_qsa_request_plan(offsets, sum(sizes), torch.tensor(phases or [True] * len(sizes)))
+    return prepare_qsa_union_batches(plan, lens, table, candidate_slots=512), table
+
+
+@pytest.mark.parametrize("tp,rank", [(2, 0), (4, 3)])
+def test_int8_tp_prefill_quantizes_local_rows_and_reuses_their_schedule(selector, monkeypatch, tp, rank):
+    from tests.ut.models.qwen4_exp.test_input_adapter import AscendQwen4ExpQSAAttention
+    from vllm_ascend.models.qwen4_exp import indexer_tp, input_adapter
+
+    module, _, packing, _ = selector
+    group = SimpleNamespace(world_size=tp, rank_in_group=rank)
+    profile = SimpleNamespace(supports=lambda _: True)
+    monkeypatch.setattr(input_adapter, "get_tp_group", lambda: group)
+    monkeypatch.setattr(input_adapter, "get_ascend_config", lambda: SimpleNamespace(qsa_prefill_query_sharding=True))
+    monkeypatch.setattr(input_adapter, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(input_adapter.envs, "VLLM_BATCH_INVARIANT", False)
+    for target in (module, input_adapter):
+        monkeypatch.setattr(target, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(input_adapter, "request_batched_decode_width", module.request_batched_decode_width)
+    schedule = Mock(return_value=torch.tensor([123], dtype=torch.int32))
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", schedule, raising=False)
+
+    # Rank 3 gets no rows from the short request. At TP2 only rank 0 gets a 1025-row span.
+    sizes = [4097, 2]
+    rows = sum(sizes)
+    plan, _ = _prefill_plan(sizes, [3, 65])
+    table = torch.arange(66, dtype=torch.int32).view(2, 33)
+    cache = torch.zeros(66, 32, 1, 132, dtype=torch.int8)
+    layer = AscendQwen4ExpQSAAttention()
+    layer.indexer.qsa_indexer_format = module.QSAIndexerFormat.INT8_DYNAMIC
+    layer.indexer.compressed_key_cache.kv_cache = cache
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=rows)
+    metadata = SimpleNamespace(
+        num_actual_tokens=rows,
+        max_query_len=max(sizes),
+        block_table=table,
+        query_start_loc=torch.tensor([0, 4097, rows], dtype=torch.int32),
+        seq_lens=torch.tensor([4100, 67], dtype=torch.int32),
+        logical_positions=torch.cat((torch.arange(3, 4100), torch.arange(65, 67))),
+        token_to_req=torch.repeat_interleave(torch.arange(2), torch.tensor(sizes)),
+    )
+    other = SimpleNamespace(**vars(metadata))
+    step: dict[tuple[object, ...], object] = {}
+    for item in (metadata, other):
+        adapter._prepare_lightning(layer, item, full_graph=False, request_plan=plan, prepared_this_step=step)
+    shard = other.qsa_tp_indexer
+    assert shard is metadata.qsa_tp_indexer
+    schedule.assert_called_once()
+    args, meta = schedule.call_args
+    assert args == (4, 1, 128, 512)
+    assert meta["max_seqlen_k"] == 33 * 32
+    assert meta["quant_mode"] == 2 and meta["mask_mode"] == 3
+    assert meta["batch_size"] == (3 if tp == 2 else 2)
+    assert meta["max_seqlen_q"] == (1025 if tp == 2 else 512)
+    assert meta["cu_seqlens_q"][-1] == shard.rows.numel()
+
+    query = (torch.arange(rows) % 127).bfloat16()[:, None, None].expand(-1, 4, 128)
+    quantize = Mock(side_effect=lambda q: (q.to(torch.int8), q[:, :, 0].half(), torch.ones_like(q[:, :, 0]).half()))
+    monkeypatch.setattr(module, "prepare_qli_query", quantize)
+    local = query[shard.rows]
+    ids = local[:, :1, :1].int()
+    qli = Mock(return_value=(ids, None))
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer", qli, raising=False)
+    gathered = torch.full((shard.gather_rows * tp, 1, 1), -1, dtype=torch.int32)
+    gathered[shard.restore] = query[:, :1, :1].int()
+    gather = Mock(return_value=(gathered, None))
+    monkeypatch.setattr(indexer_tp, "all_gather_async", gather)
+    module.qsa_select_paged_tokens_lightning_v2(query, cache, other, 2048, 4)
+
+    quantize.assert_called_once()
+    torch.testing.assert_close(quantize.call_args.args[0], local)
+    (codes, key, weights, scales, key_scales, topk), kw = qli.call_args
+    torch.testing.assert_close(codes, local.to(torch.int8))
+    torch.testing.assert_close(scales, local[:, :, 0].half())
+    assert weights.shape == scales.shape and topk == 512
+    assert key.data_ptr() == cache.data_ptr() and key_scales.shape == (66, 32, 1)
+    assert kw["metadata"] is schedule.return_value
+    for name in ("cu_seqlens_q", "seqused_k", "cmp_residual_k", "max_seqlen_q", "quant_mode", "mask_mode"):
+        torch.testing.assert_close(kw[name], meta[name])
+    last = shard.rows[kw["cu_seqlens_q"][1:] - 1]
+    torch.testing.assert_close(kw["block_table"], table[metadata.token_to_req[last]])
+    torch.testing.assert_close(4 * kw["seqused_k"] + kw["cmp_residual_k"], metadata.logical_positions[last].int() + 1)
+    torch.testing.assert_close(gather.call_args.args[0], gathered.chunk(tp)[rank])
+    torch.testing.assert_close(packing.pack_qsa_group_indices_npu.call_args.args[0], query[:, 0, :1].int())
+
+    # Reusing the same metadata for mixed prefill/decode must restore full-batch tiling.
+    mixed, _ = _prefill_plan(sizes, [3, 65], [True, False])
+    adapter._prepare_lightning(layer, other, full_graph=False, request_plan=mixed, prepared_this_step=step)
+    assert other.qsa_tp_indexer is None
+    assert schedule.call_count == 2
+    torch.testing.assert_close(schedule.call_args.kwargs["cu_seqlens_q"], metadata.query_start_loc)
+    assert schedule.call_args.kwargs["max_seqlen_q"] == max(sizes)
+
+
+@pytest.mark.parametrize(
+    "sizes,history,phases",
+    [
+        ([4095], [0], [True]),
+        ([2048, 2048], [0, 0], [True, True]),
+        ([1024, 1024, 1024, 1024], [0] * 4, [True] * 4),
+        ([4096, 5], [0, -1], [True, True]),
+        ([8191, 1], [16384, 32], [True, False]),
+        ([4096], [4096], [False]),
+    ],
+)
+def test_tp_indexer_rejects_short_or_decode_batches(sizes, history, phases):
+    from vllm_ascend.models.qwen4_exp.indexer_tp import prepare_tp_indexer
+
+    plan, table = _prefill_plan(sizes, history, phases)
+    group = SimpleNamespace(world_size=4, rank_in_group=0)
+    assert prepare_tp_indexer(plan, table, sum(sizes), group, 4, 128, 512, 4) is None
+
+
+def test_tp_prefill_gate_uses_max_query_length_not_total_rows():
+    from vllm_ascend.models.qwen4_exp.indexer_tp import prepare_tp_indexer
+
+    group = SimpleNamespace(world_size=4, rank_in_group=0)
+
+    def eligible(sizes, history):
+        plan, table = _prefill_plan(sizes, history)
+        return prepare_tp_indexer(plan, table, sum(sizes), group, 4, 128, 512, 4) is not None
+
+    assert not eligible([4095], [0])
+    assert not eligible([2048, 2048], [0, 0])
+    assert not eligible([1024, 1024, 1024, 1024], [117376, 0, 0, 0])
+    assert eligible([4096], [0])
+    assert eligible([4096], [117376])
+    assert eligible([256, 4096], [16128, 0])
+
+
+def test_tp_prefill_gate_accepts_hardware_threshold_override():
+    from vllm_ascend.models.qwen4_exp.indexer_tp import prepare_tp_indexer
+
+    group = SimpleNamespace(world_size=4, rank_in_group=0)
+
+    def eligible(sizes, min_query_len):
+        plan, table = _prefill_plan(sizes, [0] * len(sizes))
+        return prepare_tp_indexer(
+            plan, table, sum(sizes), group, 4, 128, 512, 4, min_query_len=min_query_len
+        ) is not None
+
+    assert not eligible([4096], 6144)
+    assert not eligible([6143], 6144)
+    assert eligible([6144], 6144)
+    assert eligible([4096, 6144], 6144)
+
+
+@pytest.mark.parametrize("tp,heads,rows", [(1, 4, 4096), (8, 4, 8192), (4, 8, 4096), (4, 4, 4095)])
+def test_tp_indexer_rejects_unsupported_geometry(tp, heads, rows):
+    from vllm_ascend.models.qwen4_exp.indexer_tp import prepare_tp_indexer
+
+    plan, table = _prefill_plan([4096], [16384])
+    group = SimpleNamespace(world_size=tp, rank_in_group=0)
+    assert prepare_tp_indexer(plan, table, rows, group, heads, 128, 512, 4) is None
+
+
+@pytest.mark.parametrize(
+    "sizes,history,world_size",
+    [
+        ([4096], [0], 4),
+        ([4096, 1], [0, 0], 2),
+        ([256, 7168], [130816, 117376], 4),
+        ([2560, 31, 1281, 975, 4101], [4096, 117964, 16384, 0, 2], 4),
+    ],
+)
+def test_tp_indexer_restores_causal_rows_and_gathers_the_whole_batch(selector, monkeypatch, sizes, history, world_size):
+    from vllm_ascend.models.qwen4_exp import indexer_tp
+
+    module, bindings, packing, _ = selector
+    plan, table = _prefill_plan(sizes, history)
+    rows = sum(sizes)
+    ids = torch.arange(rows, dtype=torch.int32)
+    query = ids[:, None, None]
+    weights = torch.ones(rows, 4)
+    expected_req = torch.repeat_interleave(table[:, 0], torch.tensor(sizes))
+    visible = torch.cat([torch.arange(n) + start + 1 for n, start in zip(sizes, history)])
+
+    def select(q, k, w, topk, **kw):
+        assert kw.get("metadata") is None
+        # Encode the causal mask and the request's physical page in the result.
+        lengths = kw["seqused_k"] * 4 + kw["cmp_residual_k"]
+        widths = kw["cu_seqlens_q"].diff()
+        assert torch.all(widths > 0)
+        assert q.shape[0] == w.shape[0] == widths.sum()
+        ends = torch.cat([torch.arange(end - width + 1, end + 1) for end, width in zip(lengths, widths)])
+        page = torch.repeat_interleave(kw["block_table"][:, 0], widths)
+        return torch.stack((q[:, 0, 0], ends, page), dim=1).unsqueeze(1), None
+
+    bindings.lightning_indexer_v2.side_effect = select
+    packing.pack_qsa_group_indices_npu.side_effect = None
+    plans = []
+    gathered_inputs = []
+    cap = (rows + world_size - 1) // world_size
+    for rank in range(world_size):
+        group = SimpleNamespace(world_size=world_size, rank_in_group=rank)
+        tp = indexer_tp.prepare_tp_indexer(plan, table, rows, group, 4, 128, 512, 4)
+        assert tp is not None
+        assert tp.rows.dtype == tp.restore.dtype == torch.int32
+        assert tp.rows.untyped_storage().data_ptr() == tp.restore.untyped_storage().data_ptr()
+        part = tp.select_local(query, table, weights, 512)
+        assert cap - 1 <= part.shape[0] <= cap
+        gathered_inputs.append(torch.nn.functional.pad(part, (0, 0, 0, 0, 0, cap - len(part)), value=-1))
+        plans.append(tp)
+    bindings.lightning_indexer_v2_metadata.assert_not_called()
+    bindings.lightning_indexer_v2.reset_mock()
+
+    inputs = _inputs()
+    inputs.update(query=query, out=None)
+    metadata = inputs["attn_metadata"]
+    metadata.block_table = table
+    metadata.token_to_req = expected_req
+    metadata.logical_positions = visible - 1
+    metadata.seq_lens = torch.tensor(sizes, dtype=torch.int32) + torch.tensor(history, dtype=torch.int32)
+    metadata.query_start_loc = torch.tensor([0, *sizes]).cumsum(0)
+    metadata.num_actual_tokens = rows
+    for rank, tp in enumerate(plans):
+        gather = Mock(return_value=(torch.cat(gathered_inputs), None))
+        monkeypatch.setattr(indexer_tp, "all_gather_async", gather)
+        metadata.qsa_tp_indexer = tp
+        module.qsa_select_paged_tokens_lightning_v2(**inputs)
+        result = packing.pack_qsa_group_indices_npu.call_args.args[0]
+        gather.assert_called_once()
+        torch.testing.assert_close(gather.call_args.args[0], gathered_inputs[rank])
+        assert gather.call_args.kwargs["async_op"] is False
+        torch.testing.assert_close(result, torch.stack((ids, visible, expected_req), dim=1))
+    assert bindings.lightning_indexer_v2.call_count == world_size
+    bindings.lightning_indexer_v2_metadata.assert_not_called()

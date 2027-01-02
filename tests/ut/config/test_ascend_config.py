@@ -1107,6 +1107,26 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_qsa_prefill_query_sharding_defaults_off_and_parses(self, mock_fix_incompatible_config):
+        config = VllmConfig()
+        config.additional_config = {"refresh": True}
+        self.assertFalse(init_ascend_config(config).qsa_prefill_query_sharding)
+
+        config = VllmConfig()
+        config.additional_config = {"qsa_prefill_query_sharding": True, "refresh": True}
+        self.assertTrue(init_ascend_config(config).qsa_prefill_query_sharding)
+
+        config = VllmConfig()
+        config.additional_config = {"qsa_prefill_query_sharding_min_query_len": 6144, "refresh": True}
+        self.assertEqual(init_ascend_config(config).qsa_prefill_query_sharding_min_query_len, 6144)
+
+        config = VllmConfig()
+        config.additional_config = {"qsa_prefill_query_sharding_min_query_len": 0, "refresh": True}
+        with self.assertRaises(ValueError):
+            init_ascend_config(config)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_with_additional_config(self, mock_fix_incompatible_config):
         test_vllm_config = VllmConfig()
         test_vllm_config.parallel_config.enable_eplb = True
