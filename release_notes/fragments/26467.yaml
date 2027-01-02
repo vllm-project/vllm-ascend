@@ -1,0 +1,7 @@
+pr: 26467
+entries:
+  - category: performance
+    text: >-
+      Shared experts with INT8 activation and sequence parallelism now exchange INT8 activations
+      and row scales instead of BF16 activations before the gate-up projection,
+      reducing shared-expert input communication without a new setting.
