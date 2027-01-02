@@ -156,6 +156,12 @@ private:
 
     static constexpr uint32_t L1_BLOCK_SIZE = (64 * (512 + 64) * sizeof(Q_T));
     static constexpr uint32_t L1_BLOCK_OFFSET = 64 * (512 + 64); // 72K的元素个数
+    static constexpr uint32_t S512_Q_NOPE_OFF = 0;                  // 16 * 512 = 8192 elems (16 KB)
+    static constexpr uint32_t S512_Q_ROPE_OFF = 16 * 512;           // 16 * 64  = 1024 elems (2 KB)
+    static constexpr uint32_t S512_P_BASE_OFF = 16 * (512 + 64);    // 9216 elems
+    static constexpr uint32_t S512_P_STRIDE   = 16 * 512;           // 8192 elems (16 KB)
+    static constexpr uint32_t S512_KV_RING_STRIDE = 128 * 576;      // 73728 elems (144 KB: 128KB nope + 16KB rope)
+    static constexpr uint32_t S512_KROPE_IN_SLOT  = 128 * 512;      // 65536 elems
 
     static constexpr uint32_t L0A_PP_SIZE = (32 * 1024);
     static constexpr uint32_t L0B_PP_SIZE = (32 * 1024);
@@ -250,8 +256,15 @@ private:
                                                uint32_t nActCopyRowCount, uint32_t copyStartColumnCount,
                                                uint32_t copyColumnCount);
     __aicore__ inline void ComputeMm1NoRope(const RunInfo &info, const MSplitInfo mSplitInfo);
+    __aicore__ inline void ComputeMm1S512(const RunInfo &info, const MSplitInfo mSplitInfo);
+    __aicore__ inline void ComputeMm2S512(const RunInfo &info, const MSplitInfo mSplitInfo);
+    template <bool LOAD_ROPE>
+    __aicore__ inline uint32_t PrefetchS512KvSlot(uint64_t kvSlotBase, uint32_t tileIdx, uint32_t tileRows);
+    __aicore__ inline void RunS512Mmad(LocalTensor<MM_OUT_T> &cL0, LocalTensor<KV_T> &aL0, LocalTensor<KV_T> &bL0,
+                                        uint32_t m, uint32_t n, uint32_t k, bool initVal, uint8_t unitFlag);
     __aicore__ inline void LoadDataMm1A(LocalTensor<KV_T> &aL0Tensor, LocalTensor<KV_T> &aL1Tensor, uint32_t idx,
-                                        uint32_t kSplitSize, uint32_t mSize, uint32_t kSize);
+                                        uint32_t kSplitSize, uint32_t mSize, uint32_t kSize,
+                                        uint8_t enTranspose = 0);
     __aicore__ inline void LoadDataMm1B(LocalTensor<KV_T> &bL0Tensor, LocalTensor<KV_T> &bL1Tensor, uint32_t idx,
                                         uint32_t kSplitSize, uint32_t kSize, uint32_t nSize);
 };
@@ -301,9 +314,10 @@ SFAMatmulService<SFAT>::InitPageAttentionInfo(const GlobalTensor<KV_T>& kvMergeG
 
 template <typename SFAT> __aicore__ inline void SFAMatmulService<SFAT>::InitBuffers(TPipe *pipe)
 {
-    pipe->InitBuffer(bufQPL1, L1_BLOCK_SIZE * 4); // (64K + 8K) * 4
+    const bool useS512 = (TEMPLATE_MODE == V_TEMPLATE) && constInfo.enableS512Fast;
+    pipe->InitBuffer(bufQPL1, useS512 ? (64 * 1024) : (L1_BLOCK_SIZE * 4));
     l1QPTensor = bufQPL1.Get<Q_T>();
-    pipe->InitBuffer(bufKVL1, L1_BLOCK_SIZE * 3); // (64K + 8K) * 3
+    pipe->InitBuffer(bufKVL1, useS512 ? (3 * S512_KV_RING_STRIDE * sizeof(KV_T)) : (L1_BLOCK_SIZE * 3));
     l1KVTensor = bufKVL1.Get<KV_T>();
 
     // L0A
@@ -441,7 +455,8 @@ SFAMatmulService<SFAT>::CopyInMm1BRopeToL1(LocalTensor<KV_T> &bL1Tensor, const u
 template <typename SFAT>
 __aicore__ inline void SFAMatmulService<SFAT>::LoadDataMm1A(LocalTensor<KV_T> &aL0Tensor,
                                                                    LocalTensor<KV_T> &aL1Tensor, uint32_t idx,
-                                                                   uint32_t kSplitSize, uint32_t mSize, uint32_t kSize)
+                                                                   uint32_t kSplitSize, uint32_t mSize, uint32_t kSize,
+                                                                   uint8_t enTranspose)
 {
     LocalTensor<KV_T> srcTensor = aL1Tensor[mSize * kSplitSize * idx];
     LoadData3DParamsV2<KV_T> loadData3DParams;
@@ -466,7 +481,7 @@ __aicore__ inline void SFAMatmulService<SFAT>::LoadDataMm1A(LocalTensor<KV_T> &a
     loadData3DParams.filterSizeH = (1 >> 8) & 255;
     loadData3DParams.dilationFilterW = 1;
     loadData3DParams.dilationFilterH = 1;
-    loadData3DParams.enTranspose = 0;
+    loadData3DParams.enTranspose = enTranspose;
     loadData3DParams.fMatrixCtrl = 0;
     loadData3DParams.channelSize = kSize; // Cin=K
     LoadData<KV_T, LOAD3DV2_CONFIG>(aL0Tensor, srcTensor, loadData3DParams);
@@ -742,8 +757,214 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1NoRope(const RunInfo &i
 }
 
 template <typename SFAT>
+template <bool LOAD_ROPE>
+__aicore__ inline uint32_t SFAMatmulService<SFAT>::PrefetchS512KvSlot(uint64_t kvSlotBase, uint32_t tileIdx,
+                                                                       uint32_t tileRows)
+{
+    kvL1BufIter++;
+    uint32_t kb = kvL1BufIter % 3;
+    WaitFlag<HardEvent::MTE1_MTE2>(mte21KVIds[kb]);
+    LocalTensor<KV_T> dstNope = l1KVTensor[kb * S512_KV_RING_STRIDE];
+    auto srcNope = kvMergeGm_[kvSlotBase + tileIdx * N_SPLIT_SIZE * 512];
+    CopyGmToL1(dstNope, srcNope, tileRows, 512, 512);
+    if constexpr (LOAD_ROPE) {
+        LocalTensor<KV_T> dstRope = l1KVTensor[kb * S512_KV_RING_STRIDE + S512_KROPE_IN_SLOT];
+        auto srcRope = kvMergeGm_[kvSlotBase + N_WORKSPACE_SIZE * 512 + tileIdx * N_SPLIT_SIZE * 64];
+        CopyGmToL1(dstRope, srcRope, tileRows, 64, 64);
+    }
+    SetFlag<HardEvent::MTE2_MTE1>(mte21KVIds[kb]);
+    return kb;
+}
+
+template <typename SFAT>
+__aicore__ inline void SFAMatmulService<SFAT>::RunS512Mmad(LocalTensor<MM_OUT_T> &cL0,
+                                                            LocalTensor<KV_T> &aL0, LocalTensor<KV_T> &bL0,
+                                                            uint32_t m, uint32_t n, uint32_t k,
+                                                            bool initVal, uint8_t unitFlag)
+{
+    const uint32_t ev = Mte1MmABEventId(abL0BufIter % 2);
+    SetFlag<HardEvent::MTE1_M>(ev);
+    WaitFlag<HardEvent::MTE1_M>(ev);
+
+    MmadParams mmadParams;
+    mmadParams.m = m;
+    mmadParams.n = n;
+    mmadParams.k = k;
+    mmadParams.cmatrixInitVal = initVal;
+    mmadParams.cmatrixSource = false;
+    mmadParams.unitFlag = unitFlag;
+    Mmad(cL0, aL0, bL0, mmadParams);
+    if ((m / 16) * (n / 16) < 10) {
+        PipeBarrier<PIPE_M>();
+    }
+    SetFlag<HardEvent::M_MTE1>(ev);
+    abL0BufIter++;
+}
+
+template <typename SFAT>
+__aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1S512(const RunInfo &info, const MSplitInfo mSplitInfo)
+{
+    uint32_t mSize = mSplitInfo.nBufferDealM;
+    uint32_t mSizeAlign = SFAAlign(mSize, 16U);
+    uint32_t nSize = info.actualSingleProcessSInnerSize;
+    if (unlikely(nSize == 0) && info.isFirstSInnerLoop && info.isLastS2Loop) {
+        return;
+    }
+
+    LocalTensor<Q_T> qNopeL1 = l1QPTensor[S512_Q_NOPE_OFF];
+    LocalTensor<Q_T> qRopeL1 = l1QPTensor[S512_Q_ROPE_OFF];
+
+    if (info.isFirstSInnerLoop) {
+        WaitFlag<HardEvent::MTE1_MTE2>(L1_EVENT0);
+        CopyInMm1AToL1(qNopeL1, info, mSplitInfo.nBufferStartM, mSize, 512, 0);
+        CopyInMm1ARopeToL1(qRopeL1, info, mSplitInfo.nBufferStartM, mSize);
+        SetFlag<HardEvent::MTE2_MTE1>(L1_EVENT0);
+        WaitFlag<HardEvent::MTE2_MTE1>(L1_EVENT0);
+    }
+
+    if (unlikely(nSize == 0)) {
+        if (info.isLastS2Loop) {
+            SetFlag<HardEvent::MTE1_MTE2>(L1_EVENT0);
+        }
+        return;
+    }
+    uint32_t nL1Loops = (nSize + N_SPLIT_SIZE - 1) / N_SPLIT_SIZE;
+    uint64_t kvSlotBase = (info.loop % 4) * N_WORKSPACE_SIZE * 576;
+    uint32_t kb = PrefetchS512KvSlot<true>(kvSlotBase, 0, (nL1Loops == 1) ? nSize : N_SPLIT_SIZE);
+
+    for (uint32_t nL1 = 0; nL1 < nL1Loops; nL1++) {
+        uint32_t nL1Size = (nL1 == nL1Loops - 1) ? (nSize - nL1 * N_SPLIT_SIZE) : N_SPLIT_SIZE;
+        uint32_t nL1SizeAlign = SFAAlign(nL1Size, 16U);
+        uint32_t nextKb = 0;
+        if (nL1 + 1 < nL1Loops) {
+            uint32_t nt = nL1 + 1;
+            uint32_t tSize = (nt == nL1Loops - 1) ? (nSize - nt * N_SPLIT_SIZE) : N_SPLIT_SIZE;
+            nextKb = PrefetchS512KvSlot<true>(kvSlotBase, nt, tSize);
+        }
+        LocalTensor<KV_T> kvNopeL1 = l1KVTensor[kb * S512_KV_RING_STRIDE];
+        LocalTensor<KV_T> kRopeL1  = l1KVTensor[kb * S512_KV_RING_STRIDE + S512_KROPE_IN_SLOT];
+        WaitFlag<HardEvent::MTE2_MTE1>(mte21KVIds[kb]);
+
+        LocalTensor<MM_OUT_T> cL0Tensor = cL0TensorPingPong[(cL0BufIter % 2) * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
+
+        for (uint32_t kL0 = 0; kL0 < 4; kL0++) {
+            WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter % 2));
+            LocalTensor<KV_T> aL0 = aL0TensorPingPong[(abL0BufIter % 2) * (L0A_PP_SIZE / sizeof(KV_T))];
+            LocalTensor<KV_T> bL0 = bL0TensorPingPong[(abL0BufIter % 2) * (L0B_PP_SIZE / sizeof(KV_T))];
+            LoadDataMm1A(aL0, qNopeL1, kL0, 128, mSizeAlign, 128);
+            LoadDataMm1B(bL0, kvNopeL1, kL0, 128, 128, nL1SizeAlign);
+            RunS512Mmad(cL0Tensor, aL0, bL0, mSizeAlign, nL1SizeAlign, 128, kL0 == 0, 0b10);
+        }
+        {
+            WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter % 2));
+            LocalTensor<KV_T> aL0 = aL0TensorPingPong[(abL0BufIter % 2) * (L0A_PP_SIZE / sizeof(KV_T))];
+            LocalTensor<KV_T> bL0 = bL0TensorPingPong[(abL0BufIter % 2) * (L0B_PP_SIZE / sizeof(KV_T))];
+            LoadDataMm1A(aL0, qRopeL1, 0, 64, mSizeAlign, 64);
+            LoadDataMm1B(bL0, kRopeL1, 0, 64, 64, nL1SizeAlign);
+            RunS512Mmad(cL0Tensor, aL0, bL0, mSizeAlign, nL1SizeAlign, 64, false, 0b11);
+        }
+
+        SetFlag<HardEvent::MTE1_MTE2>(mte21KVIds[kb]);
+
+        FixpipeParamsV220 fixParams;
+        fixParams.nSize = nL1SizeAlign;
+        fixParams.mSize = mSizeAlign;
+        fixParams.srcStride = mSizeAlign;
+        fixParams.dstStride = info.actualSingleProcessSInnerSizeAlign;
+        fixParams.unitFlag = 0b11;
+        fixParams.ndNum = 1;
+        Fixpipe(mm1ResGm[(info.loop % constInfo.preLoadNum) * constInfo.mmResUbSize + nL1 * N_SPLIT_SIZE +
+                         mSplitInfo.nBufferStartM * info.actualSingleProcessSInnerSizeAlign],
+                cL0Tensor, fixParams);
+        cL0BufIter++;
+        kb = nextKb;
+    }
+
+    if (info.isLastS2Loop) {
+        SetFlag<HardEvent::MTE1_MTE2>(L1_EVENT0);
+    }
+}
+
+template <typename SFAT>
+__aicore__ inline void SFAMatmulService<SFAT>::ComputeMm2S512(const RunInfo &info, const MSplitInfo mSplitInfo)
+{
+    uint32_t mSize = mSplitInfo.nBufferDealM;
+    uint32_t mSizeAlign = SFAAlign(mSize, 16U);
+    uint32_t kSize = info.actualSingleProcessSInnerSize;
+    if (unlikely(kSize == 0)) {
+        return;
+    }
+    uint32_t kTileLoops = (kSize + 127) / 128;
+
+    uint32_t pSlot = info.loop & 1U;
+    uint32_t pEv = (pSlot == 0) ? L1_EVENT1 : L1_EVENT2;
+    LocalTensor<KV_T> pL1 = l1QPTensor[S512_P_BASE_OFF + pSlot * S512_P_STRIDE];
+
+    WaitFlag<HardEvent::MTE1_MTE2>(pEv);
+    CopyInMm2AToL1(pL1, info, mSplitInfo.nBufferStartM, mSize, kSize, 0);
+    SetFlag<HardEvent::MTE2_MTE1>(pEv);
+    WaitFlag<HardEvent::MTE2_MTE1>(pEv);
+
+    uint64_t kvSlotBase = (info.loop % 4) * N_WORKSPACE_SIZE * 576;
+    uint32_t kb = PrefetchS512KvSlot<false>(kvSlotBase, 0, (kTileLoops == 1) ? kSize : 128);
+
+    for (uint32_t kTile = 0; kTile < kTileLoops; kTile++) {
+        uint32_t kTileSize = (kTile == kTileLoops - 1) ? (kSize - kTile * 128) : 128;
+        uint32_t kTileSizeAlign = SFAAlign(kTileSize, 16U);
+        uint32_t nextKb = 0;
+        if (kTile + 1 < kTileLoops) {
+            uint32_t nt = kTile + 1;
+            uint32_t tSize = (nt == kTileLoops - 1) ? (kSize - nt * 128) : 128;
+            nextKb = PrefetchS512KvSlot<false>(kvSlotBase, nt, tSize);
+        }
+        LocalTensor<KV_T> kvNopeL1 = l1KVTensor[kb * S512_KV_RING_STRIDE];
+        WaitFlag<HardEvent::MTE2_MTE1>(mte21KVIds[kb]);
+
+        for (uint32_t nL1 = 0; nL1 < 4; nL1++) {
+            LocalTensor<MM_OUT_T> cL0Tensor = cL0TensorPingPong[(cL0BufIter % 2) * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
+            WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter % 2));
+            LocalTensor<KV_T> bL0 = bL0TensorPingPong[(abL0BufIter % 2) * (L0B_PP_SIZE / sizeof(KV_T))];
+            LocalTensor<KV_T> aL0 = aL0TensorPingPong[(abL0BufIter % 2) * (L0A_PP_SIZE / sizeof(KV_T))];
+            LoadDataMm1A(bL0, kvNopeL1, nL1, 128, kTileSizeAlign, 128, 1);
+            LoadDataMm1A(aL0, pL1, kTile, 128, mSizeAlign, kTileSizeAlign);
+            RunS512Mmad(cL0Tensor, aL0, bL0, mSizeAlign, 128, kTileSize, true, 0b11);
+
+            if (kTile == 0 && nL1 == 0) {
+                CrossCoreWaitFlag(constInfo.syncV1NupdateC2);
+            }
+
+            SetAtomicAdd<MM_OUT_T>();
+            FixpipeParamsV220 fixParams;
+            fixParams.nSize = 128;
+            fixParams.mSize = mSizeAlign;
+            fixParams.srcStride = mSizeAlign;
+            fixParams.dstStride = 512;
+            fixParams.ndNum = 1;
+            fixParams.unitFlag = 0b11;
+            uint64_t mm2Offset = mSplitInfo.nBufferStartM * 512 + nL1 * 128;
+            Fixpipe(mm2ResGm[(info.bn2IdxInCurCore % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + mm2Offset],
+                    cL0Tensor, fixParams);
+            SetAtomicNone();
+
+            cL0BufIter++;
+        }
+
+        SetFlag<HardEvent::MTE1_MTE2>(mte21KVIds[kb]);
+        kb = nextKb;
+    }
+
+    SetFlag<HardEvent::MTE1_MTE2>(pEv);
+}
+
+template <typename SFAT>
 __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1(const RunInfo &info, const MSplitInfo mSplitInfo)
 {
+    if constexpr (TEMPLATE_MODE == V_TEMPLATE) {
+        if (constInfo.enableS512Fast) {
+            ComputeMm1S512(info, mSplitInfo);
+            return;
+        }
+    }
     // 最外层还需要一层m的循环
     uint32_t mSize = mSplitInfo.nBufferDealM;
     uint32_t mL1Size = M_SPLIT_SIZE;
@@ -1040,6 +1261,12 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1(const RunInfo &info, c
 template <typename SFAT>
 __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm2(const RunInfo &info, const MSplitInfo mSplitInfo)
 {
+    if constexpr (TEMPLATE_MODE == V_TEMPLATE) {
+        if (constInfo.enableS512Fast) {
+            ComputeMm2S512(info, mSplitInfo);
+            return;
+        }
+    }
     uint32_t mSize = mSplitInfo.nBufferDealM;
     uint32_t mSizeAlign = (mSize + 16 - 1) / 16;
     uint32_t mL1Loops = (mSize + M_SPLIT_SIZE - 1) / M_SPLIT_SIZE;
