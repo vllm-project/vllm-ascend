@@ -5,6 +5,8 @@
 """
 
 from contextlib import suppress
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -12,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     SupportsHMA,
     supports_hma,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import ExampleConnector
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
@@ -34,6 +37,7 @@ if TYPE_CHECKING:
         PromMetric,
         PromMetricT,
     )
+    from vllm.forward_context import ForwardContext
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
@@ -73,6 +77,33 @@ def _normalize_hisparse_metrics(data: dict[str, Any]) -> None:
         entry = data.pop(connector.__name__, None)
         if entry is not None:
             data[MooncakeConnectorV2.__name__] = entry
+
+
+def _example_kv_views(connector: ExampleConnector, name: str, cache: tuple):
+    # ExampleConnector indexes [block, head, slot, dim]. Give each component
+    # its own file and a writable view, without stacking the whole cache.
+    from vllm_ascend.attention.attention_v1 import _uses_hnd_kv_cache
+
+    hnd = _uses_hnd_kv_cache(connector._vllm_config)
+    for index, component in enumerate(cache):
+        yield f"{name}.{index}", component if hnd else component.transpose(1, 2)
+
+
+def _example_load_context(connector: ExampleConnector, context: "ForwardContext") -> "ForwardContext":
+    if not isinstance(context.attn_metadata, dict):
+        return context
+    layers = dict(context.no_compile_layers)
+    metadata = dict(context.attn_metadata)
+    for name, layer in context.no_compile_layers.items():
+        cache = getattr(layer, "kv_cache", None)
+        if isinstance(cache, tuple):
+            del layers[name]
+            if name not in metadata:
+                continue
+            for key, view in _example_kv_views(connector, name, cache):
+                layers[key] = SimpleNamespace(kv_cache=view)
+                metadata[key] = metadata[name]
+    return replace(context, no_compile_layers=layers, attn_metadata=metadata)
 
 
 class AscendMultiConnector(MultiConnector, SupportsHMA):
@@ -424,6 +455,15 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
     def finish_mamba_state_copy(self) -> None:
         self._mamba_state = None
 
+    def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
+        for connector in self._connectors:
+            context = (
+                _example_load_context(connector, forward_context)
+                if isinstance(connector, ExampleConnector)
+                else forward_context
+            )
+            connector.start_load_kv(context, **kwargs)
+
     def save_kv_layer(
         self,
         layer_name: str,
@@ -436,7 +476,11 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             connector.save_kv_layer(layer_name, kv_layer, attn_metadata, **kwargs)
         # Phase 2: siblings may now publish work that can enable slot reuse.
         for connector in self._non_slot_release_connectors:
-            connector.save_kv_layer(layer_name, kv_layer, attn_metadata, **kwargs)
+            if isinstance(kv_layer, tuple) and isinstance(connector, ExampleConnector):
+                for name, view in _example_kv_views(connector, layer_name, kv_layer):
+                    connector.save_kv_layer(name, view, attn_metadata, **kwargs)
+            else:
+                connector.save_kv_layer(layer_name, kv_layer, attn_metadata, **kwargs)
 
     def on_kv_cache_written(self, layer_name: str = "") -> None:
         # Phase 1: providers close their gates at the earliest cache-write hook.
