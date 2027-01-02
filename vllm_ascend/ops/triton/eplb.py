@@ -197,3 +197,186 @@ def record_expert_tokens_triton(
         group_list_type=group_list_type,
         BLOCK_SIZE=block_size,
     )
+
+
+@triton.jit
+def _batched_record_and_clear_kernel(
+    slab_ptr,
+    load_ptr,
+    flag_ptr,
+    num_layers,
+    num_local_experts,
+    load_stride_l,
+    local_expert_start,
+    IS_1D_LOAD: tl.constexpr,
+    LOAD_IS_I64: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+):
+    """Accumulate all MoE layers from a slab into expert_load_pass and zero the slab."""
+    layer_idx = tl.program_id(0).to(tl.int64)
+    if layer_idx >= num_layers:
+        return
+    offs = tl.arange(0, BLOCK_E).to(tl.int64)
+    mask = offs < num_local_experts
+    slab_offs = layer_idx * num_local_experts + offs
+    flag = tl.load(flag_ptr)
+    vals = tl.load(slab_ptr + slab_offs, mask=mask, other=0)
+    if flag != 0:
+        vals_acc = vals.to(tl.int64) if LOAD_IS_I64 else vals.to(tl.int32)
+        if IS_1D_LOAD:
+            tl.atomic_add(load_ptr + local_expert_start + offs, vals_acc, mask=mask)
+        else:
+            dst_offs = layer_idx * load_stride_l + local_expert_start + offs
+            prev = tl.load(load_ptr + dst_offs, mask=mask, other=0)
+            tl.store(load_ptr + dst_offs, prev + vals_acc, mask=mask)
+    tl.store(slab_ptr + slab_offs, tl.zeros((BLOCK_E,), dtype=vals.dtype), mask=mask)
+
+
+def batched_record_and_clear_triton(
+    slab: torch.Tensor,
+    expert_load_pass: torch.Tensor,
+    record_enabled: torch.Tensor | bool | int = True,
+    *,
+    local_expert_start: int = 0,
+) -> None:
+    """Accumulate all layers from ``slab`` into ``expert_load_pass`` and clear ``slab``."""
+    if slab.ndim != 2:
+        raise ValueError("slab must have shape [num_layers, num_local_experts]")
+    if not slab.is_contiguous():
+        raise ValueError("slab must be contiguous")
+    layers, experts = map(int, slab.shape)
+    if expert_load_pass.ndim not in (1, 2):
+        raise ValueError("expert_load_pass must be rank 1 or 2")
+    if expert_load_pass.ndim == 2 and int(expert_load_pass.shape[0]) != layers:
+        raise ValueError("rank-2 expert_load_pass must match slab layers")
+    if local_expert_start < 0 or local_expert_start + experts > int(expert_load_pass.shape[-1]):
+        raise ValueError("local_expert_start and slab width exceed expert_load_pass")
+    if layers == 0 or experts == 0:
+        return
+
+    if slab.device.type != "npu":
+        if isinstance(record_enabled, (bool, int)):
+            flags = torch.full((layers,), bool(record_enabled), dtype=torch.bool, device=slab.device)
+        else:
+            flags = record_enabled.reshape(-1).to(dtype=torch.bool, device=slab.device)
+            if flags.numel() == 1:
+                flags = flags.expand(layers)
+            elif flags.numel() != layers:
+                raise ValueError("record_enabled must be scalar or [num_layers]")
+        if bool(flags.any().item()):
+            if expert_load_pass.ndim == 1:
+                expert_load_pass[local_expert_start : local_expert_start + experts].add_(
+                    slab[flags].to(dtype=expert_load_pass.dtype).sum(dim=0)
+                )
+            else:
+                expert_load_pass[:, local_expert_start : local_expert_start + experts].add_(
+                    slab.to(dtype=expert_load_pass.dtype) * flags[:, None]
+                )
+        slab.zero_()
+        return
+
+    if isinstance(record_enabled, (bool, int)):
+        flag_t = torch.tensor([int(bool(record_enabled))], dtype=torch.uint8, device=slab.device)
+    else:
+        flag_t = record_enabled.reshape(-1)
+        if flag_t.numel() != 1:
+            raise ValueError("record_enabled must be scalar on NPU")
+        if flag_t.dtype == torch.bool:
+            flag_t = flag_t.view(torch.uint8)
+    block_e = max(32, triton.next_power_of_2(experts))
+    _batched_record_and_clear_kernel[(layers,)](
+        slab,
+        expert_load_pass,
+        flag_t,
+        layers,
+        experts,
+        0 if expert_load_pass.ndim == 1 else int(expert_load_pass.stride(0)),
+        int(local_expert_start),
+        IS_1D_LOAD=expert_load_pass.ndim == 1,
+        LOAD_IS_I64=expert_load_pass.dtype == torch.int64,
+        BLOCK_E=block_e,
+        multibuffer=True,
+    )
+
+
+@triton.jit(do_not_specialize=("num_layers", "experts_per_rank"))
+def _fused_eplb_load_stats_and_zero_kernel(
+    expert_load_ptr,
+    out_tokens_ptr,
+    num_layers,
+    experts_per_rank,
+    EP_SIZE: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    L_BLK: tl.constexpr,
+    ZERO_LOAD: tl.constexpr,
+):
+    """Compute [avg_tokens, max_tokens] (float32[2]) in one launch with optional zeroing."""
+    offs_l = tl.arange(0, L_BLK)[:, None, None]
+    offs_r = tl.arange(0, EP_SIZE)[None, :, None]
+    offs_e = tl.arange(0, BLOCK_E)[None, None, :]
+    layer_stride = (EP_SIZE * experts_per_rank).to(tl.int64)
+    inv_ep = 1.0 / EP_SIZE
+    avg_total = tl.full((), 0.0, tl.float32)
+    max_total = tl.full((), 0.0, tl.float32)
+    for l0 in range(0, num_layers, L_BLK):
+        ls = l0 + offs_l
+        mask = (ls < num_layers) & (offs_e < experts_per_rank)
+        idx = ls.to(tl.int64) * layer_stride + (offs_r * experts_per_rank + offs_e).to(tl.int64)
+        vals = tl.load(expert_load_ptr + idx, mask=mask, other=0)
+        if ZERO_LOAD:
+            tl.store(expert_load_ptr + idx, tl.zeros([L_BLK, EP_SIZE, BLOCK_E], dtype=tl.int32), mask=mask)
+        r_sums = tl.sum(vals.to(tl.float32), axis=2)
+        l_valid = (l0 + tl.arange(0, L_BLK)) < num_layers
+        l_avg = tl.where(l_valid, tl.sum(r_sums, axis=1) * inv_ep, 0.0)
+        l_max = tl.where(l_valid, tl.max(r_sums, axis=1), 0.0)
+        avg_total = avg_total + tl.sum(l_avg, axis=0)
+        max_total = max_total + tl.sum(l_max, axis=0)
+    tl.store(out_tokens_ptr, avg_total)
+    tl.store(out_tokens_ptr + 1, max_total)
+
+
+def fused_eplb_load_stats_and_zero_triton(
+    expert_load_pass: torch.Tensor,
+    ep_size: int,
+    *,
+    zero_after: bool = False,
+) -> torch.Tensor:
+    """Compute [avg_tokens, max_tokens] (float32[2]) in one launch, optionally zeroing input."""
+    if expert_load_pass.ndim != 2:
+        raise ValueError(f"Expected 2D expert_load_pass, got {tuple(expert_load_pass.shape)}")
+    num_layers, num_phys = int(expert_load_pass.shape[0]), int(expert_load_pass.shape[1])
+    if ep_size <= 0 or num_phys % ep_size != 0:
+        raise ValueError(f"num_phys ({num_phys}) must be divisible by ep_size ({ep_size})")
+    experts_per_rank = num_phys // ep_size
+    ep_pow2 = ep_size > 0 and (ep_size & (ep_size - 1)) == 0
+    if (
+        expert_load_pass.device.type != "npu"
+        or not expert_load_pass.is_contiguous()
+        or expert_load_pass.dtype != torch.int32
+        or not ep_pow2
+        or ep_size > 64
+        or experts_per_rank > 1024
+    ):
+        num_tokens_per_rank = expert_load_pass.reshape(num_layers, ep_size, -1).sum(dim=-1).float()
+        tokens = torch.stack([num_tokens_per_rank.mean(dim=1).sum(), num_tokens_per_rank.max(dim=1).values.sum()])
+        if zero_after:
+            expert_load_pass.zero_()
+        return tokens
+    out = torch.empty((2,), dtype=torch.float32, device=expert_load_pass.device)
+    if num_layers == 0:
+        out.zero_()
+        return out
+    block_e = triton.next_power_of_2(max(experts_per_rank, 16))
+    # Keep 3D UB tile <= 64 KiB (16384 int32 elements).
+    l_blk = 16 if (ep_size * block_e <= 1024) else (4 if (ep_size * block_e <= 4096) else 1)
+    _fused_eplb_load_stats_and_zero_kernel[(1,)](
+        expert_load_pass,
+        out,
+        num_layers,
+        experts_per_rank,
+        EP_SIZE=int(ep_size),
+        BLOCK_E=int(block_e),
+        L_BLK=int(l_blk),
+        ZERO_LOAD=bool(zero_after),
+    )
+    return out

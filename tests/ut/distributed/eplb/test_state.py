@@ -168,6 +168,26 @@ def test_layer_state_builds_routing_table_and_preserves_captured_tensor(
     torch.testing.assert_close(captured_routing_table, new_routing_table)
 
 
+def test_flush_recv_stats_slab_accumulates_and_clears():
+    layer_state = AscendEplbLayerState()
+    layer_state.local_expert_start = 2
+    layer_state.local_expert_count = 2
+    slab = torch.tensor([[3, 4], [5, 6]], dtype=torch.int32)
+    load_pass = torch.zeros((2, 4), dtype=torch.int32)
+    model_state = SimpleNamespace(
+        model=SimpleNamespace(moe_layers=[SimpleNamespace(eplb_state=layer_state)]),
+        recv_stats_slab=slab,
+        expert_load_pass=load_pass,
+    )
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.model_states = {"model": model_state}
+    state.should_record_tensor = torch.tensor(True)
+
+    assert state.flush_recv_stats_slab() == 1
+    torch.testing.assert_close(load_pass, torch.tensor([[0, 0, 3, 4], [0, 0, 5, 6]], dtype=torch.int32))
+    assert int(slab.sum().item()) == 0
+
+
 def test_a5_common_table_refreshes_in_place_and_invalidates_only_changed_layout(monkeypatch):
     monkeypatch.setattr(eplb_state, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     monkeypatch.setattr(eplb_state, "get_ep_group", lambda: SimpleNamespace(rank_in_group=1, world_size=2))

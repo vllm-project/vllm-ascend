@@ -1,0 +1,7 @@
+pr: 28975
+entries:
+  - category: performance
+    text: >-
+      EPLB adds fused Triton kernels for batched cross-layer load recording and
+      balancedness statistics reduction on NPU, reducing per-step kernel launch
+      overhead when balancedness logging or slab-based load recording is used.

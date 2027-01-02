@@ -700,6 +700,35 @@ class AscendEplbState(_eplb_state.EplbState):
         )
         return PreparedLoadStats(logical_values[..., :-1], physical_stats.sample_counts)
 
+    def flush_recv_stats_slab(self) -> int:
+        """Accumulate all layer rows from ``recv_stats_slab`` and clear it in one launch."""
+        from vllm_ascend.ops.triton.eplb import batched_record_and_clear_triton
+
+        launches = 0
+        for model_state in self.model_states.values():
+            slab = getattr(model_state, "recv_stats_slab", None)
+            load_pass = getattr(model_state, "expert_load_pass", None)
+            if slab is None or load_pass is None:
+                continue
+            layer_state = next(
+                (
+                    getattr(layer, "eplb_state", None)
+                    for layer in getattr(model_state.model, "moe_layers", ())
+                    if isinstance(getattr(layer, "eplb_state", None), AscendEplbLayerState)
+                ),
+                None,
+            )
+            if layer_state is None:
+                continue
+            batched_record_and_clear_triton(
+                slab,
+                load_pass,
+                self.should_record_tensor if self.should_record_tensor is not None else True,
+                local_expert_start=int(layer_state.local_expert_start),
+            )
+            launches += 1
+        return launches
+
     def step(
         self,
         is_dummy: bool = False,
@@ -757,11 +786,112 @@ class AscendEplbState(_eplb_state.EplbState):
                         self._load_stats_window_start_index + 1
                     ) % self.expert_load_window_size
                 self._load_stats_window_write_index = (index + 1) % self.expert_load_window_size
+        log_interval = getattr(
+            getattr(getattr(self, "parallel_config", None), "eplb_config", None),
+            "log_balancedness_interval",
+            0,
+        )
+        use_fused_log_stats = (
+            log_stats
+            and not is_profile
+            and log_interval > 0
+            and (self.expert_rearrangement_step % log_interval == 0)
+            and any(
+                getattr(getattr(ms, "expert_load_pass", None), "device", None) is not None
+                and ms.expert_load_pass.device.type == "npu"
+                for ms in self.model_states.values()
+            )
+        )
+        if use_fused_log_stats:
+            self._step_with_fused_balancedness_stats(is_dummy=is_dummy, log_stats=log_stats)
+            return
         super().step(
             is_dummy=is_dummy,
             is_profile=is_profile,
             log_stats=log_stats,
         )
+
+    def _step_with_fused_balancedness_stats(
+        self,
+        *,
+        is_dummy: bool,
+        log_stats: bool,
+    ) -> None:
+        """Run upstream EplbState.step() using a 1-launch Triton balancedness reduction."""
+        from vllm_ascend.ops.triton.eplb import fused_eplb_load_stats_and_zero_triton
+
+        ep_group = get_ep_group().device_group
+        if is_dummy:
+            for eplb_model_state in self.model_states.values():
+                eplb_model_state.expert_load_pass.zero_()
+
+        rebalance = self.parallel_config.eplb_config.rebalance
+        self._maybe_log_balancedness()
+        expert_load_pass_list = self._sync_load_pass()
+        ep_group = get_ep_group().device_group
+        if ep_group.rank() == 0:
+            in_progress = self._async_rearrangement_in_progress()
+            steps_left = self.expert_rearrangement_step_interval - self.expert_rearrangement_step
+            stats: list[tuple[str, str, torch.Tensor]] = []
+            for expert_load_pass, eplb_model_state in zip(expert_load_pass_list, self.model_states.values()):
+                tokens = fused_eplb_load_stats_and_zero_triton(expert_load_pass, ep_group.size(), zero_after=False)
+                if in_progress:
+                    rearrangement_status = (
+                        "async rearrangement in progress: "
+                        f"{eplb_model_state.num_committed_layers}/"
+                        f"{eplb_model_state.model.num_moe_layers} "
+                        "layers committed"
+                    )
+                elif not rebalance:
+                    rearrangement_status = "static placement"
+                else:
+                    rearrangement_status = f"steps until the next rearrangement: {steps_left}"
+                stats.append(
+                    (
+                        eplb_model_state.model_name,
+                        rearrangement_status,
+                        tokens.to("cpu", non_blocking=True),
+                    )
+                )
+            copied = torch.Event()
+            copied.record()
+            self._pending_balancedness.append((self.expert_rearrangement_step, copied, stats))
+
+        if not is_dummy:
+            should_record = self._should_record_current_step(log_stats=log_stats)
+            for eplb_model_state in self.model_states.values():
+                if should_record:
+                    eplb_model_state.expert_load_window[self.expert_load_window_step].copy_(
+                        eplb_model_state.expert_load_pass
+                    )
+                    eplb_model_state.expert_load_pass.zero_()
+            if should_record:
+                if hasattr(self, "expert_load_window_has_prefill"):
+                    self.expert_load_window_has_prefill[self.expert_load_window_step] = getattr(
+                        self, "step_has_prefill", False
+                    )
+                self.expert_load_window_step += 1
+                if self.expert_load_window_step >= self.expert_load_window_size:
+                    self.expert_load_window_step = 0
+
+        self.expert_rearrangement_step += 1
+        if self.is_async:
+            for eplb_model_state in self.model_states.values():
+                if eplb_model_state.rebalanced and self._all_ranks_result_ready(eplb_model_state):
+                    eplb_model_state._move_to_workspace(ep_rank=ep_group.rank())
+                    if not self._async_rearrangement_in_progress():
+                        self.expert_rearrangement_step = 0
+
+        if rebalance and self.expert_rearrangement_step >= self.expert_rearrangement_step_interval:
+            if self._async_rearrangement_in_progress():
+                if self.expert_rearrangement_step % self.expert_rearrangement_step_interval == 0:
+                    self._warn_async_rearrangement_in_progress()
+                self._update_layer_should_record(log_stats=log_stats)
+                return
+            self.expert_rearrangement_step = 0
+            self.rearrange()
+
+        self._update_layer_should_record(log_stats=log_stats)
 
     def _sync_load_pass(self, *args: Any, **kwargs: Any) -> list[torch.Tensor]:
         """Observability hook point; upstream owns the behaviour.
