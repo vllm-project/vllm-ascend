@@ -850,9 +850,206 @@ private:
         PublishCounts(batch, safeStart, safeEnd, 0, 0);
     }
 
+    __aicore__ inline uint32_t MergeTwoSortedDedupUb(
+        LocalTensor<int32_t> a, uint32_t lenA,
+        LocalTensor<int32_t> b, uint32_t lenB,
+        LocalTensor<int32_t> dst, uint32_t maxCap, bool &overflowed)
+    {
+        __ubuf__ int32_t *pa = (__ubuf__ int32_t *)a.GetPhyAddr();
+        __ubuf__ int32_t *pb = (__ubuf__ int32_t *)b.GetPhyAddr();
+        __ubuf__ int32_t *pd = (__ubuf__ int32_t *)dst.GetPhyAddr();
+        uint32_t ia = 0U;
+        uint32_t ib = 0U;
+        uint32_t out = 0U;
+        int32_t va = lenA > 0U ? pa[0] : INT32_MAX;
+        int32_t vb = lenB > 0U ? pb[0] : INT32_MAX;
+        int32_t last = -1;
+        while (ia < lenA && ib < lenB) {
+            int32_t v;
+            if (va < vb) {
+                v = va;
+                ++ia;
+                if (ia < lenA) {
+                    va = pa[ia];
+                }
+            } else if (vb < va) {
+                v = vb;
+                ++ib;
+                if (ib < lenB) {
+                    vb = pb[ib];
+                }
+            } else {
+                v = va;
+                ++ia;
+                ++ib;
+                if (ia < lenA) {
+                    va = pa[ia];
+                }
+                if (ib < lenB) {
+                    vb = pb[ib];
+                }
+            }
+            if (v != last) {
+                if (out == maxCap) {
+                    overflowed = true;
+                    return out;
+                }
+                pd[out++] = v;
+                last = v;
+            }
+        }
+        while (ia < lenA) {
+            const int32_t v = pa[ia++];
+            if (v != last) {
+                if (out == maxCap) {
+                    overflowed = true;
+                    return out;
+                }
+                pd[out++] = v;
+                last = v;
+            }
+        }
+        while (ib < lenB) {
+            const int32_t v = pb[ib++];
+            if (v != last) {
+                if (out == maxCap) {
+                    overflowed = true;
+                    return out;
+                }
+                pd[out++] = v;
+                last = v;
+            }
+        }
+        return out;
+    }
+
+    // Binary-tree merge of k <= 14 ascending UB slices stored in srcBuf at offsets/lengths
+    // held in metaUb ([0..15]=offs, [16..31]=lens). Uses ONLY scalar registers in inner loops
+    // (ZERO GM stack arrays). Result ends in either srcBuf (returnDstInTmp=false) or tmpBuf
+    // (returnDstInTmp=true); returns deduplicated element count.
+    __aicore__ inline uint32_t MergeManySortedUb(
+        LocalTensor<int32_t> srcBuf, LocalTensor<int32_t> tmpBuf,
+        LocalTensor<uint32_t> metaUb, uint32_t numLists,
+        uint32_t maxCap, bool &overflowed, bool &resInTmp)
+    {
+        overflowed = false;
+        resInTmp = false;
+        if (numLists == 0U) {
+            return 0U;
+        }
+        if (numLists == 1U) {
+            const uint32_t off0 = metaUb.GetValue(0U);
+            const uint32_t len0 = metaUb.GetValue(16U);
+            resInTmp = true;
+            return MergeTwoSortedDedupUb(srcBuf[off0], len0, srcBuf, 0U, tmpBuf,
+                                         maxCap, overflowed);
+        }
+        bool curInTmp = false;
+        uint32_t active = numLists;
+        while (active > 1U) {
+            LocalTensor<int32_t> inT = curInTmp ? tmpBuf : srcBuf;
+            LocalTensor<int32_t> outT = curInTmp ? srcBuf : tmpBuf;
+            uint32_t nextActive = 0U;
+            uint32_t outCursor = 0U;
+            const bool isFinalPass = (active == 2U);
+            const uint32_t passCap = isFinalPass ? maxCap : (CAPACITY * 2U);
+            for (uint32_t i = 0U; i < active; i += 2U) {
+                const uint32_t offA = metaUb.GetValue(i);
+                const uint32_t lenA = metaUb.GetValue(16U + i);
+                uint32_t mergedLen = 0U;
+                if (i + 1U < active) {
+                    const uint32_t offB = metaUb.GetValue(i + 1U);
+                    const uint32_t lenB = metaUb.GetValue(16U + i + 1U);
+                    mergedLen = MergeTwoSortedDedupUb(
+                        inT[offA], lenA, inT[offB], lenB, outT[outCursor],
+                        passCap - outCursor, overflowed);
+                    if (overflowed) {
+                        resInTmp = !curInTmp;
+                        return mergedLen;
+                    }
+                } else {
+                    mergedLen = MergeTwoSortedDedupUb(
+                        inT[offA], lenA, inT, 0U, outT[outCursor],
+                        passCap - outCursor, overflowed);
+                    if (overflowed) {
+                        resInTmp = !curInTmp;
+                        return mergedLen;
+                    }
+                }
+                metaUb.SetValue(32U + nextActive, outCursor);
+                metaUb.SetValue(48U + nextActive, mergedLen);
+                outCursor += mergedLen;
+                ++nextActive;
+            }
+            for (uint32_t i = 0U; i < nextActive; ++i) {
+                metaUb.SetValue(i, metaUb.GetValue(32U + i));
+                metaUb.SetValue(16U + i, metaUb.GetValue(48U + i));
+            }
+            active = nextActive;
+            curInTmp = !curInTmp;
+        }
+        resInTmp = curInTmp;
+        return metaUb.GetValue(16U);
+    }
+
+    __aicore__ inline uint32_t LoadRouteGroupUb(
+        uint32_t queryStart, uint32_t rBegin, uint32_t rCount, bool loadHits,
+        LocalTensor<int32_t> dstUb, LocalTensor<uint32_t> metaUb)
+    {
+        uint32_t cursor = 0U;
+        uint32_t listIdx = 0U;
+        for (uint32_t k = 0U; k < rCount; ++k) {
+            const uint32_t r = rBegin + k;
+            const uint32_t rMiss = metaUb.GetValue(64U + r);
+            const uint32_t segOff = loadHits ? rMiss : 0U;
+            const uint32_t segLen = loadHits ? (TOPK - rMiss) : rMiss;
+            if (segLen == 0U) {
+                continue;
+            }
+            const uint32_t alignedOff = (cursor + 7U) & ~7U;
+            DataCopyPad(
+                dstUb[alignedOff],
+                topkSourcesGm[static_cast<uint64_t>(queryStart + r) * TOPK +
+                              segOff],
+                AscendC::DataCopyExtParams{
+                    1, static_cast<uint32_t>(segLen * sizeof(int32_t)), 0, 0,
+                    0},
+                AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            metaUb.SetValue(listIdx, alignedOff);
+            metaUb.SetValue(16U + listIdx, segLen);
+            cursor = alignedOff + segLen;
+            ++listIdx;
+        }
+        if (listIdx > 0U) {
+            Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+        }
+        return listIdx;
+    }
+
+    __aicore__ inline void FlushUbToGmChunked(GlobalTensor<int32_t> dstGm,
+                                              uint64_t base,
+                                              LocalTensor<int32_t> srcUb,
+                                              uint32_t count)
+    {
+        constexpr uint32_t CHUNK = 4096U;
+        Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+        for (uint32_t off = 0U; off < count; off += CHUNK) {
+            uint32_t n = count - off;
+            if (n > CHUNK) {
+                n = CHUNK;
+            }
+            DataCopyPad(
+                dstGm[base + off], srcUb[off],
+                AscendC::DataCopyExtParams{
+                    1, static_cast<uint32_t>(n * sizeof(int32_t)), 0, 0, 0});
+        }
+        Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+    }
+
     __aicore__ inline void ProcessGenericSteady(uint32_t batch,
                                                 uint32_t queryStart,
-                                                uint32_t queryEnd)
+                                                uint32_t queryEnd,
+                                                uint32_t precomputedMissCount = 0U)
     {
         int32_t row = -1;
         uint32_t length = 0U;
@@ -865,108 +1062,758 @@ private:
         const uint64_t cacheBase = static_cast<uint64_t>(row) * sourceCapacity;
         const uint64_t missBase =
             static_cast<uint64_t>(batch) * MISS_CAPACITY;
-        // Identity-to-offload normalization is handled once by
-        // PrepareNonOffloadRows.  Steady decode must not rescan the row.
-        uint32_t missCount = 0U;
-        const bool singleRoute = queryEnd - queryStart == 1U;
-        if (singleRoute) {
-            const uint64_t topkBase = static_cast<uint64_t>(queryStart) * TOPK;
-            const int32_t routeMissValue = routeMissCountsGm.GetValue(
-                static_cast<uint64_t>(queryStart) * ROUTE_COUNT_STRIDE);
-            const uint32_t routeMiss = routeMissValue >= 0 && routeMissValue <= static_cast<int32_t>(TOPK)
-                ? static_cast<uint32_t>(routeMissValue) : 0U;
-            for (uint32_t position = 0U; position < routeMiss; ++position) {
-                const int32_t source = topkSourcesGm.GetValue(topkBase + position);
-                if (source >= 0 && static_cast<uint32_t>(source) < length &&
-                    cacheSlotsGm.GetValue(cacheBase + static_cast<uint32_t>(source)) < 0) {
-                    missSourcesGm.SetValue(missBase + missCount, source);
-                    ++missCount;
+        const uint32_t routes = queryEnd - queryStart;
+
+        constexpr uint32_t STREAM_IO_CHUNK = 4096U;
+        LocalTensor<int32_t> pairInI32 = pairInBuf.Get<int32_t>();
+        LocalTensor<int32_t> pairOutI32 = pairOutBuf.Get<int32_t>();
+        LocalTensor<int32_t> unionI32 = unionSourceBuf.Get<int32_t>();
+        LocalTensor<uint32_t> metaUb = occurrenceBuf.Get<uint32_t>();
+        // metaUb layout (all in UB, ZERO GM stack arrays):
+        //   [0..15]  scratch merge offsets
+        //   [16..31] scratch merge lengths
+        //   [32..47] next-pass offsets
+        //   [48..63] next-pass lengths
+        //   [64..79] routeMisses[0..routes-1]
+        for (uint32_t r = 0U; r < routes; ++r) {
+            const int32_t value = routeMissCountsGm.GetValue(
+                static_cast<uint64_t>(queryStart + r) * ROUTE_COUNT_STRIDE);
+            const uint32_t rm = value >= 0 && value <= static_cast<int32_t>(TOPK)
+                                    ? static_cast<uint32_t>(value)
+                                    : 0U;
+            metaUb.SetValue(64U + r, rm);
+        }
+
+        // ---------------- Phase 1: Register-only binary-tree merge -> missSourcesGm ----------------
+        uint32_t missCount = precomputedMissCount;
+        if (missCount == 0U && routes <= LOCAL_MAX_ROUTES) {
+            const uint32_t nLists =
+                LoadRouteGroupUb(queryStart, 0U, routes, false, pairInI32, metaUb);
+            bool ovf = false;
+            bool inTmp = false;
+            missCount = MergeManySortedUb(pairInI32, pairOutI32, metaUb, nLists,
+                                          CAPACITY * 2U, ovf, inTmp);
+            if (missCount > 0U) {
+                LocalTensor<int32_t> resUb = inTmp ? pairOutI32 : pairInI32;
+                FlushUbToGmChunked(missSourcesGm, missBase, resUb, missCount);
+            }
+        } else if (missCount == 0U) {
+            // Two groups of <= 7 routes each; stage Group 0 in missDestinationsGm (unused in Phase 1).
+            const uint32_t g0Lists = LoadRouteGroupUb(
+                queryStart, 0U, LOCAL_MAX_ROUTES, false, pairInI32, metaUb);
+            bool ovf0 = false;
+            bool inTmp0 = false;
+            const uint32_t n0 = MergeManySortedUb(
+                pairInI32, pairOutI32, metaUb, g0Lists, CAPACITY * 2U, ovf0,
+                inTmp0);
+            if (n0 > 0U) {
+                FlushUbToGmChunked(missDestinationsGm, missBase,
+                                   inTmp0 ? pairOutI32 : pairInI32, n0);
+            }
+
+            const uint32_t g1Lists = LoadRouteGroupUb(
+                queryStart, LOCAL_MAX_ROUTES, routes - LOCAL_MAX_ROUTES, false,
+                pairInI32, metaUb);
+            bool ovf1 = false;
+            bool inTmp1 = false;
+            const uint32_t n1 = MergeManySortedUb(
+                pairInI32, pairOutI32, metaUb, g1Lists, CAPACITY * 2U, ovf1,
+                inTmp1);
+            if (n0 == 0U) {
+                missCount = n1;
+                if (n1 > 0U) {
+                    FlushUbToGmChunked(missSourcesGm, missBase,
+                                       inTmp1 ? pairOutI32 : pairInI32, n1);
+                }
+            } else if (n1 == 0U) {
+                missCount = n0;
+                Sync<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+                for (uint32_t off = 0U; off < n0; off += STREAM_IO_CHUNK) {
+                    uint32_t n = n0 - off;
+                    if (n > STREAM_IO_CHUNK) {
+                        n = STREAM_IO_CHUNK;
+                    }
+                    DataCopyPad(
+                        unionI32, missDestinationsGm[missBase + off],
+                        AscendC::DataCopyExtParams{
+                            1, static_cast<uint32_t>(n * sizeof(int32_t)), 0, 0,
+                            0},
+                        AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    Sync<HardEvent::MTE2_MTE3>(HardEvent::MTE2_MTE3);
+                    DataCopyPad(
+                        missSourcesGm[missBase + off], unionI32,
+                        AscendC::DataCopyExtParams{
+                            1, static_cast<uint32_t>(n * sizeof(int32_t)), 0, 0,
+                            0});
+                    Sync<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+                }
+            } else {
+                // Keep Group 1 in pairOutI32; stream Group 0 from missDestinationsGm into pairInI32[0..4095];
+                // write-combine into unionI32[0..4095] -> missSourcesGm.
+                if (!inTmp1) {
+                    for (uint32_t i = 0U; i < n1; ++i) {
+                        pairOutI32.SetValue(i, pairInI32.GetValue(i));
+                    }
+                }
+                Sync<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+                uint32_t i0 = 0U;
+                uint32_t g0Start = 0U;
+                uint32_t g0End = n0 < STREAM_IO_CHUNK ? n0 : STREAM_IO_CHUNK;
+                DataCopyPad(
+                    pairInI32, missDestinationsGm[missBase],
+                    AscendC::DataCopyExtParams{
+                        1, static_cast<uint32_t>(g0End * sizeof(int32_t)), 0, 0,
+                        0},
+                    AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+
+                uint32_t i1 = 0U;
+                int32_t v0 = pairInI32.GetValue(0U);
+                int32_t v1 = pairOutI32.GetValue(0U);
+                int32_t last = -1;
+                uint32_t outPos = 0U;
+                uint32_t outGmBase = 0U;
+                while (i0 < n0 || i1 < n1) {
+                    int32_t val;
+                    bool step0 = false;
+                    bool step1 = false;
+                    if (i0 < n0 && i1 < n1) {
+                        if (v0 < v1) {
+                            val = v0;
+                            step0 = true;
+                        } else if (v1 < v0) {
+                            val = v1;
+                            step1 = true;
+                        } else {
+                            val = v0;
+                            step0 = true;
+                            step1 = true;
+                        }
+                    } else if (i0 < n0) {
+                        val = v0;
+                        step0 = true;
+                    } else {
+                        val = v1;
+                        step1 = true;
+                    }
+                    if (val != last) {
+                        last = val;
+                        unionI32.SetValue(outPos++, val);
+                        ++missCount;
+                        if (outPos == STREAM_IO_CHUNK) {
+                            Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                            DataCopyPad(
+                                missSourcesGm[missBase + outGmBase], unionI32,
+                                AscendC::DataCopyExtParams{
+                                    1,
+                                    static_cast<uint32_t>(STREAM_IO_CHUNK *
+                                                          sizeof(int32_t)),
+                                    0, 0, 0});
+                            Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+                            outGmBase += STREAM_IO_CHUNK;
+                            outPos = 0U;
+                        }
+                    }
+                    if (step0) {
+                        ++i0;
+                        if (i0 < n0) {
+                            if (i0 >= g0End) {
+                                uint32_t n = n0 - i0;
+                                if (n > STREAM_IO_CHUNK) {
+                                    n = STREAM_IO_CHUNK;
+                                }
+                                DataCopyPad(
+                                    pairInI32,
+                                    missDestinationsGm[missBase + i0],
+                                    AscendC::DataCopyExtParams{
+                                        1,
+                                        static_cast<uint32_t>(n *
+                                                              sizeof(int32_t)),
+                                        0, 0, 0},
+                                    AscendC::DataCopyPadExtParams<int32_t>{
+                                        false, 0, 0, 0});
+                                Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+                                g0Start = i0;
+                                g0End = i0 + n;
+                            }
+                            v0 = pairInI32.GetValue(i0 - g0Start);
+                        }
+                    }
+                    if (step1) {
+                        ++i1;
+                        if (i1 < n1) {
+                            v1 = pairOutI32.GetValue(i1);
+                        }
+                    }
+                }
+                if (outPos > 0U) {
+                    Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                    DataCopyPad(
+                        missSourcesGm[missBase + outGmBase], unionI32,
+                        AscendC::DataCopyExtParams{
+                            1, static_cast<uint32_t>(outPos * sizeof(int32_t)),
+                            0, 0, 0});
+                    Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
                 }
             }
+        }
+        if (missCount == 0U) {
+            PublishCounts(batch, queryStart, queryEnd, 0,
+                          ROUTE_COUNTS_FROM_WORKSPACE);
+            return;
+        }
+        Sync<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+
+        // ---------------- Phase 2a: Pre-merge HIT suffixes -> single sorted list + O(L) scan ----------------
+        // Compute total hit tokens across all routes; typically small (~1K-3K) when missCount > 8192.
+        uint32_t totalHitsAligned = 0U;
+        for (uint32_t r = 0U; r < routes; ++r) {
+            const uint32_t hLen = TOPK - metaUb.GetValue(64U + r);
+            if (hLen > 0U) {
+                totalHitsAligned = ((totalHitsAligned + 7U) & ~7U) + hLen;
+            }
+        }
+        // Fast path: merge all HIT suffixes into a single ascending list in unionI32 (<= 8192 int32s),
+        // leaving pairOutI32 100% free for Vector empty-chunk fast-skip!
+        uint32_t hitCount = 0U;
+        bool useFlatHits = false;
+        if (totalHitsAligned == 0U) {
+            useFlatHits = true;
+            hitCount = 0U;
+        } else if (totalHitsAligned <= CAPACITY * 2U) {
+            const uint32_t hLists =
+                LoadRouteGroupUb(queryStart, 0U, routes, true, pairInI32, metaUb);
+            bool hOvf = false;
+            bool hInTmp = false;
+            const uint32_t mergedH = MergeManySortedUb(
+                pairInI32, pairOutI32, metaUb, hLists, CAPACITY, hOvf, hInTmp);
+            if (!hOvf) {
+                LocalTensor<int32_t> hSrc = hInTmp ? pairOutI32 : pairInI32;
+                for (uint32_t i = 0U; i < mergedH; ++i) {
+                    unionI32.SetValue(i, hSrc.GetValue(i));
+                }
+                hitCount = mergedH;
+                useFlatHits = true;
+            }
+        }
+
+        // Phase 2a buffer layout (zero GM stack arrays):
+        //   pairInI32[0..3583]     : fallback per-route hit streaming (only if !useFlatHits)
+        //   pairInI32[4096..8191]  : cacheChunkUb (4096)
+        //   pairInI32[8192..12287] : victimSlotsUb (4096)
+        //   pairInI32[12288..16383]: missInUb (4096)
+        //   unionI32[0..8191]      : flat allHitsUb (if useFlatHits)
+        //   pairOutI32[0..16383]   : vector empty-chunk scratch
+        constexpr uint32_t STREAM_ROUTE_CHUNK = 256U;
+        LocalTensor<int32_t> routeBuf = pairInI32;
+        LocalTensor<int32_t> cacheChunkUb = pairInI32[4096U];
+        LocalTensor<int32_t> victimSlotsUb = pairInI32[8192U];
+        LocalTensor<int32_t> missInUb = pairInI32[12288U];
+        LocalTensor<int32_t> singleSlotUb = pairOutI32[16376U];
+
+        // Fallback per-route hit metadata in metaUb (UB, NOT GM stack!):
+        //   [128..143]=hitCur, [144..159]=hitBufStart, [160..175]=hitBufEnd, [176..191]=hitVal
+        int32_t nextHit = INT32_MAX;
+        uint32_t flatHitIdx = 0U;
+        if (useFlatHits) {
+            nextHit = hitCount > 0U ? unionI32.GetValue(0U) : INT32_MAX;
         } else {
-            // Every route's miss prefix is already source-ID sorted by the LI
-            // producer.  Merge those prefixes directly instead of scanning
-            // all L sources and repeatedly searching Q TopK rows.
-            uint32_t cursors[MAX_ROUTES] = {0U};
-            uint32_t routeMisses[MAX_ROUTES] = {0U};
-            const uint32_t routes = queryEnd - queryStart;
-            for (uint32_t route = 0U; route < routes; ++route) {
-                const int32_t value = routeMissCountsGm.GetValue(
-                    static_cast<uint64_t>(queryStart + route) *
-                    ROUTE_COUNT_STRIDE);
-                routeMisses[route] = value >= 0 &&
-                        value <= static_cast<int32_t>(TOPK)
-                    ? static_cast<uint32_t>(value) : 0U;
-            }
-            while (true) {
-                int32_t nextSource = INT32_MAX;
-                for (uint32_t route = 0U; route < routes; ++route) {
-                    if (cursors[route] >= routeMisses[route]) continue;
-                    const int32_t source = topkSourcesGm.GetValue(
-                        static_cast<uint64_t>(queryStart + route) * TOPK +
-                        cursors[route]);
-                    if (source < nextSource) nextSource = source;
+            for (uint32_t r = 0U; r < routes; ++r) {
+                const uint32_t hc = metaUb.GetValue(64U + r);
+                metaUb.SetValue(128U + r, hc);
+                metaUb.SetValue(144U + r, hc);
+                metaUb.SetValue(160U + r, hc);
+                metaUb.SetValue(176U + r, static_cast<uint32_t>(INT32_MAX));
+                if (hc < TOPK) {
+                    uint32_t n = TOPK - hc;
+                    if (n > STREAM_ROUTE_CHUNK) {
+                        n = STREAM_ROUTE_CHUNK;
+                    }
+                    DataCopyPad(
+                        routeBuf[r * STREAM_ROUTE_CHUNK],
+                        topkSourcesGm[static_cast<uint64_t>(queryStart + r) *
+                                          TOPK +
+                                      hc],
+                        AscendC::DataCopyExtParams{
+                            1, static_cast<uint32_t>(n * sizeof(int32_t)), 0, 0,
+                            0},
+                        AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    metaUb.SetValue(160U + r, hc + n);
                 }
-                if (nextSource == INT32_MAX) break;
-                missSourcesGm.SetValue(missBase + missCount, nextSource);
-                ++missCount;
-                for (uint32_t route = 0U; route < routes; ++route) {
-                    while (cursors[route] < routeMisses[route] &&
-                           topkSourcesGm.GetValue(
-                               static_cast<uint64_t>(queryStart + route) *
-                                   TOPK + cursors[route]) == nextSource) {
-                        ++cursors[route];
+            }
+        }
+        uint32_t missGuardCur = 0U;
+        uint32_t missGuardStart = 0U;
+        uint32_t missGuardEnd =
+            missCount < STREAM_IO_CHUNK ? missCount : STREAM_IO_CHUNK;
+        DataCopyPad(
+            missInUb, missSourcesGm[missBase],
+            AscendC::DataCopyExtParams{
+                1, static_cast<uint32_t>(missGuardEnd * sizeof(int32_t)), 0, 0,
+                0},
+            AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+        if (!useFlatHits) {
+            for (uint32_t r = 0U; r < routes; ++r) {
+                if (metaUb.GetValue(128U + r) < metaUb.GetValue(160U + r)) {
+                    const int32_t hv =
+                        routeBuf.GetValue(r * STREAM_ROUTE_CHUNK);
+                    metaUb.SetValue(176U + r, static_cast<uint32_t>(hv));
+                    if (hv < nextHit) {
+                        nextHit = hv;
                     }
                 }
             }
         }
+        int32_t nextMiss = missInUb.GetValue(0U);
+
+        LocalTensor<uint32_t> vecSign = pairOutI32.ReinterpretCast<uint32_t>();
+        LocalTensor<float> vecSignF =
+            pairOutI32[4096U].ReinterpretCast<float>();
+        LocalTensor<float> vecWork =
+            pairOutI32[8192U].ReinterpretCast<float>();
+        LocalTensor<float> vecMinOut =
+            pairOutI32[12288U].ReinterpretCast<float>();
+
         uint32_t victim = 0U;
-        uint32_t missPosition = 0U;
-        const int32_t singleMissValue = routeMissCountsGm.GetValue(
-            static_cast<uint64_t>(queryStart) * ROUTE_COUNT_STRIDE);
-        const uint32_t singleMissCount = singleMissValue >= 0 && singleMissValue <= static_cast<int32_t>(TOPK)
-            ? static_cast<uint32_t>(singleMissValue) : 0U;
-        uint32_t hitPosition = singleMissCount;
-        const uint64_t singleTopkBase = static_cast<uint64_t>(queryStart) * TOPK;
-        for (uint32_t source = 0U; source < length && victim < missCount; ++source) {
-            const int32_t slot = cacheSlotsGm.GetValue(cacheBase + source);
-            bool selected = false;
-            if (singleRoute) {
-                while (missPosition < singleMissCount &&
-                       topkSourcesGm.GetValue(singleTopkBase + missPosition) <
-                           static_cast<int32_t>(source)) ++missPosition;
-                while (hitPosition < TOPK &&
-                       topkSourcesGm.GetValue(singleTopkBase + hitPosition) <
-                           static_cast<int32_t>(source)) ++hitPosition;
-                selected = (missPosition < singleMissCount &&
-                    topkSourcesGm.GetValue(singleTopkBase + missPosition) == static_cast<int32_t>(source)) ||
-                    (hitPosition < TOPK &&
-                     topkSourcesGm.GetValue(singleTopkBase + hitPosition) == static_cast<int32_t>(source));
-            } else {
-                selected = TopkContains(queryStart, queryEnd,
-                                        static_cast<int32_t>(source));
+        uint32_t vBufPos = 0U;
+        uint32_t vGmBase = 0U;
+        for (uint32_t chunkStart = 0U;
+             chunkStart < length && victim < missCount;
+             chunkStart += STREAM_IO_CHUNK) {
+            uint32_t chunkLen = length - chunkStart;
+            if (chunkLen > STREAM_IO_CHUNK) {
+                chunkLen = STREAM_IO_CHUNK;
             }
-            if (slot < 0 || selected) continue;
-            const int32_t incoming = missSourcesGm.GetValue(missBase + victim);
-            cacheSlotsGm.SetValue(cacheBase + source, INVALID_CACHE_SLOT);
-            cacheSlotsGm.SetValue(cacheBase + static_cast<uint32_t>(incoming), slot);
-            missDestinationsGm.SetValue(missBase + victim, slot);
-            ++victim;
+            DataCopyPad(
+                cacheChunkUb, cacheSlotsGm[cacheBase + chunkStart],
+                AscendC::DataCopyExtParams{
+                    1, static_cast<uint32_t>(chunkLen * sizeof(int32_t)), 0, 0,
+                    0},
+                AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+
+            if (chunkLen >= 64U && (chunkLen & 7U) == 0U) {
+                Sync<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+                ShiftRight(vecSign, cacheChunkUb.ReinterpretCast<uint32_t>(),
+                           31U, chunkLen);
+                PipeBarrier<PIPE_V>();
+                Cast(vecSignF, vecSign.ReinterpretCast<int32_t>(),
+                     RoundMode::CAST_NONE, chunkLen);
+                PipeBarrier<PIPE_V>();
+                ReduceMin<float>(vecMinOut, vecSignF, vecWork, chunkLen, false);
+                Sync<HardEvent::V_S>(HardEvent::V_S);
+                if (vecMinOut.GetValue(0U) > 0.5F) {
+                    continue;
+                }
+            } else {
+                Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+            }
+
+            bool dirty = false;
+            __ubuf__ int32_t *pCache = (__ubuf__ int32_t *)cacheChunkUb.GetPhyAddr();
+            __ubuf__ int32_t *pHits = (__ubuf__ int32_t *)unionI32.GetPhyAddr();
+            __ubuf__ int32_t *pVictims = (__ubuf__ int32_t *)victimSlotsUb.GetPhyAddr();
+            for (uint32_t i = 0U; i < chunkLen && victim < missCount; ++i) {
+                const int32_t slot = pCache[i];
+                if (slot < 0) {
+                    continue;
+                }
+                const int32_t src = static_cast<int32_t>(chunkStart + i);
+                bool selected = false;
+                if (src >= nextMiss) {
+                    while (missGuardCur < missCount && nextMiss < src) {
+                        ++missGuardCur;
+                        if (missGuardCur < missCount) {
+                            if (missGuardCur >= missGuardEnd) {
+                                uint32_t n = missCount - missGuardCur;
+                                if (n > STREAM_IO_CHUNK) {
+                                    n = STREAM_IO_CHUNK;
+                                }
+                                DataCopyPad(
+                                    missInUb,
+                                    missSourcesGm[missBase + missGuardCur],
+                                    AscendC::DataCopyExtParams{
+                                        1,
+                                        static_cast<uint32_t>(n *
+                                                              sizeof(int32_t)),
+                                        0, 0, 0},
+                                    AscendC::DataCopyPadExtParams<int32_t>{
+                                        false, 0, 0, 0});
+                                Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+                                missGuardStart = missGuardCur;
+                                missGuardEnd = missGuardCur + n;
+                            }
+                            nextMiss =
+                                missInUb.GetValue(missGuardCur - missGuardStart);
+                        } else {
+                            nextMiss = INT32_MAX;
+                        }
+                    }
+                    if (nextMiss == src) {
+                        selected = true;
+                    }
+                }
+                if (!selected && src >= nextHit) {
+                    if (useFlatHits) {
+                        while (flatHitIdx < hitCount && nextHit < src) {
+                            ++flatHitIdx;
+                            nextHit = flatHitIdx < hitCount
+                                          ? pHits[flatHitIdx]
+                                          : INT32_MAX;
+                        }
+                        if (nextHit == src) {
+                            selected = true;
+                        }
+                    } else {
+                        int32_t newNextHit = INT32_MAX;
+                        for (uint32_t r = 0U; r < routes; ++r) {
+                            uint32_t hc = metaUb.GetValue(128U + r);
+                            int32_t hv =
+                                static_cast<int32_t>(metaUb.GetValue(176U + r));
+                            while (hc < TOPK && hv < src) {
+                                ++hc;
+                                if (hc < TOPK) {
+                                    uint32_t hEnd = metaUb.GetValue(160U + r);
+                                    uint32_t hStart = metaUb.GetValue(144U + r);
+                                    if (hc >= hEnd) {
+                                        uint32_t n = TOPK - hc;
+                                        if (n > STREAM_ROUTE_CHUNK) {
+                                            n = STREAM_ROUTE_CHUNK;
+                                        }
+                                        DataCopyPad(
+                                            routeBuf[r * STREAM_ROUTE_CHUNK],
+                                            topkSourcesGm[static_cast<uint64_t>(
+                                                              queryStart + r) *
+                                                              TOPK +
+                                                          hc],
+                                            AscendC::DataCopyExtParams{
+                                                1,
+                                                static_cast<uint32_t>(
+                                                    n * sizeof(int32_t)),
+                                                0, 0, 0},
+                                            AscendC::DataCopyPadExtParams<
+                                                int32_t>{false, 0, 0, 0});
+                                        Sync<HardEvent::MTE2_S>(
+                                            HardEvent::MTE2_S);
+                                        hStart = hc;
+                                        hEnd = hc + n;
+                                        metaUb.SetValue(144U + r, hStart);
+                                        metaUb.SetValue(160U + r, hEnd);
+                                    }
+                                    hv = routeBuf.GetValue(
+                                        r * STREAM_ROUTE_CHUNK + (hc - hStart));
+                                } else {
+                                    hv = INT32_MAX;
+                                }
+                            }
+                            metaUb.SetValue(128U + r, hc);
+                            metaUb.SetValue(176U + r,
+                                            static_cast<uint32_t>(hv));
+                            if (hc < TOPK) {
+                                if (hv == src) {
+                                    selected = true;
+                                }
+                                if (hv < newNextHit) {
+                                    newNextHit = hv;
+                                }
+                            }
+                        }
+                        nextHit = newNextHit;
+                    }
+                }
+                if (selected) {
+                    continue;
+                }
+                pCache[i] = INVALID_CACHE_SLOT;
+                dirty = true;
+                pVictims[vBufPos++] = slot;
+                ++victim;
+                if (vBufPos == STREAM_IO_CHUNK) {
+                    Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                    DataCopyPad(
+                        missDestinationsGm[missBase + vGmBase], victimSlotsUb,
+                        AscendC::DataCopyExtParams{
+                            1,
+                            static_cast<uint32_t>(STREAM_IO_CHUNK *
+                                                  sizeof(int32_t)),
+                            0, 0, 0});
+                    Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+                    vGmBase += STREAM_IO_CHUNK;
+                    vBufPos = 0U;
+                }
+            }
+            if (dirty) {
+                Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                DataCopyPad(
+                    cacheSlotsGm[cacheBase + chunkStart], cacheChunkUb,
+                    AscendC::DataCopyExtParams{
+                        1, static_cast<uint32_t>(chunkLen * sizeof(int32_t)), 0,
+                        0, 0});
+                Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+            }
+        }
+        if (vBufPos > 0U) {
+            Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+            DataCopyPad(
+                missDestinationsGm[missBase + vGmBase], victimSlotsUb,
+                AscendC::DataCopyExtParams{
+                    1, static_cast<uint32_t>(vBufPos * sizeof(int32_t)), 0, 0,
+                    0});
+            Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
         }
         if (victim != missCount) {
             PublishSafeFailure(batch, queryStart, queryEnd);
             return;
         }
-        for (uint32_t route = queryStart; route < queryEnd; ++route) {
-            const uint64_t base = static_cast<uint64_t>(route) * TOPK;
-            for (uint32_t position = 0U; position < TOPK; ++position) {
-                const int32_t source = topkSourcesGm.GetValue(base + position);
-                const int32_t slot = source >= 0 && static_cast<uint32_t>(source) < length
-                    ? cacheSlotsGm.GetValue(cacheBase + static_cast<uint32_t>(source)) : -1;
-                topkDestinationsGm.SetValue(base + position, slot);
+        Sync<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+
+        // ---------------- Phase 2b: Grouped-DMA cache insertion (ascending missSources) ----------------
+        uint32_t curCacheChunk = UINT32_MAX;
+        uint32_t curCacheChunkLen = 0U;
+        for (uint32_t mBase = 0U; mBase < missCount; mBase += STREAM_IO_CHUNK) {
+            uint32_t mLen = missCount - mBase;
+            if (mLen > STREAM_IO_CHUNK) {
+                mLen = STREAM_IO_CHUNK;
             }
-            const int32_t routeMiss = routeMissCountsGm.GetValue(
-                static_cast<uint64_t>(route) * ROUTE_COUNT_STRIDE);
+            DataCopyPad(
+                missInUb, missSourcesGm[missBase + mBase],
+                AscendC::DataCopyExtParams{
+                    1, static_cast<uint32_t>(mLen * sizeof(int32_t)), 0, 0, 0},
+                AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            DataCopyPad(
+                victimSlotsUb, missDestinationsGm[missBase + mBase],
+                AscendC::DataCopyExtParams{
+                    1, static_cast<uint32_t>(mLen * sizeof(int32_t)), 0, 0, 0},
+                AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+
+            uint32_t idx = 0U;
+            while (idx < mLen) {
+                const uint32_t firstSrc =
+                    static_cast<uint32_t>(missInUb.GetValue(idx));
+                const uint32_t cId = firstSrc >> 12U;
+                const uint32_t cStart = cId << 12U;
+                uint32_t runEnd = idx + 1U;
+                while (runEnd < mLen &&
+                       (static_cast<uint32_t>(missInUb.GetValue(runEnd)) >>
+                        12U) == cId) {
+                    ++runEnd;
+                }
+                const uint32_t runLen = runEnd - idx;
+                if (runLen >= 4U || cId == curCacheChunk) {
+                    if (cId != curCacheChunk) {
+                        if (curCacheChunk != UINT32_MAX) {
+                            Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                            DataCopyPad(
+                                cacheSlotsGm[cacheBase +
+                                             (curCacheChunk << 12U)],
+                                cacheChunkUb,
+                                AscendC::DataCopyExtParams{
+                                    1,
+                                    static_cast<uint32_t>(curCacheChunkLen *
+                                                          sizeof(int32_t)),
+                                    0, 0, 0});
+                            Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+                            Sync<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+                        }
+                        curCacheChunk = cId;
+                        curCacheChunkLen = length - cStart;
+                        if (curCacheChunkLen > STREAM_IO_CHUNK) {
+                            curCacheChunkLen = STREAM_IO_CHUNK;
+                        }
+                        DataCopyPad(
+                            cacheChunkUb, cacheSlotsGm[cacheBase + cStart],
+                            AscendC::DataCopyExtParams{
+                                1,
+                                static_cast<uint32_t>(curCacheChunkLen *
+                                                      sizeof(int32_t)),
+                                0, 0, 0},
+                            AscendC::DataCopyPadExtParams<int32_t>{
+                                false, 0, 0, 0});
+                        Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+                    }
+                    for (uint32_t k = idx; k < runEnd; ++k) {
+                        const uint32_t s =
+                            static_cast<uint32_t>(missInUb.GetValue(k));
+                        cacheChunkUb.SetValue(s - cStart,
+                                              victimSlotsUb.GetValue(k));
+                    }
+                } else {
+                    for (uint32_t k = idx; k < runEnd; ++k) {
+                        const uint32_t s =
+                            static_cast<uint32_t>(missInUb.GetValue(k));
+                        singleSlotUb.SetValue(0U, victimSlotsUb.GetValue(k));
+                        Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                        DataCopyPad(
+                            cacheSlotsGm[cacheBase + s], singleSlotUb,
+                            AscendC::DataCopyExtParams{
+                                1, static_cast<uint32_t>(sizeof(int32_t)), 0, 0,
+                                0});
+                        Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+                    }
+                }
+                idx = runEnd;
+            }
+        }
+        if (curCacheChunk != UINT32_MAX) {
+            Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+            DataCopyPad(
+                cacheSlotsGm[cacheBase + (curCacheChunk << 12U)], cacheChunkUb,
+                AscendC::DataCopyExtParams{
+                    1,
+                    static_cast<uint32_t>(curCacheChunkLen * sizeof(int32_t)),
+                    0, 0, 0});
+            Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+        }
+
+        // ---------------- Phase 3: UB-resident 2-pointer TopK miss-prefix slot patching ----------------
+        if (missCount <= CAPACITY * 2U) {
+            // Load ALL missSources into pairInI32 and missDestinations into pairOutI32 ONCE!
+            for (uint32_t off = 0U; off < missCount; off += STREAM_IO_CHUNK) {
+                uint32_t n = missCount - off;
+                if (n > STREAM_IO_CHUNK) {
+                    n = STREAM_IO_CHUNK;
+                }
+                DataCopyPad(
+                    pairInI32[off], missSourcesGm[missBase + off],
+                    AscendC::DataCopyExtParams{
+                        1, static_cast<uint32_t>(n * sizeof(int32_t)), 0, 0, 0},
+                    AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                DataCopyPad(
+                    pairOutI32[off], missDestinationsGm[missBase + off],
+                    AscendC::DataCopyExtParams{
+                        1, static_cast<uint32_t>(n * sizeof(int32_t)), 0, 0, 0},
+                    AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            }
+            Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+            for (uint32_t r = 0U; r < routes; ++r) {
+                const uint32_t rMiss = metaUb.GetValue(64U + r);
+                if (rMiss == 0U) {
+                    continue;
+                }
+                const uint64_t rBase =
+                    static_cast<uint64_t>(queryStart + r) * TOPK;
+                DataCopyPad(
+                    unionI32, topkSourcesGm[rBase],
+                    AscendC::DataCopyExtParams{
+                        1, static_cast<uint32_t>(rMiss * sizeof(int32_t)), 0, 0,
+                        0},
+                    AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+                __ubuf__ int32_t *pU = (__ubuf__ int32_t *)unionI32.GetPhyAddr();
+                __ubuf__ int32_t *pMS = (__ubuf__ int32_t *)pairInI32.GetPhyAddr();
+                __ubuf__ int32_t *pMD = (__ubuf__ int32_t *)pairOutI32.GetPhyAddr();
+                uint32_t mCur = 0U;
+                for (uint32_t pos = 0U; pos < rMiss; ++pos) {
+                    const int32_t src = pU[pos];
+                    while (mCur + 16U < missCount && pMS[mCur + 16U] <= src) {
+                        mCur += 16U;
+                    }
+                    while (mCur + 4U < missCount && pMS[mCur + 4U] <= src) {
+                        mCur += 4U;
+                    }
+                    while (mCur < missCount && pMS[mCur] < src) {
+                        ++mCur;
+                    }
+                    pU[pos] = (mCur < missCount && pMS[mCur] == src) ? pMD[mCur] : -1;
+                }
+                Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                DataCopyPad(
+                    topkDestinationsGm[rBase], unionI32,
+                    AscendC::DataCopyExtParams{
+                        1, static_cast<uint32_t>(rMiss * sizeof(int32_t)), 0, 0,
+                        0});
+                Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+            }
+        } else {
+            LocalTensor<int32_t> routeTopkUb = unionI32;
+            LocalTensor<int32_t> mSrcUb = pairOutI32[4096U];
+            LocalTensor<int32_t> mDstUb = pairOutI32[8192U];
+            __ubuf__ int32_t *pU = (__ubuf__ int32_t *)routeTopkUb.GetPhyAddr();
+            __ubuf__ int32_t *pMS = (__ubuf__ int32_t *)mSrcUb.GetPhyAddr();
+            __ubuf__ int32_t *pMD = (__ubuf__ int32_t *)mDstUb.GetPhyAddr();
+            uint32_t cachedMStart = UINT32_MAX;
+            uint32_t cachedMEnd = 0U;
+            for (uint32_t r = 0U; r < routes; ++r) {
+                const uint32_t rMiss = metaUb.GetValue(64U + r);
+                if (rMiss == 0U) {
+                    continue;
+                }
+                const uint64_t rBase =
+                    static_cast<uint64_t>(queryStart + r) * TOPK;
+                DataCopyPad(
+                    routeTopkUb, topkSourcesGm[rBase],
+                    AscendC::DataCopyExtParams{
+                        1, static_cast<uint32_t>(rMiss * sizeof(int32_t)), 0, 0,
+                        0},
+                    AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+                uint32_t mCur = 0U;
+                for (uint32_t pos = 0U; pos < rMiss; ++pos) {
+                    const int32_t src = pU[pos];
+                    int32_t mappedSlot = -1;
+                    while (mCur < missCount) {
+                        if (mCur < cachedMStart || mCur >= cachedMEnd) {
+                            const uint32_t blockBase =
+                                (mCur / STREAM_IO_CHUNK) * STREAM_IO_CHUNK;
+                            uint32_t n = missCount - blockBase;
+                            if (n > STREAM_IO_CHUNK) {
+                                n = STREAM_IO_CHUNK;
+                            }
+                            DataCopyPad(
+                                mSrcUb, missSourcesGm[missBase + blockBase],
+                                AscendC::DataCopyExtParams{
+                                    1,
+                                    static_cast<uint32_t>(n * sizeof(int32_t)),
+                                    0, 0, 0},
+                                AscendC::DataCopyPadExtParams<int32_t>{
+                                    false, 0, 0, 0});
+                            DataCopyPad(
+                                mDstUb,
+                                missDestinationsGm[missBase + blockBase],
+                                AscendC::DataCopyExtParams{
+                                    1,
+                                    static_cast<uint32_t>(n * sizeof(int32_t)),
+                                    0, 0, 0},
+                                AscendC::DataCopyPadExtParams<int32_t>{
+                                    false, 0, 0, 0});
+                            Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+                            cachedMStart = blockBase;
+                            cachedMEnd = blockBase + n;
+                        }
+                        if (pMS[cachedMEnd - cachedMStart - 1U] < src) {
+                            mCur = cachedMEnd;
+                            continue;
+                        }
+                        uint32_t loc = mCur - cachedMStart;
+                        const uint32_t locEnd = cachedMEnd - cachedMStart;
+                        while (loc + 16U < locEnd && pMS[loc + 16U] <= src) {
+                            loc += 16U;
+                        }
+                        while (loc + 4U < locEnd && pMS[loc + 4U] <= src) {
+                            loc += 4U;
+                        }
+                        while (loc < locEnd && pMS[loc] < src) {
+                            ++loc;
+                        }
+                        mCur = cachedMStart + loc;
+                        if (loc < locEnd) {
+                            if (pMS[loc] == src) {
+                                mappedSlot = pMD[loc];
+                            }
+                            break;
+                        }
+                    }
+                    pU[pos] = mappedSlot;
+                }
+                Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                DataCopyPad(
+                    topkDestinationsGm[rBase], routeTopkUb,
+                    AscendC::DataCopyExtParams{
+                        1, static_cast<uint32_t>(rMiss * sizeof(int32_t)), 0, 0,
+                        0});
+                Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+            }
         }
         PublishCounts(batch, queryStart, queryEnd,
                       static_cast<int32_t>(missCount),
@@ -1237,49 +2084,45 @@ private:
                     workspace, input, total, unionSources, occurrences,
                     capturedOccurrences, sourceMask);
             } else {
-                const bool captureOccurrences =
-                    routeCount <= LOCAL_MAX_ROUTES &&
-                    UseCompactOccurrenceMap(total);
-                uint32_t occurrenceCount = 0U;
-                while (true) {
-                    int32_t nextSource = INT32_MAX;
-                    for (uint32_t route = 0U; route < routeCount; ++route) {
-                        if (cursors[route] >= lengths[route]) {
-                            continue;
-                        }
-                        const int32_t source = routeSources.GetValue(
-                            routeOffsets[route] + cursors[route]);
-                        if (source < nextSource) {
-                            nextSource = source;
-                        }
-                    }
-                    if (nextSource == INT32_MAX) {
-                        break;
-                    }
-                    if (unionCount == CAPACITY) {
-                        overflow = true;
-                        break;
-                    }
-                    const uint32_t unionIndex = unionCount;
-                    unionSources.SetValue(unionCount++, nextSource);
-                    for (uint32_t route = 0U; route < routeCount; ++route) {
-                        while (cursors[route] < lengths[route] &&
-                               routeSources.GetValue(
-                                   routeOffsets[route] + cursors[route]) ==
-                                   nextSource) {
-                            if (captureOccurrences) {
-                                occurrences.SetValue(
-                                    occurrenceCount++,
-                                    (unionIndex << OCCURRENCE_UNION_SHIFT) |
-                                        (route << ROUTE_POSITION_BITS) |
-                                        cursors[route]);
-                            }
-                            ++cursors[route];
-                        }
+                // total > GENERAL_SORT_CAPACITY (4096) => UseCompactOccurrenceMap(total) is ALWAYS false!
+                // Merge up to CAPACITY*2U (16384): if result > CAPACITY (8192), flush directly to
+                // missSourcesGm and jump into ProcessGenericSteady Phase 2 (ZERO duplicate merge!).
+                uint32_t nLists = 0U;
+                for (uint32_t route = 0U; route < routeCount; ++route) {
+                    if (lengths[route] > 0U) {
+                        occurrences.SetValue(nLists, routeOffsets[route]);
+                        occurrences.SetValue(16U + nLists, lengths[route]);
+                        ++nLists;
                     }
                 }
-                capturedOccurrences = captureOccurrences &&
-                                      occurrenceCount == total;
+                bool resInTmp = false;
+                bool hardOvf = false;
+                unionCount = MergeManySortedUb(
+                    routeSources, workspace.ReinterpretCast<int32_t>(),
+                    occurrences, nLists, CAPACITY * 2U, hardOvf, resInTmp);
+                LocalTensor<int32_t> mergedSrc =
+                    resInTmp ? workspace.ReinterpretCast<int32_t>()
+                             : routeSources;
+                if (hardOvf) {
+                    overflow = true;
+                } else if (unionCount > CAPACITY) {
+                    const uint64_t missBase =
+                        static_cast<uint64_t>(batch) * MISS_CAPACITY;
+                    FlushUbToGmChunked(missSourcesGm, missBase, mergedSrc,
+                                       unionCount);
+                    ProcessGenericSteady(batch, queryStart, queryEnd,
+                                         unionCount);
+                    return;
+                } else {
+                    __ubuf__ int32_t *pDst =
+                        (__ubuf__ int32_t *)unionSources.GetPhyAddr();
+                    __ubuf__ int32_t *pSrc =
+                        (__ubuf__ int32_t *)mergedSrc.GetPhyAddr();
+                    for (uint32_t i = 0U; i < unionCount; ++i) {
+                        pDst[i] = pSrc[i];
+                    }
+                }
+                capturedOccurrences = false;
             }
         }
         if (overflow) {
@@ -1322,20 +2165,29 @@ private:
                         0, 0, 0},
                     AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                 Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+                __ubuf__ int32_t *pRS = (__ubuf__ int32_t *)routeSources.GetPhyAddr();
+                __ubuf__ int32_t *pUS = (__ubuf__ int32_t *)unionSources.GetPhyAddr();
+                __ubuf__ int32_t *pUD = (__ubuf__ int32_t *)unionDestinations.GetPhyAddr();
                 uint32_t unionCursor = 0U;
                 for (uint32_t position = 0U;
                      position < lengths[route]; ++position) {
-                    const int32_t source = routeSources.GetValue(position);
+                    const int32_t source = pRS[position];
+                    while (unionCursor + 16U < updated &&
+                           pUS[unionCursor + 16U] <= source) {
+                        unionCursor += 16U;
+                    }
+                    while (unionCursor + 4U < updated &&
+                           pUS[unionCursor + 4U] <= source) {
+                        unionCursor += 4U;
+                    }
                     while (unionCursor < updated &&
-                           unionSources.GetValue(unionCursor) < source) {
+                           pUS[unionCursor] < source) {
                         ++unionCursor;
                     }
-                    routeSources.SetValue(
-                        position,
-                        unionCursor < updated &&
-                                unionSources.GetValue(unionCursor) == source
-                            ? unionDestinations.GetValue(unionCursor)
-                            : -1);
+                    pRS[position] =
+                        (unionCursor < updated && pUS[unionCursor] == source)
+                            ? pUD[unionCursor]
+                            : -1;
                 }
                 Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
                 DataCopyPad(
@@ -1442,7 +2294,7 @@ private:
     // Build one 512-token victim block.  A valid key is the negated sum of
     // the four route scores, so a descending sort places the lowest aggregate
     // score first.  Tokens in any route TopK and uncached tokens are masked.
-    __aicore__ inline void BuildEvictCandidateChunk(
+    __aicore__ inline bool BuildEvictCandidateChunk(
         uint32_t batch, uint32_t cacheRow, uint32_t start, uint32_t valid,
         const float thresholds[ROUTES], LocalTensor<float> chunkPair,
         LocalTensor<float> scratch, bool longSource)
@@ -1459,6 +2311,28 @@ private:
         LocalTensor<float> invalidKey =
             scratch[EVICT_CHUNK * 8U + EVICT_MASK_WORK_FLOATS];
         LocalTensor<float> sortTmp = scratch[EVICT_CHUNK * 10U];
+
+        // Load cache slots first: if zero tokens in this 512-token chunk are resident,
+        // skip all 4 score DMAs, arithmetic, and SortEvictChunk (bit-exact NO-OP).
+        DataCopyPad(slots,
+                    cacheSlotsGm[static_cast<uint64_t>(cacheRow) * sourceCapacity + start],
+                    AscendC::DataCopyExtParams{
+                        1, static_cast<uint32_t>(valid * sizeof(int32_t)), 0, 0, 0},
+                    AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        Sync<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+        LocalTensor<int32_t> slotSign = temp.ReinterpretCast<int32_t>();
+        ShiftRight(slotSign.ReinterpretCast<uint32_t>(),
+                   slots.ReinterpretCast<uint32_t>(), 31U, valid);
+        PipeBarrier<PIPE_V>();
+        if (valid >= 8U && (valid & 7U) == 0U) {
+            Cast(key, slotSign, RoundMode::CAST_NONE, valid);
+            PipeBarrier<PIPE_V>();
+            ReduceMin<float>(invalidKey, key, sortTmp, valid, false);
+            Sync<HardEvent::V_S>(HardEvent::V_S);
+            if (invalidKey.GetValue(0U) > 0.5F) {
+                return false;
+            }
+        }
 
         const uint64_t requestRoute = static_cast<uint64_t>(batch) * ROUTES;
         DataCopyPad(score0, scoreScratchGm[requestRoute * scoreStride + start],
@@ -1481,11 +2355,6 @@ private:
                         1, static_cast<uint32_t>(valid * sizeof(float)), 0, 0, 0},
                     AscendC::DataCopyPadExtParams<float>{
                         true, 0, static_cast<uint8_t>((8U - valid % 8U) % 8U), 0.0F});
-        DataCopyPad(slots,
-                    cacheSlotsGm[static_cast<uint64_t>(cacheRow) * sourceCapacity + start],
-                    AscendC::DataCopyExtParams{
-                        1, static_cast<uint32_t>(valid * sizeof(int32_t)), 0, 0, 0},
-                    AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_V>(HardEvent::MTE2_V);
         // Preserve the requested eviction ordering: lower aggregate score is
         // better, hence a descending sort over the negated four-route sum.
@@ -1501,12 +2370,6 @@ private:
         Duplicate(invalidKey, INVALID_EVICT_KEY, EVICT_CHUNK);
         PipeBarrier<PIPE_V>();
 
-        // Do not use a signed vector comparison against INT32_MIN here.  On
-        // the target this path must recognize both the standardized INT32_MIN
-        // pool sentinel and the historical -1 sentinel.  Extracting the sign
-        // bit produces exactly 0 or 1, so the following equality comparison
-        // is scalar-safe and prevents cold sources from entering victim sort.
-        LocalTensor<int32_t> slotSign = temp.ReinterpretCast<int32_t>();
         ShiftRight(slotSign.ReinterpretCast<uint32_t>(),
                    slots.ReinterpretCast<uint32_t>(), 31U, valid);
         PipeBarrier<PIPE_V>();
@@ -1575,13 +2438,14 @@ private:
             PipeBarrier<PIPE_V>();
         }
         SortEvictChunk(chunkPair, key, payload, sortTmp);
+        return true;
     }
 
     // Runtime-route extension of the mature four-route victim builder.  Keep
     // the same aggregate-score ordering, threshold protection, slot codec and
     // 512-token SortEvictChunk implementation; only the number and GM origin
     // of score rows are generalized.
-    __aicore__ inline void BuildGeneralEvictCandidateChunk(
+    __aicore__ inline bool BuildGeneralEvictCandidateChunk(
         uint32_t queryStart, uint32_t routeCount, uint32_t cacheRow,
         uint32_t start, uint32_t valid,
         const float thresholds[MAX_ROUTES], LocalTensor<float> chunkPair,
@@ -1601,6 +2465,30 @@ private:
         LocalTensor<float> sortTmp =
             scratch[EVICT_CHUNK * (MAX_ROUTES + 6U)];
 
+        // Load cache slots first: if zero tokens in this 512-token chunk are resident,
+        // skip all routeCount score DMAs, reductions, and SortEvictChunk (bit-exact NO-OP).
+        DataCopyPad(
+            slots,
+            cacheSlotsGm[
+                static_cast<uint64_t>(cacheRow) * sourceCapacity + start],
+            AscendC::DataCopyExtParams{
+                1, static_cast<uint32_t>(valid * sizeof(int32_t)), 0, 0, 0},
+            AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        Sync<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+        LocalTensor<int32_t> slotSign = temp.ReinterpretCast<int32_t>();
+        ShiftRight(slotSign.ReinterpretCast<uint32_t>(),
+                   slots.ReinterpretCast<uint32_t>(), 31U, valid);
+        PipeBarrier<PIPE_V>();
+        if (valid >= 8U && (valid & 7U) == 0U) {
+            Cast(key, slotSign, RoundMode::CAST_NONE, valid);
+            PipeBarrier<PIPE_V>();
+            ReduceMin<float>(invalidKey, key, sortTmp, valid, false);
+            Sync<HardEvent::V_S>(HardEvent::V_S);
+            if (invalidKey.GetValue(0U) > 0.5F) {
+                return false;
+            }
+        }
+
         for (uint32_t route = 0U; route < routeCount; ++route) {
             LocalTensor<float> score = scratch[route * EVICT_CHUNK];
             DataCopyPad(
@@ -1614,13 +2502,6 @@ private:
                     true, 0,
                     static_cast<uint8_t>((8U - valid % 8U) % 8U), 0.0F});
         }
-        DataCopyPad(
-            slots,
-            cacheSlotsGm[
-                static_cast<uint64_t>(cacheRow) * sourceCapacity + start],
-            AscendC::DataCopyExtParams{
-                1, static_cast<uint32_t>(valid * sizeof(int32_t)), 0, 0, 0},
-            AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_V>(HardEvent::MTE2_V);
         Adds(key, scratch, 0.0F, valid);
         PipeBarrier<PIPE_V>();
@@ -1633,13 +2514,6 @@ private:
         Duplicate(invalidKey, INVALID_EVICT_KEY, EVICT_CHUNK);
         PipeBarrier<PIPE_V>();
 
-        // See the mature four-route builder above.  A sign-bit extraction is
-        // required because direct signed CompareScalar(slot, 0, LT) does not
-        // reliably mask the standardized INT32_MIN sentinel on this target.
-        LocalTensor<int32_t> slotSign = temp.ReinterpretCast<int32_t>();
-        ShiftRight(slotSign.ReinterpretCast<uint32_t>(),
-                   slots.ReinterpretCast<uint32_t>(), 31U, valid);
-        PipeBarrier<PIPE_V>();
         CompareScalar(invalidMask, slotSign, 1, CMPMODE::EQ, valid);
         PipeBarrier<PIPE_V>();
         Select(key, invalidMask, invalidKey, key,
@@ -1689,6 +2563,7 @@ private:
             PipeBarrier<PIPE_V>();
         }
         SortEvictChunk(chunkPair, key, payload, sortTmp);
+        return true;
     }
 
     // This scalar prefix walk is reserved for correctness/fallback paths.  The
@@ -2155,6 +3030,160 @@ private:
         return written;
     }
 
+    // Clear ONLY victims inside [chunkStart, chunkStart + chunkValid) with 1 MTE2 + 1 MTE3,
+    // recording victimSlot into unionDestinations[outputOffset..]. Incoming unionSources are
+    // inserted ONCE after the chunk loop via InsertIncomingSourcesDMA (touching each 4096-token
+    // cache chunk at most once instead of once per 512-token victim chunk!).
+    __aicore__ inline uint32_t EvictChunkVictimsOnlyDMA(
+        uint32_t actual, uint32_t cacheRow, uint32_t cacheTokenCount,
+        uint32_t chunkStart, uint32_t chunkValid, uint32_t outputOffset,
+        LocalTensor<float> pairs, uint32_t count, bool longSource,
+        LocalTensor<int32_t> unionSources,
+        LocalTensor<int32_t> unionDestinations,
+        LocalTensor<float> freeWorkspaceLower)
+    {
+        if (count == 0U) {
+            return 0U;
+        }
+        __ubuf__ uint32_t *pBits = (__ubuf__ uint32_t *)pairs.GetPhyAddr();
+        __ubuf__ int32_t *pUSrc = (__ubuf__ int32_t *)unionSources.GetPhyAddr();
+        __ubuf__ int32_t *pUDst =
+            (__ubuf__ int32_t *)unionDestinations.GetPhyAddr();
+        LocalTensor<int32_t> victimChunkUb =
+            freeWorkspaceLower.ReinterpretCast<int32_t>()[4096U];
+        const uint64_t cacheBase =
+            static_cast<uint64_t>(cacheRow) * sourceCapacity;
+
+        uint32_t updated = 0U;
+        for (uint32_t index = 0U; index < count; ++index) {
+            const uint32_t keyBits = pBits[index * 2U];
+            const uint32_t payload = pBits[index * 2U + 1U];
+            const uint32_t victimSource =
+                longSource ? DecodeLongEvictSource(keyBits, payload)
+                           : (payload & PACKED_SOURCE_MASK);
+            const int32_t victimSlot =
+                static_cast<int32_t>(payload >> PACKED_SOURCE_BITS);
+            const int32_t missSourceValue = pUSrc[outputOffset + index];
+            if (victimSource < chunkStart ||
+                victimSource >= chunkStart + chunkValid ||
+                victimSource >= actual || missSourceValue < 0 ||
+                static_cast<uint32_t>(missSourceValue) >= actual ||
+                victimSlot < 0 ||
+                static_cast<uint32_t>(victimSlot) >= cacheTokenCount) {
+                if (longSource) {
+                    return 0U;
+                }
+                break;
+            }
+            pUDst[outputOffset + updated] = victimSlot;
+            ++updated;
+        }
+        if (updated == 0U) {
+            return 0U;
+        }
+
+        DataCopyPad(
+            victimChunkUb, cacheSlotsGm[cacheBase + chunkStart],
+            AscendC::DataCopyExtParams{
+                1, static_cast<uint32_t>(chunkValid * sizeof(int32_t)), 0, 0,
+                0},
+            AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+        __ubuf__ int32_t *pVC = (__ubuf__ int32_t *)victimChunkUb.GetPhyAddr();
+        for (uint32_t index = 0U; index < updated; ++index) {
+            const uint32_t keyBits = pBits[index * 2U];
+            const uint32_t payload = pBits[index * 2U + 1U];
+            const uint32_t victimSource =
+                longSource ? DecodeLongEvictSource(keyBits, payload)
+                           : (payload & PACKED_SOURCE_MASK);
+            pVC[victimSource - chunkStart] = INVALID_CACHE_SLOT;
+        }
+        Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+        DataCopyPad(
+            cacheSlotsGm[cacheBase + chunkStart], victimChunkUb,
+            AscendC::DataCopyExtParams{
+                1, static_cast<uint32_t>(chunkValid * sizeof(int32_t)), 0, 0,
+                0});
+        Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+        Sync<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+        return updated;
+    }
+
+    // Batch-insert ALL `totalWritten` ascending (unionSources -> unionDestinations) entries into
+    // cacheSlotsGm in ONE pass (each 4096-token cache chunk touched at most once!).
+    __aicore__ inline void InsertIncomingSourcesDMA(
+        uint32_t actual, uint32_t cacheRow, uint32_t totalWritten,
+        LocalTensor<int32_t> unionSources,
+        LocalTensor<int32_t> unionDestinations,
+        LocalTensor<float> freeWorkspaceLower)
+    {
+        if (totalWritten == 0U) {
+            return;
+        }
+        LocalTensor<int32_t> wsI32 =
+            freeWorkspaceLower.ReinterpretCast<int32_t>();
+        LocalTensor<int32_t> cacheChunkUb = wsI32;          // [0..4095]
+        LocalTensor<int32_t> singleSlotUb = wsI32[4608U];   // [4608..4615]
+        __ubuf__ int32_t *pUSrc = (__ubuf__ int32_t *)unionSources.GetPhyAddr();
+        __ubuf__ int32_t *pUDst =
+            (__ubuf__ int32_t *)unionDestinations.GetPhyAddr();
+        __ubuf__ int32_t *pCC = (__ubuf__ int32_t *)cacheChunkUb.GetPhyAddr();
+        const uint64_t cacheBase =
+            static_cast<uint64_t>(cacheRow) * sourceCapacity;
+        constexpr uint32_t INS_CHUNK = 4096U;
+        uint32_t idx = 0U;
+        while (idx < totalWritten) {
+            const uint32_t firstSrc = static_cast<uint32_t>(pUSrc[idx]);
+            const uint32_t cId = firstSrc >> 12U;
+            const uint32_t cStart = cId << 12U;
+            uint32_t runEnd = idx + 1U;
+            while (runEnd < totalWritten &&
+                   (static_cast<uint32_t>(pUSrc[runEnd]) >> 12U) == cId) {
+                ++runEnd;
+            }
+            const uint32_t runLen = runEnd - idx;
+            if (runLen >= 4U) {
+                uint32_t chunkLen = actual - cStart;
+                if (chunkLen > INS_CHUNK) {
+                    chunkLen = INS_CHUNK;
+                }
+                DataCopyPad(
+                    cacheChunkUb, cacheSlotsGm[cacheBase + cStart],
+                    AscendC::DataCopyExtParams{
+                        1, static_cast<uint32_t>(chunkLen * sizeof(int32_t)), 0,
+                        0, 0},
+                    AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                Sync<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+                for (uint32_t k = idx; k < runEnd; ++k) {
+                    pCC[static_cast<uint32_t>(pUSrc[k]) - cStart] = pUDst[k];
+                }
+                Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                DataCopyPad(
+                    cacheSlotsGm[cacheBase + cStart], cacheChunkUb,
+                    AscendC::DataCopyExtParams{
+                        1, static_cast<uint32_t>(chunkLen * sizeof(int32_t)), 0,
+                        0, 0});
+                Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+                Sync<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+            } else {
+                for (uint32_t k = idx; k < runEnd; ++k) {
+                    singleSlotUb.SetValue(0U, pUDst[k]);
+                    Sync<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                    DataCopyPad(
+                        cacheSlotsGm[cacheBase +
+                                     static_cast<uint32_t>(pUSrc[k])],
+                        singleSlotUb,
+                        AscendC::DataCopyExtParams{
+                            1, static_cast<uint32_t>(sizeof(int32_t)), 0, 0,
+                            0});
+                    Sync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+                    Sync<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+                }
+            }
+            idx = runEnd;
+        }
+    }
+
     __aicore__ inline uint32_t FindGeneralEvictSlotsAndUpdateCache(
         uint32_t queryStart, uint32_t routeCount, uint32_t actual,
         uint32_t cacheTokenCount, uint32_t cacheRow, uint32_t count,
@@ -2206,9 +3235,11 @@ private:
                 const uint32_t valid = start + EVICT_CHUNK > actual
                                            ? actual - start
                                            : EVICT_CHUNK;
-                BuildGeneralEvictCandidateChunk(
-                    queryStart, routeCount, cacheRow, start, valid,
-                    thresholds, chunkPair, scratch, longSource);
+                if (!BuildGeneralEvictCandidateChunk(
+                        queryStart, routeCount, cacheRow, start, valid,
+                        thresholds, chunkPair, scratch, longSource)) {
+                    continue;
+                }
                 LIMtpC8ServiceVec::MergeSort(accumulator, EVICT_CHUNK, chunkPair,
                                         EVICT_CHUNK, mergeTmp);
                 Sync<HardEvent::V_S>(HardEvent::V_S);
@@ -2235,6 +3266,7 @@ private:
                 unionDestinations, input);
         }
 
+        const bool useDmaBatch = (count > TOPK);
         uint32_t written = 0U;
         for (uint32_t scan = 0U; scan < chunks && written < count; ++scan) {
             const uint32_t chunk = (startChunk + scan) % chunks;
@@ -2242,9 +3274,11 @@ private:
             const uint32_t valid = start + EVICT_CHUNK > actual
                                        ? actual - start
                                        : EVICT_CHUNK;
-            BuildGeneralEvictCandidateChunk(
-                queryStart, routeCount, cacheRow, start, valid, thresholds,
-                chunkPair, scratch, longSource);
+            if (!BuildGeneralEvictCandidateChunk(
+                    queryStart, routeCount, cacheRow, start, valid, thresholds,
+                    chunkPair, scratch, longSource)) {
+                continue;
+            }
             Sync<HardEvent::V_S>(HardEvent::V_S);
             const uint32_t remaining = count - written;
             const uint32_t capacity = remaining < EVICT_CHUNK
@@ -2252,14 +3286,23 @@ private:
                                           : EVICT_CHUNK;
             const uint32_t take =
                 ValidCandidatePrefix(chunkPair, capacity);
-            const uint32_t updated = longSource
-                ? ApplyLongCandidateUpdates(
-                    actual, cacheRow, cacheTokenCount, written, chunkPair,
-                    take, unionSources, unionDestinations)
-                : ApplyCandidateUpdates(
-                    actual, cacheRow, cacheTokenCount, written, chunkPair,
-                    take, unionSources, unionDestinations);
+            const uint32_t updated = useDmaBatch
+                ? EvictChunkVictimsOnlyDMA(
+                    actual, cacheRow, cacheTokenCount, start, valid, written,
+                    chunkPair, take, longSource, unionSources,
+                    unionDestinations, accumulator)
+                : (longSource
+                    ? ApplyLongCandidateUpdates(
+                        actual, cacheRow, cacheTokenCount, written, chunkPair,
+                        take, unionSources, unionDestinations)
+                    : ApplyCandidateUpdates(
+                        actual, cacheRow, cacheTokenCount, written, chunkPair,
+                        take, unionSources, unionDestinations));
             written += updated;
+        }
+        if (useDmaBatch) {
+            InsertIncomingSourcesDMA(actual, cacheRow, written, unionSources,
+                                     unionDestinations, accumulator);
         }
         return AppendGeneralThresholdTieFallback(
             queryStart, routeCount, actual, cacheRow, cacheTokenCount,
@@ -2322,9 +3365,11 @@ private:
                 const uint32_t valid = start + EVICT_CHUNK > actual
                                            ? actual - start
                                            : EVICT_CHUNK;
-                BuildEvictCandidateChunk(batch, cacheRow, start, valid,
-                                         thresholds, chunkPair, scratch,
-                                         longSource);
+                if (!BuildEvictCandidateChunk(batch, cacheRow, start, valid,
+                                              thresholds, chunkPair, scratch,
+                                              longSource)) {
+                    continue;
+                }
                 LIMtpC8ServiceVec::MergeSort(accumulator, EVICT_CHUNK, chunkPair,
                                         EVICT_CHUNK, mergeTmp);
                 Sync<HardEvent::V_S>(HardEvent::V_S);
@@ -2354,6 +3399,7 @@ private:
         // steady-decode target.  Keep each 512-token block vectorized and
         // sorted, and append its legal unique slots to the local union map.
         // Source chunks are disjoint and a valid cache row owns each slot once.
+        const bool useDmaBatch = (count > TOPK);
         uint32_t written = 0U;
         for (uint32_t scan = 0U; scan < chunks && written < count; ++scan) {
             const uint32_t chunk = (startChunk + scan) % chunks;
@@ -2361,25 +3407,36 @@ private:
             const uint32_t valid = start + EVICT_CHUNK > actual
                                        ? actual - start
                                        : EVICT_CHUNK;
-            BuildEvictCandidateChunk(batch, cacheRow, start, valid,
-                                     thresholds, chunkPair, scratch,
-                                     longSource);
+            if (!BuildEvictCandidateChunk(batch, cacheRow, start, valid,
+                                          thresholds, chunkPair, scratch,
+                                          longSource)) {
+                continue;
+            }
             Sync<HardEvent::V_S>(HardEvent::V_S);
             const uint32_t remaining = count - written;
             const uint32_t capacity = remaining < EVICT_CHUNK
                                           ? remaining
                                           : EVICT_CHUNK;
             const uint32_t take = ValidCandidatePrefix(chunkPair, capacity);
-            const uint32_t updated = longSource
-                ? ApplyLongCandidateUpdates(
-                    actual, cacheRow, cacheTokenCount, written, chunkPair,
-                    take, unionSources, unionDestinations)
-                : ApplyCandidateUpdates(
-                    actual, cacheRow, cacheTokenCount, written, chunkPair,
-                    take, unionSources, unionDestinations);
+            const uint32_t updated = useDmaBatch
+                ? EvictChunkVictimsOnlyDMA(
+                    actual, cacheRow, cacheTokenCount, start, valid, written,
+                    chunkPair, take, longSource, unionSources,
+                    unionDestinations, accumulator)
+                : (longSource
+                    ? ApplyLongCandidateUpdates(
+                        actual, cacheRow, cacheTokenCount, written, chunkPair,
+                        take, unionSources, unionDestinations)
+                    : ApplyCandidateUpdates(
+                        actual, cacheRow, cacheTokenCount, written, chunkPair,
+                        take, unionSources, unionDestinations));
             if (updated != 0U) {
                 written += updated;
             }
+        }
+        if (useDmaBatch) {
+            InsertIncomingSourcesDMA(actual, cacheRow, written, unionSources,
+                                     unionDestinations, accumulator);
         }
         const uint32_t finalCount = AppendThresholdTieFallback(
             batch, actual, cacheRow, cacheTokenCount, lengths, thresholds,
