@@ -204,25 +204,29 @@
 #
 # ** 6. File: platform/patch_eplb.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.config.parallel.current_platform`
-#   2. `vllm.distributed.eplb.eplb_state._move_to_workspace`
+#   1. EP-aware initial expert layout (`EplbState.build_initial_global_physical_to_logical_map`
+#      and `RoutedExperts` expert-mapping helpers)
+#   2. STAIR explicit-source transfer staging and changed-layer async worker loop
+#   3. Static EPLB weight loading hooks
 #    Why:
-#       Upstream EPLB owns the Model Runner V2 control plane, but its platform
-#       capability check excludes NPU. Its async workspace move also has no
-#       downstream callback after a per-layer map commit.
+#       Upstream platform, policy, communicator, and model-state hooks from
+#       vLLM #49700 now cover EPLB configuration, policy/communicator creation,
+#       and map/workspace commits. The remaining upstream hooks do not yet
+#       express Ascend's EP-aware initial placement, explicit transfer sources,
+#       changed-layer async scheduling, or static placement loading.
 #    How:
-#       Expose EPLB capability only inside vllm.config.parallel and refresh the
-#       Ascend lookup after an async layer commit. Router behavior and load
-#       scope are owned by downstream instances rather than patched upstream
-#       classes; upstream torch.distributed communication runs over HCCL.
+#       Keep only the initial-layout, explicit-transfer, changed-layer async
+#       worker, and static-loading adapters in `patch_eplb.py`. Platform config
+#       lives in `vllm_ascend/distributed/eplb/config.py`, and `AscendEplbState`
+#       + `AscendEplbModelState` implement the upstream hooks directly.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/49700
 #    Related RFC:
 #       https://github.com/vllm-project/vllm/issues/49702
 #    Future Plan:
-#       Remove this patch once the upstream `EplbPlatformBackend` interface is
-#       available in the supported vLLM version. Retain only the NPU backend,
-#       operator, communicator, load normalization, and weight views.
+#       Propose EP-aware initial-placement, explicit-transfer, and static
+#       loading contracts upstream separately and retire each remaining adapter
+#       as those hooks land.
 #
 # ** 7. File: platform/patch_fused_moe.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

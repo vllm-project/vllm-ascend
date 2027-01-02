@@ -153,17 +153,9 @@ class NPUPlatform(Platform):
 
     @classmethod
     def check_and_update_eplb_config(cls, parallel_config: ParallelConfig) -> None:
-        from vllm_ascend.patch.platform.patch_eplb import select_provisional_eplb_communicator
+        from vllm_ascend.distributed.eplb.config import check_and_update_eplb_config
 
-        config = parallel_config.eplb_config
-        if config.policy is None:
-            config.policy = "stair"
-        if config.policy not in ("default", "stair"):
-            raise ValueError(f"Unknown Ascend EPLB policy: {config.policy!r}")
-        if config.communicator is None:
-            select_provisional_eplb_communicator(config)
-        elif config.communicator not in ("hixl", "torch_gloo"):
-            raise ValueError(f"Ascend EPLB requires the torch_gloo or hixl communicator, got {config.communicator!r}.")
+        check_and_update_eplb_config(parallel_config)
 
     @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:

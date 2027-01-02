@@ -14,6 +14,10 @@ We should keep in mind that Patch is not the best way to make vLLM Ascend compat
 
 ## How it works
 
+### EPLB hook integration
+
+MRV2 EPLB uses the upstream platform, policy, communicator, and model-state hooks from [vLLM #49700](https://github.com/vllm-project/vllm/pull/49700). Platform validation and HIXL consensus live in `vllm_ascend/distributed/eplb/config.py`, `AscendEplbStats` carries STAIR's temporal and topology snapshot directly, and `AscendEplbState` / `AscendEplbModelState` own policy construction, communicator creation, map commits, and workspace consumption. `patch_eplb.py` retains only EP-aware initial placement, explicit-source transfer staging, changed-layer async scheduling, and static weight loading.
+
 In `vllm_ascend/patch`, you can see the code structure as follows:
 
 ```text

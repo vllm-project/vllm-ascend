@@ -21,6 +21,7 @@ from vllm_ascend.distributed.eplb import eplb_state
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
 from vllm_ascend.distributed.eplb.eplb_state import (
     AscendEplbLayerState,
+    AscendEplbModelState,
     AscendEplbState,
 )
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
@@ -307,12 +308,17 @@ def test_async_allgather_refresh_invalidates_history_without_comparing_device_ma
 
 
 def test_sync_rearrange_refreshes_all_model_routing_tables(monkeypatch):
+    monkeypatch.setattr(upstream_eplb_state.EplbModelState, "_commit_eplb_maps", lambda *_: None)
     sentinel = object()
-    model_states = {"model": object()}
+    model_state = object.__new__(AscendEplbModelState)
+    model_state.communicator = SimpleNamespace()
+    model_state.pending_result = None
+    model_states = {"model": model_state}
 
     def upstream_rearrange(self, is_profile=False, rank_mapping=None):
         assert not is_profile
         assert rank_mapping == {0: 0}
+        model_states["model"]._commit_eplb_maps(None)
         return sentinel
 
     refresh = MagicMock()
@@ -332,7 +338,7 @@ def test_sync_rearrange_refreshes_all_model_routing_tables(monkeypatch):
     result = state.rearrange(rank_mapping={0: 0})
 
     assert result is sentinel
-    refresh.assert_called_once_with(model_states["model"])
+    refresh.assert_called_once_with(model_states["model"], None)
 
 
 def test_async_rearrange_defers_routing_refresh_to_workspace_hook(monkeypatch):
@@ -473,11 +479,74 @@ def _shutdown_state():
     state._close_error = None
     state._suspended = False
     state._stop_async = threading.Event()
-    state._close_error = None
+    state._last_consumed_event = None
+    state.policy_process = None
     state.is_async = True
     state.async_worker = None
     state.model_states = {}
     return state
+
+
+def test_model_state_init_initializes_committed_mean_ratios():
+    model = SimpleNamespace(num_moe_layers=3)
+    tensor = torch.zeros((3, 2), dtype=torch.int64)
+    model_state = AscendEplbModelState(
+        physical_to_logical_map=tensor,
+        physical_to_logical_map_buffer=tensor,
+        logical_to_physical_map=tensor.unsqueeze(-1),
+        logical_replica_count=tensor,
+        expert_load_pass=tensor,
+        expert_load_pass_buffer=tensor,
+        expert_load_window=tensor.unsqueeze(0),
+        last_expert_load=tensor,
+        model_name="model",
+        model=model,
+        expert_buffer=[],
+        rebalanced=False,
+        eplb_stats=None,
+        device_index=0,
+        communicator=None,
+    )
+    assert model_state._last_committed_mean_ratios.shape == (3,)
+    assert torch.isnan(torch.from_numpy(model_state._last_committed_mean_ratios)).all()
+
+
+@pytest.mark.parametrize("event_fails", [False, True])
+def test_close_waits_for_last_consumption_before_releasing_session(event_fails):
+    state = _shutdown_state()
+    calls = []
+    worker = MagicMock()
+    worker.is_alive.side_effect = [True, False]
+    worker.join.side_effect = lambda **_: calls.append("joined")
+    state.async_worker = worker
+    policy_process = MagicMock()
+    policy_process.close.side_effect = lambda: calls.append("policy_process_closed")
+    state.policy_process = policy_process
+    planner_stop = MagicMock(side_effect=lambda: calls.append("planner_stopped"))
+    state.policy = SimpleNamespace(_stop_planner_process=planner_stop)
+    event = MagicMock()
+
+    def finish_consumption():
+        calls.append("consumed")
+        if event_fails:
+            raise RuntimeError("device completion failed")
+
+    event.synchronize.side_effect = finish_consumption
+    state._last_consumed_event = event
+    session = MagicMock(spec=_HixlSession)
+    session._error = None
+    session.close.side_effect = lambda: calls.append("released")
+    state._hixl_session = session
+    if event_fails:
+        with pytest.raises(SystemExit, match="worker must terminate"):
+            state.close()
+        assert state._last_consumed_event is event
+        assert calls == ["policy_process_closed", "joined", "planner_stopped", "consumed"]
+    else:
+        state.close()
+        assert state._last_consumed_event is None
+        assert state.policy_process is None
+        assert calls == ["policy_process_closed", "joined", "planner_stopped", "consumed", "released"]
 
 
 @pytest.mark.parametrize("entry", ["stop_async_loop", "close"])

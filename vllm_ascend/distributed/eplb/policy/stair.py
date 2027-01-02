@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 from heapq import heapify, heappop, heappush
 from multiprocessing.connection import Connection
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -22,7 +22,7 @@ from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
 
 from vllm_ascend.ascend_config import StairConfig
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy import AscendEplbStats, PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy._stair_process import receive_planner_response, send_planner_request
 
 _MEAN_RATIO_TIE_TOLERANCE = 1e-9
@@ -251,10 +251,23 @@ class _Exchange(NamedTuple):
 class StairEplbPolicy(AbstractEplbPolicy):
     """STAIR load statistics and placement planning."""
 
+    # STAIR shards layer planning across the stage-local EPLB CPU group and
+    # manages its own CPU subprocess, so async planning runs in the worker
+    # thread rather than upstream's isolated single-rank EplbPolicyProcess.
+    uses_eplb_group: bool = True
+
     def __init__(self, config: StairConfig) -> None:
         self.config = config
         self._planner_process: subprocess.Popen[bytes] | None = None
         self._planner_connection: Connection | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {"config": self.config}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.config = state["config"]
+        self._planner_process = None
+        self._planner_connection = None
 
     def _start_planner_process(self) -> None:
         process = self._planner_process
@@ -358,32 +371,15 @@ class StairEplbPolicy(AbstractEplbPolicy):
 
     def rebalance_experts(
         self,
-        stats: torch.Tensor | PreparedLoadStats | EplbStats,
-        num_replicas: int | torch.Tensor | None = None,
-        num_groups: int | None = None,
-        num_nodes: int | None = None,
-        num_ranks: int | None = None,
+        stats: EplbStats,
         old_global_expert_indices: torch.Tensor | None = None,
-        *,
-        last_committed_mean_ratios: np.ndarray | None = None,
-        rank_node_ids: np.ndarray | None = None,
     ) -> torch.Tensor:
-        """Plan from upstream EPLB stats or Ascend's prepared load samples."""
-        if isinstance(stats, EplbStats):
-            if old_global_expert_indices is None:
-                assert num_replicas is None or isinstance(num_replicas, torch.Tensor)
-                old_global_expert_indices = num_replicas
-            num_replicas, num_groups, num_nodes, num_ranks = (
-                stats.num_replicas,
-                stats.num_groups,
-                stats.num_nodes,
-                stats.num_gpus,
-            )
-            stats = stats.global_expert_load_window
-        assert (
-            isinstance(num_replicas, int) and num_nodes is not None and num_ranks is not None and num_groups is not None
-        )
-        assert isinstance(stats, (torch.Tensor, PreparedLoadStats))
+        """Plan a placement through the upstream policy entry point."""
+        num_replicas = stats.num_replicas
+        num_nodes = stats.num_nodes
+        num_ranks = stats.num_gpus
+        last_committed_mean_ratios = stats.last_committed_mean_ratios if isinstance(stats, AscendEplbStats) else None
+        rank_node_ids = stats.rank_node_ids if isinstance(stats, AscendEplbStats) else None
         if num_ranks < 1 or num_replicas < 1 or num_replicas % num_ranks:
             raise ValueError("STAIR requires equal rank capacity")
         if old_global_expert_indices is None:
@@ -392,13 +388,14 @@ class StairEplbPolicy(AbstractEplbPolicy):
         current_map = old_global_expert_indices.cpu()
         if current_map.ndim != 2 or current_map.shape[1] != num_replicas:
             raise ValueError("current expert placement must be [layers, num_replicas]")
-        if isinstance(stats, PreparedLoadStats):
-            if stats.values.device.type != "cpu" or stats.sample_counts is None:
+        weight = stats.global_expert_load_window
+        if isinstance(stats, AscendEplbStats):
+            if weight.device.type != "cpu" or stats.sample_counts is None:
                 raise ValueError("prepared STAIR statistics require CPU values and sample counts")
-            logical_load_values = stats.values.to(dtype=torch.float64).numpy()
+            logical_load_values = weight.to(dtype=torch.float64).numpy()
             sample_counts = stats.sample_counts
         else:
-            logical_load_values = stats.to(device="cpu", dtype=torch.float64).numpy()
+            logical_load_values = weight.to(device="cpu", dtype=torch.float64).numpy()
             if logical_load_values.ndim == 2:
                 logical_load_values = logical_load_values[None, ...]
             sample_counts = None
@@ -435,6 +432,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         target.source_rank_ids = plan.source_rank_ids
         target.source_slot_ids = plan.source_slot_ids
         target.predicted_mean_ratios = plan.predicted_mean_ratios
+        target.rank_node_ids = node_ids
 
         if plan.imbalance_ratios is None:
             raise RuntimeError("STAIR planner returned no imbalance summary")
