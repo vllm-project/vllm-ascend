@@ -1,0 +1,12 @@
+pr: 22650
+entries:
+  - category: bugfix
+    text: Under kv_load_failure_policy='repair', only the token-major layouts
+      VLLM_KV_CACHE_LAYOUT=NHD or LBNHC are accepted in this release. Head-major
+      HND/LBHNC, layer KV geometry the repair path cannot handle, graph modes
+      other than NONE/FULL, and vLLM builds without the repair
+      executor/view-binding contract now fail closed at startup with an explicit
+      error instead of silently skipping the check or warning. BLHNC is refused
+      as a validation restriction because its storage family depends on the
+      attention backend and repair under it is unvalidated, not because repair
+      under it was shown to fail.
