@@ -100,6 +100,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+        HardwareCapability.QWEN4EXP_HC_PERSISTENT_KERNELS,
         HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
     },
     AscendDeviceType._310P: frozenset(
@@ -168,6 +169,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.NPUGRAPH_EX,
             HardwareCapability.NPU_TOP_K_TOP_P,
             HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+            HardwareCapability.QWEN4EXP_HC_PERSISTENT_KERNELS,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
             HardwareCapability.STANDARD_MAMBA_PATCH,
             HardwareCapability.STANDARD_WORKER_PATCHES,
@@ -352,6 +354,22 @@ def test_w4a8_gmm2_tuning_min_rows(device_type, expected_min_rows):
 )
 def test_moe_allgather_microbatch_min_tokens(device_type, expected_min_tokens):
     assert get_hardware_profile(device_type).moe_allgather_microbatch_min_tokens == expected_min_tokens
+
+
+@pytest.mark.parametrize(
+    "device_type,expected_min_rows",
+    [
+        (AscendDeviceType.A2, None),
+        (AscendDeviceType.A3, 2048),
+        (AscendDeviceType.A5, 2048),
+        (AscendDeviceType.A6, None),
+        (AscendDeviceType._310P, None),
+    ],
+)
+def test_qwen4exp_hc_persistent_prefill_threshold(device_type, expected_min_rows):
+    profile = get_hardware_profile(device_type)
+    assert profile.qwen4exp_hc_persistent_prefill_min_rows == expected_min_rows
+    assert profile.supports(HardwareCapability.QWEN4EXP_HC_PERSISTENT_KERNELS) is (expected_min_rows is not None)
 
 
 @pytest.mark.parametrize(
