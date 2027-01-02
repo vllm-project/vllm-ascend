@@ -29,6 +29,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import (
@@ -45,6 +46,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
     get_embed_tp_group,
@@ -54,9 +56,12 @@ from vllm_ascend.utils import (
     embedding_tp_enable,
     enable_pcp_embedding_lmhead_weight_sharding,
     get_potential_max_tokens,
+    is_decoder_append_prefill_scheduler,
     lmhead_tp_enable,
     lmhead_tp_pad_rows,
 )
+
+logger = init_logger(__name__)
 
 
 class VocabParallelMode(Enum):
@@ -99,6 +104,48 @@ class VocabParallelPlan:
     token_exchange_group: GroupCoordinator | None = None
     output_reduce_group: GroupCoordinator | None = None
     output_gather_group: GroupCoordinator | None = None
+
+
+# PR#27561 boot-window fix: startup dummies (determine_available_memory
+# profile_run at max_num_batched_tokens, torchair compile-range tracing, graph
+# capture) are group-uniform and may exceed the warmup-shaped boot ceiling;
+# serving-time oversize is per-shard and must keep refusing loudly. The va
+# worker flips this latch once compile_or_warm_up_model finishes.
+_EMBEDDING_TP_SERVING_STARTED = False
+
+
+def mark_embedding_tp_serving_started() -> None:
+    global _EMBEDDING_TP_SERVING_STARTED
+    _EMBEDDING_TP_SERVING_STARTED = True
+
+
+def reset_embedding_tp_serving_started() -> None:
+    global _EMBEDDING_TP_SERVING_STARTED
+    _EMBEDDING_TP_SERVING_STARTED = False
+
+
+def _embedding_tp_serving_started() -> bool:
+    return _EMBEDDING_TP_SERVING_STARTED
+
+
+def _embedding_tp_decode_only() -> bool:
+    """True when this engine never runs serving prefill: a pure kv_consumer
+    without the decoder append-prefill policy, which intentionally admits
+    local suffix prefills of unbounded length (those engines keep the full
+    span). Recompute-only consumers stay eligible: their local step
+    recomputes one prompt token, within the decode ceiling. Must resolve
+    identically on every rank of the exchange group and stay static across
+    steps (graph-safe).
+    """
+    cfg = get_current_vllm_config()
+    kv_cfg = cfg.kv_transfer_config
+    if kv_cfg is None or kv_cfg.kv_role != "kv_consumer":
+        return False
+    if getattr(get_ascend_config().scheduler_config, "decoder_append_prefill_enable", False):
+        return False
+    return not is_decoder_append_prefill_scheduler(
+        getattr(cfg.scheduler_config, "scheduler_cls", None)
+    )
 
 
 def _resolve_vocab_parallel_plan(
@@ -231,10 +278,48 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         self.tp_size = plan.shard_world_size
 
         if self.token_exchange_group is not None:
-            self.embedding_tp_capacity = max(
+            self.embedding_tp_max_capacity = max(
                 get_potential_max_tokens(),
                 get_current_vllm_config().scheduler_config.max_num_batched_tokens,
             )
+            self.embedding_tp_capacity = self.embedding_tp_max_capacity
+            # Narrow only the fine-grained cross-DP exchange; PCP_X_TP ranks
+            # share one batch's published padded length and must keep the
+            # capacity-based fallback semantics unchanged.
+            self.embedding_tp_decode_only = (
+                self.parallel_mode == VocabParallelMode.FINE_GRAINED
+                and _embedding_tp_decode_only()
+            )
+            if self.embedding_tp_decode_only:
+                # Static span = decode ceiling: the one shape every rank -
+                # including idle DP shards joining via capacity-sized dummy
+                # calls - can predict without communicating. Graph replay
+                # bakes it; boot-only oversize stretches (see the guard).
+                cfg = get_current_vllm_config()
+                spec_cfg = cfg.speculative_config
+                spec = getattr(spec_cfg, "num_speculative_tokens", 0) if spec_cfg is not None else 0
+                # seqs x (spec + 2) = the kernel-warmup prefill shape
+                # (vllm/v1/worker/gpu/warmup.py); capture workspace dummies
+                # run at the same-or-smaller shape.
+                self.embedding_tp_boot_ceiling = max(
+                    cfg.scheduler_config.max_num_seqs * (spec + 2),
+                    get_potential_max_tokens(),
+                )
+                self.embedding_tp_capacity = get_potential_max_tokens()
+                # Startup umbrella: framework-issued dummies are sized by
+                # max_num_batched_tokens, which the warmup-shaped boot ceiling
+                # does not cover. Group-uniform, so stretching is safe there.
+                self.embedding_tp_startup_ceiling = max(
+                    self.embedding_tp_boot_ceiling,
+                    cfg.scheduler_config.max_num_batched_tokens,
+                )
+                logger.info(
+                    "Embedding TP exchange span set to the decode ceiling %d "
+                    "(boot ceiling %d, startup ceiling %d).",
+                    self.embedding_tp_capacity,
+                    self.embedding_tp_boot_ceiling,
+                    self.embedding_tp_startup_ceiling,
+                )
 
         self.num_embeddings = num_embeddings
         # Pad to a multiple of the shard count (P*T when composed).
@@ -394,10 +479,36 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 num_tokens_padded = self._embedding_num_tokens_padded
                 if num_tokens_padded is not None:
                     exchange_tokens = num_tokens_padded
-        if num_tokens > exchange_tokens or exchange_tokens > capacity:
+        if num_tokens > exchange_tokens:
+            # Boot-only oversize is group-uniform, so a decode-only engine
+            # stretches for that call; a prefill-capable engine's oversize
+            # is a real bug, not a startup phase.
+            if not self.embedding_tp_decode_only:
+                raise ValueError(
+                    f"embedding exchange forward of {num_tokens} tokens exceeds "
+                    f"the static exchange span {exchange_tokens}."
+                )
+            oversize_limit = (
+                self.embedding_tp_boot_ceiling
+                if _embedding_tp_serving_started()
+                else self.embedding_tp_startup_ceiling
+            )
+            if num_tokens > oversize_limit:
+                # Above the allowed shapes on a decode-only declaration =
+                # misdeclared prefill: per-shard stretches would desync the
+                # collective. Refuse loudly. Before serving starts the limit is
+                # the startup umbrella (group-uniform framework dummies only).
+                raise ValueError(
+                    f"embedding exchange span {exchange_tokens} got a forward of {num_tokens} "
+                    f"tokens above the decode-only startup ceiling "
+                    f"{oversize_limit}; such forwards are not covered by the "
+                    f"decode-only declaration."
+                )
+            exchange_tokens = num_tokens
+        if exchange_tokens > self.embedding_tp_max_capacity:
             raise ValueError(
-                f"embedding exchange span {exchange_tokens} must cover {num_tokens} tokens "
-                f"and fit the static capacity {capacity}."
+                f"embedding exchange span {exchange_tokens} (num_tokens={num_tokens}) exceeds "
+                f"the config-derived ceiling {self.embedding_tp_max_capacity}."
             )
 
         all_gather_input = torch.nn.functional.pad(input_, (0, exchange_tokens - num_tokens))
