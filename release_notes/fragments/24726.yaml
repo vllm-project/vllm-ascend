@@ -1,0 +1,4 @@
+pr: 24726
+entries:
+  - category: bugfix
+    text: Fixed prefill requests failing or timing out when a Mooncake layerwise KV pool read lease expires during long prefill steps.
