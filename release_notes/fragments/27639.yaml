@@ -1,0 +1,8 @@
+pr: 27639
+entries:
+  - category: feature
+    text: >-
+      Ascend 950 users can try direct KV cache transfers between NPU memory and
+      local NVMe storage with OffloadingConnector. Set spec_name to FSOffloadingSpec,
+      fs_backend to nds and root_dir to a supported mount. This experimental backend
+      requires openEuler NDS v2 and does not support sleep mode.
