@@ -89,7 +89,11 @@ def test_affinity_ignores_load_but_preserves_accounting_and_decode_balancing():
     recompute = scheduler.reserve_prefill_kv(5, "session")
     assert first["key"] == second["key"] == recompute["key"]
     assert scheduler.request_num == 2
+    assert scheduler.prefillers[first["key"]].active_tokens == 35
     assert scheduler.prefillers[first["key"]].active_kv_cache == 35
+    for load in (10, 20, 5):
+        scheduler.finish_prefill_and_pick_decoder(first["key"], load, 1)
+    assert scheduler.prefillers[first["key"]].active_tokens == 0
     scheduler.release_prefill_kv(first["key"], 35)
     assert scheduler.prefillers[first["key"]].active_kv_cache == 0
     assert scheduler.pick_decoder(10)["key"] != scheduler.pick_decoder(10)["key"]
