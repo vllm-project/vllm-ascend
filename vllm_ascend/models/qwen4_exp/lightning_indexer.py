@@ -403,6 +403,114 @@ def _prepare_request_batched_lightning_v2(
     return query, compressed_key_cache, weights, quant_args, quant_kwargs, meta_kwargs, common, field
 
 
+# The indexer key cache and query heads are replicated across TP ranks, so
+# scoring all prefill rows on every rank is redundant work. Score per-rank row
+# slices in parallel and all-gather the selected group ids instead.
+_TP_SHARD_MIN_ROWS = 2048
+_TP_SHARD_SCALARS: dict = {}
+
+
+def _tp_shard_scalar(value: int, device, stream_key):
+    key = ("scalar", stream_key, value)
+    t = _TP_SHARD_SCALARS.get(key)
+    if t is None:
+        t = torch.tensor(value, dtype=torch.int32, device=device)
+        _TP_SHARD_SCALARS[key] = t
+    return t
+
+
+def _tp_shard_lightning(
+    indexer_op,
+    metadata_op,
+    q_in,
+    k_in,
+    weights,
+    block_topk,
+    block_table,
+    common,
+    meta_kwargs,
+    attn_metadata,
+    compress_ratio,
+    rows,
+):
+    """Score bf16 LightningIndexerV2 rows in per-rank pieces and all-gather.
+
+    Each (rank, request) piece is scored as a mini-request whose visible context
+    ends at the piece's last row: seqused_k = ceil(P_end/ratio) and
+    cmp_residual = P_end % ratio, with P_end = logical_positions[piece_last] + 1.
+    Everything is derived on device (no host sync). Row scores are independent,
+    so the result is quality-equivalent; bf16 score ties only make the top-k
+    tie-breaking order-dependent, matching the accepted A5 shard_prefill_li
+    behaviour. Returns None (caller falls back to full scoring) when TP is
+    disabled or the piece metadata cannot be built.
+    """
+    try:
+        from vllm.distributed import get_tp_group
+
+        tp = get_tp_group()
+        tp_size = tp.world_size
+        if tp_size <= 1 or tp.device_group is None:
+            return None
+        rank = tp.rank_in_group
+        shard = (rows + tp_size - 1) // tp_size
+        if shard >= rows:
+            return None
+        lo = shard * rank
+        hi = min(lo + shard, rows)
+        device = q_in.device
+        stream_key = torch.npu.current_stream(device).npu_stream
+        lo_t = _tp_shard_scalar(lo, device, stream_key)
+        hi_t = _tp_shard_scalar(hi, device, stream_key)
+
+        qsl = attn_metadata.query_start_loc
+        starts = qsl[:-1].to(torch.int32)
+        ends = qsl[1:].to(torch.int32)
+        piece_len = ends.clamp(lo_t, hi_t) - starts.clamp(lo_t, hi_t)
+        local_cu = torch.cat([piece_len.new_zeros(1), piece_len.cumsum(0)]).to(torch.int32)
+
+        positions = attn_metadata.logical_positions
+        last_row = (ends.clamp(lo_t, hi_t) - 1).clamp_min(0)
+        p_end = positions[last_row].to(torch.int32) + 1
+        base_seqk = common["seqused_k"].to(torch.int32)
+        p_end = torch.where(piece_len > 0, p_end, base_seqk * compress_ratio)
+        seqk_piece = (p_end + compress_ratio - 1) // compress_ratio
+        res_piece = p_end % compress_ratio
+
+        common_s = dict(common)
+        common_s["cu_seqlens_q"] = local_cu
+        common_s["seqused_k"] = seqk_piece
+        common_s["cmp_residual_k"] = res_piece
+        metadata = metadata_op(
+            q_in.shape[1],
+            1,
+            _HEAD_DIM,
+            block_topk,
+            batch_size=seqk_piece.shape[0],
+            **meta_kwargs,
+            **common_s,
+        )
+        local_groups, _ = indexer_op(
+            q_in[lo:hi],
+            k_in,
+            weights[lo:hi],
+            block_topk,
+            block_table=block_table,
+            metadata=metadata,
+            return_value=0,
+            **common_s,
+        )
+        local_groups = local_groups.reshape(hi - lo, block_topk)
+        pad = torch.zeros(shard, block_topk, dtype=local_groups.dtype, device=device)
+        pad[: hi - lo] = local_groups
+        gathered = torch.empty(tp_size * shard, block_topk, dtype=local_groups.dtype, device=device)
+        torch.distributed.all_gather_into_tensor(gathered, pad.contiguous(), group=tp.device_group)
+        logger.info_once("QSA TP-shard LightningIndexerV2: rows=%d shard=%d tp=%d", rows, shard, tp_size)
+        return gathered[:rows].unsqueeze(1)
+    except Exception:
+        logger.exception("QSA TP-shard LightningIndexerV2 failed; falling back to full scoring")
+        return None
+
+
 def qsa_select_paged_tokens_lightning_v2(
     query: torch.Tensor,
     compressed_key_cache: QSAIndexerCache,
@@ -535,18 +643,35 @@ def qsa_select_paged_tokens_lightning_v2(
         )
     ):
         k_in, block_table = _remap_bf16_indexer_pages(k_in, block_table[:requests], hisparse_page_tables)
-    groups, _ = indexer_op(
-        q_in,
-        k_in,
-        weights,
-        *quant_args,
-        block_topk,
-        **quant_kwargs,
-        block_table=block_table[:requests],
-        metadata=metadata,
-        return_value=0,
-        **common,
-    )
+    groups = None
+    if quant_mode == 0 and rows >= _TP_SHARD_MIN_ROWS:
+        groups = _tp_shard_lightning(
+            indexer_op,
+            metadata_op,
+            q_in,
+            k_in,
+            weights,
+            block_topk,
+            block_table[:requests],
+            common,
+            meta_kwargs,
+            attn_metadata,
+            compress_ratio,
+            rows,
+        )
+    if groups is None:
+        groups, _ = indexer_op(
+            q_in,
+            k_in,
+            weights,
+            *quant_args,
+            block_topk,
+            **quant_kwargs,
+            block_table=block_table[:requests],
+            metadata=metadata,
+            return_value=0,
+            **common,
+        )
     groups = groups.squeeze(1)
     if union_only:
         if main_key is not None:
