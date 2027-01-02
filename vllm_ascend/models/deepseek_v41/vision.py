@@ -18,6 +18,20 @@ from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.models.deepseek_v4.common.vision import DeepseekV4ViT, get_vision_cos_sin
 
 
+class DeepseekV41InputNorm(nn.Module):
+    """Normalize raw RGB patches with DeepSeek-V4.1's shared mean and std of 0.5."""
+
+    input_dtype = torch.uint8
+
+    def forward(self, pixel_values: torch.Tensor, visual_dtype: torch.dtype) -> torch.Tensor:
+        if pixel_values.dtype != torch.uint8:
+            return pixel_values.to(visual_dtype)
+
+        # Center before scaling to match CPU BF16 rounding at the padding value 127.
+        x = pixel_values.to(torch.float32)
+        return ((x - 127.5) * (2.0 / 255.0)).to(visual_dtype)
+
+
 class DeepseekV41PatchEmbed(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -106,6 +120,9 @@ class DeepseekV41ViT(DeepseekV4ViT):
         self.patch_embed = DeepseekV41PatchEmbed(config)
         self.blocks = nn.ModuleList([DeepseekV41VisionBlock(config) for _ in range(config.vision_n_layers)])
         self.norm = RMSNorm(config.vision_dim, eps=1e-6, dtype=torch.float32)
+
+    def enable_mm_device_normalize(self) -> None:
+        self.patch_embed.input_norm = DeepseekV41InputNorm()
 
     def forward(self, patches: torch.Tensor, n_vit_h: int, n_vit_w: int) -> torch.Tensor:
         x = self.patch_embed(patches)

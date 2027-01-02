@@ -1,0 +1,4 @@
+pr: 26758
+entries:
+  - category: feature
+    text: DeepSeek-V4.1 on Ascend now supports transferring uint8 image patches and normalizing them on the NPU. Use --no-mm-device-do-normalize to keep image normalization on the CPU.
