@@ -50,6 +50,7 @@ from ..base import (
     PreparedLinearInput,
     QuantType,
     WeightSwitchGatherSpec,
+    clone_expert_weights,
 )
 from ..registry import register_scheme
 
@@ -316,21 +317,14 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
             layer.fused_w2_scale_bias = [torch.tensor([], dtype=torch.float32)]
 
         if self.use_expert_weight_list:
-            layer.w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]
-            layer.w2_weight_list = [weight.clone() for weight in layer.w2_weight.data.unbind(dim=0)]
-            layer.w13_weight_scale_fp32_list = [
-                weight.clone() for weight in layer.w13_weight_scale_fp32.data.unbind(dim=0)
-            ]
-            layer.w2_weight_scale_list = [weight.clone() for weight in layer.w2_weight_scale.data.unbind(dim=0)]
+            layer.w13_weight_list = clone_expert_weights(layer, layer.w13_weight)
+            layer.w2_weight_list = clone_expert_weights(layer, layer.w2_weight)
+            layer.w13_weight_scale_fp32_list = clone_expert_weights(layer, layer.w13_weight_scale_fp32)
+            layer.w2_weight_scale_list = clone_expert_weights(layer, layer.w2_weight_scale)
             if get_ascend_config().enable_fused_mc2 == 1:
-                layer.fused_w1_scale_list = [
-                    weight.clone()
-                    for weight in layer.fused_w1_scale.view(len(layer.w13_weight_list), -1).data.unbind(dim=0)
-                ]
-                layer.fused_w2_scale_list = [
-                    weight.clone()
-                    for weight in layer.fused_w2_scale.view(len(layer.w2_weight_list), -1).data.unbind(dim=0)
-                ]
+                width = len(layer.w13_weight_list)
+                layer.fused_w1_scale_list = clone_expert_weights(layer, layer.fused_w1_scale.view(width, -1))
+                layer.fused_w2_scale_list = clone_expert_weights(layer, layer.fused_w2_scale.view(width, -1))
             del layer.w13_weight
             del layer.w2_weight
             del layer.w13_weight_scale
