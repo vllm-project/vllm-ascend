@@ -90,6 +90,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Opt in to the DeepGEMM FP8 linear kernel for Ascend. Requires a vLLM build
+    # containing the UE8M0 weight-scale hook (vllm-project/vllm#73352).
+    "VLLM_ASCEND_FP8_DEEP_GEMM": lambda: _bool_env("VLLM_ASCEND_FP8_DEEP_GEMM", False),
 }
 
 # end-env-vars-definition
