@@ -1,0 +1,4 @@
+pr: 27575
+entries:
+  - category: bugfix
+    text: Fixed sleep mode extra cleanup and ACLGraph fault recovery retaining stale graph-pinned FA3 and Step5 DSA attention metadata buffers across graph teardown and recapture.

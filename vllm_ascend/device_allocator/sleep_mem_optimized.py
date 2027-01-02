@@ -82,7 +82,50 @@ class AclGraphSleepWakeupManager:
             wrapper.first_run_finished = False
 
     @staticmethod
-    def reset_graph_manager(model_runner: Any) -> None:
+    def _iter_attn_metadata_builders(owner: Any):
+        attn_groups = getattr(owner, "attn_groups", None)
+        if not isinstance(attn_groups, (list, tuple)):
+            return
+        for groups in attn_groups:
+            if not isinstance(groups, (list, tuple)):
+                continue
+            for group in groups:
+                builders = getattr(group, "metadata_builders", None)
+                if isinstance(builders, (list, tuple)):
+                    yield from builders
+
+    @staticmethod
+    def _clear_cached_attn_metadata(owner: Any) -> None:
+        if isinstance(getattr(owner, "draft_graph_replay_metadata", None), dict):
+            owner.draft_graph_replay_metadata = None
+        model_state = getattr(owner, "model_state", None)
+        if model_state is None:
+            return
+        if isinstance(getattr(model_state, "attn_metadata", None), dict):
+            model_state.attn_metadata = None
+        if isinstance(getattr(model_state, "_decoder_replay_metadata", None), dict):
+            model_state._decoder_replay_metadata = None
+
+    @classmethod
+    def _reset_graph_metadata_buffers(cls, model_runner: Any) -> None:
+        seen: set[int] = set()
+        owners: list[Any] = [model_runner]
+        speculator = getattr(model_runner, "speculator", None)
+        if speculator is not None:
+            owners.append(speculator)
+        for owner in owners:
+            for builder in cls._iter_attn_metadata_builders(owner):
+                builder_id = id(builder)
+                if builder_id in seen:
+                    continue
+                seen.add(builder_id)
+                reset = getattr(builder, "reset_graph_buffers", None)
+                if callable(reset):
+                    reset()
+            cls._clear_cached_attn_metadata(owner)
+
+    @classmethod
+    def reset_graph_manager(cls, model_runner: Any) -> None:
         if model_runner.cudagraph_manager is not None:
             model_runner.cudagraph_manager.release_graphs()
 
@@ -90,6 +133,8 @@ class AclGraphSleepWakeupManager:
         for attr in vars(speculator).values() if speculator else ():
             if isinstance(attr, CudaGraphManager):
                 attr.release_graphs()
+
+        cls._reset_graph_metadata_buffers(model_runner)
 
     def sleep(self) -> None:
         self.reset_graph()
