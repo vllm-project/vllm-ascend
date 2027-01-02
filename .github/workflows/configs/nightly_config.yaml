@@ -96,6 +96,10 @@ a3:
         config_file_path: MiniMax-M3_1-Flash-w4a8c8-PP-PD.yaml
         config_base_path: tests/SIT/cases/models/configs/MiniMax
         size: 3
+      - name: Qwen35-397B-A17B-W4A8C8-MTP-128k-1P1D
+        config_file_path: Qwen35-397B-A17B-W4A8C8-MTP-128k-1P1D.yaml
+        config_base_path: tests/SIT/cases/models/configs/Qwen
+        size: 2
   double_node:
     test_config:
       - name: Kimi-K3-W4A8-E256-A3-PD-Accu-First100
