@@ -83,6 +83,16 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         ``prepare_forward(num_reqs, attn_metadata)``; accept both and forward the
         one the installed vLLM expects.
         """
+        # Draft builders have their own buffers. Use the actual padded
+        # draft shapes before the first capture-time metadata build.
+        if self.capture_sizes:
+            for groups in attn_groups:
+                for group in groups:
+                    for builder in group.metadata_builders:
+                        configure = getattr(builder, "configure_draft_graph", None)
+                        if configure is not None:
+                            configure(self.capture_sizes, self.speculator.num_query_per_req)
+
         prepare_kwargs: dict[str, Any] = {"prepare_forward": prepare_forward}
         with communicator_switch(), model_capture_wrapper(self.speculator, False):
             super().capture(
