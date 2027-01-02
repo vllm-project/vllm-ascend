@@ -18,6 +18,7 @@
 #
 """Unit tests for the DFlash2 speculator."""
 
+import inspect
 import sys
 from contextlib import nullcontext
 from dataclasses import make_dataclass
@@ -489,6 +490,16 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
         assert init_speculator(cfg, torch.device("cpu")) is d2.return_value
         d2.assert_called_once_with(cfg, torch.device("cpu"))
         d1.assert_not_called()
+
+
+def test_qwen4_forward_version_gate_is_compile_safe():
+    """Compiled model entry points must use the import-time version constant."""
+    from vllm_ascend.models.qwen4_exp import model
+
+    assert isinstance(model._VLLM_IS_V036, bool)
+    for method_name in ("mono_forward", "forward"):
+        source = inspect.getsource(getattr(model.AscendQwen4ExpModel, method_name))
+        assert "vllm_version_is(" not in source
 
 
 @pytest.mark.parametrize(
