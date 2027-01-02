@@ -106,12 +106,23 @@ def align_memory(tensor: torch.Tensor, alignment: int) -> torch.Tensor:
     return tensor[int(offset) :]
 
 
+def _parse_int_env(name: str, default: int | None = None) -> int | None:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer value for environment variable {name}: {raw!r}") from exc
+
+
 def get_transfer_timeout_value():
-    ascend_transfer_timeout = os.getenv("ASCEND_TRANSFER_TIMEOUT", "")
-    if len(ascend_transfer_timeout) > 0:
-        return int(ascend_transfer_timeout)
-    hccl_rdma_timeout = int(os.getenv("HCCL_RDMA_TIMEOUT", "20"))  # type: ignore
-    hccl_rdma_retry_cnt = int(os.getenv("HCCL_RDMA_RETRY_CNT", "7"))  # type: ignore
+    ascend_transfer_timeout = _parse_int_env("ASCEND_TRANSFER_TIMEOUT")
+    if ascend_transfer_timeout is not None:
+        return ascend_transfer_timeout
+    hccl_rdma_timeout = _parse_int_env("HCCL_RDMA_TIMEOUT", 20)
+    hccl_rdma_retry_cnt = _parse_int_env("HCCL_RDMA_RETRY_CNT", 7)
+    assert hccl_rdma_timeout is not None and hccl_rdma_retry_cnt is not None
     return int((4.096 * (2**hccl_rdma_timeout)) * hccl_rdma_retry_cnt // 1000 + 3000)
 
 
