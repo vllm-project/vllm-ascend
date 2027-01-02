@@ -1,0 +1,10 @@
+pr: 28024
+entries:
+  - category: bugfix
+    text: >-
+      Fixed stale remote metadata caching in MooncakePullRecvingThread when a
+      Prefill worker restarts or moves to a new (host, port) under the same
+      engine_id. Failed Mooncake READs now atomically evict cached remote
+      metadata, endpoint, and layout entries even when enable_fault_tolerance
+      is disabled, and endpoint changes trigger an automatic metadata refresh.
+      No configuration change is required.
