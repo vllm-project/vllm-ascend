@@ -26,6 +26,7 @@ Please refer to the [Feature Guide](../../user_guide/feature_guide/index.md) for
 | Qwen3.5-2B-W8A8-310P | INT8 | Atlas 300I Duo or Atlas 200I Pro | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-2B-W8A8-310P) |
 | Qwen3.5-4B-W8A8-310P | INT8 | Atlas 300I Duo or Atlas 200I Pro | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-4B-W8A8-310P) |
 | Qwen3.5-9B-W8A8-310P | INT8 | Atlas 300I Duo or Atlas 200I Pro | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-9B-W8A8-310P) |
+| Qwen3.5-9B | BF16 | Atlas A3 Series | [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3.5-9B) |
 
 It is recommended to download the model weight to a local directory such as `/root/.cache/` or `/home/data/`.
 
@@ -120,6 +121,34 @@ It is **recommended to use the latest release candidate (rc) version or the late
         -p 8080:8080 \
         -it $IMAGE bash
         ```
+
+=== "Atlas A3 Series"
+
+    The following example starts a container with the two dies of one A3 Series card (`/dev/davinci0` and `/dev/davinci1`). The single-die TP=1 deployment example in [Section 5.2](#atlas-a3-series-deployment) uses only one die; remove `--device /dev/davinci1` for it. Download the model weight to `/root/.cache` in advance, or mount the directory that contains it.
+
+    ```bash
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
+    export NAME=vllm-ascend-qwen3.5-dense
+
+    docker run -d --init -it --name "$NAME" \
+        --platform linux/arm64 \
+        --shm-size=10g \
+        --device /dev/davinci0 \
+        --device /dev/davinci1 \
+        --device /dev/davinci_manager \
+        --device /dev/devmm_svm \
+        --device /dev/hisi_hdc \
+        -v /usr/local/dcmi:/usr/local/dcmi \
+        -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
+        -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
+        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+        -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
+        -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
+        -v /etc/ascend_install.info:/etc/ascend_install.info \
+        -v /root/.cache:/root/.cache \
+        -p 8080:8080 \
+        "$IMAGE" bash
+    ```
 
 After a successful docker run, you can verify the running container service by executing the `docker ps` command. The expected result is that the container `vllm-ascend` is listed with status `Up`, confirming the docker installation is successful.
 
@@ -287,6 +316,109 @@ If the service starts successfully, the following startup log will be displayed:
 (APIServer pid=<pid>) INFO:     Application startup complete.
 ```
 
+### 5.2 Atlas A3 Series Deployment Example (Qwen3.5-9B) {: #atlas-a3-series-deployment }
+
+On the Atlas A3 Series, the native BF16 checkpoint of `Qwen3.5-9B` fits on a single die, which enables a very small deployment footprint:
+
+- **Single die (TP=1)**: minimum-footprint deployment on one die of an A3 Series card.
+- **Two dies (DP=2)**: higher aggregate throughput on one A3 Series card.
+
+The following examples were validated end to end on vLLM Ascend `v0.30.0` (CANN 9.2.1).
+
+Environment setup:
+
+```bash
+export VLLM_USE_MODELSCOPE=True
+
+# Model weight path; can be a ModelScope model id or a local directory path
+export MODEL_PATH=Qwen/Qwen3.5-9B
+
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export VLLM_ENGINE_READY_TIMEOUT_S=3600
+export LD_PRELOAD=/usr/local/Ascend/ascend-toolkit/latest/aarch64-linux/lib64/libjemalloc.so
+export HCCL_OP_EXPANSION_MODE="AIV"
+export OMP_NUM_THREADS=1
+export TASK_QUEUE_ENABLE=1
+export GE_USE_STATIC_MEMORY=1
+export ACLNN_CACHE_LIMIT=100000
+export VLLM_USE_V2_MODEL_RUNNER=1
+```
+
+=== "Single die (TP=1)"
+
+    Startup Command:
+
+    ```bash
+    # One die of an A3 Series card
+    export ASCEND_RT_VISIBLE_DEVICES=0
+
+    vllm serve $MODEL_PATH \
+    --host 0.0.0.0 \
+    --port 8080 \
+    --tensor-parallel-size 1 \
+    --served-model-name qwen3.5 \
+    --dtype bfloat16 \
+    --mamba-ssm-cache-dtype bfloat16 \
+    --max-model-len 33792 \
+    --max-num-seqs 256 \
+    --max-num-batched-tokens 32768 \
+    --gpu-memory-utilization 0.90 \
+    --trust-remote-code \
+    --async-scheduling \
+    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+    --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1,2,4,8,16,24,32,48,64,96,128,160,192,256]}' \
+    --additional-config '{"enable_cpu_binding": true, "ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": true, "enable_super_kernel": true}}'
+    ```
+
+=== "Two dies (DP=2)"
+
+    Startup Command:
+
+    ```bash
+    # Both dies of one A3 Series card
+    export ASCEND_RT_VISIBLE_DEVICES=0,1
+    # Both DP engines share the rank_0_0 compilation cache, which is bound to the
+    # first engine's device. The compilation cache must be disabled for DP=2.
+    export VLLM_DISABLE_COMPILE_CACHE=1
+
+    vllm serve $MODEL_PATH \
+    --host 0.0.0.0 \
+    --port 8080 \
+    --tensor-parallel-size 1 \
+    --data-parallel-size 2 \
+    --api-server-count 2 \
+    --served-model-name qwen3.5 \
+    --dtype bfloat16 \
+    --mamba-ssm-cache-dtype bfloat16 \
+    --max-model-len 33792 \
+    --max-num-seqs 256 \
+    --max-num-batched-tokens 16384 \
+    --gpu-memory-utilization 0.90 \
+    --trust-remote-code \
+    --async-scheduling \
+    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+    --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1,2,4,8,16,24,32,48,64,96,128,160,192,256]}' \
+    --additional-config '{"enable_cpu_binding": true, "ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": true, "enable_super_kernel": true}}'
+    ```
+
+Key Parameter Descriptions:
+
+- `ASCEND_RT_VISIBLE_DEVICES` selects the visible dies: `0` for the single-die deployment, `0,1` for both dies of one A3 Series card.
+- `--dtype bfloat16` serves the native BF16 checkpoint; `--mamba-ssm-cache-dtype bfloat16` sets the data type of the Mamba SSM cache.
+- `--max-model-len` represents the context length (input plus output for a single request). The validated example uses `33792` (a 32768-token prompt plus headroom).
+- `--max-num-seqs 256` allows a larger decode batch. Raising it (together with matching cudagraph capture sizes) improves aggregate throughput for short-prompt, high-concurrency workloads.
+- `--max-num-batched-tokens` is the prefill token budget per step. The validated configuration uses `32768` for TP=1 and `16384` for DP=2.
+- `--async-scheduling` overlaps request scheduling with decode and is enabled in the validated configuration.
+- `--speculative-config` enables MTP speculative decoding with 3 draft tokens. On v0.30.0 and later, use `"method": "mtp"`; the legacy `qwen3_5_mtp` name is deprecated and normalized to `mtp`.
+- `--compilation-config` enables full decode ACLGraph (`FULL_DECODE_ONLY`) with capture sizes covering the whole `--max-num-seqs` range.
+- `--additional-config` enables `enable_npugraph_ex`, `enable_static_kernel`, and `enable_super_kernel`, and sets `enable_cpu_binding` to bind engine threads to CPUs.
+- `--api-server-count 2` (DP=2 only) runs one API server per data-parallel rank.
+- `VLLM_DISABLE_COMPILE_CACHE=1` (DP=2 only) disables the compilation cache shared by both DP engines, which is bound to the first engine's device.
+
+Common Issues Tip: If you encounter issues, please refer to the [Public FAQs](../../faqs.md) for troubleshooting.
+
+Service verification and accuracy evaluation follow the same steps as described in the previous sections.
+
 ## 6 Functional Verification
 
 After the service is started, the model can be invoked by sending a prompt. Two API interfaces are supported: `completions` and `chat.completions`. Use the `--served-model-name` you configured (for example, `qwen3.5`). If you used `--port 8080` or `-p 8080:8080`, adjust the URL accordingly.
@@ -383,6 +515,8 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 > **Note**: The following configurations are for reference only. The optimal configuration depends on model size, maximum input/output length, and actual device memory.
 >
 > **Atlas 300I Duo / Atlas 200I Pro**: Currently only the TP scenario is supported. Prefer **TP=1** on Atlas 200I Pro. On Atlas 300I Duo, **TP=1** and **TP=2** are both supported; choose according to the available devices. Configure `--max-model-len`, `--max-num-seqs`, and `--gpu-memory-utilization` based on the actual device memory; setting them too high may cause OOM.
+>
+> **Atlas A3 Series (Qwen3.5-9B, BF16)**: One die with **TP=1** is the minimum-footprint deployment. For higher aggregate throughput on one card, run **DP=2** across both dies. Start from the validated commands in [Section 5.2](#atlas-a3-series-deployment).
 
 ### 9.2 Tuning Guidelines
 
