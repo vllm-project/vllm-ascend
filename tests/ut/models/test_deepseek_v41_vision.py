@@ -183,6 +183,43 @@ def test_v41_span_has_three_delimiters_and_no_image_pad_parameter():
     assert "image_pad" not in dict(wrapper.named_parameters())
 
 
+def test_v41_span_assembly_with_packed_images():
+    wrapper = object.__new__(AscendDeepseekV41ForCausalLM)
+    nn.Module.__init__(wrapper)
+    wrapper.config = SimpleNamespace(vision_downsample_ratio=3)
+    wrapper.aligner = SimpleNamespace(downsample_ratio=3)
+    wrapper.image_start = nn.Parameter(torch.tensor([1.0, 1.0]))
+    wrapper.image_newline = nn.Parameter(torch.tensor([2.0, 2.0]))
+    wrapper.image_end = nn.Parameter(torch.tensor([3.0, 3.0]))
+    aligner_rows = torch.arange(10, 22, dtype=torch.bfloat16).reshape(6, 2)
+    wrapper.encoder_eager_forward = lambda _: aligner_rows
+
+    vit_grid = torch.tensor([[2, 4], [4, 5]])
+    llm_grid = torch.tensor([[1, 2], [2, 2]])
+    types = torch.cat((image_token_types(1, 2), image_token_types(2, 2)))
+    expected = (
+        torch.tensor([[1, 1], [10, 11], [12, 13], [2, 2], [3, 3]], dtype=torch.bfloat16),
+        torch.tensor([[1, 1], [14, 15], [16, 17], [2, 2], [18, 19], [20, 21], [2, 2], [3, 3]], dtype=torch.bfloat16),
+    )
+
+    with torch.inference_mode():
+        eager = wrapper._process_image_input(torch.empty(28, 2), vit_grid, llm_grid, types)
+        graph_postprocessed = {}
+        wrapper.postprocess_encoder_output(
+            {"default": torch.cat((aligner_rows, aligner_rows))},
+            [1, 0],
+            [5, 8],
+            graph_postprocessed,
+            batch_mm_kwargs={"vit_grid": vit_grid, "llm_grid": llm_grid, "types": types},
+        )
+    for eager_span, postprocessed_span, reference in zip(
+        eager, (graph_postprocessed[1], graph_postprocessed[0]), expected, strict=True
+    ):
+        torch.testing.assert_close(eager_span, reference, rtol=0, atol=0)
+        torch.testing.assert_close(postprocessed_span, reference, rtol=0, atol=0)
+    assert eager[0].untyped_storage().data_ptr() != eager[1].untyped_storage().data_ptr()
+
+
 def test_v41_alignment_pad_uses_plain_image_token_embedding():
     class LanguageModel(nn.Module):
         def embed_input_ids(self, input_ids):

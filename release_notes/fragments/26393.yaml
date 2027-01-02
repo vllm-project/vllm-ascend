@@ -1,0 +1,6 @@
+pr: 26393
+entries:
+  - category: performance
+    text: >-
+      Reduced DeepSeek V4.1 image span assembly latency on Ascend 910B3.
+      In single-image benchmarks, vision encoding through span assembly took 2.0–2.4% less time.
