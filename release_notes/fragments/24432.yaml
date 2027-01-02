@@ -1,0 +1,9 @@
+pr: 24432
+entries:
+  - category: performance
+    text: >-
+      Enabled in-kernel Q/K L2 normalization for high-workload Kimi K3 BF16
+      (head_dim=128, work_items >= 4096) KDA prefill on the three-stage V2
+      Ascend path, eliminating two external L2-norm kernel launches per KDA
+      layer while preserving single-kernel V1 routing for smaller prefills.
+    model: kimi-k3
