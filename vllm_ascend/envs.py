@@ -90,6 +90,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Disable the greedy target-argmax verification fast path. Valid values:
+    # 0 (default, fast path enabled) or 1 (disabled). Not sensitive.
+    "VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY": lambda: _bool_env("VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY", False),
+    # Restore the legacy gather + select + count greedy verification path.
+    # Valid values: 0 (default, fused kernel enabled) or 1 (legacy path). Not
+    # sensitive.
+    "VLLM_ASCEND_DISABLE_GREEDY_VERIFY_FUSION": lambda: _bool_env("VLLM_ASCEND_DISABLE_GREEDY_VERIFY_FUSION", False),
 }
 
 # end-env-vars-definition
