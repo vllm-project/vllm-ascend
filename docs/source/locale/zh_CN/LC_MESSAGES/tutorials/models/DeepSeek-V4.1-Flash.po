@@ -3107,6 +3107,83 @@ msgstr ""
 "- 在 Ascend 950DT&950PR系列产品上，请针对所选池后端，在 Prefill 上验证外部前缀命中：\n"
 "  [Memcache](#5414-start-the-proxy-and-verify-pooling) 或 [Mooncake Store](#deepseek-v41-950dt-mooncake-pool)。"
 
+msgid "#### Decoder Replay Trimming"
+msgstr "#### 解码器重放裁剪"
+
+msgid "Decoder replay trimming extends SWA bounded replay to PIECEWISE ACL graphs to reduce prefill computation. Bounded replay is approximate and retains access to the long-context shared KV cache. Dedicated inner graphs also reduce host launch overhead for eager prefill beyond the capture range."
+msgstr ""
+"Decoder replay trimming 将 SWA 有界重放扩展到 PIECEWISE ACL Graph，以减少 Prefill 计算量。\n"
+"Bounded replay 是一种近似计算，仍会访问长上下文共享 KV cache。\n"
+"专用的内部图还能降低超出捕获范围的 eager Prefill 的 host 发射开销。"
+
+msgid "**Requirements and limitations**"
+msgstr "**要求与限制**"
+
+msgid "Enabled by default when the following conditions are met:"
+msgstr "满足以下条件时默认启用："
+
+msgid ""
+"- Model Runner V2, `PIECEWISE` or `FULL_AND_PIECEWISE`, breakable ACL Graph capture, and `--swa-bounded-replay`.\n"
+"- `DP=1`, `PCP=1`, and raw input tokens. Sequence parallelism, microbatching, LoRA, prompt embeddings, and Vision + MegaMoE with extra image masks are excluded.\n"
+"- Speculative decoding, if enabled, must use DSpark with a draft sliding window no wider than the target's. No Engram layer may follow the last KV source.\n"
+"- EP must select MC2, Fused MC2, or AllGather at the larger of the maximum prefill capture width and maximum replay bucket."
+msgstr ""
+"- 需要 Model Runner V2、`PIECEWISE` 或 `FULL_AND_PIECEWISE`、breakable ACL Graph 捕获，以及 `--swa-bounded-replay`。\n"
+"- 需要 `DP=1`、`PCP=1`，并支持 raw input tokens。序列并行、microbatching、LoRA、prompt embeddings，以及传入额外 image mask 的 Vision + MegaMoE 均被排除。\n"
+"- 若启用投机解码，必须使用 DSpark，且 draft 滑动窗口不得大于目标模型的窗口。最后一个 KV source 之后不得存在 Engram 层。\n"
+"- EP 必须针对最大 Prefill 捕获宽度与最大 replay bucket 中的较大值，选择 MC2、Fused MC2 或 AllGather。"
+
+msgid "Disable graph-based replay with `cudagraph_decoder_replay=false`. Existing bounded replay behavior is unchanged. Examples using `--no-swa-bounded-replay` do not enable this optimization."
+msgstr "使用 `cudagraph_decoder_replay=false` 可禁用基于图的重放。现有有界重放行为保持不变。使用 `--no-swa-bounded-replay` 的示例不会启用该优化。"
+
+msgid "**Recommended settings**"
+msgstr "**推荐设置**"
+
+msgid "`decoder_replay_trim_threshold` defaults to `768` and must exceed the sliding window (`128`). Outer PIECEWISE graphs break at or above this padded token width, not individual prompt length. Raising the threshold does not disable eager-prefill inner graphs."
+msgstr "`decoder_replay_trim_threshold` 默认值为 `768`，且必须大于滑动窗口（`128`）。外层 PIECEWISE 图在此补齐后 token 宽度达到或超过阈值时发生 break，而不是按单个 prompt 长度。提高该阈值不会禁用 eager-prefill 内部图。"
+
+msgid "Merge the following setting into the existing `--compilation-config`:"
+msgstr "请将以下设置合并到现有的 `--compilation-config` 中："
+
+msgid "| Hardware | Maximum outer graph width | Recommended threshold |"
+msgstr "| 硬件 | 最大外层图宽度 | 推荐阈值 |"
+
+msgid "| A2 | 512 | 768 |"
+msgstr "| A2 | 512 | 768 |"
+
+msgid "| A2 | 768–1024 | 1280 |"
+msgstr "| A2 | 768–1024 | 1280 |"
+
+msgid "| A2 | 1280 | 1280 for single-request/long-prompt workloads; otherwise 1536 |"
+msgstr "| A2 | 1280 | 单请求/长 prompt 负载下使用 1280；否则使用 1536 |"
+
+msgid "| A2 | 1536–4096 | Start at 1536 |"
+msgstr "| A2 | 1536–4096 | 从 1536 开始 |"
+
+msgid "| A3 | 512 | 768 |"
+msgstr "| A3 | 512 | 768 |"
+
+msgid "| A3 | 768 and above | 768 for single-request/long-prompt workloads; 1024 for multi-request workloads |"
+msgstr "| A3 | 768 及以上 | 单请求/长 prompt 负载下使用 768；多请求负载下使用 1024 |"
+
+msgid "| A5 | — | Tune on target hardware |"
+msgstr "| A5 | — | 在目标硬件上调优 |"
+
+msgid "On A2, `2048` is a conservative alternative. These are tuning starting points, not regression-free guarantees. Long prompts and batches with substantial tail-work savings benefit most; small graphs and untrimmable batches (e.g. `prompt_logprobs`) may regress."
+msgstr "在 A2 上，`2048` 是更保守的替代值。这些只是调优起点，并非无性能回退保证。长 prompt 以及可显著节省尾部计算量的 batch 最适合；小图和无法裁剪的 batch（例如 `prompt_logprobs`）可能出现性能回退。"
+
+msgid "**Advanced settings**"
+msgstr "**高级设置**"
+
+msgid "Replay buckets are generated automatically. Explicit `decoder_replay_cudagraph_capture_sizes` must be positive, not exceed `max_num_batched_tokens`, and be TP multiples under shared-expert DP or sequence-parallel MoE. Buckets above `max_num_seqs * max_model_len` are not captured. Replay falls back to eager when no suitable bucket fits."
+msgstr "Replay bucket 会自动生成。显式 `decoder_replay_cudagraph_capture_sizes` 必须为正数、不超过 `max_num_batched_tokens`，并在共享专家 DP 或序列并行 MoE 下为 TP 的整数倍。超过 `max_num_seqs * max_model_len` 的 bucket 不会被捕获。如果没有合适的 bucket，Replay 会回退到 eager。"
+
+msgid "**Validation scope**"
+msgstr "**验证范围**"
+
+msgid "Validated on single-node A2/A3 with TP8/EP8/DP1/PP1/PCP1 (A2: AllGather; A3: MC2). PD disaggregation, multi-node, PP>1, A5, Fused MC2, and other A3 layouts remain unvalidated."
+msgstr "已在单节点 A2/A3 上以 TP8/EP8/DP1/PP1/PCP1 验证（A2 使用 AllGather，A3 使用 MC2）。PD 分离、多节点、PP>1、A5、Fused MC2 及其他 A3 布局仍未验证。"
+
 msgid "### 2.1 INT8 Long KV on Atlas A2 and A3"
 msgstr "### 2.1 在 Atlas A2 和 A3 上使用 INT8 长 KV"
 

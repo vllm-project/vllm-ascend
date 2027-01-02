@@ -450,6 +450,51 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         used by this configuration. `enable_cpu_binding` pins worker processes to
         CPUs, while `enable_npugraph_ex` enables the enhanced ACL Graph path.
 
+#### Decoder Replay Trimming
+
+Decoder replay trimming extends SWA bounded replay to PIECEWISE ACL graphs to reduce prefill computation. Bounded replay is approximate and retains access to the long-context shared KV cache. Dedicated inner graphs also reduce host launch overhead for eager prefill beyond the capture range.
+
+**Requirements and limitations**
+
+Enabled by default when the following conditions are met:
+
+- Model Runner V2, `PIECEWISE` or `FULL_AND_PIECEWISE`, breakable ACL Graph capture, and `--swa-bounded-replay`.
+- `DP=1`, `PCP=1`, and raw input tokens. Sequence parallelism, microbatching, LoRA, prompt embeddings, and Vision + MegaMoE with extra image masks are excluded.
+- Speculative decoding, if enabled, must use DSpark with a draft sliding window no wider than the target's. No Engram layer may follow the last KV source.
+- EP must select MC2, Fused MC2, or AllGather at the larger of the maximum prefill capture width and maximum replay bucket.
+
+Disable graph-based replay with `cudagraph_decoder_replay=false`. Existing bounded replay behavior is unchanged. Examples using `--no-swa-bounded-replay` do not enable this optimization.
+
+**Recommended settings**
+
+`decoder_replay_trim_threshold` defaults to `768` and must exceed the sliding window (`128`). Outer PIECEWISE graphs break at or above this padded token width, not individual prompt length. Raising the threshold does not disable eager-prefill inner graphs.
+
+Merge the following setting into the existing `--compilation-config`:
+
+```shell
+--compilation-config '{"decoder_replay_trim_threshold":2048}'
+```
+
+| Hardware | Maximum outer graph width | Recommended threshold |
+| --- | --- | --- |
+| A2 | 512 | 768 |
+| A2 | 768–1024 | 1280 |
+| A2 | 1280 | 1280 for single-request/long-prompt workloads; otherwise 1536 |
+| A2 | 1536–4096 | Start at 1536 |
+| A3 | 512 | 768 |
+| A3 | 768 and above | 768 for single-request/long-prompt workloads; 1024 for multi-request workloads |
+| A5 | — | Tune on target hardware |
+
+On A2, `2048` is a conservative alternative. These are tuning starting points, not regression-free guarantees. Long prompts and batches with substantial tail-work savings benefit most; small graphs and untrimmable batches (e.g. `prompt_logprobs`) may regress.
+
+**Advanced settings**
+
+Replay buckets are generated automatically. Explicit `decoder_replay_cudagraph_capture_sizes` must be positive, not exceed `max_num_batched_tokens`, and be TP multiples under shared-expert DP or sequence-parallel MoE. Buckets above `max_num_seqs * max_model_len` are not captured. Replay falls back to eager when no suitable bucket fits.
+
+**Validation scope**
+
+Validated on single-node A2/A3 with TP8/EP8/DP1/PP1/PCP1 (A2: AllGather; A3: MC2). PD disaggregation, multi-node, PP>1, A5, Fused MC2, and other A3 layouts remain unvalidated.
+
 ### 5.3 1P1D PD Disaggregated Deployment {: #53-1p1d-pd-disaggregated-deployment }
 
 <style>

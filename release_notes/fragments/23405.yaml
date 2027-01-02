@@ -1,0 +1,13 @@
+pr: 23405
+entries:
+  - category: performance
+    text: >-
+      DeepSeek-V4.1-Flash on Model Runner V2 now supports decoder replay
+      trimming with PIECEWISE ACL graphs, reducing prefill computation
+      and latency for long prompts and sufficiently large batches.
+      On A2, median latency decreased by 19.4–29.9% in the tested
+      2048-token outer graph workloads.
+      The feature is enabled by default when eligible and can be disabled
+      with `cudagraph_decoder_replay=false`; see the DeepSeek-V4.1-Flash
+      tutorial for requirements and A2/A3 threshold recommendations.
+    model: DeepSeek-V4.1-Flash
