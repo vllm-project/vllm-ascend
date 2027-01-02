@@ -126,8 +126,6 @@ class JobDecodeEstimator:
     _COLD_START_DEFAULT_DECODE: int = 128
     # EWMA smoothing factor (0 < α <= 1).
     _EWMA_ALPHA: float = 0.1
-    # Maximum samples per job for decode length estimation.
-    _MAX_SAMPLES_PER_JOB: int = 10
 
     def __init__(self, config: BatchJobSchedConfig) -> None:
         self._config = config
@@ -161,10 +159,6 @@ class JobDecodeEstimator:
                 )
             job_stat = _JobStat()
             self._job_stats[job_name] = job_stat
-
-        # Skip update when max samples reached for performance
-        if job_stat.sample_count >= self._MAX_SAMPLES_PER_JOB:
-            return
 
         job_stat.sample_count += 1
         if job_stat.sample_count == 1:

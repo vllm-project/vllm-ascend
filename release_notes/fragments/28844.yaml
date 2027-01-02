@@ -1,0 +1,4 @@
+pr: 28844
+entries:
+  - category: bugfix
+    text: With batch job aware scheduling enabled, job ordering now adapts to changes in output length even after the first ten completions for a job.

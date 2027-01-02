@@ -178,17 +178,18 @@ class TestJobDecodeEstimator(TestBase):
             estimator.observe(f"job{i}", 100)
         self.assertEqual(len(estimator._job_stats), 50)
 
-    def test_observe_max_samples_per_job_stops_updating(self):
-        """When sample_count reaches _MAX_SAMPLES_PER_JOB, further updates are skipped."""
-        # _MAX_SAMPLES_PER_JOB = 10
+    def test_observe_continues_tracking_after_ten_samples(self):
         estimator = JobDecodeEstimator(BatchJobSchedConfig())
-        for i in range(10):
+        for _ in range(10):
             estimator.observe("job1", 100)
-        # 11th call should be skipped, EWMA stays at 100.0
         estimator.observe("job1", 300)
-        stat = estimator._job_stats["job1"]
-        self.assertEqual(stat.sample_count, 10)
-        self.assertEqual(stat.ewma_average, 100.0)
+        stat = estimator.get_stats()["job1"]
+        self.assertEqual(stat["sample_count"], 11)
+        self.assertEqual(stat["ewma_average"], 120.0)
+        # A later sustained shift should affect the estimate, not freeze it.
+        for _ in range(20):
+            estimator.observe("job1", 300)
+        self.assertGreater(estimator.predict("job1"), 250)
 
     def test_get_stats_returns_human_readable_dict(self):
         self.estimator.observe("job1", 100)
@@ -656,6 +657,21 @@ class TestBatchJobAwareRequestQueue(TestBase):
         short_names = [name for name, _ in short_jobs]
         self.assertIn("long_job", long_names)
         self.assertIn("short_job", short_names)
+
+    def test_late_decode_shift_changes_regular_admission_order(self):
+        self.mock_scheduler.running = []
+        for _ in range(10):
+            self.job_decode_estimator.observe("target", 10)
+        for _ in range(20):
+            self.job_decode_estimator.observe("target", 100)
+        self.job_decode_estimator.observe("other", 20)
+        target = self._make_request("r1#job_name[target]#")
+        other = self._make_request("r2#job_name[other]#")
+        self.queue.add_request(target)
+        self.queue.add_request(other)
+        self.queue._cold_start_reqs.clear()
+        self.assertIs(self.queue.pop_request(), target)
+        self.assertIs(self.queue.pop_request(), other)
 
     def test_sort_jobs_orders_by_budget_and_decode_length(self):
         """High admission budgets prioritize long jobs; low budgets prioritize
