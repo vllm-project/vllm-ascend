@@ -5,6 +5,7 @@
 import math
 from typing import Any
 
+import pytest
 import torch
 from vllm import SamplingParams
 
@@ -27,7 +28,15 @@ class OnlineQuantizationWorker:
         )
 
 
-def test_online_int8_from_bf16():
+@pytest.mark.parametrize(
+    ("linear_spec", "expected_method"),
+    [
+        ("int8_per_channel_static", "AscendInt8PerChannelOnlineLinearMethod"),
+        ({"weight": "int8_per_channel_static", "activation": None}, "AscendOnlineW8A16LinearMethod"),
+    ],
+    ids=["w8a8", "w8a16"],
+)
+def test_online_int8_from_bf16(linear_spec, expected_method):
     # Keep the test harness and its platform hooks out of spawned workers.
     from tests.e2e.conftest import VllmRunner
 
@@ -38,11 +47,11 @@ def test_online_int8_from_bf16():
         enforce_eager=True,
         worker_extension_cls=f"{__name__}.OnlineQuantizationWorker",
         quantization="online",
-        quantization_config={"linear": "int8_per_channel_static", "ignore": ["*.self_attn.o_proj"]},
+        quantization_config={"linear": linear_spec, "ignore": ["*.self_attn.o_proj"]},
     ) as runner:
         [state] = runner.model.collective_rpc("online_projection_state")
         method, dtype, scale_dtype, scales, n, skipped_dtype = state
-        assert method == "AscendInt8PerChannelOnlineLinearMethod"
+        assert method == expected_method
         assert dtype == str(torch.int8)
         assert scale_dtype == str(torch.bfloat16)
         assert scales == [n]

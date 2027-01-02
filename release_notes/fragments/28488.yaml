@@ -1,0 +1,9 @@
+pr: 28488
+entries:
+  - category: feature
+    text: >-
+      Ascend online quantization now supports weight-only INT8 (W8A16-NZ) for
+      BF16 dense Linear layers via `--quantization online --quantization-config
+      '{"linear":{"weight":"int8_per_channel_static","activation":null}}'`,
+      reusing `AscendW8A16LinearMethod` without requiring calibration data or a
+      pre-quantized checkpoint.

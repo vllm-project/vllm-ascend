@@ -119,6 +119,41 @@ class TestOnlineInt8(TestBase):
             weights = (torch.ones(2, 32, 64, dtype=torch.bfloat16), torch.ones(2, 64, 8, dtype=torch.bfloat16))
             int8._check_shards(SimpleNamespace(moe_config=SimpleNamespace()), None, weights)
 
+    def test_online_w8a16_linear_delegates_to_w8a16_scheme(self):
+        with set_current_vllm_config(SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))):
+            method = int8.AscendOnlineW8A16LinearMethod()
+        self.assertNotIsInstance(method, int8.AscendInt8PerChannelOnlineLinearMethod)
+        self.assertIsNone(method.activation_quant_key)
+        layer = SimpleNamespace(
+            weight=torch.nn.Parameter(torch.randn(8, 16, dtype=torch.bfloat16), requires_grad=False),
+            output_size_per_partition=8,
+            input_size=16,
+            input_size_per_partition=16,
+            skip_weight_nz_conversion=True,
+        )
+        with patch("vllm_ascend.quantization.methods.wna16.w8a16.maybe_trans_nz") as mock_nz:
+            method.process_weights_after_loading(layer)
+        mock_nz.assert_not_called()
+        self.assertEqual(layer.weight.shape, (16, 8))
+        self.assertEqual(layer.weight.dtype, torch.int8)
+        self.assertEqual(layer.weight_scale.shape, (8,))
+        self.assertEqual(layer.weight_scale.dtype, torch.bfloat16)
+        self.assertEqual(layer.weight_offset.shape, (8,))
+        self.assertFalse(layer.weight_offset.any())
+
+        x = torch.randn(2, 16, dtype=torch.bfloat16)
+        bias = torch.randn(8, dtype=torch.bfloat16)
+        out = torch.randn(2, 8, dtype=torch.bfloat16)
+        with patch("torch_npu.npu_weight_quant_batchmatmul", return_value=out) as mock_matmul:
+            self.assertIs(method.apply(layer, x, bias), out)
+        mock_matmul.assert_called_once_with(
+            x=x,
+            weight=layer.weight,
+            antiquant_scale=layer.weight_scale,
+            antiquant_offset=layer.weight_offset,
+            bias=bias,
+        )
+
 
 class TestOnlineExperts(TestBase):
     def setUp(self):

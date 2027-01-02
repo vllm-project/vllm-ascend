@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Quantize BF16 weights at load time for the Ascend W8A8_DYNAMIC scheme."""
+"""Quantize BF16 weights at load time for Ascend INT8 (W8A8_DYNAMIC and W8A16) schemes."""
 
 from __future__ import annotations
 
@@ -32,10 +32,12 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
     AscendW8A8DynamicFusedMoEMethod,
     AscendW8A8DynamicLinearMethod,
 )
+from vllm_ascend.quantization.methods.wna16.w8a16 import AscendW8A16LinearMethod
 
 __all__ = [
     "AscendInt8PerChannelOnlineLinearMethod",
     "AscendInt8PerChannelOnlineMoEMethod",
+    "AscendOnlineW8A16LinearMethod",
     "quantize_last_dim_to_int8",
 ]
 
@@ -208,11 +210,7 @@ def _convert_weight(layer: torch.nn.Module, name: str, buffers: dict[str, torch.
     replace_parameter(layer, name + "_offset", buffers[name + "_offset"].zero_())
 
 
-@register_weight_loader_v2_supported_method
-class AscendInt8PerChannelOnlineLinearMethod(AscendOnlineLinearMethod):
-    activation_quant_key = kInt8DynamicTokenSym
-    scheme_cls = AscendW8A8DynamicLinearMethod
-
+class _AscendInt8PerChannelOnlineLinearBase(AscendOnlineLinearMethod):
     def _quantize_weights(self, layer: torch.nn.Module) -> None:
         group = _linear_reduce_group(layer)
         weight = layer.weight
@@ -220,6 +218,18 @@ class AscendInt8PerChannelOnlineLinearMethod(AscendOnlineLinearMethod):
         with torch.device(weight.device):
             buffers = self.quant_method.get_perchannel_param(weight.shape[0], weight.dtype)
         _convert_weight(layer, "weight", buffers, group)
+
+
+@register_weight_loader_v2_supported_method
+class AscendInt8PerChannelOnlineLinearMethod(_AscendInt8PerChannelOnlineLinearBase):
+    activation_quant_key = kInt8DynamicTokenSym
+    scheme_cls = AscendW8A8DynamicLinearMethod
+
+
+@register_weight_loader_v2_supported_method
+class AscendOnlineW8A16LinearMethod(_AscendInt8PerChannelOnlineLinearBase):
+    activation_quant_key = None
+    scheme_cls = AscendW8A16LinearMethod
 
 
 class AscendInt8PerChannelOnlineMoEMethod(AscendOnlineFusedMoEMethod):

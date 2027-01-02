@@ -47,6 +47,9 @@ from vllm_ascend.quantization.methods.online.int8 import (
 from vllm_ascend.quantization.methods.online.int8 import (
     AscendInt8PerChannelOnlineMoEMethod as OnlineMoE,
 )
+from vllm_ascend.quantization.methods.online.int8 import (
+    AscendOnlineW8A16LinearMethod as OnlineW8A16Linear,
+)
 
 INT8 = "int8_per_channel_static"
 
@@ -93,8 +96,12 @@ class TestOnlineConfig(TestBase):
                 self.assertIsNone(config.resolve_quant_method_cls(LinearBase, "model.other"))
                 resolved = config.resolve_quant_method_cls(LinearBase, "model.proj")
                 self.assertIs(resolved[-1] if resolved else None, expected)
-        with self.assertRaisesRegex(NotImplementedError, "activation"):
-            _load(linear={"weight": INT8, "activation": None})
+        # Explicit activation=None selects online W8A16 for dense Linear while leaving MoE on W8A8.
+        config = _load(linear={"weight": INT8, "activation": None})
+        *_, linear_spec, linear_method = config.resolve_quant_method_cls(LinearBase, "model.proj")
+        self.assertIs(linear_method, OnlineW8A16Linear)
+        self.assertIsNone(linear_spec.activation)
+        self.assertIs(config.resolve_quant_method_cls(RoutedExperts, "experts")[-1], OnlineMoE)
 
     def test_unsupported_inputs_and_backends(self):
         with self.assertRaisesRegex(ValueError, "--quantization-config"):
@@ -123,8 +130,7 @@ class TestOnlineConfig(TestBase):
             ({"targets": {"unused": {"weight": "fp8_per_tensor_static"}}}, ValueError, "unused"),
             ({"targets": {"unused": "int8_per_channel_weight_only"}}, ValueError, "shorthand"),
             ({"linear": {"weight": INT8, "activation": INT8}}, NotImplementedError, "activation"),
-            ({"moe": weight_only}, NotImplementedError, "activation"),
-            ({"targets": {"unused": weight_only}}, NotImplementedError, "unused"),
+            ({"moe": weight_only}, NotImplementedError, "moe"),
             ({"moe": {"weight": INT8, "hadamard_size": 32}}, NotImplementedError, "hadamard"),
         ):
             with self.subTest(args=args), self.assertRaisesRegex(error, message):
@@ -134,19 +140,16 @@ class TestOnlineConfig(TestBase):
             OnlineConfig(QuantizationConfigArgs(lm_head=INT8))
 
     def test_same_weight_dispatches_by_activation_and_layer_kind(self):
-        class OtherLinear(OnlineLinear):
-            activation_quant_key = kInt8StaticChannelSym
-
-        key = (kInt8StaticChannelSym, OtherLinear.activation_quant_key)
-        spec = QuantSpec(weight=key[0], activation=key[1])
-        with patch.dict(online_config.ONLINE_METHODS, {key: (OtherLinear, None)}):
-            self.assertIs(_load().resolve_quant_method_cls(LinearBase, "proj")[-1], OnlineLinear)
-            with self.assertRaisesRegex(NotImplementedError, "moe"):
-                OnlineConfig(QuantizationConfigArgs(moe=spec))
-            config = OnlineConfig(QuantizationConfigArgs(targets={"model.*": spec}))
-            self.assertIs(config.resolve_quant_method_cls(LinearBase, "model.proj")[-1], OtherLinear)
-            with self.assertRaisesRegex(NotImplementedError, "RoutedExperts"):
-                config.resolve_quant_method_cls(RoutedExperts, "model.experts")
+        weight_only = QuantSpec(weight=kInt8StaticChannelSym, activation=None)
+        self.assertIs(_load().resolve_quant_method_cls(LinearBase, "proj")[-1], OnlineLinear)
+        with self.assertRaisesRegex(NotImplementedError, "moe"):
+            OnlineConfig(QuantizationConfigArgs(moe=weight_only))
+        config = OnlineConfig(QuantizationConfigArgs(targets={"model.*": weight_only}))
+        *_, resolved_spec, resolved_method = config.resolve_quant_method_cls(LinearBase, "model.proj")
+        self.assertIs(resolved_method, OnlineW8A16Linear)
+        self.assertIsNone(resolved_spec.activation)
+        with self.assertRaisesRegex(NotImplementedError, "RoutedExperts"):
+            config.resolve_quant_method_cls(RoutedExperts, "model.experts")
 
     def test_target_matching_and_native_fallback(self):
         targets = {
@@ -175,7 +178,7 @@ class TestOnlineConfig(TestBase):
             _load(targets={prefix: {"weight": INT8}}).resolve_quant_method_cls(LinearBase, prefix)
 
     @staticmethod
-    def _linear(cls, *sizes, bias=False, **kwargs):
+    def _linear(cls, *sizes, bias=False, quant_config=None, **kwargs):
         # The layer disables TP even though the global rank is 1. V2 must use the layer's rank.
         with (
             set_current_vllm_config(SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))),
@@ -187,7 +190,7 @@ class TestOnlineConfig(TestBase):
                 *sizes,
                 bias=bias,
                 params_dtype=torch.bfloat16,
-                quant_config=_load(),
+                quant_config=quant_config if quant_config is not None else _load(),
                 prefix="model.proj",
                 disable_tp=True,
                 **kwargs,
@@ -210,25 +213,32 @@ class TestOnlineConfig(TestBase):
                 finalize_layerwise_processing(layer, SimpleNamespace())
 
     def test_layerwise_linear_packed_and_split_weights(self):
-        # Check the offline scheme's real transposed layout, including zero-width and padded outputs.
-        for packed in (False, True):
-            with (
-                self.subTest(packed=packed),
-                patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz", side_effect=lambda w: w),
-            ):
-                layer = self._linear(AscendMergedColumnParallelLinear, [8, 0, 8], padding_size=4)
-                weight = torch.ones(16, 8, dtype=torch.bfloat16)
-                weight[:8].zero_()
-                param = layer.weight
-                self.assertTrue(param.is_meta)
-                if packed:
-                    param.weight_loader(param, weight)
-                else:
-                    param.weight_loader(param, weight[:8], 0)
-                    param.weight_loader(param, weight[8:], 2)
-                finalize_layerwise_processing(layer, SimpleNamespace())
-                layer.quant_method.process_weights_after_loading(layer)  # A second call must leave INT8 intact.
-                expected = torch.nn.functional.pad(weight.T, (0, 4))
-                torch.testing.assert_close(layer.weight, (expected * 127).to(torch.int8))
-                torch.testing.assert_close(layer.weight_scale, expected[0] / 127)
-                self.assertFalse(layer.weight_offset.any())
+        # Check the offline schemes' real transposed layouts for both W8A8 and W8A16,
+        # including zero-width and padded outputs.
+        w8a16_cfg = _load("online", linear={"weight": INT8, "activation": None})
+        for label, cfg, nz_target, expected_cls in (
+            ("w8a8", _load(), "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz", OnlineLinear),
+            ("w8a16", w8a16_cfg, "vllm_ascend.quantization.methods.wna16.w8a16.maybe_trans_nz", OnlineW8A16Linear),
+        ):
+            for packed in (False, True):
+                with (
+                    self.subTest(scheme=label, packed=packed),
+                    patch(nz_target, side_effect=lambda w: w),
+                ):
+                    layer = self._linear(AscendMergedColumnParallelLinear, [8, 0, 8], padding_size=4, quant_config=cfg)
+                    self.assertIsInstance(layer.quant_method, expected_cls)
+                    weight = torch.ones(16, 8, dtype=torch.bfloat16)
+                    weight[:8].zero_()
+                    param = layer.weight
+                    self.assertTrue(param.is_meta)
+                    if packed:
+                        param.weight_loader(param, weight)
+                    else:
+                        param.weight_loader(param, weight[:8], 0)
+                        param.weight_loader(param, weight[8:], 2)
+                    finalize_layerwise_processing(layer, SimpleNamespace())
+                    layer.quant_method.process_weights_after_loading(layer)  # A second call must leave INT8 intact.
+                    expected = torch.nn.functional.pad(weight.T, (0, 4))
+                    torch.testing.assert_close(layer.weight, (expected * 127).to(torch.int8))
+                    torch.testing.assert_close(layer.weight_scale, expected[0] / 127)
+                    self.assertFalse(layer.weight_offset.any())
