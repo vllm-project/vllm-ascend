@@ -30,6 +30,8 @@ class MooncakeKVPoolConfig(KVPoolConfig):
     # Extra CLI flags for mooncake_master (e.g. ["--enable_offload=true"] for
     # the tier-3 SSD-offload scenarios). The harness owns flag spelling.
     master_extra_args: tuple[str, ...] = ()
+    # Opt-in high-watermark override for tier-3 cases: None keeps the runtime default.
+    eviction_high_watermark_ratio: float | None = None
 
     @property
     def type(self) -> str:
@@ -111,11 +113,13 @@ def parse_kv_pool_config(raw_kv_pool: Any) -> KVPoolConfig | None:
         if isinstance(raw_extra_args, str) or not isinstance(raw_extra_args, (list, tuple)):
             raise TypeError("kv_pool.master_extra_args must be a list of CLI flag strings")
         master_extra_args = tuple(str(flag) for flag in raw_extra_args)
+        raw_watermark = raw_kv_pool.get("eviction_high_watermark_ratio")
         kv_pool = MooncakeKVPoolConfig(
             config=dict(pool_config),
             master_port=int(raw_kv_pool["master_port"]),
             metrics_port=int(raw_kv_pool["metrics_port"]),
             master_extra_args=master_extra_args,
+            eviction_high_watermark_ratio=(float(raw_watermark) if raw_watermark is not None else None),
         )
     else:
         kv_pool = MemcacheKVPoolConfig(

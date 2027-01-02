@@ -256,6 +256,18 @@ a3-560t:
         config_base_path: tests/SIT/cases/models/configs/Qwen
 
 a5:
+  # Py-driven two-node cases: the entry runs as a pytest path on the pods
+  # of a two-node cluster, size 2.
+  double_node:
+    test_config:
+      # Tier-3 (DRAM -> SSD) KV-pool watch on the two-node 1P1D deployment:
+      # the pool store lives on the prefill node, the DRAM segment evicts the
+      # shared prefix under the pressure prompts and R2/R3 read it back from SSD.
+      - name: kv-pool-dsv41-flash-pd-mooncake-ssd-a5
+        tests: tests/SIT/cases/features/kv_pool/test_dsv41_flash_a5_mooncake_pd_ssd.py::test_dsv41_flash_a5_pd_mooncake_ssd_offload_readback
+        size: 2
+        # R1 + ~72 pressure prefills + the settle window + the perf phase.
+        testcase_timeout: 240
   multi_node:
     test_config:
       - name: DeepSeek-V4.1-Flash-A5-PD
