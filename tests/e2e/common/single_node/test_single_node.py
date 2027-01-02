@@ -54,7 +54,7 @@ from tests.e2e.conftest import (
     _get_pd_server_required_devices,
 )
 from tests.e2e.nightly.scripts.result_postprocess import postprocess_benchmark_results
-from tools.aisbench import run_aisbench_cases
+from tools.aisbench import AisbenchCasesError, run_aisbench_cases
 from tools.profiling.capture import (
     ProfileSpec,
     ServeInstance,
@@ -380,17 +380,17 @@ def _run_benchmarks_with_acceptance_window(
     results_by_key: dict[str, Any] = {}
     errors: list[Exception] = []
 
-    def run_group(keys: list[str]) -> None:
+    def run_group(keys: list[str]) -> Exception | None:
         if not keys:
-            return
+            return None
         try:
             results = _run_aisbench_group(config, port, keys)
         except Exception as e:
             errors.append(e)
             logger.error("Benchmark group %s failed: %s", keys, e)
-            results = ["" for _ in keys]
-        for key, result in zip(keys, results):
-            results_by_key[key] = result
+            return e
+        results_by_key.update(zip(keys, results))
+        return None
 
     run_group(before_keys)
 
@@ -402,12 +402,15 @@ def _run_benchmarks_with_acceptance_window(
         logger.error("Failed to capture spec decode baseline: %s", e)
 
     # The accuracy workload always runs so accuracy evidence is never dropped by a counter failure.
-    run_group([bound_key])
+    accuracy_error = run_group([bound_key])
 
+    all_rates: list[float] | str = ""
+    acceptance_passed = False
     if spec_baseline is not None:
         try:
             _, all_rates = measure_acceptance_rate(metrics_servers, num_speculative_tokens, spec_baseline)
             validate_acceptance_rates(all_rates, baseline_val, tolerance)
+            acceptance_passed = True
         except Exception as e:
             errors.append(e)
             logger.error("Spec decode acceptance rate validation failed: %s", e)
@@ -415,7 +418,23 @@ def _run_benchmarks_with_acceptance_window(
     # Remaining benchmarks still run after an acceptance failure so nightly evidence is preserved.
     run_group(after_keys)
 
-    _finalize_benchmarks(config, benchmark_keys, [results_by_key.get(key, "") for key in benchmark_keys])
+    results = [results_by_key.get(key, "") for key in benchmark_keys]
+    report_results = results.copy()
+    if isinstance(accuracy_error, AisbenchCasesError):
+        report_results[bound_index] = accuracy_error.results[0]
+    tasks = [
+        _build_task_entry(
+            key, config.benchmarks[key], result, passed=(accuracy_error is None) if key == bound_key else None
+        )
+        for key, result in zip(benchmark_keys, report_results)
+    ]
+    acceptance_task = _build_task_entry(
+        "spec_decode_acceptance",
+        {"case_type": "spec_decode", "baseline": baseline_val, "threshold": tolerance},
+        all_rates,
+        passed=acceptance_passed,
+    )
+    _finalize_benchmarks(config, benchmark_keys, results, tasks=[*tasks, acceptance_task])
 
     if errors:
         raise errors[0]
@@ -746,7 +765,9 @@ def _task_passed(case_config: dict[str, Any], result: Any) -> bool:
     return True
 
 
-def _build_task_entry(case_key: str, case_config: dict[str, Any], result: Any) -> dict[str, Any]:
+def _build_task_entry(
+    case_key: str, case_config: dict[str, Any], result: Any, *, passed: bool | None = None
+) -> dict[str, Any]:
     """Build a single task dict in the required format."""
     dataset_path = case_config.get("dataset_path", "")
     dataset_conf = case_config.get("dataset_conf", "")
@@ -792,25 +813,29 @@ def _build_task_entry(case_key: str, case_config: dict[str, Any], result: Any) -
     entry: dict[str, Any] = {"name": task_name, "metrics": metrics, "test_input": test_input}
     if target:
         entry["target"] = target
-    entry["pass_fail"] = "pass" if _task_passed(case_config, result) else "fail"
+    if passed is None:
+        passed = _task_passed(case_config, result)
+    entry["pass_fail"] = "pass" if passed else "fail"
     return entry
 
 
-def _all_passed(case_configs: list[dict[str, Any]], results: list[Any]) -> bool:
-    """Return True only when every benchmark result meets its baseline/threshold."""
-    return all(_task_passed(cfg, res) for cfg, res in zip(case_configs, results))
-
-
-def _save_benchmark_results_json(config: SingleNodeConfig, benchmark_keys: list[str], results: list[Any]) -> None:
+def _save_benchmark_results_json(
+    config: SingleNodeConfig,
+    benchmark_keys: list[str],
+    results: list[Any],
+    *,
+    tasks: list[dict[str, Any]] | None = None,
+) -> None:
     """Serialize acc & perf benchmark results to a JSON file under benchmark_results/."""
     runner = os.environ.get("VLLM_CI_RUNNER", "")
     case_configs = [config.benchmarks[k] for k in benchmark_keys]
 
-    tasks = [
-        _build_task_entry(key, case_cfg, result) for key, case_cfg, result in zip(benchmark_keys, case_configs, results)
-    ]
-
-    passed = _all_passed(case_configs, results)
+    if tasks is None:
+        tasks = [
+            _build_task_entry(key, case_cfg, result)
+            for key, case_cfg, result in zip(benchmark_keys, case_configs, results)
+        ]
+    passed = all(task["pass_fail"] == "pass" for task in tasks)
 
     output: dict[str, Any] = {
         "model_name": config.model,
@@ -855,9 +880,15 @@ def _run_aisbench_group(config: SingleNodeConfig, port: int, benchmark_keys: lis
     )
 
 
-def _finalize_benchmarks(config: SingleNodeConfig, benchmark_keys: list[str], results: list[Any]) -> None:
+def _finalize_benchmarks(
+    config: SingleNodeConfig,
+    benchmark_keys: list[str],
+    results: list[Any],
+    *,
+    tasks: list[dict[str, Any]] | None = None,
+) -> None:
     """Persist benchmark results and run benchmark-dependent comparisons."""
-    _save_benchmark_results_json(config, benchmark_keys, results)
+    _save_benchmark_results_json(config, benchmark_keys, results, tasks=tasks)
 
     if "benchmark_comparisons" not in config.test_content:
         return
