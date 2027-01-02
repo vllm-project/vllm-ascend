@@ -18,6 +18,7 @@
 import torch
 import torch_npu
 from vllm.model_executor.layers.activation import (
+    GeluAndMul,
     QuickGELU,
     SiluAndMul,
     SiluAndMulWithClamp,
@@ -26,6 +27,16 @@ from vllm.model_executor.layers.activation import (
 )
 
 from vllm_ascend.device.device_op import DeviceOperator
+
+
+class AscendGeluAndMul(GeluAndMul):
+    def forward_oot(self, x: torch.Tensor) -> torch.Tensor:
+        if self.approximate != "tanh" or x.device.type != "npu":
+            return self.forward_native(x)
+
+        from vllm_ascend.ops.triton.activation.geglu import geglu
+
+        return geglu(x, self.forward_native)
 
 
 class AscendQuickGELU(QuickGELU):
