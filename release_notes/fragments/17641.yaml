@@ -1,0 +1,8 @@
+pr: 17641
+entries:
+  - category: feature
+    text: >-
+      Ascend 310P now uses a custom quantized matmul for static W8A8, dynamic
+      W8A8 and W8A8S linear layers. Weights are converted when the model loads.
+      To use the built-in operator for static W8A8, set
+      `ASCEND_310P_USE_CUSTOM_QBM=0` before loading the model.

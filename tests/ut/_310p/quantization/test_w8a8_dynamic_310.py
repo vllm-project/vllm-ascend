@@ -88,39 +88,50 @@ class TestAscendW8A8DynamicLinearMethod310(TestBase):
         self.assertEqual(params["weight_offset"].shape, (10, 1))
 
     @patch("torch_npu.npu_dynamic_quant", create=True)
-    @patch("torch_npu.npu_quant_matmul")
-    def test_apply_310(self, mock_npu_quant_matmul, mock_npu_dynamic_quantize):
+    @patch("vllm_ascend._310p.ops.quant_batch_matmul.quant_batch_matmul")
+    def test_apply_310(self, mock_quant_batch_matmul, mock_npu_dynamic_quantize):
         layer = MagicMock()
-        layer.weight = torch.randint(-127, 128, (256, 128), dtype=torch.int8)
+        layer.weight = torch.randint(-127, 128, (128, 256), dtype=torch.int8)
         layer.weight_scale = torch.randn(256, dtype=torch.float32)
         layer.params_dtype = torch.float16
 
-        x = torch.randn(32, 128, dtype=torch.float16)
-        expect_x_output = torch.randint(-128, 127, x.shape, dtype=torch.int8)
-        expect_pertoken_scale_output = torch.randn(x.shape[0], dtype=torch.float32)
-        mock_npu_dynamic_quantize.return_value = expect_x_output, expect_pertoken_scale_output
+        bias = torch.randn(256, dtype=torch.float32)
 
-        expected_y_output = torch.randn(32, 256)
-        mock_npu_quant_matmul.return_value = expected_y_output
+        for token_shape in ((32,), (32, 1), (4, 8), (2, 4, 8)):
+            with self.subTest(token_shape=token_shape):
+                x = torch.randn((*token_shape, 128), dtype=torch.float16)
+                quantized = torch.randint(-128, 127, x.shape, dtype=torch.int8)
+                token_scale = torch.randn(token_shape, dtype=torch.float32)
+                mock_npu_dynamic_quantize.return_value = quantized, token_scale
+                dequantized = torch.randn((*token_shape, 256), dtype=x.dtype)
+                mock_quant_batch_matmul.return_value = dequantized
 
-        output = self.method.apply(layer, x, tp_rank=0)
+                self.assertIs(self.method.apply(layer, x), dequantized)
+                self.assertIs(mock_npu_dynamic_quantize.call_args.args[0], x)
+                args, kwargs = mock_quant_batch_matmul.call_args
+                self.assertIs(args[0], quantized)
+                self.assertTrue(torch.equal(args[1], layer.weight.data))
+                self.assertIs(args[2], layer.weight_scale)
+                self.assertIs(kwargs["pertoken_scale"], token_scale)
+                self.assertIsNone(kwargs.get("bias"))
+                self.assertFalse(kwargs.get("transpose_x2", False))
+                self.assertEqual(kwargs["output_dtype"], x.dtype)
 
-        mock_npu_dynamic_quantize.assert_called_with(x.contiguous())
-        mock_npu_quant_matmul.assert_called_once()
-        (args, kwargs) = mock_npu_quant_matmul.call_args
+                output = self.method.apply(layer, x, bias=bias)
+                torch.testing.assert_close(output, dequantized + bias.to(x.dtype))
 
-        self.assertTrue(torch.equal(args[0], expect_x_output))
-        self.assertTrue(torch.equal(args[1], layer.weight.data))
-        self.assertTrue(torch.equal(args[2], layer.weight_scale))
+        # A single vector needs a temporary token dimension for npu_dynamic_quant.
+        x = torch.randn(128, dtype=torch.float16)
+        quantized = torch.randint(-128, 127, (1, 128), dtype=torch.int8)
+        mock_npu_dynamic_quantize.return_value = quantized, torch.ones(1)
+        dequantized = torch.randn(1, 256, dtype=x.dtype)
+        mock_quant_batch_matmul.return_value = dequantized
+        torch.testing.assert_close(self.method.apply(layer, x, bias=bias), dequantized[0] + bias.to(x.dtype))
+        torch.testing.assert_close(mock_npu_dynamic_quantize.call_args.args[0], x.unsqueeze(0))
+        self.assertIs(mock_quant_batch_matmul.call_args.args[0], quantized)
 
-        self.assertTrue(torch.equal(kwargs["pertoken_scale"], expect_pertoken_scale_output))
-        self.assertTrue(kwargs["bias"] is None)
-        self.assertEqual(kwargs["output_dtype"], x.dtype)
-
-        self.assertTrue(torch.equal(output, expected_y_output))
-
-    @patch("vllm_ascend._310p.quantization.methods.w8a8_dynamic.maybe_trans_nz", side_effect=lambda x: x)
-    def test_process_weights_after_loading_uses_nz_kn_layout_310p(self, mock_trans_nz):
+    @patch("vllm_ascend._310p.quantization.methods.w8a8_dynamic.maybe_trans_zn", side_effect=lambda x: x.T)
+    def test_process_weights_after_loading_uses_zn_kn_layout_310p(self, mock_trans_zn):
         from types import SimpleNamespace
 
         layer = SimpleNamespace(
@@ -131,7 +142,7 @@ class TestAscendW8A8DynamicLinearMethod310(TestBase):
 
         self.method.process_weights_after_loading(layer)
 
-        mock_trans_nz.assert_called_once()
+        mock_trans_zn.assert_called_once()
         self.assertEqual(layer.weight_scale.data.ndim, 1)
         self.assertFalse(hasattr(layer, "weight_fp"))
         self.assertEqual(layer.weight.data.shape, (256, 128))
