@@ -28,6 +28,13 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * platform/patch_image_processor_config.py:
+#   Target: vllm.transformers_utils.config.get_hf_image_processor_config and its alias in vllm.config.model.
+#   Why: An empty ModelScope config can disable vision input normalization.
+#   How: Read local directories directly or fetch only config JSON files at the requested revision.
+#   Related PR: https://github.com/vllm-project/vllm-ascend/pull/29131
+#   Future plan: Remove once all supported vLLM versions resolve both local and remote ModelScope configs.
+# --------------------------------
 # * worker/patch_encoder_budget.py:
 #   Target: vllm.multimodal.encoder_budget.MultiModalBudget.__init__.
 #   Why: Upstream constructs `tower_modalities` as an unordered set, so

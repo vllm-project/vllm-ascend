@@ -76,6 +76,8 @@ The following sections provide offline inference and online serving examples. Ch
 
     If the model has already been downloaded locally, replace the model ID in the examples below with the local directory. You do not need to set this environment variable.
 
+    With ModelScope enabled, vision models read image normalization settings from the local model directory or from configuration files downloaded at the requested model revision. If you copy a model locally, include its `preprocessor_config.json` when provided.
+
 ### Offline inference {: #quick-start-offline-inference }
 
 === "A2 / A3 / 950DT Products"
