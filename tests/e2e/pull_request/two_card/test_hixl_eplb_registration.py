@@ -7,8 +7,10 @@ import statistics
 import subprocess
 import sys
 import textwrap
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -239,7 +241,7 @@ class _FailedDeregistration:
         return invalid if self.rank == 0 else self.engine.deregister_mem(handle)
 
 
-def _failed_close_worker(rank: int, port: int) -> None:
+def _failed_close_worker(rank: int, port: int, markers: Path) -> None:
     torch.npu.set_device(rank)
     dist.init_process_group(
         "gloo",
@@ -259,6 +261,8 @@ def _failed_close_worker(rank: int, port: int) -> None:
     state._close_error = None
     state._hixl_session = session
     state.async_worker = None
+    # Bypass __init__, so provide the stop event that stop_async_loop expects.
+    state.async_worker_stop = threading.Event()
     state.model_states = {"model": SimpleNamespace(communicator=communicator)}
     try:
         state.close()
@@ -267,18 +271,28 @@ def _failed_close_worker(rank: int, port: int) -> None:
         # failure must bypass the upstream RPC loop's `except Exception`.
         assert session._engine is not None
         assert session._storage_refs
-        assert state._close_error is not None
+        assert isinstance(state._close_error, RuntimeError)
+        if rank == 0:
+            assert "deregister memory" in str(state._close_error)
+        else:
+            assert "deregistration failed on another rank" in str(state._close_error)
+        (markers / f"rank-{rank}.ok").write_text("expected SystemExit\n", encoding="utf-8")
+        # Ensure both ranks record the validated failure before either exits.
+        dist.barrier()
         raise
     raise AssertionError("failed deregistration must terminate the worker")
 
 
-def test_failed_deregistration_terminates_workers(monkeypatch):
+def test_failed_deregistration_terminates_workers(monkeypatch, tmp_path):
     if torch.npu.device_count() < 2:
         pytest.skip("requires two NPU devices")
     monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
+    markers = tmp_path / "markers"
+    markers.mkdir()
     with pytest.raises(ProcessExitedException) as error:
-        mp.spawn(_failed_close_worker, args=(get_open_port(),), nprocs=2, join=True)
+        mp.spawn(_failed_close_worker, args=(get_open_port(), markers), nprocs=2, join=True)
     assert error.value.exit_code == 1
+    assert all((markers / f"rank-{rank}.ok").is_file() for rank in range(2))
 
 
 def _failed_initialization_worker(rank: int, port: int) -> None:
@@ -406,6 +420,7 @@ def _shared_registration_worker(rank: int, port: int) -> None:
     state._hixl_session = session
     state._close_error = None
     state.async_worker = None
+    state.async_worker_stop = threading.Event()
     state.model_states = {key: SimpleNamespace(communicator=value) for key, value in communicators.items()}
     session.initialize(communicators)
     assert len(tracked.engines) == 1

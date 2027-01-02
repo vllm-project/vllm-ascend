@@ -1,21 +1,52 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import copy
+import sys
+import threading
+import time
 import unittest
+from io import BytesIO
+from multiprocessing import Pipe
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
 from vllm.distributed.eplb.policy import AbstractEplbPolicy
+from vllm.distributed.eplb.policy_process import EplbPolicyProcess
 
 from vllm_ascend.ascend_config import StairConfig
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy import AscendEplbStats, PreparedLoadStats, _stair_process
 from vllm_ascend.distributed.eplb.policy.stair import (
     PlacementImbalance,
     PlacementPlan,
     StairEplbPolicy,
     StairPlan,
+    StairTarget,
+)
+
+
+def _complete_stair_plan():
+    return StairPlan(
+        rank_expert_ids=np.array([[[0, 3], [2, 1]]]),
+        source_rank_ids=np.array([[[0, 1], [1, 0]]]),
+        source_slot_ids=np.array([[[0, 1], [0, 1]]]),
+        predicted_mean_ratios=np.array([1.0]),
+        imbalance_ratios=np.array([[1.4, 1.5, 1.1, 1.2]]),
+    )
+
+
+def _worker_stats():
+    return AscendEplbStats(torch.tensor([[[8.0, 7.0, 6.0, 5.0]]]), 4, 1, 2, 2, np.array([1]), 0, None, np.array([0, 1]))
+
+
+_PLAN_REQUEST = (
+    np.ones((2, 1, 3)),
+    np.array([[[0, 1, 2]]]),
+    np.array([1.2]),
+    np.array([0]),
+    StairConfig(),
 )
 
 
@@ -28,13 +59,7 @@ class TestStairLoadStatistics(unittest.TestCase):
     def test_upstream_contract_flattens_complete_plan(self, get_eplb_group):
         policy = StairEplbPolicy(StairConfig())
         get_eplb_group.return_value.cpu_group.size.return_value = 2
-        plan = StairPlan(
-            rank_expert_ids=np.array([[[0, 3], [2, 1]]]),
-            source_rank_ids=np.array([[[0, 1], [1, 0]]]),
-            source_slot_ids=np.array([[[0, 1], [0, 1]]]),
-            predicted_mean_ratios=np.array([1.0]),
-            imbalance_ratios=np.array([[1.4, 1.5, 1.1, 1.2]]),
-        )
+        plan = _complete_stair_plan()
         with (
             patch.object(policy, "plan_sharded_rebalance", return_value=plan),
             patch.object(policy, "placement_imbalance", side_effect=AssertionError("parent recomputed metrics")),
@@ -49,8 +74,24 @@ class TestStairLoadStatistics(unittest.TestCase):
             )
 
         torch.testing.assert_close(result, torch.tensor([[0, 3, 2, 1]]))
-        np.testing.assert_array_equal(result.source_rank_ids, plan.source_rank_ids)
-        self.assertEqual(result.predicted_imbalance_summary, (1.4, 1.5, 1.1, 1.2))
+        self.assertIsInstance(result, torch.Tensor)
+
+    @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
+    def test_worker_plan_prepare_and_execute(self, get_eplb_group):
+        policy = StairEplbPolicy(StairConfig())
+        get_eplb_group.return_value.cpu_group.size.return_value = 2
+        plan, stats = _complete_stair_plan(), _worker_stats()
+        with patch.object(policy, "plan_sharded_rebalance", return_value=plan) as planner:
+            with self.assertRaises(ValueError):
+                policy.prepare_worker_rebalance(stats, torch.tensor([[0, 1, 2]]))
+            prepared = policy.prepare_worker_rebalance(stats, torch.tensor([[0, 1, 2, 3]]))
+            planner.assert_not_called()
+            result = policy.execute_worker_rebalance(prepared)
+
+        planner.assert_called_once()
+        self.assertIsInstance(result, StairTarget)
+        torch.testing.assert_close(result.mapping, torch.tensor([[0, 3, 2, 1]]))
+        self.assertIs(result.plan, plan)
 
     @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
     def test_rebalance_forwards_prepared_stats(self, get_eplb_group):
@@ -1432,3 +1473,165 @@ class TestStairValidatePlan(unittest.TestCase):
                     predicted_mean_ratios=plan.predicted_mean_ratios,
                 )
                 StairEplbPolicy.validate_plan(cur.astype(dtype), p, E, np.array([0, 1]), -1, -1)
+
+
+class TestStairPlannerLifecycle(unittest.TestCase):
+    @staticmethod
+    def _mock_policy(connection=None):
+        policy = StairEplbPolicy(StairConfig())
+        process = Mock(stderr=Mock())
+        process.poll.return_value = None
+        conn = connection if connection is not None else Mock()
+        policy._planner_process, policy._planner_connection = process, conn
+        return policy, process, conn
+
+    def test_policy_round_trips_through_serialization_without_runtime_state(self):
+        policy, orig_proc, orig_conn = self._mock_policy()
+        policy._planner_generation, policy._active_request = 4, object()
+        restored = copy.deepcopy(policy)
+
+        self.assertIsInstance(restored, StairEplbPolicy)
+        self.assertEqual(restored.config, policy.config)
+        self.assertIsNone(restored._planner_process)
+        self.assertIsNone(restored._planner_connection)
+        self.assertEqual(restored._planner_generation, 0)
+        self.assertIsNone(restored._active_request)
+        self.assertIsNot(restored._planner_lock, policy._planner_lock)
+        with restored._planner_lock:
+            self.assertTrue(restored._planner_lock.acquire(timeout=0.1))
+            restored._planner_lock.release()
+        restored.close()
+        self.assertIs(policy._planner_process, orig_proc)
+        orig_proc.wait.assert_not_called()
+        orig_conn.close.assert_not_called()
+
+        plan = _complete_stair_plan()
+        fields = (
+            plan.rank_expert_ids,
+            plan.source_rank_ids,
+            plan.source_slot_ids,
+            plan.predicted_mean_ratios,
+            plan.imbalance_ratios,
+        )
+        proc, conn = Mock(stderr=Mock()), Mock()
+        proc.poll.return_value = None
+        with (
+            patch("vllm_ascend.distributed.eplb.policy.stair.socket.socketpair", return_value=(Mock(), Mock())),
+            patch("vllm_ascend.distributed.eplb.policy.stair.subprocess.Popen", return_value=proc),
+            patch("vllm_ascend.distributed.eplb.policy.stair.Connection", return_value=conn),
+            patch("vllm_ascend.distributed.eplb.policy.stair.send_planner_request"),
+            patch(
+                "vllm_ascend.distributed.eplb.policy.stair.receive_planner_response", return_value=(None, None, fields)
+            ),
+        ):
+            result = restored._plan_in_subprocess(*_PLAN_REQUEST, sample_counts=np.array([1, 1]))
+        np.testing.assert_array_equal(result.rank_expert_ids, plan.rank_expert_ids)
+        restored.close()
+        proc.wait.assert_called_once_with(timeout=1.0)
+        conn.close.assert_called_once_with()
+
+    @unittest.skipIf(sys.platform == "win32", "EplbPolicyProcess uses pass_fds, which Windows does not support")
+    def test_policy_can_be_constructed_by_upstream_policy_process(self):
+        EplbPolicyProcess(StairEplbPolicy(StairConfig())).close()
+
+    def test_close_timeout_and_watchdog_stop_planner_process(self):
+        policy, process, conn = self._mock_policy()
+        policy.close()
+        conn.close.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=1.0)
+        process.stderr.close.assert_called_once_with()
+        self.assertIsNone(policy._planner_process)
+
+        policy, process, conn = self._mock_policy()
+        conn.poll.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            policy._plan_in_subprocess(*_PLAN_REQUEST, sample_counts=np.array([1, 1]))
+        conn.close.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=1.0)
+
+        released = threading.Event()
+        blocking = SimpleNamespace(
+            send_bytes=lambda _d: (released.wait(2), (_ for _ in ()).throw(OSError("closed by watchdog"))),
+            close=released.set,
+            poll=lambda timeout=None: True,
+        )
+        policy, process, _ = self._mock_policy(blocking)
+        with (
+            patch("vllm_ascend.distributed.eplb.policy.stair._PLANNER_RESPONSE_TIMEOUT_SECONDS", 0.05),
+            self.assertRaisesRegex(RuntimeError, "timed out"),
+        ):
+            policy._plan_in_subprocess(*_PLAN_REQUEST, sample_counts=np.array([1, 1]))
+        process.wait.assert_called_once_with(timeout=1.0)
+        self.assertIsNone(policy._planner_process)
+
+    def test_stale_planner_expire_and_close_during_start(self):
+        policy, process, conn = self._mock_policy()
+        policy._planner_generation = 4
+        old_token, new_token = object(), object()
+        policy._active_request = new_token
+        policy._stop_planner_if_active(old_token, 4)
+        policy._active_request = old_token
+        policy._stop_planner_if_active(old_token, 3)
+        process.wait.assert_not_called()
+        policy._active_request = new_token
+        policy._stop_planner_if_active(new_token, 4)
+        self.assertIsNone(policy._planner_process)
+        process.wait.assert_called_once_with(timeout=1.0)
+        conn.close.assert_called_once_with()
+
+        policy2, started, release = StairEplbPolicy(StairConfig()), threading.Event(), threading.Event()
+        proc2, child_sock = Mock(stderr=Mock()), Mock()
+        proc2.poll.return_value = None
+
+        def popen(*_a, **_kw):
+            started.set()
+            assert release.wait(2)
+            return proc2
+
+        with (
+            patch("vllm_ascend.distributed.eplb.policy.stair.socket.socketpair", return_value=(Mock(), child_sock)),
+            patch("vllm_ascend.distributed.eplb.policy.stair.subprocess.Popen", side_effect=popen),
+            patch("vllm_ascend.distributed.eplb.policy.stair.Connection", Mock()),
+        ):
+            t_start = threading.Thread(target=policy2._start_planner_process)
+            t_start.start()
+            self.assertTrue(started.wait(2))
+            t_close = threading.Thread(target=policy2.close)
+            t_close.start()
+            time.sleep(0.05)
+            self.assertTrue(t_close.is_alive())
+            release.set()
+            t_start.join(2)
+            t_close.join(2)
+        self.assertFalse(t_start.is_alive() or t_close.is_alive())
+        proc2.wait.assert_called_once_with(timeout=1.0)
+        child_sock.close.assert_called_once_with()
+        self.assertIsNone(policy2._planner_process)
+
+    def test_planner_process_protocol_round_trip_and_error_frame(self):
+        parent, child = Pipe(duplex=True)
+        with parent, child:
+            req = (*_PLAN_REQUEST[:4], {"load_window_bins": 2}, np.array([1, 1]))
+            _stair_process.send_planner_request(parent, req)
+            got = _stair_process._receive_planner_request(child)
+            for actual, expected in zip(got[:4], req[:4]):
+                np.testing.assert_array_equal(actual, expected)
+            self.assertEqual(got[4], req[4])
+            np.testing.assert_array_equal(got[5], req[5])
+            fields = (
+                np.array([[[0, 1]]]),
+                np.array([[[0, 0]]]),
+                np.array([[[0, 1]]]),
+                np.array([1.1]),
+                np.array([[1.2, 1.3, 1.0, 1.1]]),
+            )
+            _stair_process._send_planner_response(child, (None, None, fields))
+            err_type, err, actual_fields = _stair_process.receive_planner_response(parent)
+            self.assertIsNone(err_type)
+            self.assertIsNone(err)
+            for actual, expected in zip(actual_fields, fields):
+                np.testing.assert_array_equal(actual, expected)
+            _stair_process._send_planner_response(child, ("ValueError", "invalid placement", None))
+            with np.load(BytesIO(parent.recv_bytes()), allow_pickle=False) as archive:
+                self.assertEqual(archive.files, ["error"])
+                self.assertEqual(archive["error"].tobytes(), b"ValueError\ninvalid placement")

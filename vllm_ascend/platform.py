@@ -1383,6 +1383,10 @@ def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConf
     if not vllm_config.parallel_config.enable_eplb:
         return
     upstream_eplb_config = vllm_config.parallel_config.eplb_config
+    if getattr(upstream_eplb_config, "enable_migration_batching", False) is True:
+        # TODO: support migration batching in the sparse Ascend worker cycle
+        # once it can schedule explicit source-slot batches.
+        raise ValueError("Ascend EPLB does not support eplb_config.enable_migration_batching.")
     if ascend_config.eplb_config.mode == "static":
         upstream_eplb_config.__dict__.pop("_vllm_ascend_eplb_auto_selected", None)
         load_format = getattr(getattr(vllm_config, "load_config", None), "load_format", None)

@@ -9,6 +9,8 @@ import os
 import socket
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 from heapq import heapify, heappop, heappush
@@ -22,7 +24,7 @@ from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
 
 from vllm_ascend.ascend_config import StairConfig
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy import AscendEplbStats, PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy._stair_process import receive_planner_response, send_planner_request
 
 _MEAN_RATIO_TIE_TOLERANCE = 1e-9
@@ -33,6 +35,7 @@ _PLANNER_THREAD_ENV = {
     "NUMEXPR_NUM_THREADS": "1",
 }
 _PLANNER_SHUTDOWN_TIMEOUT_SECONDS = 1.0
+_PLANNER_RESPONSE_TIMEOUT_SECONDS = 300.0
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,28 @@ class StairPlan:
     source_slot_ids: np.ndarray
     predicted_mean_ratios: np.ndarray
     imbalance_ratios: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class StairTarget:
+    """Typed worker policy result: the mapping and the plan that produced it."""
+
+    mapping: torch.Tensor
+    plan: StairPlan
+
+
+@dataclass(frozen=True)
+class _PreparedStairPlan:
+    """Validated local inputs for the collective STAIR planning phase."""
+
+    logical_load_values: np.ndarray
+    current_placement: np.ndarray
+    last_committed_mean_ratios: np.ndarray
+    node_ids: np.ndarray
+    sample_counts: np.ndarray | None
+    cpu_group: torch.distributed.ProcessGroup
+    current_map_shape: tuple[int, ...]
+    current_map_dtype: torch.dtype
 
 
 _RankChoice = tuple[float, int, float, float, float]  # risk, rank, mean, variance, variance scale
@@ -255,44 +280,75 @@ class StairEplbPolicy(AbstractEplbPolicy):
         self.config = config
         self._planner_process: subprocess.Popen[bytes] | None = None
         self._planner_connection: Connection | None = None
+        self._planner_lock = threading.RLock()
+        self._planner_generation = 0
+        self._active_request: object | None = None
+
+    def __getstate__(self) -> dict[str, object]:
+        # Upstream EplbPolicyProcess cloudpickles the policy into its isolated
+        # planner subprocess. Runtime synchronization and subprocess handles
+        # must not cross that boundary; the copy recreates them lazily.
+        state = self.__dict__.copy()
+        state.pop("_planner_lock", None)
+        state["_planner_process"] = None
+        state["_planner_connection"] = None
+        state["_planner_generation"] = 0
+        state["_active_request"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.__dict__.update(state)
+        self._planner_lock = threading.RLock()
+        self._planner_process = None
+        self._planner_connection = None
+        self._planner_generation = 0
+        self._active_request = None
 
     def _start_planner_process(self) -> None:
-        process = self._planner_process
-        if process is not None and process.poll() is None:
-            return
-        self._stop_planner_process()
+        with self._planner_lock:
+            process = self._planner_process
+            if process is not None and process.poll() is None:
+                return
+            self._stop_planner_process_locked()
 
-        parent_socket, child_socket = socket.socketpair()
-        environment = os.environ.copy()
-        environment.update(_PLANNER_THREAD_ENV)
-        try:
-            process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "vllm_ascend.distributed.eplb.policy._stair_process",
-                    str(child_socket.fileno()),
-                ],
-                pass_fds=(child_socket.fileno(),),
-                close_fds=True,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                env=environment,
-            )
-        except Exception:
-            parent_socket.close()
+            parent_socket, child_socket = socket.socketpair()
+            environment = os.environ.copy()
+            environment.update(_PLANNER_THREAD_ENV)
+            try:
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "vllm_ascend.distributed.eplb.policy._stair_process",
+                        str(child_socket.fileno()),
+                    ],
+                    pass_fds=(child_socket.fileno(),),
+                    close_fds=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    env=environment,
+                )
+            except Exception:
+                parent_socket.close()
+                child_socket.close()
+                raise
             child_socket.close()
-            raise
-        child_socket.close()
-        self._planner_process = process
-        self._planner_connection = Connection(parent_socket.detach())
+            self._planner_generation += 1
+            self._planner_process = process
+            self._planner_connection = Connection(parent_socket.detach())
 
     def _stop_planner_process(self) -> None:
+        with self._planner_lock:
+            self._stop_planner_process_locked()
+
+    def _stop_planner_process_locked(self) -> None:
         connection = getattr(self, "_planner_connection", None)
         process = getattr(self, "_planner_process", None)
         self._planner_connection = None
         self._planner_process = None
+        self._planner_generation += 1
+        self._active_request = None
 
         if connection is not None:
             connection.close()
@@ -310,6 +366,16 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if process.stderr is not None:
             process.stderr.close()
 
+    def _stop_planner_if_active(self, token: object, generation: int) -> None:
+        with self._planner_lock:
+            if self._active_request is not token or self._planner_generation != generation:
+                return
+            self._stop_planner_process_locked()
+
+    def close(self) -> None:
+        """Stop the private planner process; the next plan restarts it lazily."""
+        self._stop_planner_process()
+
     def _plan_in_subprocess(
         self,
         logical_load_values: np.ndarray,
@@ -321,34 +387,67 @@ class StairEplbPolicy(AbstractEplbPolicy):
     ) -> StairPlan:
         """Run one CPU plan in STAIR's persistent subprocess."""
         self._start_planner_process()
-        connection = self._planner_connection
+        token = object()
+        with self._planner_lock:
+            connection = self._planner_connection
+            generation = self._planner_generation
+            self._active_request = token
         if connection is None:
             raise RuntimeError("STAIR planner subprocess did not provide a socket")
+        deadline = time.monotonic() + _PLANNER_RESPONSE_TIMEOUT_SECONDS
+        timed_out = threading.Event()
+
+        def expire() -> None:
+            timed_out.set()
+            self._stop_planner_if_active(token, generation)
+
+        timer = threading.Timer(_PLANNER_RESPONSE_TIMEOUT_SECONDS, expire)
+        timer.daemon = True
+        timer.start()
         try:
-            send_planner_request(
-                connection,
-                (
-                    logical_load_values,
-                    current_rank_expert_ids,
-                    last_committed_mean_ratios,
-                    rank_node_ids,
-                    asdict(config),
-                    sample_counts,
-                ),
-            )
-            remote_error_type, remote_error, plan_fields = receive_planner_response(connection)
+            try:
+                send_planner_request(
+                    connection,
+                    (
+                        logical_load_values,
+                        current_rank_expert_ids,
+                        last_committed_mean_ratios,
+                        rank_node_ids,
+                        asdict(config),
+                        sample_counts,
+                    ),
+                )
+                remaining = deadline - time.monotonic()
+                poll = getattr(connection, "poll", None)
+                if remaining <= 0 or (poll is not None and not poll(remaining)):
+                    raise TimeoutError("STAIR planner subprocess did not respond within the deadline")
+                remote_error_type, remote_error, plan_fields = receive_planner_response(connection)
+                if timed_out.is_set():
+                    raise TimeoutError("STAIR planner subprocess did not respond within the deadline")
+            finally:
+                timer.cancel()
+        except TimeoutError as error:
+            self._stop_planner_if_active(token, generation)
+            raise RuntimeError("STAIR planner subprocess timed out") from error
         except (EOFError, OSError, TypeError, ValueError) as error:
-            process = self._planner_process
+            if timed_out.is_set():
+                self._stop_planner_if_active(token, generation)
+                raise RuntimeError("STAIR planner subprocess timed out") from error
+            with self._planner_lock:
+                process = self._planner_process if self._planner_generation == generation else None
             details = (
                 process.stderr.read().decode(errors="replace").strip()
                 if process is not None and process.poll() is not None and process.stderr is not None
                 else ""
             )
-            self._stop_planner_process()
+            self._stop_planner_if_active(token, generation)
             message = "STAIR planner subprocess terminated unexpectedly"
             if details:
                 message += f": {details}"
             raise RuntimeError(message) from error
+        with self._planner_lock:
+            if self._active_request is token:
+                self._active_request = None
         if remote_error is not None:
             error_class = ValueError if remote_error_type == "ValueError" else RuntimeError
             raise error_class(f"STAIR planner subprocess failed:\n{remote_error.rstrip()}")
@@ -368,7 +467,80 @@ class StairEplbPolicy(AbstractEplbPolicy):
         last_committed_mean_ratios: np.ndarray | None = None,
         rank_node_ids: np.ndarray | None = None,
     ) -> torch.Tensor:
-        """Plan from upstream EPLB stats or Ascend's prepared load samples."""
+        """Upstream policy API: return the mapping tensor only."""
+        return self._plan_target(
+            stats,
+            num_replicas,
+            num_groups,
+            num_nodes,
+            num_ranks,
+            old_global_expert_indices,
+            last_committed_mean_ratios=last_committed_mean_ratios,
+            rank_node_ids=rank_node_ids,
+        ).mapping
+
+    def plan_worker_rebalance(self, stats: AscendEplbStats, current_map: torch.Tensor) -> StairTarget:
+        """Compute the target mapping and explicit source plan for the async worker."""
+        return self._plan_target(stats, old_global_expert_indices=current_map)
+
+    def prepare_worker_rebalance(self, stats: AscendEplbStats, current_map: torch.Tensor) -> _PreparedStairPlan:
+        """Validate and convert worker inputs without entering STAIR collectives."""
+        return self._prepare_plan_target(stats, old_global_expert_indices=current_map)
+
+    def execute_worker_rebalance(self, prepared: _PreparedStairPlan) -> StairTarget:
+        """Run the collective STAIR planner for a locally prepared snapshot."""
+        plan = self.plan_sharded_rebalance(
+            logical_load_values=prepared.logical_load_values,
+            current_rank_expert_ids=prepared.current_placement,
+            last_committed_mean_ratios=prepared.last_committed_mean_ratios,
+            rank_node_ids=prepared.node_ids,
+            config=self.config,
+            cpu_group=prepared.cpu_group,
+            sample_counts=prepared.sample_counts,
+        )
+        target = torch.from_numpy(plan.rank_expert_ids.reshape(prepared.current_map_shape)).to(
+            dtype=prepared.current_map_dtype
+        )
+        return StairTarget(target, plan)
+
+    def _plan_target(
+        self,
+        stats: torch.Tensor | PreparedLoadStats | EplbStats,
+        num_replicas: int | torch.Tensor | None = None,
+        num_groups: int | None = None,
+        num_nodes: int | None = None,
+        num_ranks: int | None = None,
+        old_global_expert_indices: torch.Tensor | None = None,
+        *,
+        last_committed_mean_ratios: np.ndarray | None = None,
+        rank_node_ids: np.ndarray | None = None,
+    ) -> StairTarget:
+        return self.execute_worker_rebalance(
+            self._prepare_plan_target(
+                stats,
+                num_replicas,
+                num_groups,
+                num_nodes,
+                num_ranks,
+                old_global_expert_indices,
+                last_committed_mean_ratios=last_committed_mean_ratios,
+                rank_node_ids=rank_node_ids,
+            )
+        )
+
+    def _prepare_plan_target(
+        self,
+        stats: torch.Tensor | PreparedLoadStats | EplbStats,
+        num_replicas: int | torch.Tensor | None = None,
+        num_groups: int | None = None,
+        num_nodes: int | None = None,
+        num_ranks: int | None = None,
+        old_global_expert_indices: torch.Tensor | None = None,
+        *,
+        last_committed_mean_ratios: np.ndarray | None = None,
+        rank_node_ids: np.ndarray | None = None,
+    ) -> _PreparedStairPlan:
+        cpu_group = None
         if isinstance(stats, EplbStats):
             if old_global_expert_indices is None:
                 assert num_replicas is None or isinstance(num_replicas, torch.Tensor)
@@ -379,7 +551,13 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 stats.num_nodes,
                 stats.num_gpus,
             )
-            stats = stats.global_expert_load_window
+            if isinstance(stats, AscendEplbStats):
+                last_committed_mean_ratios = stats.last_committed_mean_ratios
+                cpu_group = stats.cpu_group
+                rank_node_ids = stats.rank_node_ids
+                stats = stats.prepared()
+            else:
+                stats = stats.global_expert_load_window
         assert (
             isinstance(num_replicas, int) and num_nodes is not None and num_ranks is not None and num_groups is not None
         )
@@ -418,28 +596,21 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 raise ValueError("rank_node_ids must contain one non-negative integer per rank")
             if len(np.unique(node_ids)) != num_nodes:
                 raise ValueError("num_nodes must match the distinct rank_node_ids")
-        cpu_group = get_eplb_group().cpu_group
+        if cpu_group is None:
+            cpu_group = get_eplb_group().cpu_group
         if cpu_group.size() != num_ranks:
             raise RuntimeError("STAIR topology does not match the stage-local EPLB group")
 
-        plan = self.plan_sharded_rebalance(
+        return _PreparedStairPlan(
             logical_load_values=logical_load_values,
-            current_rank_expert_ids=current_placement,
+            current_placement=current_placement,
             last_committed_mean_ratios=last_committed_mean_ratios,
-            rank_node_ids=node_ids,
-            config=self.config,
+            node_ids=node_ids,
             sample_counts=sample_counts,
             cpu_group=cpu_group,
+            current_map_shape=tuple(current_map.shape),
+            current_map_dtype=current_map.dtype,
         )
-        target = torch.from_numpy(plan.rank_expert_ids.reshape(current_map.shape)).to(dtype=current_map.dtype)
-        target.source_rank_ids = plan.source_rank_ids
-        target.source_slot_ids = plan.source_slot_ids
-        target.predicted_mean_ratios = plan.predicted_mean_ratios
-
-        if plan.imbalance_ratios is None:
-            raise RuntimeError("STAIR planner returned no imbalance summary")
-        target.predicted_imbalance_summary = tuple(np.mean(plan.imbalance_ratios, axis=0).tolist())
-        return target
 
     @staticmethod
     def _load_bin_boundaries(num_samples: int, max_bins: int) -> tuple[np.ndarray, np.ndarray]:
