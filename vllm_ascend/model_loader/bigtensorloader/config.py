@@ -78,7 +78,8 @@ class BigTensorConfig:
         if self.fast_restore and not self.checkpoint_path:
             raise BigTensorConfigurationError(
                 "fast_restore=true requires checkpoint_path, a writable directory where "
-                "the per-rank snapshots ({rank}.json + {rank}.snapshot) are stored"
+                "per-rank snapshots ({rank}.json + {rank}.snapshot) are stored in "
+                "instance-specific subdirectories"
             )
 
     @classmethod

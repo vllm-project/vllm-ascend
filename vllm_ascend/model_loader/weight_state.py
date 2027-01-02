@@ -55,8 +55,9 @@ which lets bigtensorloader persist them in its snapshot manifest.
 """
 
 import enum
+import importlib
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from types import FunctionType, MethodType
 from typing import Any
@@ -136,6 +137,81 @@ class WeightStateRecord:
     tensor: torch.Tensor
 
 
+# Dict keys that are not JSON primitives travel in snapshot access chains in
+# a tagged form (``{tag: payload}``), so the manifest stays JSON and restore
+# can rebuild the live key object that the freshly constructed model's dict is
+# keyed by. A raw key can never be a dict (unhashable), so a dict inside a
+# ``{"k": ...}`` step is unambiguously one of these tags.
+_KEY_TAG_DTYPE = "dtype"
+_KEY_TAG_ENUM = "enum"
+_KEY_TAG_TUPLE = "tuple"
+# Returned by encode_path_key for keys it cannot encode. ``None`` is a legal
+# JSON key and must not double as the "unencodable" marker.
+KEY_UNENCODABLE = object()
+
+
+def encode_path_key(key: Any) -> Any:
+    """Return a JSON-serializable stand-in for a dict key, or ``KEY_UNENCODABLE``.
+
+    JSON primitives (str/int/float/bool/None) pass through unchanged, so
+    manifests written before this encoding existed stay readable.
+    ``torch.dtype``, ``enum.Enum`` members and tuples of encodable items get
+    a tagged form that :func:`decode_path_key` reverses. Anything else has no
+    stable reconstruction and yields ``KEY_UNENCODABLE``: the caller must skip
+    that slot instead of failing the whole enumeration.
+    """
+    # Order matters: Enum members subclass int/str, but their hash differs
+    # from the primitive's, so decoding them back as primitives would miss
+    # the live dict slot.
+    if key is None or isinstance(key, bool):
+        return key
+    if isinstance(key, enum.Enum):
+        key_type = type(key)
+        # Flag combinations carry a generated name such as ``A|B`` that no
+        # ``getattr`` can resolve on restore; only declared members travel.
+        if key.name is None or key_type.__members__.get(key.name) is not key:
+            return KEY_UNENCODABLE
+        return {_KEY_TAG_ENUM: [f"{key_type.__module__}.{key_type.__qualname__}", key.name]}
+    if isinstance(key, (int, float, str)):
+        return key
+    if isinstance(key, torch.dtype):
+        return {_KEY_TAG_DTYPE: str(key)}
+    if type(key) is tuple:
+        items = [encode_path_key(item) for item in key]
+        return KEY_UNENCODABLE if any(item is KEY_UNENCODABLE for item in items) else {_KEY_TAG_TUPLE: items}
+    return KEY_UNENCODABLE
+
+
+def decode_path_key(encoded: Any) -> Any:
+    """Rebuild the live dict key behind a ``{"k": ...}`` step of a manifest."""
+    if not isinstance(encoded, dict):
+        return encoded
+    tag, payload = next(iter(encoded.items()))
+    if tag == _KEY_TAG_DTYPE:
+        dtype = getattr(torch, str(payload).removeprefix("torch."), None)
+        if not isinstance(dtype, torch.dtype):
+            raise ValueError(f"snapshot access chain names an unknown torch dtype: {payload!r}")
+        return dtype
+    if tag == _KEY_TAG_ENUM:
+        # ``a.b.c`` may split between module and nested class at any point.
+        enum_type_name, member_name = payload
+        parts = enum_type_name.split(".")
+        for split in range(1, len(parts)):
+            try:
+                owner: Any = importlib.import_module(".".join(parts[:split]))
+                for attr in parts[split:]:
+                    owner = getattr(owner, attr)
+                member = getattr(owner, member_name)
+            except (ImportError, AttributeError):
+                continue
+            if isinstance(member, enum.Enum):
+                return member
+        raise ValueError(f"snapshot access chain names an unknown enum member: {enum_type_name}.{member_name}")
+    if tag == _KEY_TAG_TUPLE:
+        return tuple(decode_path_key(item) for item in payload)
+    raise ValueError(f"snapshot access chain uses an unsupported key tag: {tag!r}")
+
+
 def iter_tensor_records(
     prefix: str,
     value: Any,
@@ -143,6 +219,7 @@ def iter_tensor_records(
     scan_objects: bool = False,
     container_defs: dict[str, dict] | None = None,
     path: tuple[dict, ...] = (),
+    on_unserializable_key: Callable[[str, Any], None] | None = None,
 ):
     """Recursively walk ``value``, yielding ``(name, path, tensor)`` records.
 
@@ -166,7 +243,12 @@ def iter_tensor_records(
     container. Consumers that recreate containers on restore (bigtensorloader)
     need the declared type (dict children must not be reborn as lists) and
     length (a list may hold tensor-free slots after the last tensor).
-    ``path`` is the internal accumulator for that chain.
+    ``path`` is the internal accumulator for that chain. In snapshot mode
+    (``container_defs`` given) dict keys that are not JSON primitives are
+    written to the chain through :func:`encode_path_key`; keys it cannot
+    encode are skipped and reported through ``on_unserializable_key`` instead
+    of failing the whole enumeration. netloader passes no ``container_defs``
+    and keeps the live key objects.
     """
     if isinstance(value, torch.Tensor):
         yield prefix, (), value
@@ -193,6 +275,7 @@ def iter_tensor_records(
                 scan_objects,
                 container_defs,
                 path + ({"i": index},),
+                on_unserializable_key,
             ):
                 yield name, ({"i": index}, *sub_path), tensor
         return
@@ -205,15 +288,23 @@ def iter_tensor_records(
         if container_defs is not None:
             container_defs[json.dumps(path)] = {"type": "dict"}
         for key, item in value.items():
+            step_key = key
+            if container_defs is not None:
+                step_key = encode_path_key(key)
+                if step_key is KEY_UNENCODABLE:
+                    if on_unserializable_key is not None:
+                        on_unserializable_key(prefix, key)
+                    continue
             for name, sub_path, tensor in iter_tensor_records(
                 f"{prefix}.{key}",
                 item,
                 visited_object_ids,
                 scan_objects,
                 container_defs,
-                path + ({"k": key},),
+                path + ({"k": step_key},),
+                on_unserializable_key,
             ):
-                yield name, ({"k": key}, *sub_path), tensor
+                yield name, ({"k": step_key}, *sub_path), tensor
         return
 
     if not scan_objects or not hasattr(value, "__dict__"):
@@ -233,6 +324,7 @@ def iter_tensor_records(
             scan_objects,
             container_defs,
             path + ({"a": attr_name},),
+            on_unserializable_key,
         ):
             yield name, ({"a": attr_name}, *sub_path), tensor
 
@@ -253,6 +345,7 @@ def iter_module_weight_states(
     deep_scan_attrs: tuple[str, ...] = (),
     skip_private: bool = True,
     container_defs: dict[str, dict] | None = None,
+    on_unserializable_key: Callable[[str, Any], None] | None = None,
 ):
     """Enumerate every tensor reachable from module ``__dict__`` attributes.
 
@@ -271,6 +364,10 @@ def iter_module_weight_states(
         container_defs: when given, filled with list/tuple definitions keyed
             ``"<module_prefix>|<json chain>"`` (chain includes the root
             ``{"a": attr}`` step) so restore can recreate missing containers.
+            Also switches dict keys to :func:`encode_path_key`.
+        on_unserializable_key: snapshot-mode callback ``(prefix, key)`` for
+            dict keys that cannot be encoded; their slots are skipped and the
+            tensors stay fresh-load only.
     """
     visited: set[int] = set()
     for module_prefix, module in model.named_modules(remove_duplicate=False):
@@ -286,7 +383,13 @@ def iter_module_weight_states(
             # matching how restore reaches it.
             module_defs: dict[str, dict] | None = {} if container_defs is not None else None
             for dotted, path, tensor in iter_tensor_records(
-                attr_name, attr_value, visited, scan_objects, module_defs, ({"a": attr_name},)
+                attr_name,
+                attr_value,
+                visited,
+                scan_objects,
+                module_defs,
+                ({"a": attr_name},),
+                on_unserializable_key,
             ):
                 yield WeightStateRecord(
                     module=module_prefix,
