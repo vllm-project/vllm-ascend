@@ -21,6 +21,7 @@ import pytest
 import torch
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+import vllm_ascend._310p.attention.gdn_310 as gdn
 from vllm_ascend._310p.attention.gdn_310 import (
     AscendGatedDeltaNetAttention310,
     _zero_padded_tokens,
@@ -29,13 +30,19 @@ from vllm_ascend._310p.attention.gdn_attn_builder_310 import (
     AscendGDNAttentionBackend310,
     AscendGDNAttentionMetadataBuilder310,
 )
-from vllm_ascend._310p.ops.fla.gdn_310 import _mask_padded_recurrent_accepted_tokens
+from vllm_ascend._310p.ops.fla.gdn_310 import _flatten_state_indices, _mask_padded_recurrent_accepted_tokens
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 
 
 def test_ascend_gdn_attention_310_uses_310p_backend():
     assert AscendGatedDeltaNetAttention310.get_attn_backend(object()) is AscendGDNAttentionBackend310
     assert AscendGDNAttentionBackend310.get_builder_cls() is AscendGDNAttentionMetadataBuilder310
+
+
+def test_gdn_rejects_dim_first_conv_state(monkeypatch):
+    monkeypatch.setattr(gdn, "is_conv_state_dim_first", lambda: True)
+    with pytest.raises(NotImplementedError, match="VLLM_SSM_CONV_STATE_LAYOUT=SD"):
+        AscendGatedDeltaNetAttention310.get_state_dtype(object())
 
 
 def test_zero_padded_tokens_masks_only_padded_token_positions():
@@ -70,6 +77,13 @@ def test_builder310_spec_padding_checks_request_and_token_capacities(requests, t
     builder.decode_cudagraph_max_bs = 4
     builder.spec_token_indx = torch.empty(16, dtype=torch.int32)
     assert builder._can_pad_spec_decode(requests, tokens) is expected
+
+
+def test_flatten_state_indices_skips_padding_for_mixed_queries(monkeypatch):
+    monkeypatch.setattr("vllm_ascend._310p.ops.fla.gdn_310._EXTRA_CTX", SimpleNamespace(capturing=False))
+    indices = torch.arange(12).reshape(3, 4)
+    flat = _flatten_state_indices(indices, torch.tensor([0, 2, 3, 6]), 6)
+    torch.testing.assert_close(flat, torch.tensor([0, 1, 4, 8, 9, 10], dtype=torch.int32))
 
 
 def test_mask_padded_recurrent_accepted_tokens_zeros_dummy_requests():
@@ -141,3 +155,49 @@ def test_builder310_pads_spec_decode_metadata_with_dummy_requests(overflow):
     assert spec_meta.cache_indices.data_ptr() == attn_metadata.spec_state_indices_tensor.data_ptr()
     assert spec_meta.num_accepted_tokens.data_ptr() == attn_metadata.num_accepted_tokens.data_ptr()
     assert attn_metadata.spec_decode_metadata.actual_seq_lengths is None
+
+
+def test_mixed_decode_keeps_recurrent_state_separate_from_prefill(monkeypatch):
+    meta = object.__new__(gdn.GDNAttentionMetadata)
+    meta.num_decodes = meta.num_decode_tokens = meta.num_prefills = 1
+    meta.num_actual_tokens = 3
+    meta.spec_sequence_masks = meta.spec_token_indx = meta.non_spec_token_indx = None
+    meta.spec_query_start_loc = meta.spec_state_indices_tensor = None
+    meta.non_spec_query_start_loc = torch.tensor([0, 1, 3])
+    meta.non_spec_state_indices_tensor = torch.tensor([2, 1])
+    meta.has_initial_state = torch.tensor([True, False])
+    meta.prefill_query_start_loc = torch.tensor([0, 2])
+    meta.prefill_state_indices = meta.non_spec_state_indices_tensor[1:]
+    meta.prefill_has_initial_state = meta.has_initial_state[1:]
+    monkeypatch.setattr(gdn, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"x": meta}))
+    monkeypatch.setattr(gdn, "enable_sp", lambda: False)
+    monkeypatch.setattr(gdn, "maybe_save_kv_layer_to_connector", lambda *args: None)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_causal_conv1d_310", lambda x, *a, **kw: x, raising=False)
+    monkeypatch.setattr(gdn, "fused_gdn_gating_pytorch", lambda _, a, b, bias: (a[None], b[None]))
+
+    def decode(q, state, ssm_state_indices, **kwargs):
+        state[ssm_state_indices] = 7
+        return q + 10
+
+    def prefill(q, initial_state, cu_seqlens, **kwargs):
+        assert cu_seqlens.tolist() == [0, 2]
+        assert initial_state.flatten().tolist() == [0.0]
+        return q + 20, initial_state + 8
+
+    monkeypatch.setattr(gdn, "npu_recurrent_gated_delta_rule_310", decode)
+    monkeypatch.setattr(gdn, "chunk_gated_delta_rule_310", prefill)
+    state = torch.ones(3, 1, 1, 1)
+    layer = SimpleNamespace(
+        prefix="x",
+        kv_cache=(None, state),
+        conv1d=SimpleNamespace(weight=torch.ones(1, 1, 1), bias=None),
+        activation=True,
+        A_log=None,
+        dt_bias=None,
+        rearrange_mixed_qkv=lambda x: (None if x is None else x[None],) * 3,
+    )
+    x = torch.arange(3.0).view(-1, 1)
+    out = torch.empty_like(x)
+    AscendGatedDeltaNetAttention310._forward_core(layer, x, x, x, out)
+    assert out.flatten().tolist() == [10, 21, 22]
+    assert state.flatten().tolist() == [1, 8, 7]

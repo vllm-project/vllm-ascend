@@ -29,7 +29,7 @@ def _flatten_state_indices(
     if ssm_state_indices.ndim == 1:
         return ssm_state_indices[:total_tokens].to(torch.int32).contiguous()
 
-    num_seqs = (cu_seqlens[1:] - cu_seqlens[:-1]).shape[0]
+    num_seqs = cu_seqlens.shape[0] - 1
     q_per_seq = ssm_state_indices.shape[1]
 
     # Uniform spec-decode ACL graph uses fixed q_len per request; reshape avoids
@@ -48,7 +48,9 @@ def _flatten_state_indices(
     positions = torch.arange(q_per_seq)
     valid = positions.unsqueeze(0) < seq_lens_cpu.unsqueeze(1)
     flat_cpu = ssm_cpu.masked_select(valid).to(torch.int32).contiguous()[:total_tokens]
-    if not flat_cpu.is_pinned:
+    if ssm_state_indices.device.type == "cpu":
+        return flat_cpu
+    if not flat_cpu.is_pinned():
         flat_cpu = flat_cpu.pin_memory()
     flat_dev = torch.empty(flat_cpu.numel(), dtype=torch.int32, device=ssm_state_indices.device)
     flat_dev.copy_(flat_cpu, non_blocking=True)
