@@ -1,0 +1,9 @@
+pr: 28848
+entries:
+  - category: bugfix
+    text: >-
+      Fixed garbage output on RFork fork instances when loading a quantized
+      model with `--load-format rfork`: tensors derived from the transferred
+      weights were computed before the transfer finished and kept their zero
+      values, corrupting inference. Fork instances now produce the same output
+      as the seed instance. No configuration change is required.

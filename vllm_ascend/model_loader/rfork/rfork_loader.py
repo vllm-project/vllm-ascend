@@ -42,6 +42,7 @@ from vllm.model_executor.model_loader.utils import (
     initialize_model,
     process_weights_after_loading,
 )
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -900,6 +901,10 @@ class RForkModelLoader(BaseModelLoader):
                 with coordinator.stage("transferred model finalization"):
                     if processed_layout_transfer:
                         _refresh_rfork_flatquant_state(model)
+                        # Derived plain-attribute tensors (e.g. GLM KDA's
+                        # _merged_conv_weight) are absent from state_dict, so the
+                        # transfer never updates them: rebuild them in place.
+                        finalize_model_weights(model, target_device)
                     else:
                         with _rfork_skip_unquantized_moe_post_load_processing(model):
                             process_weights_after_loading(model, model_config, target_device)
