@@ -7,8 +7,12 @@ layout without depending on the attention implementation or metadata builders.
 from typing import Any
 
 import torch
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
+
+if HAS_TRITON:
+    from vllm_ascend.ops.triton.dcp.sfa_dcp_table import try_build_replicated_table
 
 
 def as_byte_view(x: torch.Tensor) -> torch.Tensor:
@@ -148,6 +152,11 @@ def build_sfa_dcp_replicated_block_table(
     blocks_per_physical_block: int,
 ) -> torch.Tensor:
     """Expand a local SFA block table into replicated-indexer addresses."""
+    if HAS_TRITON and try_build_replicated_table(
+        dcp_block_table, seq_lens, replicated_col_idx, block_table_output, dcp_size, blocks_per_physical_block
+    ):
+        return block_table_output
+
     local_col_idx = (
         replicated_col_idx // (dcp_size * blocks_per_physical_block) * blocks_per_physical_block
         + replicated_col_idx % blocks_per_physical_block

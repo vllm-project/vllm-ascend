@@ -62,6 +62,7 @@ _EXPECTED_CAPABILITIES = {
     | {
         HardwareCapability.CANN_MEGAMOE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
+        HardwareCapability.SFA_DCP_REPLICATED_TABLE,
         HardwareCapability.NATIVE_INT8_SPARSE,
         HardwareCapability.ENGRAM_ROTATED_GATE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,

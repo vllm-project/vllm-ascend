@@ -70,6 +70,7 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
 
 if HAS_TRITON:
+    from vllm_ascend.ops.triton.dcp.sfa_dcp_table import register_replicated_table_warmup
     from vllm_ascend.ops.triton.indexer_quant_cache_int8 import (
         indexer_quant_cache_int8,
         register_indexer_quant_cache_int8_warmup,
@@ -1449,6 +1450,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 f"kernel block size ({self.replicated_view_block_size})."
             )
         self.blocks_per_phys_block = physical_block_size // self.replicated_view_block_size
+        if HAS_TRITON:
+            register_replicated_table_warmup(device, self.dcp_size, self.blocks_per_phys_block)
 
         self.max_local_block_table_cols = get_sfa_dcp_max_local_block_table_cols(
             vllm_config.model_config.max_model_len,

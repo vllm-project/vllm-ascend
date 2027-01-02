@@ -6,6 +6,7 @@ from typing import TypeVar
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_tp_group
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -51,6 +52,9 @@ from vllm_ascend.utils import (
     is_pd_decode_recompute_scheduler_enabled,
     model_uses_kpool_indexer,
 )
+
+if HAS_TRITON:
+    from vllm_ascend.ops.triton.dcp.sfa_dcp_table import register_replicated_table_warmup
 
 
 @dataclass(slots=True)
@@ -189,6 +193,8 @@ class AscendSFADCPMetadataBuilder(
                 f"{self.replicated_view_block_size}."
             )
         self.blocks_per_phys_block = physical_block_size // self.replicated_view_block_size
+        if HAS_TRITON:
+            register_replicated_table_warmup(device, self.dcp_size, self.blocks_per_phys_block)
         max_num_input_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         max_model_len = vllm_config.model_config.max_model_len
         total_cp_size = self.dcp_size
