@@ -107,6 +107,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [dcp/dcp_a2a_rank_tiled.py](dcp/dcp_a2a_rank_tiled.py) | Distributed attention |
 | [dcp/sfa_dcp_exchange.py](dcp/sfa_dcp_exchange.py) | Model/attention primitive or shared utility |
 | [dcp/sfa_dcp_merge.py](dcp/sfa_dcp_merge.py) | Model/attention primitive or shared utility |
+| [dcp/sfa_dcp_pack.py](dcp/sfa_dcp_pack.py) | SFA DCP prefill [history packing](docs/sfa_dcp_pack.md) |
 | [sharded_indexer.py](sharded_indexer.py) | DCP candidate transport and causal metadata |
 | [dspark_swa_indices.py](dspark_swa_indices.py) | Model/attention primitive or shared utility |
 | [dsv41_flashmla_prefill.py](dsv41_flashmla_prefill.py) | DeepSeek V4.1 [FlashMLA prefill page plans and index packing](docs/dsv41_flashmla_prefill.md) |

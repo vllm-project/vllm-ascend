@@ -26,6 +26,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_dcp_local_block_table,
     get_sfa_dcp_max_local_block_table_cols,
     get_sfa_pcp_global_metadata,
+    pack_sfa_dcp_history,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.attention.sfa_v1 import (
@@ -692,25 +693,19 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         cache = kv_cache[0]
         if self.qk_rope_head_dim == 0:
             cache = _view_cache_as_operator_pages(cache, attn_metadata.block_size)
-        kv = _index_select_kv_blocks(cache, valid_block_ids)
         split_sizes: tuple[int, ...]
         if self.uses_packed_sfa_main_cache or self.qk_rope_head_dim == 0:
             # Packed SFA formats store nope, rope, and quantization data in one
             # SFA KV cache. The remaining cache entries belong to the indexer
             # and must not participate in the DCP SFA KV all-gather.
+            kv = _index_select_kv_blocks(cache, valid_block_ids)
             gather_input = kv.contiguous()
             split_sizes = (kv.shape[-1],)
         else:
             if len(kv_cache) < 2:
                 raise RuntimeError("DCP SFA KV all-gather requires nope and rope KV caches.")
-            key_rope = _index_select_kv_blocks(kv_cache[1], valid_block_ids)
-            if kv.shape[:-1] != key_rope.shape[:-1] or kv.dtype != key_rope.dtype:
-                raise RuntimeError(
-                    "Cannot fuse DCP KV gather for KV/nope and KV/rope caches with "
-                    f"shapes {tuple(kv.shape)} / {tuple(key_rope.shape)} and dtypes {kv.dtype} / {key_rope.dtype}."
-                )
-            gather_input = torch.cat([kv, key_rope], dim=-1).contiguous()
-            split_sizes = (kv.shape[-1], key_rope.shape[-1])
+            gather_input = pack_sfa_dcp_history(cache, kv_cache[1], valid_block_ids)
+            split_sizes = (cache.shape[-1], kv_cache[1].shape[-1])
         attn_metadata.dcp_context.gather_context = self._start_dcp_gather(
             gather_input,
             dim=0,

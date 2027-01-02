@@ -204,6 +204,8 @@ class HardwareCapability(Enum):
     MLA_FLASH = auto()
     # NoPE Prolog V3 with W8A8 projections and per-group INT8 KV.
     SFA_NOPE_PROLOG_V3 = auto()
+    # Direct packing of long, split SFA histories for DCP prefill.
+    SFA_DCP_HISTORY_PACK = auto()
     # Allow MLAPO with native floating-point projection weights, not only quantized weights.
     MLAPO_NATIVE_WEIGHTS = auto()
     # Accept ``fullmesh_v2`` as the MC2 communication algorithm.
@@ -526,6 +528,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
                 HardwareCapability.RMS_NORM_CAST,
+                HardwareCapability.SFA_DCP_HISTORY_PACK,
                 HardwareCapability.NPU_TOP_K_TOP_P,
                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
                 # Atlas A2 provides the CANN MegaMoe operator for the INT

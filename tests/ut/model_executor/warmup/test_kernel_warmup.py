@@ -542,6 +542,8 @@ def test_dcp_target_and_draft_owners_register_before_compilation(a3):
         impl.tp_group = SimpleNamespace(world_size=4)
         impl.local_num_heads = impl.num_heads = 12
         impl.kv_lora_rank = 512
+    target.qk_rope_head_dim = 64
+    target.enable_sparse_sfa_c8 = False
     target.enable_sparse_sfa_turboquant = False
     draft.use_a3_mla_sink = a3
     worker.vllm_config.compilation_config.static_forward_context = {
@@ -561,8 +563,10 @@ def test_dcp_target_and_draft_owners_register_before_compilation(a3):
         patch.object(kw, "HAS_TRITON", True),
         patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0),
         patch.object(dcp_warmup, "register_dcp_warmup", side_effect=register),
+        patch("vllm_ascend.ops.triton.dcp.sfa_dcp_pack.register_pack_warmup") as register_pack,
     ):
         kw.kernel_warmup(worker)
+    register_pack.assert_called_once_with()
     assert len(registered) == 2
     registry.warmup.assert_called_once()
     assert [(case["dtype"], case["mla"], case["from_stats"]) for case in registered] == [

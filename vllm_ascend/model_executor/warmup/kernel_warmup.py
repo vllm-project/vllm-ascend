@@ -124,16 +124,21 @@ def _register_dcp_warmup(worker: NPUWorker) -> None:
     from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
     from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
     from vllm_ascend.ops.triton.dcp.dcp_warmup import register_dcp_warmup
+    from vllm_ascend.ops.triton.dcp.sfa_dcp_pack import register_pack_warmup
 
     # Draft layers are also published in the runner's static forward context.
     # Read each implementation's own config, including its draft dtype/capacity.
     seen = set()
+    pack_registered = False
     with worker.model_runner.jit_warmup_registry.activate():
         for layer in worker.vllm_config.compilation_config.static_forward_context.values():
             impl = getattr(layer, "impl", None)
             if not isinstance(impl, (AscendSFADCPImpl, AscendMlaDCPImpl)) or impl.dcp_size <= 1:
                 continue
             mla = isinstance(impl, AscendMlaDCPImpl)
+            if not mla and not pack_registered and impl.qk_rope_head_dim and not impl.uses_packed_sfa_main_cache:
+                register_pack_warmup()
+                pack_registered = True
             # Physical PCP groups remain present for replicated MTP drafts,
             # even when that draft's logical PCP config is disabled.
             pcp_size = impl.pcp_group.world_size
