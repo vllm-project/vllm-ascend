@@ -159,6 +159,8 @@ def _uses_memcache_device_sdma(protocol: str | None) -> bool:
 
 
 MEMCACHE_THREAD_START_WAIT_S = 0.1
+# MMC's MAX_BATCH_OP_COUNT applies to both soft pin operations.
+_MAX_SOFT_PIN_KEYS = 16384
 _HISPARSE_GET_MAX_BYTES = 256 * 1024 * 1024
 
 # memfabric (hybm) validates the host Ascend driver against its internal
@@ -753,16 +755,31 @@ class MemcacheBackend(Backend):
             return _call_with_session_placement(session_ids, self.store.batch_alloc, keys, sizes, 1, lease_ttl_ms)
         return self.store.batch_alloc(keys, sizes, 1, lease_ttl_ms)
 
-    def soft_pin_add(self, keys: list[str], ttl_ms: int) -> list[int]:
-        """Temporary mock until the native soft-pin API is generally available.
+    @staticmethod
+    def _soft_pin_batches(keys: list[str], operation: Callable[..., list[int]], *args: int) -> list[int]:
+        def call(batch: list[str]) -> list[int]:
+            try:
+                return operation(batch, *args)
+            except Exception:
+                logger.warning("MemCache soft pin operation failed for %d keys", len(batch), exc_info=True)
+                return [-1] * len(batch)
 
-        No eviction protection is provided; validation requires a non-full pool.
-        """
-        return [0] * len(keys)
+        if len(keys) <= _MAX_SOFT_PIN_KEYS:
+            return call(keys)
+
+        # Keep duplicate references and result order so PD can roll back successful pins.
+        statuses = []
+        for start in range(0, len(keys), _MAX_SOFT_PIN_KEYS):
+            statuses.extend(call(keys[start : start + _MAX_SOFT_PIN_KEYS]))
+        return statuses
+
+    def soft_pin_add(self, keys: list[str], ttl_ms: int) -> list[int]:
+        assert self.store is not None
+        return self._soft_pin_batches(keys, self.store.soft_pin_add, ttl_ms)
 
     def soft_pin_dec(self, keys: list[str]) -> list[int]:
-        """Match the mocked add without calling the native soft-pin API."""
-        return [0] * len(keys)
+        assert self.store is not None
+        return self._soft_pin_batches(keys, self.store.soft_pin_dec)
 
     def batch_add_lease(self, keys: list[str], lease_ttl_ms: int = 0) -> list[int]:
         assert self.store is not None

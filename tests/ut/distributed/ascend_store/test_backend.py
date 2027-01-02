@@ -2356,6 +2356,43 @@ class TestMemcacheBackendMethods(unittest.TestCase):
 
         b.store.unregister_buffer.assert_not_called()
 
+    def test_soft_pin_forwards_ttl_and_per_key_results(self):
+        b = self._make_backend()
+        keys = ["a"] * 16383 + ["b"]
+        results = [0] * 16383 + [-3102]
+        b.store.soft_pin_add.return_value = results
+        self.assertIs(b.soft_pin_add(keys, 90000), results)
+        b.store.soft_pin_add.assert_called_once_with(keys, 90000)
+        self.assertIs(b.store.soft_pin_add.call_args.args[0], keys)
+        b.store.soft_pin_dec.side_effect = TimeoutError
+        self.assertEqual(b.soft_pin_dec(["a"]), [-1])
+        b.store.soft_pin_dec.assert_called_once_with(["a"])
+
+    def test_pd_handoff_rolls_back_confirmed_references_across_batches(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import memcache_backend
+        from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import pin
+
+        b = self._make_backend()
+        b.store.soft_pin_add.side_effect = [[0, -3102, 0], TimeoutError]
+        b.store.soft_pin_dec.return_value = [0, 0]
+        with (
+            patch.object(memcache_backend, "_MAX_SOFT_PIN_KEYS", 3),
+            self.assertRaisesRegex(RuntimeError, "handoff soft pin failed"),
+        ):
+            pin(b, ["shared", "missing", "shared", "unknown"], 60000)
+        self.assertEqual(
+            b.store.soft_pin_add.call_args_list,
+            [call(["shared", "missing", "shared"], 60000), call(["unknown"], 60000)],
+        )
+        b.store.soft_pin_dec.assert_called_once_with(["shared", "shared"])
+
+    def test_soft_pin_dec_splits_large_release_batches(self):
+        b = self._make_backend()
+        b.store.soft_pin_dec.side_effect = lambda keys: [0] * len(keys)
+        keys = [str(i) for i in range(16385)]
+        self.assertEqual(b.soft_pin_dec(keys), [0] * len(keys))
+        self.assertEqual([call.args[0] for call in b.store.soft_pin_dec.call_args_list], [keys[:-1], keys[-1:]])
+
     def test_batch_write_finish(self):
         b = self._make_backend()
         b.store.batch_write_finish.return_value = [0]

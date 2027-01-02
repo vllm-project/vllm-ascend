@@ -4,7 +4,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -13,6 +13,7 @@ from vllm.v1.kv_cache_interface import PrefixLookupGroup
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker as module
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import LayerBatchBuilder
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import LayerTransferTask
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import GvaDataPlane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import LoadSpec, ReqMeta, RequestTracker
 
@@ -354,6 +355,139 @@ def test_coordinator_window_group_can_include_resident_and_rotating_members():
     w._reused_layers_by_group.clear()
     assert w._compute_reachable_store_masks(req) is public
     assert w._compute_reachable_load_masks(req, 6) is public
+
+
+def pin_worker():
+    w = worker()
+    w.m_store.soft_pin_add = Mock(side_effect=lambda keys, ttl_ms: [0] * len(keys))
+    w.m_store.soft_pin_dec = Mock(side_effect=lambda keys: [0] * len(keys))
+    return w
+
+
+def test_layerwise_without_slot_reuse_skips_pins():
+    w = pin_worker()
+    w.layerwise_offload = False
+    req = step(RequestTracker("r", 0, allocated_block_ids_by_group=[[1]]), 128, ["h0"])
+    w._data_plane.prepare_sessions([req])
+    task = LayerTransferTask(1, [], write_finish_keys=req.transfer.save_keys)
+    w._data_plane.bind_pins(task)
+    assert task.write_finish_keys == ["full:h0"]
+    assert task.pins_after_write is None
+    w.m_store.soft_pin_add.assert_not_called()
+    w.m_store.soft_pin_dec.assert_not_called()
+
+
+def test_pin_shared_history_once_per_request_and_drop_cancelled_writes():
+    w = pin_worker()
+    plane = w._data_plane
+    w.m_store.data["full:h0"] = 100
+    w.m_store.committed.add("full:h0")
+    requests = [
+        step(RequestTracker(r, 0, allocated_block_ids_by_group=[[1, 2]]), 256, ["h0", "h1"]) for r in ("a", "b")
+    ]
+    plane.prepare_sessions(requests)
+    w.kv_send_thread = Mock(spec=module.KVCacheStoreLayerSendingThread)
+    w.kv_send_thread.build_shared_data.return_value = SimpleNamespace(save_keys=requests[0].transfer.save_keys)
+    first, task = LayerTransferTask(0, []), LayerTransferTask(1, [])
+    w.layer_save_tasks = [[first], [task]]
+    w._build_shared_save_data()
+    assert first.pins_after_write is None
+    # A dedup hit is already readable. The two requests share a single new write.
+    w.m_store.soft_pin_add.assert_called_once_with(["full:h0", "full:h0"], 1_800_000)
+    assert task.write_finish_keys == ["full:h1"]
+    assert task.pins_after_write.keys == ["full:h1", "full:h1"]
+    plane.release_pins({"a"})
+    w.m_store.soft_pin_dec.assert_called_with(["full:h0"])
+    task.pins_after_write.results = [0, -1]
+    plane.finish_pins(set())
+    w.m_store.soft_pin_dec.assert_called_with(["full:h1"])
+    plane.release_pins({"b"})
+    w.m_store.soft_pin_dec.assert_called_with(["full:h0"])
+    assert w.m_store.soft_pin_dec.call_count == 3
+
+
+def test_pin_snapshot_until_public_key_is_actually_loaded():
+    w = pin_worker()
+    plane = w._data_plane
+    t = RequestTracker("r", 0, allocated_block_ids_by_group=[[11, 12]])
+    first = step(t, 129, [])
+    plane.prepare_sessions([first])
+    task = LayerTransferTask(1, [], write_finish_keys=first.transfer.save_keys)
+    plane.bind_pins(task)
+    snapshot, partial = task.pins_after_write.keys
+    task.pins_after_write.results = [0, 0]
+    w.m_store.committed.update(first.transfer.save_keys)
+    plane.finish_pins(set())
+    w.m_store.missing_info = SimpleNamespace(size=lambda: 0)
+    for public in (False, True):
+        reset(w)
+        if public:
+            w.m_store.data["full:h0"] = 999
+            w.m_store.committed.add("full:h0")
+        req = step(t, 130, ["h0"], 129)
+        req.can_save = False
+        plane.prepare_sessions([req])
+        plane.bind_pins(None)
+        assert req.transfer.load_keys == ["full:h0" if public else snapshot, partial]
+        if not public:
+            w.m_store.soft_pin_add.assert_not_called()
+            w.m_store.soft_pin_dec.assert_not_called()
+    w.m_store.soft_pin_dec.assert_called_once_with([snapshot])
+    w.m_store.soft_pin_add.assert_called_once_with(["full:h0"], 1_800_000)
+    plane.finish_pins({"r"})
+    w.m_store.soft_pin_dec.assert_called_with(["full:h0", partial])
+
+
+def test_pin_only_live_window_and_release_pages_that_slide_out():
+    w = pin_worker()
+    plane = w._data_plane
+    set_rotating_window(w, block_size=128, sliding_window=128)
+    del w._compute_reachable_load_masks
+    t = RequestTracker("r", 0, allocated_block_ids_by_group=[[11, 12, 13, 14, 15]], num_prompt_tokens=640)
+    for n in (2, 3, 4, 5):
+        reset(w)
+        req = step(t, 128 * n, [f"h{i}" for i in range(n)], 128 * (n - 1) if n > 2 else None)
+        req.is_last_chunk = n == 5
+        plane.prepare_sessions([req])
+        task = LayerTransferTask(1, [], write_finish_keys=req.transfer.save_keys)
+        plane.bind_pins(task)
+        if n < 5:
+            assert task.pins_after_write.keys == [f"full:h{n - 1}"]
+            task.pins_after_write.results = [0]
+        else:
+            assert task.pins_after_write is None
+        w.m_store.committed.update(req.transfer.save_keys)
+        plane.finish_pins(set())
+    w.m_store.soft_pin_dec.assert_called_once_with(["full:h1"])
+    plane.release_pins({"r"})
+    assert set(w.m_store.soft_pin_dec.call_args.args[0]) == {"full:h2", "full:h3"}
+
+
+def test_pcp_pins_prefix_on_one_writer_without_rehashing_history():
+    owners = []
+    for rank in range(16):
+        w = pin_worker()
+        w.pcp_size, w.pcp_rank, w.tp_rank, w.put_step = 16, rank, 0, 1
+        w.use_kvpp, w.sharded_mamba_group_ids = False, set()
+        w.layerwise_keys.uses_dcp_keys = lambda _: False
+        w.m_store.data["full:h0"] = 100
+        w.m_store.committed.add("full:h0")
+        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[11, 12]])
+        for previous in (False, True):
+            reset(w)
+            req = step(t, 129, ["h0"], 128)
+            req.can_save = False
+            req.load_spec.layerwise_previous_step = previous
+            req.load_spec.vllm_cached_tokens = 0
+            with patch.object(w, "_layerwise_save_mask", wraps=w._layerwise_save_mask) as mask:
+                w._data_plane.prepare_sessions([req])
+                w._data_plane.bind_pins(None)
+                if previous:
+                    mask.assert_not_called()
+        if w.m_store.soft_pin_add.called:
+            w.m_store.soft_pin_add.assert_called_once_with(["full:h0"], 1_800_000)
+            owners.append(rank)
+    assert len(owners) == 1
 
 
 class SnapshotTests(unittest.TestCase):

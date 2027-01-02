@@ -51,6 +51,8 @@ class StoreLayerLoadTask:
 # read lease before batch_copy(G2L); the lease must cover the asynchronous
 # multi-layer load time.
 LAYERWISE_READ_LEASE_TTL_MS = 5 * 60 * 1000
+# Match the MMC default to bound orphaned pins if a worker exits before cleanup.
+LAYERWISE_SOFT_PIN_TTL_MS = 30 * 60 * 1000
 MEMCACHE_SSD_HIT_GVA = (1 << 64) - 1
 
 
@@ -209,6 +211,17 @@ class SharedBlockData:
 
 
 @dataclass
+class SoftPinBatch:
+    """One reference per request and key, even when the step publishes a shared key once."""
+
+    keys: list[str] = field(default_factory=list)
+    req_ids: list[str] = field(default_factory=list)
+    chunk_pin_mask: list[bool] = field(default_factory=list)
+    # The sender writes the results. The worker consumes them after the step's save fence.
+    results: list[int] | None = None
+
+
+@dataclass
 class LayerTransferTask:
     layer_id: int
     block_ranges: list[LayerBlockRange]
@@ -222,6 +235,7 @@ class LayerTransferTask:
     use_key_major_ranges: bool = False
     # Group-local completion differs from the physical model layer boundary.
     final_group_layer: bool = False
+    pins_after_write: SoftPinBatch | None = None
 
 
 @dataclass

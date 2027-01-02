@@ -224,6 +224,12 @@ class Backend(ABC):
     def batch_write_finish(self, keys: list[str], results: list[int]) -> list[int]:
         raise NotImplementedError(f"{type(self).__name__} does not support batch_write_finish")
 
+    def soft_pin_add(self, keys: list[str], ttl_ms: int) -> list[int]:
+        raise NotImplementedError(f"{type(self).__name__} does not support soft_pin_add")
+
+    def soft_pin_dec(self, keys: list[str]) -> list[int]:
+        raise NotImplementedError(f"{type(self).__name__} does not support soft_pin_dec")
+
     def validate_layerwise_support(self) -> None:
         raise NotImplementedError(f"{type(self).__name__} does not support block-key layerwise transfer")
 

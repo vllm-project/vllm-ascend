@@ -66,6 +66,9 @@ class TestReusePublicationFence(unittest.TestCase):
                     worker.use_layerwise_transfer = transfer
                     worker.use_block_key_layerwise = not transfer
                     worker.layerwise_offload = reuse
+                    worker.kv_role = "kv_consumer"
+                    worker.layerwise_data_plane = "gva" if transfer else "block_key"
+                    worker._data_plane = module.make_data_plane(worker)
                     worker.pcp_size = pcp_size
                     worker.tp_size = tp_size
                     worker._save_disabled = threading.Event()
