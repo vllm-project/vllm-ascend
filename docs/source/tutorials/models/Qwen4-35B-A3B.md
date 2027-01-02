@@ -30,7 +30,11 @@ See [supported features](../../user_guide/support_matrix/supported_features.md) 
 | `Qwen4-35B-A3B-w4a8c8` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8) |
 | `Qwen4-35B-A3B-w4a8c8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp) |
 
-The deployment examples below use `Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products, and `Eco-Tech/Qwen4-35B-A3B-w4a8` on A2 series with `VLLM_USE_MODELSCOPE=True`. If the checkpoint is pre-downloaded or accessed in an offline environment, replace the ModelScope ID in `vllm serve` with its local directory path. Both PD roles must load the same checkpoint.
+The deployment examples below use `Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products, and `Eco-Tech/Qwen4-35B-A3B-w4a8` on A2 series with `VLLM_USE_MODELSCOPE=True`.
+
+!!! note "Serving a local checkpoint"
+
+    After downloading the checkpoint, pass its local directory to `vllm serve` and set `export VLLM_USE_MODELSCOPE=False` in the launch script. With ModelScope mode enabled, affected vLLM builds skip loading `preprocessor_config.json` from the local directory, which can cause incorrect vision responses. Use `VLLM_USE_MODELSCOPE=True` when serving a remote ModelScope model ID. Both PD roles must load the same checkpoint.
 
 !!! note "Image and checkpoint pairing (0-day vs nightly-main)"
 
@@ -150,7 +154,7 @@ Prefill and Decode run in the same service. Select the hardware tab below.
 
 Before starting:
 
-- Ensure the serving environment can access ModelScope (or Hugging Face) to download the checkpoint.
+- For a remote model ID, ensure the serving environment can access the model hub to download the checkpoint. For a local checkpoint, replace the model ID and set `VLLM_USE_MODELSCOPE=False` in the example below.
 - Verify available NPU memory before changing context length, concurrency, or memory utilization.
 
 **Common settings:**
