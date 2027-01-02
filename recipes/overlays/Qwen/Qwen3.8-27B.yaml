@@ -961,169 +961,61 @@ presets:
       The 256K Decode limit does not imply 256K prompt support.
 guide_sections:
   ascend: |
-    ### Huawei Atlas 800I A2 (Ascend 910B) w8a8 (vLLM Ascend)
+    ## Ascend deployment
 
-    Verified with `vllm-ascend:nightly-ci-releases-v0.34.0-a2-openeuler-cann9.3.0_20261203200000-20261209-r271` on Atlas 800I A2 (Ascend 910B), as a prefill/decode PD cluster (measured pools: 1 prefill + 1 decode nodes); full per-role runbook below.
+    ### 1. Prerequisites
 
-    Served W8A8 checkpoint: [Eco-Tech/Qwen3.8-27B-w8a8](https://modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8).
+    Select your hardware (for example `ascend_910b`), then the Preset for that hardware (each preset sets its own hardware, variant and strategy — do not change Variant/Strategy after picking it; see the Preset column in the Prerequisites table below).
+    Without a preset (for example `ascend_950pr`), select your hardware, then the Variant (for example `ascend_w8a8c8_mxfp8`; see the Prerequisites table below), then the Strategy (for example `single_node_tp`).
 
-    Weights are published on ModelScope (not Hugging Face): either set `VLLM_USE_MODELSCOPE=true`
-    (as exported in the runbook below), or pre-download the checkpoint and pass a local
-    model path to `vllm serve`.
+    | Hardware | Variant | Weights | Preset | Image |
+    |---|---|---|---|---|
+    | ascend_910b | `ascend_w8a8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8) | `A2 Python frontend` | `quay.io/ascend/vllm-ascend:v0.34.0rc1` |
+    |  | `ascend_w8a8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8) | `PD Disaggregation (Measured Config)` | `quay.io/ascend/vllm-ascend:v0.34.0rc1` |
+    |  | `ascend_w8a8c8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8) | `A2 Python frontend` | `quay.io/ascend/vllm-ascend:v0.34.0rc1` |
+    | ascend_910c | `ascend_w8a8c8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8) | `A3 W8A8C8 · TP2 with INT8 KV cache` | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` |
+    |  | `ascend_w8a8c8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8) | `A3 W8A8C8 3P1D (one host, manual Prefill devices)` | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` |
+    | ascend_950pr_8x | `ascend_w8a8c8_mxfp8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8) | `950PR 8x W8A8C8 MXFP8 4P1D (one host, manual Prefill devices)` | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5` |
+    | ascend_950dt | `ascend_w8a8c8_mxfp8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8) | `950DT W8A8C8 MXFP8 4P1D (one host, manual Prefill devices)` | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5` |
 
-    #### Prefill role — run on every prefill node
+    ### 2. Set Cluster env
 
-    The prefill pool runs 1 engine(s) in total; every engine needs a distinct
-    `--data-parallel-rank` (the measured script below carries rank <n>), plus the pool's
-    `--data-parallel-address` / `--data-parallel-rpc-port` of the rendezvous node — these
-    site-specific values are stripped from the published command.
+    Fill in the Cluster env (the Env button) before you start: each field is a shell variable that the commands rendered for your preset reference. The page substitutes the values into every command; a field left empty stays a shell variable you export yourself.
+    - PD Colocated: multi-node colocated asks for `NODE_IP` (this node's IP), `HEAD_IP` (first node's IP) and `IFACE_NAME`; single-node colocated asks for `VLLM_HOST` (the host clients call) and `VLLM_PORT` (the serve port).
+    - PD disaggregation: `PREFILL_NODE_1` and `DECODE_NODE_1` (host IPs), `ROUTER_PORT`.
+    - KV cache pool: `HOST_P` and `HOST_D` (host IPs), `NIC_NAME`, `MEMCACHE_CONFIG_DIR`, `MODEL_PATH`.
 
-    ```bash
-    export IFACE_NAME=<cluster-nic-name>   # e.g. eth7 / bond0 of the RoCE plan
-    export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_BUFFSIZE=1024
-    export TASK_QUEUE_ENABLE=2
-    export OMP_NUM_THREADS=1
-    export ASCEND_BUFFER_POOL=0:0
-    export HCCL_SOCKET_IFNAME="$IFACE_NAME"
-    export GLOO_SOCKET_IFNAME="$IFACE_NAME"
-    export TP_SOCKET_IFNAME="$IFACE_NAME"
-    export VLLM_USE_MODELSCOPE=true
-    vllm serve Eco-Tech/Qwen3.8-27B-w8a8 \
-      --data-parallel-size-local 1 \
-      --served-model-name qwen3.8 \
-      --data-parallel-size 1 \
-      --tensor-parallel-size 2 \
-      --max-model-len 131072 \
-      --max-num-batched-tokens 16384 \
-      --max-num-seqs 32 \
-      --gpu-memory-utilization 0.90 \
-      --enforce-eager \
-      --enable-prefix-caching \
-      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
-      --trust-remote-code \
-      --async-scheduling \
-      --allowed-local-media-path / \
-      --quantization ascend \
-      --mm-processor-cache-gb 0 \
-      --mm-encoder-tp-mode data \
-      --mm-processor-cache-type shm \
-      --additional-config '{"enable_cpu_binding":true,"gdn_prefill_backend":"fla_npu"}' \
-      --distributed-executor-backend mp \
-      --no-disable-hybrid-kv-cache-manager \
-      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "58010", "engine_id": "0", "kv_connector_extra_config": { "prefill": { "tp_size": 2, "dp_size": 1 }, "decode": { "dp_size": 1, "tp_size": 2 } } }'
-    ```
+    Other presets add fields of the same kind (extra node IPs, `IFACE_NAME`, pool paths) — take the exact names from the Env panel.
 
-    #### Decode role — run on every decode node
+    ### 3. Start the container
 
-    The decode pool runs 1 engine(s) in total; every engine needs a distinct
-    `--data-parallel-rank` (the measured script below carries rank <n>), plus the pool's
-    `--data-parallel-address` / `--data-parallel-rpc-port` of the rendezvous node — these
-    site-specific values are stripped from the published command.
+    Start one container on every node with the image for your hardware in §1. For the container commands, see the model tutorial's Installation section: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#4-installation. If you deploy on multiple nodes, set up the environment on every node.
 
-    ```bash
-    export IFACE_NAME=<cluster-nic-name>   # e.g. eth7 / bond0 of the RoCE plan
-    export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_BUFFSIZE=1024
-    export HCCL_OP_EXPANSION_MODE=AIV
-    export TASK_QUEUE_ENABLE=1
-    export OMP_NUM_THREADS=1
-    export ASCEND_BUFFER_POOL=0:0
-    export HCCL_SOCKET_IFNAME="$IFACE_NAME"
-    export GLOO_SOCKET_IFNAME="$IFACE_NAME"
-    export TP_SOCKET_IFNAME="$IFACE_NAME"
-    export VLLM_USE_MODELSCOPE=true
-    vllm serve Eco-Tech/Qwen3.8-27B-w8a8 \
-      --data-parallel-size-local 1 \
-      --served-model-name qwen3.8 \
-      --data-parallel-size 1 \
-      --tensor-parallel-size 2 \
-      --max-model-len 262144 \
-      --max-num-batched-tokens 512 \
-      --max-num-seqs 12 \
-      --gpu-memory-utilization 0.92 \
-      --compilation-config '{"cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160,180,200],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-      --enable-prefix-caching \
-      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
-      --trust-remote-code \
-      --async-scheduling \
-      --allowed-local-media-path / \
-      --quantization ascend \
-      --dtype bfloat16 \
-      --mm-processor-cache-gb 0 \
-      --mm-encoder-tp-mode data \
-      --mm-processor-cache-type shm \
-      --additional-config '{"enable_cpu_binding":true,"recompute_scheduler_enable":true}' \
-      --distributed-executor-backend mp \
-      --no-disable-hybrid-kv-cache-manager \
-      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_consumer", "kv_port": "58180", "engine_id": "100", "kv_connector_extra_config": { "prefill": { "tp_size": 2, "dp_size": 1 }, "decode": { "dp_size": 1, "tp_size": 2 } } }'
-    ```
+    ### 4. Start the vLLM server
 
-    #### Router — single client entry in front of the pools
+    Pick the mode that matches your page selection: colocated (Prefill and Decode on the same host), PD disaggregation (separate Prefill and Decode pools with the router), KV cache pool (the pool service plus Prefill and Decode). Run only the commands under your mode, exactly as the page generates them. Copy every command and file content from the page with its Copy button.
 
-    Recommended defaults below (`round_robin`, per the vLLM PD guide). Add one `--prefill` / `--decode`
-    flag per engine endpoint — the measured topology implies 1 prefill and 1 decode endpoints;
-    replace `<...>` placeholders with the real host:port (vLLM default port 8000).
+    #### 4.1 PD Colocated Deployment
 
-    ```bash
-    vllm-router --policy round_robin --vllm-pd-disaggregation \
-      --prefill http://<prefill-host-1>:8000 \
-      --decode http://<decode-host-1>:8000 \
-      --host 0.0.0.0 --port 8080
-    ```
+    Prefill and Decode share one vLLM deployment, on one node or across nodes.
 
-    ### Single-node serving with vLLM Ascend 0.34
+    1\) Pick the checkpoint for your hardware in §1 and note its path as `MODEL_PATH`.
 
-    Follow the [container and checkpoint setup](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html).
-    The examples serve `qwen3.8` with a 262144-token window.
-    For local media, mount a trusted directory and set `--allowed-local-media-path`
-    to that directory only.
+    2\) Start the server with the `vllm serve` command rendered for your preset on this page (the vLLM Serve tab).
 
-    On A2, the default checkpoint is [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8)
-    with TP2 and AIV on RC1; for long prompts, select **W8A8C8 INT8** and follow
-    the [single-node INT8 KV cache section](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html#51-single-node-online-deployment)
-    in the matching single-node preset. On A3, the default is **W8A8C8 INT8**
-    (`W8A8C8 INT8 (A2 / A3, single node)`), which follows the same section and
-    matching single-node preset. W8A8C8 uses a later 0.34 build and requires
-    separate W8A8C8 weights. The A3 3P1D preset uses the same W8A8C8 INT8 weights.
+    3\) For multi-node colocated, start the first node, then the other nodes with the same command and the first node as the DP address.
 
-    On 950DT and 950PR (single-NPU or 8x profiles), use
-    [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8)
-    for long prompts. With `--kv-cache-dtype mxfp8`, `--block-size` must
-    be a multiple of 512 (it defaults to 512 if unset). For shorter
-    prompts, select
-    [W8A8 MXFP8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8-mxfp8-mtp)
-    to use the default KV dtype. Both 950-series commands include three-token
-    MTP. FlashComm1 requires TP greater than one. The tutorial does not
-    cover the optional BF16 and native FP8 checkpoints.
+    #### 4.2 PD Disaggregation Deployment
 
-    The 950PR and 950DT profiles also offer the reasoning opt-in.
-    `--reasoning-parser qwen3` enables the reasoning output parser for
-    the OpenAI-compatible API: it splits the model's thinking content
-    from the final answer and returns it in the `reasoning_content`
-    field of `chat.completions` responses, so clients get the answer
-    body without the thinking inline.
+    Prefill and Decode run as separate instances behind a proxy.
 
-    ### Single-host disaggregation
+    1\) Pick the checkpoint for your hardware in §1 and note its path as `MODEL_PATH`.
 
-    Choose the named preset with Ascend Router and MooncakeConnectorV2.
-    The page counts each worker as a node. Run all workers on one host,
-    set all proxy backend addresses to `127.0.0.1` and unset `ftp_proxy`,
-    `http_proxy` and `https_proxy` in each shell. Follow the runbook to
-    export a different `ASCEND_RT_VISIBLE_DEVICES` for each Prefill.
-    Each instance has its own HTTP port, KV port and engine ID.
+    2\) Start the Prefill instance(s) with the Prefill command rendered for your preset on this page (the Prefill tab).
 
-    - [A3 3P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation)
-      uses `ascend_a3_3p1d` with TP2 per instance. Assign devices 8–9,
-      10–11 and 12–13 to Prefill and 14–15 to Decode. Send requests to
-      the proxy on port 8199.
-    - [950DT and 950PR 8x 4P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation)
-      use `ascend_950dt_4p1d` or `ascend_950pr_4p1d` with TP1 per instance.
-      Select the eight-NPU profile for 950PR (128 GB per NPU). Assign devices
-      0 through 3 to four Prefill instances and device 4 to Decode. Use proxy
-      port 8090 and the section 4.1 Docker mounts listed in the runbook.
+    3\) Start the Decode instance(s) with the Decode command rendered for your preset on this page (the Decode tab).
+
+    4\) Start the proxy with the router command rendered on this page once every Prefill and Decode endpoint is healthy, and send client requests to the proxy.
 hardware_notes:
   ascend_910b:
     title: W8A8 prefill/decode disaggregation on Ascend 910B
