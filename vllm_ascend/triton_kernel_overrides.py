@@ -99,6 +99,11 @@ from vllm_ascend.ops.triton.sample.thinking_budget import (
     _update_committed_marker_cache_kernel_ascend,
 )
 from vllm_ascend.ops.triton.spec_decode.fused_add_argmax_to_blk import fused_add_argmax_to_blk
+from vllm_ascend.ops.triton.spec_decode.suffix_cascade import (
+    launch_suffix_cascade_dense_logits,
+    launch_suffix_cascade_merge,
+    launch_suffix_cascade_sparse_logits,
+)
 from vllm_ascend.ops.triton.spec_decode.suffix_corpus import launch_suffix_ingest
 from vllm_ascend.ops.triton.spec_decode.suffix_finalize import launch_suffix_finalize
 from vllm_ascend.ops.triton.spec_decode.suffix_local_scan import launch_suffix_local_scan
@@ -318,6 +323,19 @@ def register_triton_kernels() -> None:
             **overrides,
             # Triton-Ascend loads bool as i8; the upstream mask requires i1.
             "vllm.models.hy_v4.common.dfly_inputs._build_dfly_reuse_indices_kernel": build_dfly_reuse_indices_kernel,
+        }
+    if find_spec("vllm.v1.worker.gpu.spec_decode.suffix.cascade") is not None:
+        overrides = {
+            **overrides,
+            # Guard empty grids (coreDim=0), clamp single-lane vectors for A5,
+            # and avoid scalar bool broadcast stores on Triton-Ascend.
+            "vllm.v1.worker.gpu.spec_decode.suffix.cascade._suffix_cascade_merge_kernel": (launch_suffix_cascade_merge),
+            "vllm.v1.worker.gpu.spec_decode.suffix.cascade._suffix_cascade_sparse_logits_kernel": (
+                launch_suffix_cascade_sparse_logits
+            ),
+            "vllm.v1.worker.gpu.spec_decode.suffix.cascade._suffix_cascade_dense_logits_kernel": (
+                launch_suffix_cascade_dense_logits
+            ),
         }
     register_kernels(overrides)
     logger.info(

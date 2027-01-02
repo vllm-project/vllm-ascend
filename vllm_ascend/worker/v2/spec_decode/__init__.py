@@ -82,6 +82,8 @@ def can_reuse_speculator(vllm_config: VllmConfig) -> bool:
     """Keep vLLM's instance when Ascend changes neither its class nor its compilation mode."""
     spec = vllm_config.speculative_config
     assert spec is not None
+    if getattr(spec, "suffix_cascade_min_match", 0) > 0:
+        return False
     if spec.enforce_eager and vllm_config.compilation_config.mode != CompilationMode.NONE:
         return False
     qualname = spec.speculator_config.speculator_class
@@ -109,6 +111,50 @@ def init_speculator(
     qualname = speculator_config.speculator_class
     if qualname is None:
         raise NotImplementedError(f"{speculative_config.method} is not supported yet.")
+
+    if getattr(speculative_config, "suffix_cascade_min_match", 0) > 0:
+        if req_states is None:
+            raise ValueError("MRV2 suffix cascade speculative decoding requires request states")
+        from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
+        from vllm_ascend.worker.v2.spec_decode.suffix.cascade import AscendSuffixCascadeSpeculator
+        from vllm_ascend.worker.v2.spec_decode.suffix.speculator import AscendSuffixSpeculator
+
+        k_neural = (
+            getattr(speculative_config, "suffix_cascade_neural_tokens", None)
+            or speculative_config.num_speculative_tokens
+        )
+        inner_vllm_config = copy.copy(vllm_config)
+        inner_spec = copy.copy(speculative_config)
+        inner_spec.num_speculative_tokens = k_neural
+        inner_spec.suffix_cascade_min_match = 0
+        inner_spec.suffix_cascade_neural_tokens = None
+        schedule = getattr(inner_spec, "num_speculative_tokens_per_batch_size", None)
+        if schedule is not None:
+            inner_spec.num_speculative_tokens_per_batch_size = [(lo, hi, min(k, k_neural)) for lo, hi, k in schedule]
+        inner_vllm_config.speculative_config = inner_spec
+        comp_cfg = getattr(vllm_config, "compilation_config", None)
+        if comp_cfg is not None:
+            inner_comp = copy.copy(comp_cfg)
+            inner_comp.cudagraph_capture_sizes = None
+            inner_comp.max_cudagraph_capture_size = None
+            inner_vllm_config.compilation_config = inner_comp
+            if hasattr(inner_vllm_config, "_set_cudagraph_sizes"):
+                inner_vllm_config._set_cudagraph_sizes()
+
+        neural = init_speculator(inner_vllm_config, device, req_states)
+        if not isinstance(neural, DraftModelSpeculator):
+            raise TypeError(
+                f"suffix_cascade_min_match > 0 requires a DraftModelSpeculator, got {type(neural).__name__}."
+            )
+        suffix = AscendSuffixSpeculator(vllm_config, device, req_states)
+        return AscendSuffixCascadeSpeculator(
+            vllm_config=vllm_config,
+            device=device,
+            req_states=req_states,
+            neural=neural,
+            suffix=suffix,
+        )
 
     # TODO(vllm-project/vllm#71940): [PATCH] Use native dispatch when DFlash2 advertises drafts_trees for MegaTree.
     if qualname == "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator":

@@ -312,21 +312,32 @@
 #
 #   2. `vllm.config.speculative.SpeculativeConfig.__post_init__`
 #    Why:
-#       DeepSeek-V4 Vision uses the target checkpoint for its DSpark drafter.
+#       (a) DeepSeek-V4 Vision uses the target checkpoint for its DSpark drafter.
 #       Multimodal model-architecture conversion can overwrite the draft's
 #       `DSparkDraftModel` architecture with the full conditional-generation
 #       architecture, which constructs a second target model and produces
 #       duplicate attention-layer registrations.
+#       (b) Upstream vllm#76995 (zero-host-sync GPU suffix -> draft-model cascade)
+#       adds `suffix_cascade_min_match`, `suffix_cascade_min_valid`, and
+#       `suffix_cascade_neural_tokens` to `SpeculativeConfig`, plus wide-window
+#       sizing in `DFlashSpeculatorConfig`. On vLLM builds predating #76995,
+#       those fields and validations are not yet present.
 #    How:
-#       After upstream speculative-config initialization, restore the draft's
+#       (a) After upstream speculative-config initialization, restore the draft's
 #       `DSparkDraftModel` architecture in both Hugging Face and normalized
 #       model configs, then refresh the cached registry inspection result.
+#       (b) When `suffix_cascade_min_match` is absent from `SpeculativeConfig`,
+#       register the three fields, validation, `compile_factors` exclusions,
+#       `DFlashSpeculatorConfig` query/lookahead sizing, and dense token history
+#       flag on `speculator_config`. The shim is skipped automatically once
+#       upstream vllm#76995 is present.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/54566
+#       https://github.com/vllm-project/vllm/pull/76995
 #    Future Plan:
-#       Remove this normalization once upstream performs multimodal conversion
-#       before DSpark draft selection, or otherwise guarantees that rebuilding
-#       `model_arch_config` preserves the selected draft architecture.
+#       Remove (a) once upstream performs multimodal conversion before DSpark
+#       draft selection. Remove (b) once all supported vLLM versions include
+#       vllm#76995.
 #
 #   3. `vllm.model_executor.models.config.Qwen4ExpForConditionalGenerationConfig.verify_and_update_config`
 #    Why:
