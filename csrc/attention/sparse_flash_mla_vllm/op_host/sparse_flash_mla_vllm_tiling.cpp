@@ -756,10 +756,12 @@ ge::graphStatus SMLAInfoParser::GetN1Size()
 ge::graphStatus SMLAInfoParser::GetN2Size()
 {
     if (opParamInfo_.oriKv.tensor != nullptr) {
-        n2Size_ = GetAxisNum(oriKvShape_, SMLAAxis::N, kvLayout_);
+        oriKvN2Size_ = GetAxisNum(oriKvShape_, SMLAAxis::N, kvLayout_);
+        n2Size_ = oriKvN2Size_;
     }
     if (opParamInfo_.cmpKv.tensor != nullptr) {
-        n2Size_ = GetAxisNum(cmpKvShape_, SMLAAxis::N, kvLayout_);
+        cmpKvN2Size_ = GetAxisNum(cmpKvShape_, SMLAAxis::N, kvLayout_);
+        n2Size_ = cmpKvN2Size_;
     }
     return ge::GRAPH_SUCCESS;
 }
@@ -1067,6 +1069,8 @@ void SMLAInfoParser::GenerateInfo(SMLATilingInfo &smlaInfo)
     smlaInfo.bSize = bSize_;
     smlaInfo.n1Size = n1Size_;
     smlaInfo.n2Size = n2Size_;
+    smlaInfo.oriKvN2Size = oriKvN2Size_;
+    smlaInfo.cmpKvN2Size = cmpKvN2Size_;
     smlaInfo.s1Size = s1Size_;
     smlaInfo.s2Size = s2Size_;
     smlaInfo.cmpS2Size = cmpS2Size_;
@@ -1196,6 +1200,8 @@ void SMLATilingCheck::Init()
     bSize_ = smlaInfo_.bSize;
     n1Size_ = smlaInfo_.n1Size;
     n2Size_ = smlaInfo_.n2Size;
+    oriKvN2Size_ = smlaInfo_.oriKvN2Size;
+    cmpKvN2Size_ = smlaInfo_.cmpKvN2Size;
     s1Size_ = smlaInfo_.s1Size;
     s2Size_ = smlaInfo_.s2Size;
     cmpS2Size_ = smlaInfo_.cmpS2Size;
@@ -1994,35 +2000,35 @@ ge::graphStatus SMLATilingCheck::CheckFeatureShape() const
     }
 
     if (opParamInfo_.oriKv.tensor != nullptr) {
-        OP_CHECK_IF(n2Size_ != 1,
+        OP_CHECK_IF(oriKvN2Size_ != 1,
                     OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
                         opName_, "ori_kv", ToStringRaw(opParamInfo_.oriKv.tensor->GetStorageShape()).c_str(),
-                        "The head num of ori_kv should be 1, but got " + std::to_string(n2Size_)),
+                        "The head num of ori_kv should be 1, but got " + std::to_string(oriKvN2Size_)),
                     return ge::GRAPH_FAILED);
 
-        OP_CHECK_IF(n1Size_ % n2Size_ != 0,
+        OP_CHECK_IF(n1Size_ % oriKvN2Size_ != 0,
                     OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                         opName_, "q and ori_kv",
                         Ops::Base::ToString(opParamInfo_.q.shape->GetStorageShape()) + " and " +
                             Ops::Base::ToString(opParamInfo_.oriKv.tensor->GetStorageShape()),
                         "The head num of q(" + std::to_string(n1Size_) +
-                            ") must be divisible by the head num of ori_kv(" + std::to_string(n2Size_) + ")"),
+                            ") must be divisible by the head num of ori_kv(" + std::to_string(oriKvN2Size_) + ")"),
                     return ge::GRAPH_FAILED);
     }
     if (opParamInfo_.cmpKv.tensor != nullptr) {
-        OP_CHECK_IF(n2Size_ != 1,
+        OP_CHECK_IF(cmpKvN2Size_ != 1,
                     OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
                         opName_, "cmp_kv", ToStringRaw(opParamInfo_.cmpKv.tensor->GetStorageShape()).c_str(),
-                        "The head num of cmp_kv should be 1, but got " + std::to_string(n2Size_)),
+                        "The head num of cmp_kv should be 1, but got " + std::to_string(cmpKvN2Size_)),
                     return ge::GRAPH_FAILED);
 
-        OP_CHECK_IF(n1Size_ % n2Size_ != 0,
+        OP_CHECK_IF(n1Size_ % cmpKvN2Size_ != 0,
                     OP_LOGE_FOR_INVALID_SHAPES_WITH_REASON(
                         opName_, "q and cmp_kv",
                         Ops::Base::ToString(opParamInfo_.q.shape->GetStorageShape()) + " and " +
                             Ops::Base::ToString(opParamInfo_.cmpKv.tensor->GetStorageShape()),
                         "The head num of q(" + std::to_string(n1Size_) +
-                            ") must be divisible by the head num of cmp_kv(" + std::to_string(n2Size_) + ")"),
+                            ") must be divisible by the head num of cmp_kv(" + std::to_string(cmpKvN2Size_) + ")"),
                     return ge::GRAPH_FAILED);
     }
 

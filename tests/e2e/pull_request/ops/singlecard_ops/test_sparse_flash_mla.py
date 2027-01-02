@@ -331,3 +331,166 @@ def test_int8_kv_attention_matches_cpu_reference(batch, query_length, context):
             atol=0.004,
             msg=lambda msg, layer=layer: f"Layer {layer}, mode 1 vs CPU reference\n{msg}",
         )
+
+
+@pytest.mark.parametrize("use_int8_kv", [False, True])
+def test_csa_rejects_invalid_ori_kv_head_num_with_cmp_kv(use_int8_kv):
+    if use_int8_kv and get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        pytest.skip("INT8 KV attention requires Ascend A2 or A3")
+    assert enable_custom_op(), "Build and enable the vLLM Ascend custom operators"
+    op = torch.ops._C_ascend
+    num_heads, cmp_block_size = 8, 64
+    query = torch.randn((1, num_heads, DIM), dtype=torch.bfloat16, device="npu")
+    # Invalid ori_kv head count (N=2) paired with valid cmp_kv (N=1) must fail tiling validation.
+    ori_kv = torch.randn((1, WINDOW, 2, DIM), dtype=torch.bfloat16, device="npu")
+    cmp_raw = torch.randn((1, cmp_block_size, 1, DIM), dtype=torch.bfloat16)
+    cmp_kv = (_pack_g64_reference_rows(cmp_raw) if use_int8_kv else cmp_raw).npu()
+    cu_q = torch.tensor([0, 1], dtype=torch.int32, device="npu")
+    seq = torch.tensor([WINDOW], dtype=torch.int32, device="npu")
+    cmp_seq = torch.tensor([cmp_block_size], dtype=torch.int32, device="npu")
+    cmp_indices = torch.full((1, 1, TOPK), -1, dtype=torch.int32, device="npu")
+    cmp_indices[0, 0, :cmp_block_size] = torch.arange(cmp_block_size, dtype=torch.int32, device="npu")
+    metadata = op.npu_sparse_flash_mla_metadata(
+        num_heads,
+        1,
+        DIM,
+        cu_seqlens_q=cu_q,
+        seqused_ori_kv=seq,
+        seqused_cmp_kv=cmp_seq,
+        batch_size=1,
+        max_seqlen_q=1,
+        max_seqlen_ori_kv=WINDOW,
+        max_seqlen_cmp_kv=cmp_block_size,
+        cmp_topk=TOPK,
+        cmp_ratio=1,
+        ori_mask_mode=4,
+        cmp_mask_mode=3,
+        ori_win_left=WINDOW - 1,
+        ori_win_right=0,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        has_ori_kv=True,
+        has_cmp_kv=True,
+    )
+    fn = op.npu_sparse_flash_mla_int8_kv if use_int8_kv else op.npu_sparse_flash_mla
+    with pytest.raises(RuntimeError, match="The head num of ori_kv should be 1, but got 2"):
+        fn(
+            query,
+            ori_kv=ori_kv,
+            cmp_kv=cmp_kv,
+            cmp_sparse_indices=cmp_indices,
+            ori_block_table=torch.tensor([[0]], dtype=torch.int32, device="npu"),
+            cmp_block_table=torch.tensor([[0]], dtype=torch.int32, device="npu"),
+            cu_seqlens_q=cu_q,
+            seqused_ori_kv=seq,
+            seqused_cmp_kv=cmp_seq,
+            sinks=torch.zeros(num_heads, dtype=torch.float32, device="npu"),
+            metadata=metadata,
+            softmax_scale=DIM**-0.5,
+            cmp_ratio=1,
+            ori_mask_mode=4,
+            cmp_mask_mode=3,
+            ori_win_left=WINDOW - 1,
+            ori_win_right=0,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+            topk_value_mode=1,
+        )
+        torch.npu.synchronize()
+
+
+@pytest.mark.parametrize("use_int8_kv", [False, True])
+def test_head_ratio_one_csa_no_accumulator_race(use_int8_kv):
+    if use_int8_kv and get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        pytest.skip("INT8 KV attention requires Ascend A2 or A3")
+    assert enable_custom_op(), "Build and enable the vLLM Ascend custom operators"
+    op = torch.ops._C_ascend
+    # Alternate long (ori=+3.0, cmp=+0.1) and single-token (ori=-50.0) requests with H=1
+    # (HEAD_RATIO_ONE=true) so MM2 of the short request races with Vec2 reading the previous
+    # loop's accumulator if mm2ResGm is reused instead of vec2ResGm.
+    batch, num_heads, block_size, num_blocks = 400, 1, 64, 16
+    query = torch.full((batch, num_heads, DIM), 0.05, dtype=torch.bfloat16)
+    sinks = torch.zeros(num_heads, dtype=torch.float32)
+    ori_kv = torch.zeros((num_blocks, block_size, 1, DIM), dtype=torch.bfloat16)
+    ori_kv[:15] = 3.0
+    ori_kv[15] = -50.0
+    cmp_raw = torch.full((num_blocks, block_size, 1, DIM), 0.1, dtype=torch.bfloat16)
+    cmp_kv = (_pack_g64_reference_rows(cmp_raw) if use_int8_kv else cmp_raw).npu()
+
+    ori_table = torch.zeros((batch, num_blocks), dtype=torch.int32)
+    cmp_table = torch.zeros((batch, num_blocks), dtype=torch.int32)
+    seq_lens, idx_rows = [], []
+    for b in range(batch):
+        if b % 2 == 0:
+            ori_table[b] = torch.arange(num_blocks, dtype=torch.int32)
+            cmp_table[b] = torch.arange(num_blocks, dtype=torch.int32)
+            seq_lens.append(960)
+            idx_rows.append(torch.arange(TOPK, dtype=torch.int32))
+        else:
+            ori_table[b, 0] = 15
+            seq_lens.append(1)
+            idx_rows.append(torch.full((TOPK,), -1, dtype=torch.int32))
+
+    cmp_indices = torch.stack(idx_rows, dim=0).unsqueeze(1).npu()
+    cu_q = torch.arange(batch + 1, dtype=torch.int32, device="npu")
+    seq = torch.tensor(seq_lens, dtype=torch.int32, device="npu")
+    metadata = op.npu_sparse_flash_mla_metadata(
+        num_heads,
+        1,
+        DIM,
+        cu_seqlens_q=cu_q,
+        seqused_ori_kv=seq,
+        seqused_cmp_kv=seq,
+        batch_size=batch,
+        max_seqlen_q=1,
+        max_seqlen_ori_kv=960,
+        max_seqlen_cmp_kv=960,
+        cmp_topk=TOPK,
+        cmp_ratio=1,
+        ori_mask_mode=4,
+        cmp_mask_mode=3,
+        ori_win_left=WINDOW - 1,
+        ori_win_right=0,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        has_ori_kv=True,
+        has_cmp_kv=True,
+    )
+
+    even_kv = torch.cat((torch.full((WINDOW, DIM), 3.0), torch.full((TOPK, DIM), 0.1)), dim=0)
+    even_logits = torch.cat(((query[0].float() @ even_kv.T) * (DIM**-0.5), sinks.unsqueeze(-1)), dim=-1)
+    ref_even = (torch.softmax(even_logits, dim=-1)[:, :-1] @ even_kv).to(torch.bfloat16)
+    odd_kv = torch.full((1, DIM), -50.0)
+    odd_logits = torch.cat(((query[1].float() @ odd_kv.T) * (DIM**-0.5), sinks.unsqueeze(-1)), dim=-1)
+    ref_odd = (torch.softmax(odd_logits, dim=-1)[:, :-1] @ odd_kv).to(torch.bfloat16)
+
+    q_npu, ori_npu, sinks_npu = query.npu(), ori_kv.npu(), sinks.npu()
+    ori_t_npu, cmp_t_npu = ori_table.npu(), cmp_table.npu()
+    fn = op.npu_sparse_flash_mla_int8_kv if use_int8_kv else op.npu_sparse_flash_mla
+    for _ in range(10):
+        out, _ = fn(
+            q_npu,
+            ori_kv=ori_npu,
+            cmp_kv=cmp_kv,
+            cmp_sparse_indices=cmp_indices,
+            ori_block_table=ori_t_npu,
+            cmp_block_table=cmp_t_npu,
+            cu_seqlens_q=cu_q,
+            seqused_ori_kv=seq,
+            seqused_cmp_kv=seq,
+            sinks=sinks_npu,
+            metadata=metadata,
+            softmax_scale=DIM**-0.5,
+            cmp_ratio=1,
+            ori_mask_mode=4,
+            cmp_mask_mode=3,
+            ori_win_left=WINDOW - 1,
+            ori_win_right=0,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+            topk_value_mode=1,
+        )
+        torch.npu.synchronize()
+        out_cpu = out.cpu()
+        torch.testing.assert_close(out_cpu[0::2], ref_even.expand_as(out_cpu[0::2]), rtol=0.02, atol=0.02)
+        torch.testing.assert_close(out_cpu[1::2], ref_odd.expand_as(out_cpu[1::2]), rtol=0.02, atol=0.02)

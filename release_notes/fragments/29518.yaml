@@ -1,0 +1,5 @@
+pr: 29518
+entries:
+  - category: bugfix
+    text: Fixed intermittent output corruption in single-head-group sparse flash MLA attention on Atlas A2/A3 and ensured invalid `ori_kv` head counts are rejected when `cmp_kv` is also provided.
+    hardware: [A2, A3]
