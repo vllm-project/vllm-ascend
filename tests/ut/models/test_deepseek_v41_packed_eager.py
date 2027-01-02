@@ -159,3 +159,29 @@ def test_combined_requests_and_duplicate_images_keep_order():
     actual = model.embed_multimodal(**batched)
     for a, b in zip(actual, expected, strict=True):
         torch.testing.assert_close(a, b)
+
+
+@pytest.mark.parametrize("grids", [[[3, 5]], [[3, 5], [2, 4]]])
+@torch.inference_mode()
+def test_raw_patches_match_cpu_normalized_embeddings(grids):
+    model = make_model(torch.bfloat16)
+    data = inputs(grids)
+    raw = torch.tensor([0, 127, 255], dtype=torch.uint8).view(1, 3, 1, 1).expand_as(data["patches"]).clone()
+    normalized = ((raw.float() / 255 - 0.5) / 0.5).to(torch.bfloat16)
+    expected = model.embed_multimodal(**{**data, "patches": normalized})
+    actual = model.embed_multimodal(**{**data, "patches": raw})
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_replay_normalizes_raw_patches_before_cast_without_mutating_inputs(dtype):
+    model = make_model(dtype)
+    data = inputs([[16, 16]])
+    raw = torch.arange(256).to(torch.uint8).view(256, 1, 1, 1).repeat(1, 3, 1, 1)
+    data["patches"] = raw.clone()
+    # The CPU LUT rounds to BF16 first, including at the padding value 127.
+    expected = ((raw.float() / 255 - 0.5) / 0.5).to(torch.bfloat16).to(dtype)
+    replay = model.prepare_encoder_cudagraph_replay_buffers(data, max_batch_size=1, max_frames_per_batch=0)
+    torch.testing.assert_close(replay.values["patches"], expected, rtol=0, atol=0)
+    torch.testing.assert_close(data["patches"], raw, rtol=0, atol=0)

@@ -3,6 +3,7 @@
 """Ascend multimodal wrapper for DeepSeek V4.1."""
 
 from collections.abc import Iterable, Iterator
+from typing import Any
 
 import torch
 from torch import nn
@@ -31,7 +32,7 @@ from vllm.models.deepseek_v41.common.mm_preprocess import (
 )
 from vllm.models.deepseek_v41.common.vl_cudagraph import DeepseekV4VLEncoderCudaGraphMixin
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig, EncoderCudaGraphReplayBuffers
 
 from .engram.shared_pool import rollback_shared_engram
 from .engram_lifecycle import close_engram_on_init_failure
@@ -160,6 +161,33 @@ class AscendDeepseekV41ForCausalLM(
             "types": types,
         }
 
+    def _prepare_vision_patches(self, patches: torch.Tensor) -> torch.Tensor:
+        # TODO(#29126): A separate renderer can send raw bytes to a worker
+        # expecting CPU-normalized inputs. Remove this fallback once both
+        # endpoints enforce the same preprocessing contract before casting.
+        if patches.dtype != torch.uint8:
+            return patches
+        assert self.vision is not None
+        if self.vision.patch_embed.input_norm.input_dtype == torch.uint8:
+            return patches
+        # Match the CPU BF16 LUT, including the padding value 127. The CPU
+        # processor rounds to BF16 even when the tower has another dtype.
+        return ((patches.float() - 127.5) * (2.0 / 255.0)).to(torch.bfloat16)
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        # Packed eager also goes through this method. Leave cached inputs intact.
+        patches = mm_kwargs["patches"]
+        prepared = self._prepare_vision_patches(patches)
+        if prepared is not patches:
+            mm_kwargs = {**mm_kwargs, "patches": prepared}
+        return super().prepare_encoder_cudagraph_replay_buffers(mm_kwargs, max_batch_size, max_frames_per_batch, path)
+
     def _encode_image(
         self,
         patches: torch.Tensor,
@@ -205,6 +233,7 @@ class AscendDeepseekV41ForCausalLM(
 
         if len(grids) == 1:
             h, w = grids[0]
+            patches = self._prepare_vision_patches(patches)
             image_rows = (self._encode_image(patches.to(self.aligner.w1.weight.dtype), h, w),)
         else:
             # Upstream encode_images() gates packing on FLASH_ATTN, but Ascend
