@@ -18,7 +18,9 @@
 from __future__ import annotations
 
 import torch
+from vllm import envs as vllm_envs
 from vllm.config import get_current_vllm_config
+from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import register_quantization_config
@@ -105,6 +107,28 @@ class AscendModelSlimConfig310(AscendModelSlimConfig):
             return AscendLinearMethod(scheme)
 
         elif is_fused_moe_layer(layer):
+            from .methods.n16_g128 import N16_FORMAT, N16FusedMoEMethod
+
+            # A model without an experts mapping can otherwise ignore split entries.
+            if quant_type == N16_FORMAT or any(
+                value == N16_FORMAT and key.startswith(prefix + ".") for key, value in self.quant_description.items()
+            ):
+                keys = {key for key in self.quant_description if key == prefix or key.startswith(prefix + ".")}
+                if keys != {prefix + ".weight"} or quant_type != N16_FORMAT:
+                    raise ValueError(f"N16 requires a single {prefix}.weight declaration")
+                # The external ops are registered in the calling process only and have no graph contract.
+                parallel = vllm_config.parallel_config
+                if (
+                    not vllm_config.model_config.enforce_eager
+                    or vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+                    or vllm_envs.VLLM_ENABLE_V1_MULTIPROCESSING
+                    or parallel.distributed_executor_backend != "uni"
+                    or parallel.world_size != 1
+                    or parallel.data_parallel_size != 1
+                ):
+                    raise ValueError("N16 requires eager execution, no graphs and a single in-process uni worker")
+                return N16FusedMoEMethod(create_scheme_for_layer(quant_type, prefix, "moe"), layer.moe_config)
+
             if quant_type is None:
                 from vllm_ascend._310p.fused_moe.fused_moe import AscendUnquantizedFusedMoEMethod310
 

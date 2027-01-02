@@ -16,6 +16,7 @@
 #
 
 from . import (
+    n16_g128,  # noqa: F401
     w8a8_dynamic,  # noqa: F401
     w8a8_static,  # noqa: F401
     w8a8s,  # noqa: F401

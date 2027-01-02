@@ -1,0 +1,7 @@
+pr: 28850
+entries:
+  - category: feature
+    text: >-
+      Atlas 300I Duo users can now load prepacked W4A8_N16_G128 MoE experts
+      in eager mode with a single in-process worker. This requires the matching
+      external INT4 adapter and operator package.
