@@ -657,6 +657,23 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.assertIn("long_job", long_names)
         self.assertIn("short_job", short_names)
 
+    def test_sort_mixed_jobs_at_budget_boundary(self):
+        for budget in (4096, 4097):
+            with self.subTest(budget=budget):
+                longs = [("l", 100), ("m", 50)]
+                shorts = [("a", 10), ("b", 10), ("c", 20)]
+                ordered = self.queue._sort_jobs(budget, longs[::-1], [shorts[2], *shorts[:2]])
+                self.assertEqual(ordered, longs + shorts if budget > 4096 else shorts + longs)
+
+    def test_mixed_admission_prefers_fitting_jobs_after_cold_start(self):
+        for name, decode, prompt in (("b", 20, 50), ("a", 10, 100), ("l", 900, 200)):
+            self.job_decode_estimator.observe(name, decode)
+            self.queue.add_request(self._make_request(f"r#job_name[{name}]#", prompt))
+        self.queue._cold_start_reqs.clear()
+        for budget, expected in ((4097, "l"), (4096, "a"), (100, "a"), (99, "b"), (1, "a")):
+            with self.subTest(budget=budget), patch.object(self.queue, "_admission_budget", return_value=budget):
+                self.assertEqual(self.queue._find_admittable().request_id, f"r#job_name[{expected}]#")
+
     def test_sort_jobs_orders_by_budget_and_decode_length(self):
         """High admission budgets prioritize long jobs; low budgets prioritize
         short jobs. Within each category jobs sort by decode length."""

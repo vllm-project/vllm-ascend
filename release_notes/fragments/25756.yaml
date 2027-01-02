@@ -1,0 +1,7 @@
+pr: 25756
+entries:
+  - category: bugfix
+    text: >-
+      When both long and short jobs are queued, BatchJobAwareRequestQueue now
+      considers short jobs for admission in ascending order of predicted decode
+      length, starting with the shortest.
