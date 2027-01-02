@@ -27,7 +27,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
-from vllm.model_executor.models.utils import WeightsMapper, maybe_prefix
+from vllm.model_executor.models.utils import PPMissingLayer, WeightsMapper, maybe_prefix
 from vllm.models.step5.nvidia.layernorm import get_step5_norm_dtype
 from vllm.models.step5.nvidia.model import _set_step5_moe_protocol_metadata
 from vllm.models.step5.nvidia.mtp import (
@@ -88,6 +88,7 @@ class AscendStep5MultiTokenPredictor(Step5MultiTokenPredictor):
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
+            prefix=maybe_prefix(prefix, "embed_tokens"),
         )
         self.mtp_start_layer_idx = config.num_hidden_layers
         self.num_mtp_layers = config.num_nextn_predict_layers
@@ -137,3 +138,9 @@ class AscendStep5MTP(Step5MTP):
         # inherit the target model's DP collectives.
         self.is_dense_mtp = True
         _set_step5_moe_protocol_metadata(self, None)
+
+    def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
+        # Weight sharing can replace the predictor's original embedding.
+        embedding = self.model.embed_tokens
+        if not isinstance(embedding, PPMissingLayer):
+            embedding.set_embedding_num_tokens_padded(num_tokens_padded)
