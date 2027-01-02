@@ -24,7 +24,7 @@ from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import (
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
     get_pp_group_owner_stages,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (

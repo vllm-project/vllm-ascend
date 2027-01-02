@@ -101,7 +101,12 @@ def _load_production():
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
     load(
         "backend/layerwise_keys.py",
-        {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest", "with_mtp_layer_order_namespace"},
+        {
+            "LayerwiseKeyBuilder",
+            "get_pp_group_owner_stages",
+            "layerwise_cp_layout_digest",
+            "with_mtp_layer_order_namespace",
+        },
     )
     load("backend/memcache_backend.py", {"_cp_layout_namespace", "_validate_stacked_pcp_dcp_topology"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
@@ -179,7 +184,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
         specs = self.groups(mamba=mamba)
         return self.production["MemcacheBackend"].bind_layerwise_keys(
             vllm_config=config,
-            kv_cache_config=SimpleNamespace(kv_cache_groups=specs),
+            kv_cache_config=SimpleNamespace(kv_cache_groups=specs, pipeline_stages=()),
             model_name="model",
             use_hybrid=mamba,
             grouped_block_size=self.production["infer_group_block_sizes"](16, specs, dcp_size=dcp),

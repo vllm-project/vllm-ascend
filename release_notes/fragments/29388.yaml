@@ -1,0 +1,9 @@
+pr: 29388
+entries:
+  - category: bugfix
+    text: >-
+      Fixed layerwise MemCache KV pooling lookup misses and pipeline-stage
+      errors when combining PP, PCP, and DCP on hybrid models such as
+      Kimi-K3.1-Pro with AscendStoreConnector.
+    model: Kimi-K3.1-Pro
+    hardware: [A3, A5]
