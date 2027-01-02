@@ -3,15 +3,35 @@
 """MemCache object sessions shared by bulk and layerwise Store execution."""
 
 from bisect import bisect_right
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from heapq import merge
+from numbers import Integral
 
 import numpy as np
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import PoolObject, PoolRange, PoolRangeIndex
+
+# Keep this module torch-free: layerwise.metadata.MEMCACHE_SSD_HIT_GVA imports torch and attention_fence.
+_MEMCACHE_SSD_HIT_GVA = (1 << 64) - 1
+
+
+def _select_readable_gva(raw_gvas: Iterable[object] | None) -> int:
+    """Return the first directly readable memory GVA, or 0 if none is usable."""
+    # Reject text/bytes (iterating bytes yields ints) and unordered mappings/sets.
+    if raw_gvas is None or isinstance(raw_gvas, (str, bytes, bytearray, Mapping, AbstractSet)):
+        return 0
+    for gva in raw_gvas:
+        # bool is a subclass of Integral and must not be treated as address 1.
+        if isinstance(gva, bool) or not isinstance(gva, Integral):
+            return 0
+        value = int(gva)
+        if 0 < value < _MEMCACHE_SSD_HIT_GVA:
+            return value
+    return 0
 
 
 class MemCacheAllocationError(RuntimeError):
@@ -161,14 +181,18 @@ class MemcacheStoreLayoutIO:
                 gvas = []
             if not writing and keys:
                 infos = self.backend.batch_get_key_info(keys)
-                if len(infos) != len(plans) or any(
-                    info is None or info.size() != plan.size for info, plan in zip(infos, plans, strict=True)
+                # Reject missing, misaligned, or mismatched-size metadata before GVA lookup.
+                if (
+                    infos is None
+                    or len(infos) != len(plans)
+                    or any(info is None or info.size() != plan.size for info, plan in zip(infos, plans, strict=True))
                 ):
                     raise RuntimeError("MemCache object size differs from the local StoreLayout")
-                gvas = [info.gva_list()[0] for info in infos]
+                # SSD entries (0 or UINT64_MAX) can precede a directly readable memory replica.
+                gvas = [_select_readable_gva(info.gva_list()) for info in infos]
             if writing and len(gvas) == len(plans) and any(int(gva) == 0 for gva in gvas):
                 raise MemCacheAllocationError("MemCache could not allocate all requested objects")
-            if len(gvas) != len(plans) or any(not 0 < int(gva) < (1 << 64) - 1 for gva in gvas):
+            if len(gvas) != len(plans) or any(not 0 < int(gva) < _MEMCACHE_SSD_HIT_GVA for gva in gvas):
                 raise RuntimeError("MemCache allocation/read lease failed")
             session.gvas = tuple(int(gva) for gva in gvas)
             session.completed = tuple(bytearray(len(plan.segments)) for plan in plans)

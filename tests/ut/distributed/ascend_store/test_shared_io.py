@@ -441,3 +441,62 @@ def test_send_layer_batches_sessions_before_publication(fail_second_copy):
             io.finish(session)
             assert backend.objects[f"key-{i}"].raw == sources[i].raw
     assert batches == [[4, 4], [4, 4]]
+
+
+@pytest.mark.parametrize("leading_gvas", [[0], [(1 << 64) - 1], [0, (1 << 64) - 1]])
+@pytest.mark.parametrize("layerwise_read", [False, True])
+def test_read_uses_memory_replica_after_ssd_entry(leading_gvas, layerwise_read, monkeypatch):
+    backend = MemoryBackend()
+    source = ctypes.create_string_buffer(b"abcdefgh", 8)
+    other = ctypes.create_string_buffer(b"XXXXXXXX", 8)
+    target = ctypes.create_string_buffer(8)
+    backend.readable.add("shared-key")
+    info = SimpleNamespace(
+        size=lambda: 8,
+        gva_list=lambda: [*leading_gvas, ctypes.addressof(source), ctypes.addressof(other)],
+    )
+    monkeypatch.setattr(backend, "batch_get_key_info", lambda keys: [info for _ in keys])
+
+    io = MemcacheStoreLayoutIO(backend)
+    session = io.begin([plan(target)], writing=False)
+    for layers in ({"layer.0"}, {"layer.1"}) if layerwise_read else (None,):
+        io.copy(session, layers)
+    io.finish(session)
+    assert target.raw == source.raw
+    assert not backend.leases
+
+
+@pytest.mark.parametrize(
+    "bad_gvas",
+    [[], [0], [(1 << 64) - 1], [0, (1 << 64) - 1], None, [True], ["1"], b"\x01", {0x2000: "x"}, ["invalid", 0x2000]],
+)
+def test_read_without_usable_memory_replica_releases_lease_once_and_recovers(bad_gvas, monkeypatch):
+    backend = MemoryBackend()
+    source = ctypes.create_string_buffer(b"abcdefgh", 8)
+    target = ctypes.create_string_buffer(8)
+    backend.readable.add("shared-key")
+    info = SimpleNamespace(size=lambda: 8, gva_list=lambda: bad_gvas)
+    monkeypatch.setattr(backend, "batch_get_key_info", lambda keys: [info for _ in keys])
+
+    released = []
+    release = backend.batch_remove_lease
+
+    def record_release(keys):
+        released.append(tuple(keys))
+        return release(keys)
+
+    monkeypatch.setattr(backend, "batch_remove_lease", record_release)
+
+    io = MemcacheStoreLayoutIO(backend)
+    with pytest.raises(RuntimeError, match="allocation/read lease failed"):
+        io.begin([plan(target)], writing=False)
+    assert released == [("shared-key",)]
+    assert not backend.leases
+
+    valid = SimpleNamespace(size=lambda: 8, gva_list=lambda: [0, ctypes.addressof(source)])
+    monkeypatch.setattr(backend, "batch_get_key_info", lambda keys: [valid for _ in keys])
+    session = io.begin([plan(target)], writing=False)
+    io.copy(session)
+    io.finish(session)
+    assert target.raw == source.raw
+    assert not backend.leases
