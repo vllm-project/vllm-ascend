@@ -1,3 +1,8 @@
+from unittest.mock import patch
+
+import torch
+import torch_npu
+
 from tests.ut.base import TestBase
 from vllm_ascend.quantization.quant_parser import (
     get_rollback_quant_type,
@@ -25,6 +30,17 @@ class TestParseQuantMoeDownProjParams(TestBase):
         act, weight, scale, per_token, round_mode = parse_quant_moe_down_proj_params("W8A8_MXFP8", "round")
         self.assertEqual(round_mode, "rint")
 
-    def test_w4a4_mxfp4_respects_parsed_round_mode(self):
-        act, weight, scale, per_token, round_mode = parse_quant_moe_down_proj_params("W4A4_MXFP4", "round")
-        self.assertEqual(round_mode, "round")
+    def test_w4a4_quant_types_respect_parsed_round_mode(self):
+        with (
+            patch.object(torch_npu, "hifloat4_x2", torch.uint8, create=True),
+            patch.object(torch_npu, "hifloat4_scale", torch.float32, create=True),
+        ):
+            for quant_type in ("W4A4_MXFP4", "W4A4_HIF4", "W4A4_HIFP4"):
+                with self.subTest(quant_type=quant_type):
+                    act, weight, scale, per_token, round_mode = parse_quant_moe_down_proj_params(quant_type, "round")
+                    self.assertEqual(round_mode, "round")
+                    if quant_type != "W4A4_MXFP4":
+                        self.assertIs(act, torch.uint8)
+                        self.assertIs(weight, torch.uint8)
+                        self.assertIs(scale, torch.float32)
+                        self.assertIs(per_token, torch.float32)

@@ -35,6 +35,7 @@ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     _index_select_kv_blocks,
     as_byte_view,
@@ -55,7 +56,8 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
 )
-from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
+from vllm_ascend.device import indexer_c4
+from vllm_ascend.device.hardware_profile import AttentionBackendFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_hisparse_enabled
 from vllm_ascend.ops.keypool import KeyPoolOp, build_keypool_op, symmetric_int8
@@ -1119,6 +1121,9 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         self.index_kpool_compress_gate = vllm_indexer.index_kpool_compress_gate
         self.k_cache: Any = vllm_indexer.k_cache
         self.kpool_int8 = getattr(self.k_cache, "dtype", torch.bfloat16) == torch.int8
+        self.kpool_hif4 = getattr(self.k_cache, "dtype", torch.bfloat16) == torch.uint8
+        if self.kpool_hif4 != bool(get_ascend_config().enable_indexer_cache_hif4):
+            raise ValueError("GLM KPool packed storage must match the existing enable_indexer_cache_hif4 switch.")
         self.tail_cache: Any = vllm_indexer.tail_cache
         self.topk_indices_buffer: torch.Tensor | None = vllm_indexer.topk_indices_buffer
         self.use_hisparse = is_hisparse_enabled(vllm_indexer.vllm_config)
@@ -1165,7 +1170,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
 
     @property
     def num_cache_tensors(self) -> int:
-        return 2 if self.enable_sparse_li_c8 or self.kpool_int8 else 1
+        return 2 if self.enable_sparse_li_c8 or self.kpool_int8 or self.kpool_hif4 else 1
 
     def _refresh_keypool_parameters(self) -> None:
         if self._keypool_op is not None:
@@ -1202,8 +1207,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             cache = (cache,)
         if not isinstance(cache, (list, tuple)) or not cache or any(not isinstance(t, torch.Tensor) for t in cache):
             raise TypeError(f"GLM KPool cache {layer.prefix!r} is not bound to a tensor.")
-        if len(cache) != (2 if cache[0].dtype in (torch.float8_e4m3fn, torch.int8) else 1):
-            raise TypeError("GLM KPool cache requires a key tensor and, for FP8 or INT8, one scale tensor.")
+        if len(cache) != (2 if cache[0].dtype in (torch.float8_e4m3fn, torch.int8, torch.uint8) else 1):
+            raise TypeError("GLM KPool cache requires a key plane and exactly one scale tensor for FP8, INT8 or HiF4.")
         return tuple(cache)
 
     def prepare_pcp_hidden(
@@ -1244,6 +1249,15 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
     ) -> torch.Tensor | None:
         if not isinstance(indexer_metadata, AscendIndexerKPoolMetadata):
             raise TypeError("GLM KPool backend requires AscendIndexerKPoolMetadata.")
+        if (
+            getattr(self, "kpool_hif4", False)
+            and compute_topk
+            and not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED)
+        ):
+            raise NotImplementedError(
+                "GLM KPool packed-HiF4 scoring requires the delivered indexer quant+QLI capability. "
+                "Refusing before query projection, head-weight conversion or cache writes."
+            )
         context = get_forward_context()
         if not isinstance(context.attn_metadata, dict):
             raise TypeError("GLM KPool backend requires per-layer metadata.")
@@ -1364,6 +1378,31 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             scale_cache, _ = all_gather_async(scale_cache.index_select(0, blocks), group, async_op=False)
         return gathered.view(cache.dtype), scale_cache
 
+    def _validate_kpool_hif4_planes(
+        self,
+        indexer_cache: torch.Tensor,
+        indexer_scale_cache: torch.Tensor | None,
+    ) -> None:
+        """Require the bound cache to be the upstream C4 helper's two dense slot planes."""
+        values_width = self.head_dim // 2
+        scale_width = indexer_c4.scale_dim(self.head_dim, force_hif4=True)
+        if (
+            indexer_cache.dtype != torch.uint8
+            or indexer_cache.ndim != 4
+            or tuple(indexer_cache.shape[2:]) != (1, values_width)
+        ):
+            raise ValueError(
+                f"GLM KPool HiF4 values must be bound as [blocks, states, 1, {values_width}] packed uint8."
+            )
+        if (
+            indexer_scale_cache is None
+            or indexer_scale_cache.dtype != torch.float32
+            or indexer_scale_cache.shape != (*indexer_cache.shape[:-1], scale_width)
+        ):
+            raise ValueError(f"GLM KPool HiF4 scales must be bound as FP32 [blocks, states, 1, {scale_width}].")
+        if indexer_scale_cache.device != indexer_cache.device:
+            raise ValueError("GLM KPool HiF4 values and scales must be on the same device.")
+
     def _forward_cann(
         self,
         hidden_states: torch.Tensor,
@@ -1381,6 +1420,16 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         num_tokens = q_values.shape[0] if q_values is not None else indexer_metadata.positions.shape[0]
         output_width = self.topk_tokens + self.index_kpool - 1
         result_width = output_width
+        hif4 = indexer_cache.dtype == torch.uint8
+        if hif4 and compute_topk:
+            if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+                raise NotImplementedError(
+                    "GLM KPool packed-HiF4 scoring requires the delivered indexer quant+QLI capability."
+                )
+            if indexer_metadata.dcp_selection is not None or (
+                indexer_metadata.kv_gather_block_ids is not None and indexer_metadata.kv_gather_block_ids.numel() > 0
+            ):
+                raise NotImplementedError("GLM KPool packed-HiF4 scoring does not yet cover distributed pool merging.")
         if compute_topk and self.topk_indices_buffer is not None:
             if (
                 self.topk_indices_buffer.ndim != 2
@@ -1416,13 +1465,15 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             raise ValueError("GLM KPool metadata requires CANN request boundaries and pooled-key row indices.")
         fp8 = indexer_cache.dtype == torch.float8_e4m3fn
         int8 = indexer_cache.dtype == torch.int8
-        if indexer_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn, torch.int8):
-            raise TypeError("GLM KPool compressed cache must be bfloat16, float8_e4m3fn or int8.")
+        if indexer_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn, torch.int8, torch.uint8):
+            raise TypeError("GLM KPool compressed cache must be bfloat16, float8_e4m3fn, int8 or packed uint8.")
+        if hif4:
+            self._validate_kpool_hif4_planes(indexer_cache, indexer_scale_cache)
         if fp8 and (indexer_scale_cache is None or indexer_scale_cache.dtype != torch.float32):
             raise ValueError("GLM KPool FP8 cache requires FP32 per-pool scales.")
         if int8 and (indexer_scale_cache is None or indexer_scale_cache.dtype != torch.float16):
             raise ValueError("GLM KPool INT8 cache requires FP16 per-pool scales.")
-        if not (fp8 or int8) and indexer_scale_cache is not None:
+        if not (fp8 or int8 or hif4) and indexer_scale_cache is not None:
             raise ValueError("GLM KPool BF16 cache must not have quantization scales.")
         if tail_cache.dtype != torch.float32:
             raise TypeError("GLM KPool compressor tail must be float32.")
@@ -1481,6 +1532,24 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             scoring = indexer_metadata
             output_buffer = self.topk_indices_buffer
         dcp_selection = indexer_metadata.dcp_selection
+        if hif4:
+            assert indexer_scale_cache is not None
+            indices = self._select_kpool_hif4(
+                q_values,
+                weights,
+                indexer_cache,
+                indexer_scale_cache,
+                scoring,
+                row_shard.block_table if row_shard is not None else indexer_metadata.block_table,
+                self.topk_tokens // self.index_kpool,
+            )
+            output = self._pack_keypool_indices(
+                indices, scoring, self.topk_tokens, self.index_kpool, output_buffer, pooled_indices=True
+            )
+            if row_shard is not None and self.topk_indices_buffer is not None:
+                _exchange_row_shard_topk(self.topk_indices_buffer, row_shard, output_width)
+                return self.topk_indices_buffer[: sum(row_shard.sizes), :output_width].unsqueeze(1)
+            return output
         if fp8 or (int8 and dcp_selection is not None):
             assert indexer_scale_cache is not None
             query = q_values
@@ -1530,3 +1599,35 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             assert self.topk_indices_buffer is not None
             return self.topk_indices_buffer[: output.shape[0]].unsqueeze(1)
         return output
+
+    def _select_kpool_hif4(
+        self,
+        q_values: torch.Tensor,
+        weights: torch.Tensor,
+        key_values: torch.Tensor,
+        key_scales: torch.Tensor,
+        scoring: AscendIndexerKPoolRowShard | AscendIndexerKPoolMetadata,
+        block_table: torch.Tensor,
+        pool_topk: int,
+    ) -> torch.Tensor:
+        """Score completed pools with the existing C4 helper and delivered HiF4 QLI."""
+        from vllm_ascend.device.device_op import DeviceOperator
+
+        query_packed, query_scales = indexer_c4.quantize(q_values.reshape(-1, self.head_dim), force_hif4=True)
+        query_packed = query_packed.view(*q_values.shape[:-1], self.head_dim // 2)
+        query_scales = query_scales.view(*q_values.shape[:-1], indexer_c4.scale_dim(self.head_dim, force_hif4=True))
+        indices = DeviceOperator.select_kpool_hif4_pools(
+            query_packed,
+            query_scales,
+            weights,
+            key_values,
+            key_scales,
+            block_table,
+            scoring.cum_query_lens,
+            scoring.seq_lens,
+            head_dim=self.head_dim,
+            topk=pool_topk,
+        )
+        if indices is None:
+            raise RuntimeError("The active device adaptor did not supply the delivered packed-HiF4 QLI scorer.")
+        return indices

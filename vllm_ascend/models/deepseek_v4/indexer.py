@@ -61,6 +61,8 @@ INDEX_HEAD_DIM = 128
 # mxfp4 packs two E2M1 values per byte and stores four E8M0 scale bytes per row.
 MXFP4_INDEX_HEAD_DIM = INDEX_HEAD_DIM // 2  # 64
 MXFP4_SCALE_DIM = INDEX_HEAD_DIM // 32  # 4
+# hif4 packs two HiFloat4 values per byte and stores two float32 block scales per row.
+HIF4_SCALE_DIM = INDEX_HEAD_DIM // 64  # 2
 
 
 def hadamard_linear(x: torch.Tensor, hadamard: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...], int]:
@@ -108,13 +110,13 @@ def get_indexer_kv_format(vllm_config: VllmConfig) -> str:
     """Resolve the validated DeepSeek V4 indexer KV cache format string.
 
     ``indexer_kv_dtype="auto"`` keeps the historical default (fp8 on A5, int8
-    elsewhere). ``mxfp4`` is the opt-in A5 format and requires the compressed
-    cache flow.
+    elsewhere). ``mxfp4`` and ``hif4`` are the opt-in A5 C4 formats and require
+    the compressed cache flow.
     """
     profile = get_current_hardware_profile()
     supported: tuple[str, ...]
     if profile.supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
-        supported = ("fp8", "mxfp4")
+        supported = ("fp8", "mxfp4", "hif4")
         default = "fp8"
     else:
         supported = ("int8",)
@@ -147,10 +149,14 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
         indexer_k_dtype = DeviceOperator.get_dsa_indexer_kv_dtype(indexer_kv_format)
         block_sizes = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size]
         num_states = block_sizes[0][0]
-        if indexer_kv_format == "mxfp4":
-            data_head_size, scale_dim, scale_dtype = MXFP4_INDEX_HEAD_DIM, MXFP4_SCALE_DIM, torch.uint8
-            # Pad the compact MXFP4 page back to the C4 state page bucket so the
-            # hybrid manager keeps one KV group; rows stay 68 B wide.
+        if indexer_kv_format in ("mxfp4", "hif4"):
+            data_head_size = MXFP4_INDEX_HEAD_DIM
+            if indexer_kv_format == "mxfp4":
+                scale_dim, scale_dtype = MXFP4_SCALE_DIM, torch.uint8
+            else:
+                scale_dim, scale_dtype = HIF4_SCALE_DIM, torch.float32
+            # Pad the compact C4 page back to the C4 state page bucket so the
+            # hybrid manager keeps one KV group; the rows stay tightly packed.
             padded_page = block_sizes[1][0]
         elif indexer_kv_format == "fp8":
             data_head_size = INDEX_HEAD_DIM
@@ -243,6 +249,7 @@ class AscendIndexerOps:
             key_scale,
             scale_cache,
             slot_mapping,
+            indexer_kv_format=self.indexer_kv_format,
         )
 
     def select_topk(
@@ -261,7 +268,9 @@ class AscendIndexerOps:
             key=key_cache,
             weights=self.device_operator.prepare_dsa_indexer_weights(weights),
             query_dequant_scale=query_scale,
-            key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(scale_cache),
+            key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(
+                scale_cache, indexer_kv_format=self.indexer_kv_format
+            ),
             topk=self.index_topk,
             quant_mode=self.quant_mode,
             cu_seqlens_q=metadata.qli_cu_seqlens_q,
@@ -362,7 +371,7 @@ class DeepseekV4Indexer(nn.Module):
 
         if self.compress_ratio == 4:
             self.k_cache = AscendDeepseekV4IndexerCache(
-                head_dim=MXFP4_INDEX_HEAD_DIM if self.indexer_kv_format == "mxfp4" else INDEX_HEAD_DIM,
+                head_dim=MXFP4_INDEX_HEAD_DIM if self.indexer_kv_format in ("mxfp4", "hif4") else INDEX_HEAD_DIM,
                 dtype=self.indexer_k_dtype,
                 prefix=f"{prefix}.k_cache",
                 cache_config=cache_config,

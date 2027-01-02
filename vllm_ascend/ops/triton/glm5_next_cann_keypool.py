@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device import indexer_c4
+
 FP8_E4M3_MAX = tl.constexpr(448.0)
 
 
@@ -259,6 +261,13 @@ def _write_keypool_caches_kernel(
     # without a tail projection both strides are unused.
     KEY_STRIDE,
     GATE_STRIDE,
+    hif4_values,
+    hif4_scales,
+    HIF4: tl.constexpr,
+    CACHE_WIDTH: tl.constexpr,
+    SCALE_WIDTH: tl.constexpr,
+    HIF4_STRIDE: tl.constexpr,
+    HIF4_SCALE_STRIDE: tl.constexpr,
 ):
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK)
@@ -280,36 +289,117 @@ def _write_keypool_caches_kernel(
         pool_row = row - tail_rows
         slot = tl.load(slots + pool_row).to(tl.int64)
         valid = (slot >= 0) & (slot < cache_blocks * BLOCK_SIZE)
-        pool_value = tl.load(pooled + pool_row * POOLED_STRIDE + cols, valid & (cols < HEAD_DIM), other=0)
-        if FP8:
-            pool_value = pool_value.to(tl.float32)
-            maximum = tl.max(tl.abs(pool_value), 0)
-            scale = tl.where(maximum > 0, maximum / FP8_E4M3_MAX, 1.0)
-            pool_value = pool_value / scale
-            tl.store(scale_cache + slot // BLOCK_SIZE * SCALE_STRIDE + slot % BLOCK_SIZE, scale, valid)
-        address = cache + slot // BLOCK_SIZE * CACHE_STRIDE + slot % BLOCK_SIZE * HEAD_DIM + cols
-        tl.store(address, pool_value, valid & (cols < HEAD_DIM))
-        if INT8:
-            scale = tl.load(pooled_scales + pool_row, valid, other=1.0)
-            scale_address = scale_cache + slot // BLOCK_SIZE * SCALE_STRIDE + slot % BLOCK_SIZE
-            tl.store(scale_address, scale, valid)
+        if HIF4:
+            # The values plane keeps two HiF4 codes per byte; the separately
+            # allocated FP32 scale plane keeps one scale per 64 logical values.
+            # Both addresses use the same compressed slot. Neither plane is
+            # ever written for a negative or out-of-capacity pooled slot.
+            address = cache + slot // BLOCK_SIZE * CACHE_STRIDE + slot % BLOCK_SIZE * CACHE_WIDTH + cols
+            packed = tl.load(hif4_values + pool_row * HIF4_STRIDE + cols, valid & (cols < CACHE_WIDTH), other=0)
+            tl.store(address, packed, valid & (cols < CACHE_WIDTH))
+            scale_address = scale_cache + slot // BLOCK_SIZE * SCALE_STRIDE + slot % BLOCK_SIZE * SCALE_WIDTH + cols
+            block_scale = tl.load(
+                hif4_scales + pool_row * HIF4_SCALE_STRIDE + cols,
+                valid & (cols < SCALE_WIDTH),
+                other=0.0,
+            )
+            tl.store(scale_address, block_scale, valid & (cols < SCALE_WIDTH))
+        else:
+            pool_value = tl.load(pooled + pool_row * POOLED_STRIDE + cols, valid & (cols < HEAD_DIM), other=0)
+            if FP8:
+                pool_value = pool_value.to(tl.float32)
+                maximum = tl.max(tl.abs(pool_value), 0)
+                scale = tl.where(maximum > 0, maximum / FP8_E4M3_MAX, 1.0)
+                pool_value = pool_value / scale
+                tl.store(scale_cache + slot // BLOCK_SIZE * SCALE_STRIDE + slot % BLOCK_SIZE, scale, valid)
+            address = cache + slot // BLOCK_SIZE * CACHE_STRIDE + slot % BLOCK_SIZE * CACHE_WIDTH + cols
+            tl.store(address, pool_value, valid & (cols < CACHE_WIDTH))
+            if INT8:
+                scale = tl.load(pooled_scales + pool_row, valid, other=1.0)
+                scale_address = scale_cache + slot // BLOCK_SIZE * SCALE_STRIDE + slot % BLOCK_SIZE
+                tl.store(scale_address, scale, valid)
 
 
 def write_keypool_caches(
-    tail, cache, key, gate, pooled, metadata, tail_metadata, state, scale_cache=None, pooled_scales=None
+    tail,
+    cache,
+    key,
+    gate,
+    pooled,
+    metadata,
+    tail_metadata,
+    state,
+    scale_cache=None,
+    pooled_scales=None,
+    *,
+    hif4_values=None,
+    hif4_scales=None,
 ):
+    """Write the FP32 tail and completed pools in the cache's declared format.
+
+    For a packed HiF4 cache, ``pooled`` remains the BF16 source used by the
+    pooling/normalization path. Its completed rows are replaced at the write
+    boundary by the caller-supplied ``hif4_values`` and ``hif4_scales`` pair;
+    the op never quantizes FP32 tails or queries.
+    """
     inputs = tail_metadata.cann_inputs
     writes = inputs.write_indices
     tail_rows = writes.numel()
     pooled_rows = pooled.shape[0]
     fp8 = cache.dtype == torch.float8_e4m3fn
     int8 = cache.dtype == torch.int8
+    hif4 = cache.dtype == torch.uint8
+    if (hif4_values is None) != (hif4_scales is None):
+        raise ValueError("HiF4 KPool values and scales must be provided together.")
+    if hif4 != (hif4_values is not None):
+        raise ValueError("HiF4 KPool planes are valid only with, and required by, a packed uint8 cache.")
     if int8 != (pooled_scales is not None):
         raise ValueError("INT8 KPool keys and scales must be provided together.")
     if int8 and (
         scale_cache is None or scale_cache.shape != (*cache.shape[:-1], 1) or pooled_scales.shape != (pooled_rows,)
     ):
         raise ValueError("INT8 KPool scales must match physical cache slots and pooled rows.")
+    logical_dim = tail.shape[-1] // 2
+    cache_width = cache.shape[-1]
+    scale_width = indexer_c4.scale_dim(logical_dim, force_hif4=True) if hif4 else 1
+    if hif4:
+        if (
+            cache.ndim != 4
+            or cache.shape[2] != 1
+            or cache_width != logical_dim // 2
+            or logical_dim % indexer_c4.HIF4_BLOCK
+        ):
+            raise ValueError(
+                "HiF4 KPool requires a [blocks, slots, 1, head_dim / 2] byte cache with one head "
+                f"and a logical head dimension divisible by {indexer_c4.HIF4_BLOCK}."
+            )
+        if scale_cache is None or (
+            scale_cache.shape != (*cache.shape[:-1], scale_width) or scale_cache.dtype != torch.float32
+        ):
+            raise ValueError(
+                "HiF4 KPool requires FP32 block scales shaped "
+                f"[cache blocks, slots, heads, head_dim / {indexer_c4.HIF4_BLOCK}]."
+            )
+        if (
+            hif4_values.shape != (pooled_rows, cache_width)
+            or hif4_values.dtype != torch.uint8
+            or hif4_scales.shape != (pooled_rows, scale_width)
+            or hif4_scales.dtype != torch.float32
+        ):
+            raise ValueError("HiF4 KPool planes must match the pooled rows and declared values/scales widths.")
+        if any(t.device != cache.device for t in (hif4_values, hif4_scales, scale_cache)):
+            raise ValueError("HiF4 KPool planes and cache must be on the same device.")
+        if (
+            cache.stride(-1) != 1
+            or (cache.shape[1] > 1 and cache.stride(1) != cache_width)
+            or scale_cache.stride(-1) != 1
+            or (scale_cache.shape[1] > 1 and scale_cache.stride(1) != scale_width)
+            or (pooled_rows > 0 and (hif4_values.stride(-1) != 1 or hif4_scales.stride(-1) != 1))
+        ):
+            raise ValueError(
+                "HiF4 KPool values and scales require contiguous inner dimensions and densely packed cache rows; "
+                "only the outer block and pooled-row strides may include padding."
+            )
     # Each program writes one row: tail rows first, then pooled rows.
     _write_keypool_caches_kernel[(tail_rows + pooled_rows,)](
         tail,
@@ -324,7 +414,7 @@ def write_keypool_caches(
         state,
         metadata.pooled_slot_mapping,
         tail_rows,
-        cache.shape[-1],
+        logical_dim,
         inputs.page_rows,
         tail.shape[0],
         tail.shape[1],
@@ -338,9 +428,16 @@ def write_keypool_caches(
         key is not None,
         fp8,
         int8,
-        triton.next_power_of_2(2 * cache.shape[-1]),
-        key.stride(0) if key is not None else cache.shape[-1],
-        gate.stride(0) if gate is not None else cache.shape[-1],
+        triton.next_power_of_2(tail.shape[-1]),
+        key.stride(0) if key is not None else logical_dim,
+        gate.stride(0) if gate is not None else logical_dim,
+        hif4_values,
+        hif4_scales,
+        hif4,
+        cache_width,
+        scale_width,
+        hif4_values.stride(0) if hif4_values is not None else 0,
+        hif4_scales.stride(0) if hif4_scales is not None else 0,
     )
 
 

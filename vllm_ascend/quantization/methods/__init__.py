@@ -48,6 +48,7 @@ from .kv_cache import AscendFAQuantAttentionMethod
 from .registry import get_scheme_class, register_scheme
 from .w4a4 import (
     AscendW4A4FlatQuantDynamicLinearMethod,
+    AscendW4A4HiF4DynamicFusedMoEMethod,
     AscendW4A4LaosDynamicLinearMethod,
     AscendW4A4MXFP4DynamicFusedMoEMethod,
     AscendW4A4MXFP4DynamicLinearMethod,
@@ -56,6 +57,7 @@ from .w4a4 import (
 from .w4a8 import (
     AscendW4A8DynamicFusedMoEMethod,
     AscendW4A8DynamicLinearMethod,
+    AscendW4A8HIF4MXFP8DynamicLinearMethod,
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicLinearMethod,
@@ -94,8 +96,10 @@ def is_mx_quant_type(instance: Any) -> bool:
         AscendW4A4MXFP4FlatQuantDynamicLinearMethod,
         AscendW4A8MXFPDynamicLinearMethod,
         AscendW4A8MXFPDynamicFusedMoEMethod,
+        AscendW4A8HIF4MXFP8DynamicLinearMethod,
         AscendW4A16MXFP4FusedMoEMethod,
         AscendW4A16MXFP4LinearMethod,
+        AscendW4A4HiF4DynamicFusedMoEMethod,
     )
     return isinstance(instance, MX_QUANT_TYPES)
 
@@ -133,6 +137,7 @@ __all__ = [
     "AscendW8A16FP8FusedMoEMethod",
     "AscendW4A8DynamicFusedMoEMethod",
     "AscendW4A8DynamicLinearMethod",
+    "AscendW4A8HIF4MXFP8DynamicLinearMethod",
     "AscendW4A16FusedMoEMethod",
     "AscendW4A16MXFP4LinearMethod",
     "AscendW4A4FlatQuantDynamicLinearMethod",
@@ -141,6 +146,7 @@ __all__ = [
     "AscendW4A4MXFP4DynamicLinearMethod",
     "AscendW4A4MXFP4DynamicFusedMoEMethod",
     "AscendW4A4MXFP4FlatQuantDynamicLinearMethod",
+    "AscendW4A4HiF4DynamicFusedMoEMethod",
     "AscendW8A8MXFP8DSDynamicLinearMethod",
     "AscendW4A8MXFPDSDynamicFusedMoEMethod",
     "AscendFp8BlockLinearMethod",

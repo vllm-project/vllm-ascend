@@ -567,6 +567,7 @@ class TestGetIndexerKVFormat:
             ("auto", True, "fp8"),
             ("fp8", True, "fp8"),
             ("mxfp4", True, "mxfp4"),
+            ("hif4", True, "hif4"),
         ],
     )
     def test_resolves_auto_to_platform_default_and_keeps_explicit_values(
@@ -594,6 +595,7 @@ class TestGetIndexerKVFormat:
             ("fp8", False),
             ("int8", True),
             ("mxfp4", False),
+            ("hif4", False),
         ],
     )
     def test_rejects_unsupported_dtype_with_actionable_error(
