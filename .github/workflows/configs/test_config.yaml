@@ -104,8 +104,6 @@ skip_tests:
   - tests/e2e/pull_request/one_card/model_runner_v2/test_uva.py
   # Temporarily skipped due to flaky failures, pending investigation
   - tests/e2e/pull_request/two_card/test_qwen3_performance.py
-  # Temporarily skipped: capture/replay metrics unstable
-  - tests/e2e/pull_request/two_card/aclgraph/test_aclgraph_capture_replay.py
   # Temporarily skipped: this test is currently broken
   - tests/e2e/pull_request/four_card/spec_decode/test_mtp_step3p5.py
   # Temporarily skip while A3 NPU startup timeouts are investigated in PR #23118.

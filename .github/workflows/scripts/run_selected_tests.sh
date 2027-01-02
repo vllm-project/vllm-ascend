@@ -575,24 +575,6 @@ run_packed_ops_and_regular() {
 
 if [ "${npu_type}" = "cpu" ]; then
   run_pytest_batch "cpu-ut (${#targets[@]} targets)" "cpu-ut" "${targets[@]}"
-elif [ "${mode}" = "with-device" ]; then
-  aclgraph_capture_replay="tests/e2e/pull_request/two_card/aclgraph/test_aclgraph_capture_replay.py"
-  run_aclgraph_capture_replay=0
-  device_targets=()
-  for target in "${targets[@]}"; do
-    if [ "${target}" = "${aclgraph_capture_replay}" ]; then
-      run_aclgraph_capture_replay=1
-      continue
-    fi
-    device_targets+=("${target}")
-  done
-  if [ "${#device_targets[@]}" -gt 0 ]; then
-    run_packed_ops_and_regular "${device_targets[@]}"
-  fi
-  if [ "${run_aclgraph_capture_replay}" = "1" ]; then
-    pip uninstall -y triton-ascend triton
-    run_pytest_target "${aclgraph_capture_replay}"
-  fi
 else
   run_packed_ops_and_regular "${targets[@]}"
 fi
