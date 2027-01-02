@@ -223,9 +223,8 @@ def test_unmapped_restore_uses_dma_batches_without_waiting(monkeypatch, backgrou
 
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
-    calls = []
+    calls: list[int] = []
     stream = Mock()
-    stream.synchronize.side_effect = lambda: calls.append("wait")
     monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
     descriptors = torch.arange(count, dtype=torch.int64)
 
@@ -251,6 +250,7 @@ def test_unmapped_restore_uses_dma_batches_without_waiting(monkeypatch, backgrou
     worker.shared_host_region = None
     worker._copy_pages([object()])
     assert calls == expected
+    stream.synchronize.assert_not_called()
 
 
 def test_mapped_restore_failure_retains_descriptors_and_prevents_resubmission(monkeypatch):
