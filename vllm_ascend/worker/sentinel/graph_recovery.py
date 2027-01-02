@@ -12,6 +12,7 @@ from vllm_ascend.compilation import acl_graph
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeupManager, HcclSleepWakeupManager
 from vllm_ascend.distributed.parallel_state import get_mc2_group
+from vllm_ascend.utils import vllm_version_is
 
 
 def validate_graph_recovery(worker, dead_dp_ranks) -> None:
@@ -77,18 +78,21 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
         manager = AclGraphSleepWakeupManager(runner.vllm_config, lambda: runner)
         manager.sleep()
         _rebuild_mc2_after_recovery(worker, request_id)
-        _renew_graph_pool(runner)
-        # These are graph-pool output aliases; capture installs fresh outputs.
-        graph_manager.hidden_states = None
-        graph_manager.aux_hidden_states = []
-        graph_manager.intermediate_tensors = None
-        for spec_gm, _, _ in draft_plans:
-            if hasattr(spec_gm, "hidden_states"):
-                spec_gm.hidden_states = None
-            if hasattr(spec_gm, "aux_hidden_states"):
-                spec_gm.aux_hidden_states = []
-            if hasattr(spec_gm, "intermediate_tensors"):
-                spec_gm.intermediate_tensors = None
+        # On main, sleep delegates to runner.release_graphs(), which resets
+        # the global pool and releases the output aliases before recapture.
+        if vllm_version_is("0.36.0"):
+            _renew_graph_pool(runner)
+            # These are graph-pool output aliases; capture installs fresh outputs.
+            graph_manager.hidden_states = None
+            graph_manager.aux_hidden_states = []
+            graph_manager.intermediate_tensors = None
+            for spec_gm, _, _ in draft_plans:
+                if hasattr(spec_gm, "hidden_states"):
+                    spec_gm.hidden_states = None
+                if hasattr(spec_gm, "aux_hidden_states"):
+                    spec_gm.aux_hidden_states = []
+                if hasattr(spec_gm, "intermediate_tensors"):
+                    spec_gm.intermediate_tensors = None
         try:
             _recapture_model(runner)
             torch.npu.synchronize()
@@ -150,12 +154,10 @@ def _iter_speculator_graph_managers(runner):
     if speculator is None:
         return []
     managers = []
-    for attr in (
-        "query_cudagraph_manager",
-        "prefill_cudagraph_manager",
-        "decode_cudagraph_manager",
-        "cudagraph_manager",
-    ):
+    attrs: tuple[str, ...] = ("prefill_cudagraph_manager", "decode_cudagraph_manager", "cudagraph_manager")
+    if vllm_version_is("0.36.0"):
+        attrs = ("query_cudagraph_manager", *attrs)
+    for attr in attrs:
         gm = getattr(speculator, attr, None)
         if gm is not None and gm not in managers:
             managers.append(gm)
