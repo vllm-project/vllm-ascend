@@ -26,6 +26,7 @@ from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
     MultiModuleMTPSpeculator,
 )
 
+from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.compilation.updatable_graph import SharedSource
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
@@ -105,6 +106,7 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
         )
         return draft_vllm_config
 
+    @draft_config_context()
     def load_draft_model(
         self,
         target_model: torch.nn.Module,

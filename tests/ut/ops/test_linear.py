@@ -507,6 +507,20 @@ class TestColumnParallelOpDispatch(unittest.TestCase):
         self.assertIsNone(self._get_column_op("model.vision_model_proj.indexer_proj"))
         self.assertIsNone(self._get_column_op("model.vision_tower_encoder.qkv_proj"))
 
+    def test_draft_context_skips_dense_mlp_column_tp_but_keeps_wo_a(self):
+        with (
+            patch.object(linear_op, "mlp_tp_enable", return_value=True),
+            patch.object(linear_op, "oproj_tp_enable", return_value=True),
+            patch.object(linear_op, "get_mlp_tp_group", return_value=SimpleNamespace(rank_in_group=0, world_size=2)),
+            patch.object(linear_op, "get_otp_group", return_value=SimpleNamespace(rank_in_group=0, world_size=2)),
+        ):
+            self.assertIsInstance(self._get_column_op("model.layers.0.mlp.gate_up_proj"), linear_op.MLPColumnParallelOp)
+            with ascend_config.draft_config_context():
+                self.assertIsNone(self._get_column_op("model.layers.0.mlp.gate_up_proj"))
+                self.assertIsInstance(
+                    self._get_column_op("model.layers.0.self_attn.wo_a"), linear_op.DSV4OProjColumnParallelOp
+                )
+
 
 class TestRowParallelOpDispatch(unittest.TestCase):
     """Tests for _get_row_parallel_op — mtp_block, share_expert."""
@@ -538,6 +552,20 @@ class TestRowParallelOpDispatch(unittest.TestCase):
         """Multimodal encoder variants should not enter the SP row path."""
         self.assertIsNone(self._op("model.multi_modal_projector.down_proj"))
         self.assertIsNone(self._op("model.patch_merge_mlp.out_proj"))
+
+    def test_draft_context_skips_oproj_and_dense_mlp_row_tp_but_keeps_wo_b(self):
+        with (
+            patch.object(linear_op, "mlp_tp_enable", return_value=True),
+            patch.object(linear_op, "oproj_tp_enable", return_value=True),
+            patch.object(linear_op, "get_mlp_tp_group", return_value=SimpleNamespace(rank_in_group=0, world_size=2)),
+            patch.object(linear_op, "get_otp_group", return_value=SimpleNamespace(rank_in_group=0, world_size=2)),
+        ):
+            self.assertIsInstance(self._op("model.layers.0.self_attn.o_proj"), linear_op.OProjRowParallelOp)
+            self.assertIsInstance(self._op("model.layers.0.mlp.down_proj"), linear_op.MLPRowParallelOp)
+            with ascend_config.draft_config_context():
+                self.assertIsNone(self._op("model.layers.0.self_attn.o_proj"))
+                self.assertIsNone(self._op("model.layers.0.mlp.down_proj"))
+                self.assertIsInstance(self._op("model.layers.0.self_attn.wo_b"), linear_op.DSV4OProjRowParallelOp)
 
 
 class TestGetParallelOpShareExpert(unittest.TestCase):

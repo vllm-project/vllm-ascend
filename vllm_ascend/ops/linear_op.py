@@ -53,6 +53,7 @@ from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter
 
+from vllm_ascend.ascend_config import is_draft_config_context
 from vllm_ascend.distributed.parallel_state import (
     get_mlp_tp_group,
     get_otp_group,
@@ -479,7 +480,7 @@ def _is_shared_expert_layer(prefix: str) -> bool:
 def _get_column_parallel_op(prefix, layer) -> MLPColumnParallelOp | DSV4OProjColumnParallelOp | None:
     if "wo_a" in prefix and oproj_tp_enable():
         return DSV4OProjColumnParallelOp(layer)
-    if "gate_up_proj" in prefix and mlp_tp_enable() and not is_moe_layer(prefix):
+    if "gate_up_proj" in prefix and mlp_tp_enable() and not is_moe_layer(prefix) and not is_draft_config_context():
         return MLPColumnParallelOp(layer)
     return None
 
@@ -487,9 +488,9 @@ def _get_column_parallel_op(prefix, layer) -> MLPColumnParallelOp | DSV4OProjCol
 def _get_row_parallel_op(prefix, layer) -> MLPRowParallelOp | OProjRowParallelOp | DSV4OProjRowParallelOp | None:
     if "wo_b" in prefix and oproj_tp_enable():
         return DSV4OProjRowParallelOp(layer)
-    if "down_proj" in prefix and mlp_tp_enable() and not is_moe_layer(prefix):
+    if "down_proj" in prefix and mlp_tp_enable() and not is_moe_layer(prefix) and not is_draft_config_context():
         return MLPRowParallelOp(layer)
-    if "o_proj" in prefix and oproj_tp_enable():
+    if "o_proj" in prefix and oproj_tp_enable() and not is_draft_config_context():
         return OProjRowParallelOp(layer)
     return None
 

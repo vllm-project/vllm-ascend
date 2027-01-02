@@ -10,6 +10,7 @@ import torch
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator import StandaloneARSpeculator
 
+from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
@@ -21,6 +22,14 @@ class AscendStandaloneARSpeculator(StandaloneARSpeculator):
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
         return False
+
+    @draft_config_context()
+    def load_draft_model(
+        self,
+        target_model: torch.nn.Module,
+        target_attn_layer_names: set[str],
+    ) -> torch.nn.Module:
+        return super().load_draft_model(target_model, target_attn_layer_names)
 
     def _build_attn_metadata(
         self,

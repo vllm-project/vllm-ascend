@@ -41,6 +41,7 @@ from vllm_ascend._310p.worker.v2.spec_utils import (
     set_draft_step_host,
     update_draft_inputs_cpu,
 )
+from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.worker.v2.spec_decode.mtp import get_mtp_draft_parallel_config
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
@@ -80,6 +81,7 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             )
         return draft_vllm_config
 
+    @draft_config_context()
     def load_draft_model(
         self,
         target_model: nn.Module,
