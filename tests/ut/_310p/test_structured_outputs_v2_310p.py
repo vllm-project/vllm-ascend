@@ -52,6 +52,7 @@ def test_rejection_stops_at_first_grammar_invalid_draft():
         apply_sampling_params=lambda logits, *args, **kwargs: logits,
         _batch_max_num_logprobs=lambda _: None,
         _temperature_np=np.array([0.0]),
+        _use_min_tokens=np.array([False]),
     )
     input_ids = torch.ones(num_drafts + 1, dtype=torch.int32)
     indices = torch.arange(num_drafts + 1)

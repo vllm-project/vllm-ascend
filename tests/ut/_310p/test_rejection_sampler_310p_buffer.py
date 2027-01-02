@@ -82,6 +82,7 @@ def test_temperature_step_copies_into_preallocated_buffers(sampler_310v2):
     rs.sampler = SimpleNamespace(
         apply_sampling_params=lambda *args, **kwargs: logits,
         _temperature_np=np.array([1.0]),
+        _use_min_tokens=np.array([False]),
         _source_generators={},
     )
 
