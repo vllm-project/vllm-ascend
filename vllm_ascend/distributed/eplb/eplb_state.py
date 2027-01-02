@@ -32,6 +32,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip
+from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from vllm_ascend import ascend_config
@@ -56,6 +57,15 @@ EXPERT_MAPPING_EP_SIZE: ContextVar[int] = ContextVar("vllm_ascend_expert_mapping
 # mask per micro-batch. Read directly rather than through _EXTRA_CTX: the
 # proxy cannot create the list atomically, which DBO needs.
 _ALLGATHER_SOURCE_MASK_SLOTS = "eplb_allgather_source_mask_slots"
+
+
+def _is_host_pin_allocation_error(error: RuntimeError | MemoryError) -> bool:
+    """Only fall back for host allocation failures, not unrelated device errors."""
+    if isinstance(error, (MemoryError, torch.OutOfMemoryError)):
+        return True
+    # Some CANN versions report ACL_ERROR_RT_MEMORY_ALLOCATION as a plain RuntimeError.
+    message = str(error).lower()
+    return "207001" in message or "out of memory" in message or "cannot allocate memory" in message
 
 
 def _upstream_from_mapping_accepts_valid_expert_count() -> bool:
@@ -495,11 +505,14 @@ class AscendEplbState(_eplb_state.EplbState):
                 count = int((local_load > 0).sum().item())
             return (float(count), count) if count > 0 else None
         eplb_group = get_eplb_group()
-        group = (
-            eplb_group.cpu_group
-            if local_load.is_cpu and getattr(eplb_group, "cpu_group", None) is not None
-            else eplb_group.device_group
-        )
+        cpu_group = getattr(eplb_group, "cpu_group", None)
+        if cpu_group is not None:
+            if not local_load.is_cpu:
+                with gpu_sync_allowed():
+                    local_load = local_load.cpu()
+            group = cpu_group
+        else:
+            group = eplb_group.device_group
         max_load, sum_load = local_load.clone(), local_load.clone()
         all_reduce(max_load, op=ReduceOp.MAX, group=group)
         all_reduce(sum_load, op=ReduceOp.SUM, group=group)
@@ -610,7 +623,112 @@ class AscendEplbState(_eplb_state.EplbState):
                 self._hixl_session.check_usable()
             super().start_async_loop(*args, **kwargs)
 
+    @staticmethod
+    def _ensure_local_stats_double_buffers(model_state: Any) -> None:
+        """Initialize static-address double-buffer slots for non-blocking D2H snapshots."""
+        if not hasattr(model_state, "_local_stats_active_slot"):
+            model_state._local_stats_active_slot = 0
+        if not hasattr(model_state, "_local_logical_device_bufs"):
+            model_state._local_logical_device_bufs = [None, None]
+        if not hasattr(model_state, "_local_logical_pinned_bufs"):
+            model_state._local_logical_pinned_bufs = [None, None]
+        if not hasattr(model_state, "_pending_cpu_reduce_required"):
+            model_state._pending_cpu_reduce_required = False
+        if not hasattr(model_state, "_pending_cpu_reduce_event"):
+            model_state._pending_cpu_reduce_event = None
+
+    def _get_stats_stream(self, device: torch.device | None = None) -> Any | None:
+        """Lazily allocate a dedicated NPU stream for non-blocking D2H stats copies."""
+        dev = device if device is not None else getattr(self, "device", None)
+        if dev is None or dev.type != "npu" or not hasattr(torch, "npu"):
+            return None
+        stream = getattr(self, "_eplb_stats_stream", None)
+        if stream is None:
+            stream = torch.npu.Stream(device=dev)
+            self._eplb_stats_stream = stream
+        return stream
+
+    def _snapshot_to_pinned_double_buffer(
+        self,
+        model_state: Any,
+        tensor: torch.Tensor,
+    ) -> tuple[torch.Tensor, Any | None]:
+        """Copy local window stats into alternating static-address pinned host buffers.
+
+        Returns ``(host_tensor, d2h_done_event)`` without blocking foreground compute
+        when pinned host memory is available.
+        """
+        self._ensure_local_stats_double_buffers(model_state)
+        slot = int(model_state._local_stats_active_slot) & 1
+        model_state._local_stats_active_slot = slot ^ 1
+
+        dev_bufs = model_state._local_logical_device_bufs
+        pin_bufs = model_state._local_logical_pinned_bufs
+        dev_buf = dev_bufs[slot]
+        if (
+            dev_buf is None
+            or dev_buf.shape != tensor.shape
+            or dev_buf.dtype != tensor.dtype
+            or dev_buf.device != tensor.device
+        ):
+            dev_buf = torch.empty_like(tensor)
+            dev_bufs[slot] = dev_buf
+        dev_buf.copy_(tensor, non_blocking=(tensor.device.type != "cpu"))
+
+        use_pinned = bool(
+            PIN_MEMORY and tensor.device.type == "npu" and not getattr(model_state, "_local_logical_pin_oom", False)
+        )
+        pin_buf = pin_bufs[slot]
+        if (
+            pin_buf is None
+            or pin_buf.shape != tensor.shape
+            or pin_buf.dtype != tensor.dtype
+            or (use_pinned and not pin_buf.is_pinned())
+        ):
+            try:
+                pin_buf = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=use_pinned)
+            except (RuntimeError, MemoryError) as exc:
+                if not use_pinned or not _is_host_pin_allocation_error(exc):
+                    raise
+                model_state._local_logical_pin_oom = True
+                logger.warning(
+                    "EPLB stats D2H staging failed to pin %s (%s); falling back to unpinned host buffer.",
+                    tuple(tensor.shape),
+                    exc,
+                )
+                pin_buf = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=False)
+            pin_bufs[slot] = pin_buf
+
+        if tensor.device.type == "npu" and hasattr(torch, "npu"):
+            if pin_buf.is_pinned():
+                stats_stream = self._get_stats_stream(tensor.device)
+                compute_ev = torch.npu.Event(enable_timing=False)
+                compute_ev.record(torch.npu.current_stream())
+                if stats_stream is not None:
+                    stats_stream.wait_event(compute_ev)
+                    with torch.npu.stream(stats_stream):
+                        pin_buf.copy_(dev_buf, non_blocking=True)
+                    d2h_ev = torch.npu.Event(enable_timing=False)
+                    d2h_ev.record(stats_stream)
+                    return pin_buf, d2h_ev
+                pin_buf.copy_(dev_buf, non_blocking=True)
+                d2h_ev = torch.npu.Event(enable_timing=False)
+                d2h_ev.record(torch.npu.current_stream())
+                return pin_buf, d2h_ev
+            with gpu_sync_allowed():
+                pin_buf.copy_(dev_buf, non_blocking=False)
+            return pin_buf, None
+
+        if tensor.device.type != "cpu":
+            with gpu_sync_allowed():
+                pin_buf.copy_(dev_buf, non_blocking=False)
+            return pin_buf, None
+
+        pin_buf.copy_(dev_buf)
+        return pin_buf, None
+
     def _initialize_load_stats_state(self, model_state: Any) -> None:
+        self._ensure_local_stats_double_buffers(model_state)
         model_state._last_committed_mean_ratios = np.full(
             model_state.model.num_moe_layers,
             np.nan,
@@ -797,8 +915,18 @@ class AscendEplbState(_eplb_state.EplbState):
 
     def collect_global_load_stats(
         self,
+        *,
+        defer_cpu_reduce: bool = False,
     ) -> dict[str, PreparedLoadStats] | None:
-        """Prepare and reduce policy statistics on a shared time axis."""
+        """Prepare and reduce policy statistics on a shared time axis.
+
+        When ``cpu_group`` is available on the EPLB group, local binned counts are
+        staged to host memory and reduced over CPU Gloo instead of issuing a
+        foreground device ``all_reduce``. With ``defer_cpu_reduce=True``, only the
+        non-blocking D2H snapshot is launched here and the background async worker
+        waits on the D2H event and runs the CPU Gloo reduction off the foreground
+        inference stream.
+        """
         prepare_load_stats = getattr(self.policy, "prepare_local_load_stats", None)
         if prepare_load_stats is None:
             raise TypeError("The selected EPLB policy does not prepare load statistics")
@@ -826,6 +954,49 @@ class AscendEplbState(_eplb_state.EplbState):
             physical_stats = prepare_load_stats(physical_samples)
             local_stats[model_key] = self._map_physical_stats_to_logical(model_state, physical_stats)
 
+        cpu_group = getattr(group, "cpu_group", None)
+        if cpu_group is not None:
+            if defer_cpu_reduce:
+                out_stats: dict[str, PreparedLoadStats] = {}
+                for model_key, stats in local_stats.items():
+                    ms = self.model_states[model_key]
+                    pinned_local, d2h_ev = self._snapshot_to_pinned_double_buffer(ms, stats.values)
+                    ms._pending_cpu_reduce_required = True
+                    ms._pending_cpu_reduce_event = d2h_ev
+                    out_stats[model_key] = PreparedLoadStats(pinned_local, stats.sample_counts)
+                return out_stats
+
+            staged_entries: list[tuple[str, PreparedLoadStats, torch.Tensor]] = []
+            for model_key, stats in local_stats.items():
+                ms = self.model_states[model_key]
+                pinned_local, d2h_ev = self._snapshot_to_pinned_double_buffer(ms, stats.values)
+                if d2h_ev is not None:
+                    with gpu_sync_allowed():
+                        d2h_ev.synchronize()
+                ms._pending_cpu_reduce_required = False
+                ms._pending_cpu_reduce_event = None
+                staged_entries.append((model_key, stats, pinned_local))
+            if len(staged_entries) == 1:
+                model_key, stats, pinned_local = staged_entries[0]
+                reduced_cpu = pinned_local.clone()
+                all_reduce(reduced_cpu, group=cpu_group)
+                return {model_key: PreparedLoadStats(reduced_cpu, stats.sample_counts)}
+            flat_cpu = [p.reshape(-1) for _, _, p in staged_entries]
+            sizes = [values.numel() for values in flat_cpu]
+            reduced_cpu = torch.cat(flat_cpu)
+            all_reduce(reduced_cpu, group=cpu_group)
+            split_values = reduced_cpu.split(sizes)
+            return {
+                model_key: PreparedLoadStats(
+                    split_values[index].reshape(stats.values.shape),
+                    stats.sample_counts,
+                )
+                for index, (model_key, stats, _) in enumerate(staged_entries)
+            }
+
+        for ms in self.model_states.values():
+            ms._pending_cpu_reduce_required = False
+            ms._pending_cpu_reduce_event = None
         flat_values = [stats.values.reshape(-1, stats.values.shape[-1]) for stats in local_stats.values()]
         row_counts = [values.shape[0] for values in flat_values]
         reduced = torch.cat(flat_values)
@@ -907,7 +1078,7 @@ class AscendEplbState(_eplb_state.EplbState):
 
         if use_custom_async_stats:
             self._last_included_load_steps = None
-            global_load_stats = self.collect_global_load_stats()
+            global_load_stats = self.collect_global_load_stats(defer_cpu_reduce=True)
             if global_load_stats is not None:
                 if getattr(self, "_exporter", None) is not None:
                     self._maybe_evaluate_and_export_placement(included_steps=self._last_included_load_steps)

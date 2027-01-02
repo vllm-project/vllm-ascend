@@ -501,11 +501,34 @@ def _wrap_async_rebalance(original_rebalance):
             target = original_rebalance(*bound.args, **bound.kwargs)
         else:
             stream = bound.arguments[stream_parameter]
-            with stream if stream is not None else nullcontext():
+            if getattr(model_state, "_pending_cpu_reduce_required", False):
+                d2h_event = getattr(model_state, "_pending_cpu_reduce_event", None)
+                try:
+                    if d2h_event is not None:
+                        with gpu_sync_allowed():
+                            d2h_event.synchronize()
+                    eplb_cpu_group = _async_worker.get_eplb_group().cpu_group
+                    reduced_cpu = (
+                        prepared_stats.values.clone()
+                        if prepared_stats.values.device.type == "cpu"
+                        else prepared_stats.values.cpu()
+                    )
+                    torch.distributed.all_reduce(reduced_cpu, group=eplb_cpu_group)
+                finally:
+                    model_state._pending_cpu_reduce_required = False
+                    model_state._pending_cpu_reduce_event = None
+                cpu_stats = PreparedLoadStats(reduced_cpu, prepared_stats.sample_counts)
+            elif prepared_stats.values.device.type == "cpu":
                 cpu_stats = PreparedLoadStats(
-                    prepared_stats.values.cpu(),
+                    prepared_stats.values,
                     prepared_stats.sample_counts,
                 )
+            else:
+                with stream if stream is not None else nullcontext():
+                    cpu_stats = PreparedLoadStats(
+                        prepared_stats.values.cpu(),
+                        prepared_stats.sample_counts,
+                    )
             current_mapping = bound.arguments["physical_to_logical_map_cpu"]
             rank_node_ids = eplb_state.get_rank_node_ids()
             target = eplb_state.policy.rebalance_experts(
