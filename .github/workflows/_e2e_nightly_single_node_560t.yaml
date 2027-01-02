@@ -238,7 +238,7 @@ jobs:
         if: ${{ inputs.request_id != '' }}
         run: |
           pip uninstall -y vllm-ascend || true
-          cp -r /vllm-workspace/vllm-ascend/benchmark /tmp/aisbench-backup || true
+          cp -R /vllm-workspace/vllm-ascend/benchmark /tmp/aisbench-backup || true
           rm -rf  /vllm-workspace/vllm-ascend
 
       - name: Checkout vllm-project/vllm-ascend repo
@@ -302,7 +302,7 @@ jobs:
         if: ${{ inputs.request_id != '' }}
         shell: bash -l {0}
         run: |
-          cp -r /tmp/aisbench-backup /vllm-workspace/vllm-ascend/benchmark
+          cp -R /tmp/aisbench-backup /vllm-workspace/vllm-ascend/benchmark
           cd /vllm-workspace/vllm-ascend/benchmark
           pip install pytest asyncio pytest-asyncio
           pip install -e . -r requirements/api.txt -r requirements/extra.txt -r requirements/response_anomaly.txt

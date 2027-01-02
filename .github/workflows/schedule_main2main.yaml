@@ -98,7 +98,7 @@ jobs:
         id: source
         run: |
           set -eu
-          if [ -n "$TARGET_COMMIT" ] && ! echo "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
+          if [ -n "$TARGET_COMMIT" ] && ! grep -Eq '^[0-9a-f]{40}$' <<< "$TARGET_COMMIT"; then
             echo "::error::Invalid target_commit format: $TARGET_COMMIT"
             exit 1
           fi
@@ -296,7 +296,7 @@ jobs:
           echo "vllm-upstream/" >> .git/info/exclude
           TARGET="${TARGET_COMMIT}"
           if [ -n "${TARGET}" ]; then
-            if ! echo "${TARGET}" | grep -Eq '^[0-9a-f]{40}$'; then
+            if ! grep -Eq '^[0-9a-f]{40}$' <<< "${TARGET}"; then
               echo "::error::Invalid target_commit format: ${TARGET}"
               exit 1
             fi

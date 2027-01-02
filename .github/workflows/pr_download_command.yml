@@ -127,11 +127,11 @@ jobs:
             # a conservative charset without '..' is accepted.
             bad=$(printf '%s\n' "${ids}" \
               | grep -Ev '^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._/-]*$' || true)
-            if [ -n "${bad}" ] || printf '%s\n' "${ids}" | grep -q '\.\.'; then
+            if [ -n "${bad}" ] || grep -q '\.\.' <<< "${ids}"; then
               echo "::error::invalid id(s): expected ModelScope ids such as 'DeepSeek-ai/DeepSeek-OCR', got:"
               printf '  %s\n' "${bad:-${ids}}"
               # Hint when the value is a path instead of an id.
-              if printf '%s\n' "${ids}" | grep -qE '^(/|[A-Za-z]:)'; then
+              if grep -qE '^(/|[A-Za-z]:)' <<< "${ids}"; then
                 echo "::notice::'models' and 'datasets' take ModelScope ids, not a filesystem path: the job runs on a CI runner and cannot read a file from your machine. The JSON list is only read by the /download path."
               fi
               exit 1
