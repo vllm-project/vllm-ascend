@@ -1,0 +1,1055 @@
+--- a/csrc/apis/runtime.hpp
++++ b/csrc/apis/runtime.hpp
+@@ -62,8 +62,8 @@
+     });
+
+     m.def("npu_sleep", [](const int64_t& sleep_cycles, const uint32_t& marker) -> void {
+-        const auto name = marker == 0 ? "sleep" : std::format("sleep_marker_{}", marker);
+-        const auto code = std::format(R"(
++        const auto name = marker == 0 ? "sleep" : fmt::format("sleep_marker_{}", marker);
++        const auto code = fmt::format(R"(
+ #include <deep_gemm/sleep.hpp>
+
+ static void __instantiate() {{
+--- a/csrc/experimental/v41f_qkv_lora.hpp
++++ b/csrc/experimental/v41f_qkv_lora.hpp
+@@ -56,7 +56,7 @@
+
+     // Instantiate, compile and launch the fused kernel
+     const uint32_t block_m = std::min<int64_t>(aligned(m, FRAC_MN), 256);
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/experimental/v41f_qkv_lora.hpp>
+
+ using namespace deep_gemm::experimental;
+--- a/csrc/experimental/v41f_wv_o_proj.hpp
++++ b/csrc/experimental/v41f_wv_o_proj.hpp
+@@ -42,7 +42,7 @@
+
+     // Instantiate, compile and launch the fused kernel
+     const uint32_t block_m = std::min<int64_t>(aligned(m, FRAC_MN), 256);
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/experimental/v41f_wv_o_proj.hpp>
+
+ using namespace deep_gemm::experimental;
+--- a/csrc/jit_kernels/bf16_gemm.hpp
++++ b/csrc/jit_kernels/bf16_gemm.hpp
+@@ -15,7 +15,7 @@
+ // and grouping. D = A @ B^T (NT); D += A@B^T when desc.acc.
+ static void launch_bf16_gemm(const GemmDesc& desc) {
+     auto config = select_gemm_config(desc);
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/bf16_gemm.hpp>
+
+ namespace deep_gemm {{
+--- a/csrc/jit_kernels/fp8_dequant_gemm.hpp
++++ b/csrc/jit_kernels/fp8_dequant_gemm.hpp
+@@ -27,7 +27,7 @@
+     GemmArgs args{.desc = desc, .config = config};
+     const auto& c = args.config;
+     const auto& d = args.desc;
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/fp8_dequant_gemm.hpp>
+
+ using namespace deep_gemm;
+--- a/csrc/jit_kernels/fp8_gemm.hpp
++++ b/csrc/jit_kernels/fp8_gemm.hpp
+@@ -10,7 +10,7 @@
+ // desc.gemm_type, built via get_gemm_desc()). gm_ptr handles carry the strides.
+ static void launch_fp8_gemm(const GemmDesc& desc) {
+     const auto config = select_gemm_config(desc);
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/fp8_gemm.hpp>
+
+ using namespace deep_gemm;
+@@ -82,7 +82,7 @@
+ // fp8_gemm_impl but instantiated with ab_dtype_t = float4_e2m1x2_t.
+ static void launch_fp4_gemm(const GemmDesc& desc) {
+     const auto config = select_gemm_config(desc);
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/fp8_gemm.hpp>
+
+ using namespace deep_gemm;
+--- a/csrc/jit_kernels/gemm_config.hpp
++++ b/csrc/jit_kernels/gemm_config.hpp
+@@ -128,41 +128,41 @@
+
+ } // namespace deep_gemm
+
+-namespace std {
++namespace fmt { using std::string_view; using std::is_enum_v; using std::decay_t;
+
+ template <> struct formatter<deep_jit::ascend::LaunchOptions> : formatter<string_view> {
+     static auto format(const deep_jit::ascend::LaunchOptions& value, format_context& context)  {
+-        auto out = std::format_to(context.out(), "LaunchOptions(num_blocks={}",
++        auto out = fmt::format_to(context.out(), "LaunchOptions(num_blocks={}",
+                                   value.num_blocks ? std::to_string(*value.num_blocks) : "unset");
+         if (value.num_ubuf_bytes)
+-            out = std::format_to(out, ", num_ubuf_bytes={}", *value.num_ubuf_bytes);
++            out = fmt::format_to(out, ", num_ubuf_bytes={}", *value.num_ubuf_bytes);
+         if (value.num_launch_timeout_secs)
+-            out = std::format_to(out, ", num_launch_timeout_secs={}", *value.num_launch_timeout_secs);
+-        return std::format_to(out, ")");
++            out = fmt::format_to(out, ", num_launch_timeout_secs={}", *value.num_launch_timeout_secs);
++        return fmt::format_to(out, ")");
+     }
+ };
+
+ template <> struct formatter<deep_gemm::GemmDesc> : formatter<string_view> {
+     static auto format(deep_gemm::GemmDesc v, format_context& context)  {
+-        std::format_to(context.out(),
++        fmt::format_to(context.out(),
+                        "GemmDesc(m={}, n={}, k={}, cd_dtype={}, major_a={}, major_b={}, acc={}, "
+                        "epilogue_type={}, compiled_dims='{}', gemm_type={}",
+                        v.m, v.n, v.k, deep_gemm::GemmDesc::dtype_to_kernel_type(v.cd_dtype), v.major_a, v.major_b,
+                        v.acc, v.epilogue_class->get_epilogue_operator_type(), v.compiled_dims, v.gemm_type);
+         if (is_m_grouped(v.gemm_type))
+-            std::format_to(context.out(), ", num_groups={}, expected_m={}", v.num_groups, v.expected_m);
++            fmt::format_to(context.out(), ", num_groups={}, expected_m={}", v.num_groups, v.expected_m);
+         if (is_k_grouped(v.gemm_type))
+-            std::format_to(context.out(), ", num_groups={}, expected_k={}", v.num_groups, v.expected_k);
++            fmt::format_to(context.out(), ", num_groups={}, expected_k={}", v.num_groups, v.expected_k);
+         if (is_batched(v.gemm_type))
+-            std::format_to(context.out(), ", batch={}", v.num_groups);
+-        std::format_to(context.out(), ")");
++            fmt::format_to(context.out(), ", batch={}", v.num_groups);
++        fmt::format_to(context.out(), ")");
+         return context.out();
+     }
+ };
+
+ template <> struct formatter<deep_gemm::GemmConfig> : formatter<string_view> {
+     static auto format(deep_gemm::GemmConfig v, format_context& context)  {
+-        return std::format_to(context.out(),
++        return fmt::format_to(context.out(),
+                               "GemmConfig(block={}x{}x{}, mad={}x{}x{}, l1_stages={}, l0_stages={}, "
+                               "epi_stages={}, l1_sf_stages={}, sf_k_blocks={}, l2_ctrl={}/{}/{}, direct_store={}, resident={}/{}/{}, dual_aiv_dequant={}, launch_options={})",
+                               v.block_m, v.block_n, v.block_k, v.mad_m, v.mad_n, v.mad_k, v.num_l1_stages,
+--- a/csrc/jit_kernels/heuristics.hpp
++++ b/csrc/jit_kernels/heuristics.hpp
+@@ -772,7 +772,7 @@
+
+     if (deep_jit::get_env<int>("DG_JIT_DEBUG") || deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
+         static std::unordered_set<std::string> printed;
+-        const auto line = std::format("{} {}", d, config);
++        const auto line = fmt::format("{} {}", d, config);
+         if (printed.insert(line).second) std::puts(line.c_str());
+     }
+     return config;
+--- a/csrc/jit_kernels/mega_mhc.hpp
++++ b/csrc/jit_kernels/mega_mhc.hpp
+@@ -79,7 +79,7 @@
+     // Keep early BF16/SF stores independent of the RMS workspace layout
+     const bool split_norm_quant = y_bf16.has_value() and y_fp8.has_value() and mix_on_tail_aivs;
+     const bool full_m_blocks = shape_m % block_m == 0;
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/mega_mhc.hpp>
+
+ static void __instantiate() {{
+@@ -101,7 +101,7 @@
+     const uintptr_t y_bf16_addr = y_bf16.has_value() ? reinterpret_cast<uintptr_t>(y_bf16->data_ptr()) :
+         reinterpret_cast<uintptr_t>(workspace.data_ptr()) + workspace_layout.num_bytes;
+     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS"))
+-        printf("%s\n", std::format("Mega shifted mHC: M={}, H={}, cores={}, workspace={} bytes",
++        printf("%s\n", fmt::format("Mega shifted mHC: M={}, H={}, cores={}, workspace={} bytes",
+                                    shape_m, shape_h, num_ai_cores, workspace_layout.num_bytes + num_y_bytes).c_str());
+
+     const MixArgs mix_args{
+--- a/csrc/jit_kernels/mega_moe.hpp
++++ b/csrc/jit_kernels/mega_moe.hpp
+@@ -34,12 +34,12 @@
+     } else {
+         // Derive a cross-rank-consistent default from registered capacity.
+         const auto num_expected_m_blocks = num_local_experts *
+-            ceil_div(uint64_t{config.num_max_tokens_per_rank} * config.num_topk,
++            mega_moe::layout::ceil_div(uint64_t{config.num_max_tokens_per_rank} * config.num_topk,
+                      uint64_t{num_local_experts} * mega_moe::layout::BLOCK_M);
+         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
+                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
+     }
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/mega_moe.hpp>
+
+ static void __instantiate() {{
+--- a/csrc/jit_kernels/mqa_logits.hpp
++++ b/csrc/jit_kernels/mqa_logits.hpp
+@@ -33,7 +33,7 @@
+     void* weights, void* logits,
+     void* cu_seq_len_k_start, void* cu_seq_len_k_end
+ ) {
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/mqa_logits.hpp>
+
+ using namespace deep_gemm;
+@@ -103,7 +103,7 @@
+     void* context_lens, void* indices,
+     void* metadata
+ ) {
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/paged_mqa_logits_metadata.hpp>
+
+ using namespace deep_gemm;
+@@ -142,7 +142,7 @@
+     void* context_lens, void* block_table,
+     void* indices, void* metadata
+ ) {
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/mqa_logits.hpp>
+
+ using namespace deep_gemm;
+--- a/csrc/jit_kernels/paged_sparse_mqa_logits.hpp
++++ b/csrc/jit_kernels/paged_sparse_mqa_logits.hpp
+@@ -49,7 +49,7 @@
+     using namespace layout::paged_sparse_mqa_logits;
+     // Prepare and pack one balanced range per AI core in a single launch.
+     const uint32_t num_ranges = 2 * layout.num_ai_cores;
+-    const auto prepare_code = std::format(R"(
++    const auto prepare_code = fmt::format(R"(
+ #include <deep_gemm/paged_sparse_mqa_logits_metadata.hpp>
+ using namespace deep_gemm::paged_sparse_mqa_logits_metadata;
+ static void __instantiate() {{
+@@ -74,7 +74,7 @@
+     void* q, void* sf_q, void* raw_kv, void* weights, void* logits, uint8_t* metadata
+ ) {
+     using namespace layout::paged_sparse_mqa_logits;
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/paged_sparse_mqa_logits.hpp>
+ static void __instantiate() {{
+     auto p = reinterpret_cast<void*>(&deep_gemm::paged_sparse_mqa_logits_impl<{}, {}, {}, {}, {}, {}>);
+--- a/csrc/jit_kernels/sparse_mqa_logits.hpp
++++ b/csrc/jit_kernels/sparse_mqa_logits.hpp
+@@ -49,7 +49,7 @@
+     const uint32_t num_metadata_cores = std::min<uint32_t>(
+         runtime->get_num_sms() * jit->device.get_num_vec_cores_per_ai_core(), num_q_blocks);
+     const uint32_t num_schedule_cores = std::min(num_metadata_cores, ceil_div(num_q_tokens, layout::sparse_mqa_logits::kNumMetadataThreads));
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/sparse_mqa_logits_metadata.hpp>
+ using namespace deep_gemm::sparse_mqa_logits_metadata;
+ static void __instantiate() {{
+@@ -75,7 +75,7 @@
+ ) {
+     const uint32_t num_ai_cores = std::min<uint32_t>(runtime->get_num_sms(), num_q_tokens);
+     DJ_HOST_ASSERT(num_ai_cores > 0);
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/sparse_mqa_logits.hpp>
+ using namespace deep_gemm;
+ static void __instantiate() {{
+--- a/csrc/jit_kernels/transform_sf.hpp
++++ b/csrc/jit_kernels/transform_sf.hpp
+@@ -69,7 +69,7 @@
+     const uint64_t input_stride_bytes = input_stride * (is_float_input ? sizeof(float) : sizeof(int16_t));
+     const auto l2_ctrl_load = deep_jit::get_env("DG_TRANSFORM_SF_LD_CACHE_HINT", input_stride_bytes > 32 ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+     const auto l2_ctrl_store = deep_jit::get_env("DG_TRANSFORM_SF_ST_CACHE_HINT", asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+-    const auto code = std::format(R"(
++    const auto code = fmt::format(R"(
+ #include <deep_gemm/transform_sf.hpp>
+
+ namespace deep_gemm {{
+--- a/csrc/python_api.cpp
++++ b/csrc/python_api.cpp
+@@ -5,16 +5,8 @@
+ #include <deep_jit/python_api.hpp>
+
+ #include "apis/runtime.hpp"
++#include "apis/mega_moe.hpp"
+ #include "apis/gemm.hpp"
+-#include "apis/epilogue_class.hpp"
+-#include "apis/attention.hpp"
+-#include "apis/einsum.hpp"
+-#include "apis/layout.hpp"
+-#include "apis/aclnn.hpp"
+-#include "apis/mega_mhc.hpp"
+-#include "apis/mega_moe.hpp"
+-#include "apis/mega_gate.hpp"
+-#include "apis/experimental.hpp"
+
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Wunused-function"
+@@ -34,17 +26,11 @@
+     m.doc() = "DeepGEMM-Ascend C++ library";
+
+     deep_gemm::config::register_apis(m);
+-    deep_gemm::epilogue_class::register_apis(m);
+-    deep_gemm::gemm_api::register_apis(m);
+-    deep_gemm::attention_api::register_apis(m);
+-    deep_gemm::einsum::register_apis(m);
+-    deep_gemm::layout::register_apis(m);
+-    deep_gemm::aclnn_api::register_apis(m);
+-    deep_gemm::mega_mhc::register_apis(m);
+     deep_gemm::mega_moe::register_apis(m);
+-    deep_gemm::mega_gate::register_apis(m);
++    m.def("shared_nt", [](const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out) {
++        deep_gemm::gemm_api::bf16_gemm_nt(a,b,out,std::nullopt,"nk",std::nullopt,nullptr);
++    });
+     deep_jit::register_python_api(m, deep_gemm::jit);
+
+     // Register experimental kernels
+-    deep_gemm::experimental::register_apis(m);
+ }
+--- a/csrc/utils/format.hpp
++++ b/csrc/utils/format.hpp
+@@ -1,20 +1,20 @@
+ #pragma once
+
+-#include <format>
++#include <fmt/format.h>
+ #include <string_view>
+ #include <type_traits>
+
+ #include <magic_enum/magic_enum.hpp>
+
+-namespace std {
++namespace fmt { using std::string_view; using std::is_enum_v; using std::decay_t;
+
+ template <typename E>
+-    requires is_enum_v<decay_t<E>>
++    requires std::is_enum_v<std::decay_t<E>>
+ struct formatter<E, char> : formatter<string_view, char> {
+     template <typename FormatContext>
+     auto format(E value, FormatContext& context) const {
+-        using D = decay_t<E>;
+-        return std::format_to(
++        using D = std::decay_t<E>;
++        return fmt::format_to(
+             context.out(), "{}::{}", magic_enum::enum_type_name<D>(), magic_enum::enum_name<D>(value));
+     }
+ };
+--- a/csrc/utils/layout.hpp
++++ b/csrc/utils/layout.hpp
+@@ -29,7 +29,7 @@
+     for (const auto stride : t.strides()) {
+         if (result.size() > 1)
+             result += ", ";
+-        result += std::format("{}", stride);
++        result += fmt::format("{}", stride);
+     }
+     return result + ']';
+ }
+--- a/deep_gemm/__init__.py
++++ b/deep_gemm/__init__.py
+@@ -1,167 +1,5 @@
+ __version__ = '0.1.6'
+-
+-import os
+-import torch
+-
+-# Set default environment variables captured when the package was built.
+-try:
+-    from .envs import persistent_envs
+-    for key, value in persistent_envs.items():
+-        if key not in os.environ:
+-            os.environ[key] = value
+-except ImportError:
+-    pass
+-
+-# Ascend toolkit path discovery
+-ASCEND_HOME = os.environ.get('ASCEND_HOME_PATH',
+-    os.environ.get('ASCEND_TOOLKIT_HOME', '/usr/local/Ascend/ascend-toolkit/latest'))
+-
+-
+-def get_library_root_path():
+-    """Get the root path of the deep_gemm package (where include/ lives)."""
+-    return os.path.dirname(os.path.realpath(__file__))
+-
+-
++import os, torch, torch_npu
+ from . import _C
+-from ._C import (
+-    set_num_sms,
+-    get_num_sms,
+-    set_npu_arch,
+-    get_npu_arch,
+-    set_mk_alignment_for_contiguous_layout,
+-    get_mk_alignment_for_contiguous_layout,
+-    get_theoretical_mk_alignment_for_contiguous_layout,
+-    use_deterministic_algorithms,
+-    get_deterministic_algorithms,
+-)
+-
+-# Upstream cuBLASLt API aliases backed by ACLNN
+-from ._C import (
+-    cublaslt_gemm_nt, cublaslt_gemm_nn,
+-    cublaslt_gemm_tn, cublaslt_gemm_tt,
+-)
+-
+-# DeepGEMM Kernels
+-from ._C import (
+-    # FP8 FP4 GEMMs
+-    fp8_fp4_gemm_nt, fp8_fp4_gemm_nn,
+-    fp8_fp4_gemm_tn, fp8_fp4_gemm_tt,
+-    m_grouped_fp8_fp4_gemm_nt_contiguous,
+-    m_grouped_fp8_fp4_gemm_nn_contiguous,
+-    # FP8 GEMMs
+-    fp8_gemm_nt, fp8_gemm_nn,
+-    fp8_gemm_tn, fp8_gemm_tt,
+-    m_grouped_fp8_gemm_nt_contiguous,
+-    m_grouped_fp8_gemm_nn_contiguous,
+-    k_grouped_fp8_gemm_nt_contiguous,
+-    k_grouped_fp8_gemm_tn_contiguous,
+-    # ACLNN reference GEMMs
+-    aclnn_fp8_fp4_gemm_nt, aclnn_fp8_fp4_gemm_nn,
+-    aclnn_fp8_fp4_gemm_tn, aclnn_fp8_fp4_gemm_tt,
+-    aclnn_bf16_gemm_nt, aclnn_bf16_gemm_nn,
+-    aclnn_bf16_gemm_tn, aclnn_bf16_gemm_tt,
+-    # BF16 GEMMs
+-    batched_syrk, batched_symm,
+-    bf16_gemm_nt, bf16_gemm_nn,
+-    bf16_gemm_tn, bf16_gemm_tt,
+-    m_grouped_bf16_gemm_nt_contiguous,
+-    m_grouped_bf16_gemm_nn_contiguous,
+-    k_grouped_bf16_gemm_tn_contiguous,
+-    # Einsum kernels
+-    einsum,
+-    fp8_einsum,
+-    # Mega mHC
+-    mega_mhc,
+-    # Attention kernels
+-    fp8_fp4_mqa_logits,
+-    get_paged_mqa_logits_metadata,
+-    fp8_fp4_paged_mqa_logits,
+-    get_sparse_mqa_logits_metadata,
+-    fp8_fp4_sparse_mqa_logits,
+-    # Mega kernels
+-    bf16_mega_gate,
+-    # Layout kernels
+-    transform_sf_into_required_layout,
+-    transform_k_grouped_sf_into_required_layout,
+-)
+-
+-# Public sparse APIs live in deep_gemm: the non-paged functions are re-exported above.
+-# Paged wrappers below own configuration and FIRST/REUSE state; their underscored _C
+-# bindings are internal and bypass this state management.
+-# The tensor owns mapping, KV split plan, physical blocks and compact KV; prepare scratch is temporary.
+-def get_paged_sparse_mqa_logits_metadata(context_lens, block_table, indices, page_kv,
+-                                         sparse_kv_block_indices, qk_dtype, sparse_block_kv):
+-    """Prepare FIRST/REUSE state for MQA pages stored as [page DATA | page SF].
+-
+-    Use the public deep_gemm entry points for both prepare and logits so that
+-    configuration and FIRST/REUSE state are managed together.
+-
+-    For each query, let B = sparse_block_kv, C = context_lens[q] >= 0 and
+-    capacity = sparse_kv_block_indices.size(1). The first min(capacity, ceil(C / B))
+-    logical block IDs must be unique, strictly increasing and satisfy 0 <= i * B < C.
+-    The remaining entries are unused padding and may repeat.
+-
+-    Queries with the same request ID in indices must be consecutive. Their block-table
+-    rows must agree on referenced logical pages. Every referenced logical page must
+-    fit within its block-table row, and its physical page ID must index the KV cache
+-    passed to the logits call.
+-
+-    The caller must guarantee these data constraints; no device-value validation is
+-    performed. Violations can produce incorrect results or out-of-bounds accesses.
+-    """
+-    metadata = _C._get_paged_sparse_mqa_logits_metadata(
+-        context_lens, block_table, indices, page_kv, sparse_kv_block_indices, qk_dtype, sparse_block_kv)
+-    config = (sparse_kv_block_indices.shape[0], sparse_kv_block_indices.shape[1],
+-              sparse_block_kv, page_kv, get_num_sms(), qk_dtype)
+-    metadata._paged_sparse_mqa_state = (config, True)
+-    return metadata
+-
+-
+-def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, metadata,
+-                                    num_max_sparse_blocks, sparse_block_kv):
+-    """Compute logits using the selected KV snapshot stored in metadata.
+-
+-    The first call caches KV; later calls reuse that snapshot with the current Q and
+-    weights. Regenerate metadata after changing KV contents, even if indices are unchanged.
+-    """
+-    state = getattr(metadata, '_paged_sparse_mqa_state', None)
+-    if state is None:
+-        raise TypeError('metadata must come from get_paged_sparse_mqa_logits_metadata')
+-    config, is_first = state
+-    expected = (q[0].shape[0], num_max_sparse_blocks, sparse_block_kv,
+-                kv_cache.shape[1], get_num_sms(), q[0].dtype)
+-    if config != expected:
+-        raise RuntimeError('metadata does not match the current paged sparse MQA configuration')
+-    dry_run = _C.get_dry_run()
+-    logits = _C._fp8_fp4_paged_sparse_mqa_logits(
+-        q, kv_cache, weights, metadata, is_first, num_max_sparse_blocks, sparse_block_kv)
+-    if is_first and not dry_run:
+-        metadata._paged_sparse_mqa_state = (config, False)
+-    return logits
+-
+-from .mega import (
+-    SymmBuffer,
+-    transform_weights_for_mega_moe,
+-    fp8_fp4_mega_moe,
+-)
+-
+-# Experimental kernels
+-from ._C import experimental
+-
+-# Epilogue classes
+-from ._C import epilogue
+-
+-# Locality domain helpers
+-from . import locality_domain
+-from .locality_domain import (
+-    get_num_locality_domains,
+-    is_localization_available,
+-    localize,
+-    is_localized,
+-    destroy_localizer,
+-)
+-
+-# TileLang kernel implementations
+-from .tilelang_ops import tf32_hc_prenorm_gemm
+-
+-_C.init(__version__, get_library_root_path())
++_C.init("0.1.6+decode28",os.path.dirname(os.path.abspath(__file__)))
++from .mega.inference import SymmBuffer, fp8_fp4_mega_moe, transform_weights_for_mega_moe
+--- a/deep_gemm/include/deep_gemm/common.hpp
++++ b/deep_gemm/include/deep_gemm/common.hpp
+@@ -65,7 +65,7 @@
+ __aicore__ constexpr auto aligned(T1 a, T2 b) -> decltype(a + b) { return (a + b - 1) / b * b; }
+
+ // Ascend 950DT core topology
+-inline constexpr uint32_t kNumAICores = 32;
++inline constexpr uint32_t kNumAICores = 28;
+ inline constexpr uint32_t kNumAIVs = 2 * kNumAICores;
+ inline constexpr uint32_t kNumLocalityDomains = 2;
+ inline constexpr uint32_t kNumAICoresPerDomain = kNumAICores / kNumLocalityDomains;
+--- a/deep_gemm/include/deep_gemm/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/mega_moe.hpp
+@@ -126,7 +126,7 @@
+     constexpr uint32_t kNumInputs = kConfig.num_topk + (kConfig.num_shared_experts > 0);
+     // Extra FP32 OFF output storage in BF16 row units
+     constexpr uint32_t kNumOutputBF16Rows = not kRMSNorm and std::is_same_v<rmsnorm_type, float> ? sizeof(rmsnorm_type) / sizeof(bfloat16_t) : 0;
+-    constexpr uint32_t kNumBF16Rows = kNumInputs + kNumOutputBF16Rows;
++    constexpr uint32_t kNumBF16Rows = kNumInputs + kNumOutputBF16Rows + 1;
+     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+     constexpr uint32_t kReservedBytes = kRMSNorm ? (1 + kFinalCombine) * kConfig.hidden * sizeof(rmsnorm_type) + sizeof(vector_float) : 0;
+     const uint32_t num_available_bytes = addr + kReservedBytes <= end_addr ? end_addr - addr - kReservedBytes : 0;
+@@ -161,7 +161,19 @@
+     const auto combine_input = kWorkspace.combine_input.get_ptr(buffer);
+     auto& stage_idx = state.stage_idx;
+     const auto emit_chunk = [&](uint32_t reduce_stage_idx, uint32_t token_idx, uint32_t channel_base,
+-                                uint32_t num_inputs, uint32_t num_channels) __aicore__ {
++                                uint32_t num_inputs, uint32_t num_channels, uint32_t routes) __aicore__ {
++        static_assert(!kHasSharedExperts && kConfig.num_topk < 32 && !kRMSNorm);
++        auto weights = reinterpret_cast<__ubuf__ float*>(ub_reduce_inputs[reduce_stage_idx].ptr()
++            + (ub_reduce_inputs.shape_m - 1) * num_chunk_channels);
++        auto src_weights = kWorkspace.input.topk_weights.get_ptr(buffer, token_idx * kConfig.num_topk);
++        if (num_inputs == kConfig.num_topk) {
++            copy_gm_to_ub(weights, src_weights, 1, num_inputs, num_inputs * sizeof(float), asc_load_l2_cache_mode::NOTALLOC_KEEP);
++        } else {
++            // Compact weights in precisely the same order as valid rows.
++            for (uint32_t i = 0, j = 0; i < kConfig.num_topk; ++i)
++                if (routes & (1u << i))
++                    copy_gm_to_ub(weights + j++, src_weights + i, 1, 1, sizeof(float), asc_load_l2_cache_mode::NOTALLOC_KEEP);
++        }
+         notify<PIPE_MTE2, PIPE_V>(kReduceFull, reduce_stage_idx);
+         // Accumulate in FP32; keep widening stores separate from unread inputs
+         const auto ub_inputs = ub_reduce_inputs[reduce_stage_idx].ptr();
+@@ -177,7 +189,7 @@
+             if (channel_base == 0)
+                 wait<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
+         }
+-        vf_combine_reduce<kRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
++        vf_combine_reduce<kRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0, weights);
+         const auto output_row = output + static_cast<uint64_t>(token_idx) * kConfig.hidden;
+         if constexpr (kRMSNorm) {
+             notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, reduce_stage_idx);
+@@ -248,7 +260,7 @@
+                     }
+                 }
+                 if (slot.tok != ~0u and slot.pending == 0) {
+-                    emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden);
++                    emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden, slot.valid);
+                     slot.tok = ~0u, -- state.num_remaining_tokens, emitted = true;
+                 }
+             }
+@@ -300,7 +312,7 @@
+                 wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, stage_idx);
+
+             // Pack valid routed inputs, then shared output, preserving accumulation order.
+-            uint32_t num_inputs = 0;
++            uint32_t num_inputs = 0, routes = 0;
+             for (uint32_t topk_slot_idx = 0; topk_slot_idx < kNumInputs; ++ topk_slot_idx) {
+                 if (not all_routes_valid and topk_slot_idx < kConfig.num_topk and asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(
+                         buffer, token_idx * kConfig.num_topk + topk_slot_idx)) == ~uint32_t{0})
+@@ -308,9 +320,10 @@
+                 const auto src = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden + channel_base;
+                 copy_gm_to_ub(ub_reduce_inputs[stage_idx].ptr() + num_inputs * num_channels,
+                               src, 1, num_channels, num_channels * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
++                routes |= 1u << topk_slot_idx;
+                 ++ num_inputs;
+             }
+-            emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels);
++            emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels, routes);
+             stage_idx = (stage_idx + 1) % kNumReduceStages;
+
+             // Save the resume position
+@@ -798,7 +811,7 @@
+
+     notify_intra_block<PIPE_MTE3, 1, kNumEpilogueStages>(kLinear1Empty);
+     notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
+-    notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
++
+     notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+
+     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
+@@ -1006,33 +1019,14 @@
+             const uint32_t stage_idx = epi.m_idx_in_block / STORE_BLOCK_M;
+             const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
+             const uint32_t stage_valid_m = min(STORE_BLOCK_M, epi.valid_m - stage_m_begin);
+-            // Load route weights and wait for FIX
+-            if (not is_shared) {
+-                const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
+-                    buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M + stage_m_begin);
+-                wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+-                copy_gm_to_ub(ub_route_weights.ptr(), route_weights, 1, stage_valid_m,
+-                              stage_valid_m * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+-                notify<PIPE_MTE2, PIPE_V>(kTopkFull);
+-            }
+             wait_intra_block<PIPE_V, 1>(kLinear1Full, stage_idx);
+-            if (not is_shared)
+-                wait<PIPE_MTE2, PIPE_V>(kTopkFull);
+
+             // Apply SwiGLU and quantize one epilogue stage in place
+             const auto ub_input = ub_accum[stage_idx].ptr();
+             const auto ub_output = reinterpret_cast<__ubuf__ float8_e4m3_t*>(ub_input);
+             const auto ub_output_sf_ptr = ub_output_sf[stage_idx].ptr();
+-            if (is_shared) {
+-                vf_swiglu_quant<false, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
+-            } else {
+-                vf_swiglu_quant<true, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, ub_route_weights.ptr(), stage_valid_m, activation_clamp);
+-            }
++            vf_swiglu_quant<false, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
+             epi.m_idx_in_block += stage_valid_m;
+-
+-            // Finish GM stores before FIX reuses this UB stage
+-            if (not is_shared)
+-                notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+             notify<PIPE_V, PIPE_MTE3>(kQuantFull);
+             wait<PIPE_V, PIPE_MTE3>(kQuantFull);
+
+--- a/deep_gemm/include/deep_gemm/simd/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/simd/mega_moe.hpp
+@@ -109,16 +109,20 @@
+             const uint32_t m_offset = pair_idx / kNumPairsPerRow;
+             const uint32_t sf_pair_idx = pair_idx % kNumPairsPerRow;
+             vector_uint32_t bits[2];
++            // Match the BF16 activation intermediate of CANN SwigluGroupQuant.
++            vector_bfloat16_t rounded;
++            asc_float2bfloat16_rn(rounded, value[pair_idx], pair_mask_b32, ASC_POSITION_EVEN);
++            asc_shiftleft_scalar(reinterpret_cast<vector_uint32_t&>(value[pair_idx]),
++                                 reinterpret_cast<vector_uint32_t&>(rounded), 16, pair_mask_b32);
+             asc_abs(reinterpret_cast<vector_float&>(bits[0]), value[pair_idx], pair_mask_b32);
+             asc_reduce_max(bits[1], bits[0], high_group_mask_b32);
+             asc_reduce_max(bits[0], bits[0], group_mask_b32);
+             asc_duplicate(bits[0], bits[0], pair_mask_b32);
+             asc_duplicate(bits[1], bits[1], pair_mask_b32);
+
+-            // Round max(amax, 1e-4) / 448 up to a power of two
++            // Derive the scale from the maximum BF16 exponent.
+             asc_select(bits[0], bits[0], bits[1], group_mask_b32);
+             asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pair_mask_b32);  // FP32 bits of 1e-4
+-            asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);  // Carry when significand > 1.75
+             asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
+             asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
+                            reinterpret_cast<vector_int32_t&>(bits[0]), -0x04000000, pair_mask_b32);  // Subtract 8 from exponent
+@@ -127,6 +131,8 @@
+             asc_sub(inv_scale_bits, inv_scale_bias, bits[0], pair_mask_b32);
+             asc_mul(value[pair_idx], value[pair_idx], reinterpret_cast<vector_float&>(inv_scale_bits), pair_mask_b32);
+
++            asc_min_scalar(value[pair_idx], value[pair_idx], 448.0f, pair_mask_b32);
++            asc_max_scalar(value[pair_idx], value[pair_idx], -448.0f, pair_mask_b32);
+             // Store FP8 and UE8M0 scales
+             vector_fp8_e4m3fn_t value_fp8;
+             asc_float2e4m3_rn_sat(value_fp8, value[pair_idx], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
+@@ -160,7 +166,7 @@
+ // Combine BF16 inputs in their fixed route order; input stride is num_channels
+ template <bool kRMSNorm, typename rmsnorm_type>
+ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
+-                                          uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk) {
++                                          uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk, __ubuf__ float* input_weights) {
+     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+@@ -181,6 +187,7 @@
+         asc_duplicate_scalar(sum0, 0.0f);
+         asc_duplicate_scalar(sum1, 0.0f);
+         auto input_ptr = inputs + channel_idx;
++        auto weight_ptr = input_weights;
+         for (uint32_t input_idx = 0; input_idx < num_inputs; ++ input_idx) {
+             vector_bfloat16_t value;
+             vector_float value0, value1;
+@@ -188,6 +195,10 @@
+
+             // Widen BF16 exactly with zero low bits
+             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
++            vector_float weight;
++            asc_loadalign_brc_postupdate(weight, weight_ptr, 1);
++            asc_mul(value0, value0, weight, mask_b32);
++            asc_mul(value1, value1, weight, mask_b32);
+             asc_add(sum0, sum0, value0, mask_b32);
+             asc_add(sum1, sum1, value1, mask_b32);
+         }
+--- a/deep_gemm/mega/__init__.py
++++ b/deep_gemm/mega/__init__.py
+@@ -1,5 +0,0 @@
+-from .inference import (
+-    SymmBuffer,
+-    transform_weights_for_mega_moe,
+-    fp8_fp4_mega_moe,
+-)
+--- a/setup.py
++++ b/setup.py
+@@ -9,7 +9,7 @@
+ from setuptools import find_packages
+ from setuptools.command.build_py import build_py
+ from torch.utils.cpp_extension import CppExtension, BuildExtension
+-from scripts.generate_pyi import generate_pyi_file
++# Stub generation unused for build_ext
+
+
+ DG_SKIP_BUILD = int(os.getenv('DG_SKIP_BUILD', '0')) == 1
+@@ -34,7 +34,7 @@
+
+ # Compiler flags
+ cxx_flags = [
+-    '-std=c++20', '-O3', '-g1', '-fPIC', '-Wno-psabi', '-Wno-deprecated-declarations',
++    '-std=c++20', '-O1', '-g0', '-DFMT_HEADER_ONLY', '-fPIC', '-Wno-psabi', '-Wno-deprecated-declarations',
+     f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}'
+ ]
+
+--- a/third-party/deep-jit/include/deep_jit/backend/ascend/kernel.hpp
++++ b/third-party/deep-jit/include/deep_jit/backend/ascend/kernel.hpp
+@@ -9,7 +9,7 @@
+ #include <cstring>
+ #include <elf.h>
+ #include <filesystem>
+-#include <format>
++#include <fmt/format.h>
+ #include <fstream>
+ #include <limits>
+ #include <memory>
+@@ -134,7 +134,7 @@
+         const bool debug = env.get<bool>("JIT_DEBUG", false);
+         const bool print_load_time = debug or env.get<bool>("JIT_PRINT_LOAD_TIME", false);
+         if (debug)
+-            std::fputs(std::format("Loading Ascend binary: {}\n", binary_path.string()).c_str(), stdout);
++            std::fputs(fmt::format("Loading Ascend binary: {}\n", binary_path.string()).c_str(), stdout);
+         const auto start_time = std::chrono::steady_clock::now();
+
+         // Load kernel
+@@ -151,7 +151,7 @@
+         // Print and return
+         if (print_load_time) {
+             const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start_time;
+-            std::fputs(std::format("Load time ({}): {:.2f} ms\n", dir.string(), elapsed.count()).c_str(), stdout);
++            std::fputs(fmt::format("Load time ({}): {:.2f} ms\n", dir.string(), elapsed.count()).c_str(), stdout);
+         }
+         return kernel;
+     }
+--- a/third-party/deep-jit/include/deep_jit/backend/cuda/kernel.hpp
++++ b/third-party/deep-jit/include/deep_jit/backend/cuda/kernel.hpp
+@@ -4,7 +4,7 @@
+ #include <chrono>
+ #include <cstdio>
+ #include <filesystem>
+-#include <format>
++#include <fmt/format.h>
+ #include <memory>
+ #include <type_traits>
+
+@@ -58,7 +58,7 @@
+         const bool debug = env.get<bool>("JIT_DEBUG", false);
+         const bool print_load_time = debug or env.get<bool>("JIT_PRINT_LOAD_TIME", false);
+         if (debug)
+-            std::fputs(std::format("Loading CUBIN: {}\n", cubin_path.string()).c_str(), stdout);
++            std::fputs(fmt::format("Loading CUBIN: {}\n", cubin_path.string()).c_str(), stdout);
+         const auto start_time = std::chrono::steady_clock::now();
+
+         // Load kernel
+@@ -83,7 +83,7 @@
+         // Print and return
+         if (print_load_time) {
+             const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start_time;
+-            std::fputs(std::format("Load time ({}): {:.2f} ms\n", dir.string(), elapsed.count()).c_str(), stdout);
++            std::fputs(fmt::format("Load time ({}): {:.2f} ms\n", dir.string(), elapsed.count()).c_str(), stdout);
+         }
+         return std::make_shared<Kernel>(library_handle, kernel_handle);
+     }
+--- a/third-party/deep-jit/include/deep_jit/backend/cuda/options.hpp
++++ b/third-party/deep-jit/include/deep_jit/backend/cuda/options.hpp
+@@ -1,6 +1,6 @@
+ #pragma once
+
+-#include <format>
++#include <fmt/format.h>
+ #include <optional>
+ #include <string>
+ #include <unordered_map>
+@@ -51,7 +51,7 @@
+             .dump_sass = dump_asm or env.get<bool>("JIT_DUMP_SASS", false),
+             .arch = device.get_arch(),
+             .nvcc_flags = std::vector<std::string> {
+-                std::format("-std=c++{}", env.get<int>("JIT_CPP_STANDARD", 20)),
++                fmt::format("-std=c++{}", env.get<int>("JIT_CPP_STANDARD", 20)),
+                 "--compiler-options=-fPIC",
+                 "--compiler-options=-fconcepts",
+                 "--expt-relaxed-constexpr",
+@@ -112,7 +112,7 @@
+
+         // Register optimization level
+         DJ_HOST_ASSERT(ptxas_register_usage_level.has_value(), "PTXAS register usage level must be specified");
+-        flags.emplace_back(std::format("--ptxas-options=--register-usage-level={}", *ptxas_register_usage_level));
++        flags.emplace_back(fmt::format("--ptxas-options=--register-usage-level={}", *ptxas_register_usage_level));
+
+         // Error on register spills
+         if (check_no_spills.value_or(false))
+--- a/third-party/deep-jit/include/deep_jit/cache/disk.hpp
++++ b/third-party/deep-jit/include/deep_jit/cache/disk.hpp
+@@ -2,7 +2,7 @@
+
+ #include <algorithm>
+ #include <filesystem>
+-#include <format>
++#include <fmt/format.h>
+ #include <string>
+ #include <string_view>
+ #include <system_error>
+@@ -128,7 +128,7 @@
+                        "cache tag must contain only letters, digits, or underscores: {}", tag);
+
+         // Check all cache dirs
+-        const auto entry_name = std::format("{}.{}", tag, digest);
++        const auto entry_name = fmt::format("{}.{}", tag, digest);
+         for (const auto& dir: paths) {
+             const auto path = dir / "cache" / entry_name;
+             if (std::filesystem::exists(path / kCommitFileName)) {
+--- a/third-party/deep-jit/include/deep_jit/utils/exception.hpp
++++ b/third-party/deep-jit/include/deep_jit/utils/exception.hpp
+@@ -1,6 +1,5 @@
+ #pragma once
+
+-#include <elfutils/libdwfl.h>
+
+ #include <array>
+ #include <cstdint>
+@@ -9,7 +8,7 @@
+ #include <dlfcn.h>
+ #include <exception>
+ #include <execinfo.h>
+-#include <format>
++#include <fmt/format.h>
+ #include <mutex>
+ #include <string>
+ #include <string_view>
+@@ -19,143 +18,7 @@
+
+ namespace detail {
+
+-struct DwflApi {
+-    struct FrameInfo {
+-        const char* function = nullptr;
+-        std::string file_line = "??:0";
+-    };
+-
+-    void* handle = nullptr;
+-    decltype(&::dwfl_begin) dwfl_begin = nullptr;
+-    decltype(&::dwfl_linux_proc_report) dwfl_linux_proc_report = nullptr;
+-    decltype(&::dwfl_report_end) dwfl_report_end = nullptr;
+-    decltype(&::dwfl_addrmodule) dwfl_addrmodule = nullptr;
+-    decltype(&::dwfl_module_addrname) dwfl_module_addrname = nullptr;
+-    decltype(&::dwfl_module_getsrc) dwfl_module_getsrc = nullptr;
+-    decltype(&::dwfl_lineinfo) dwfl_lineinfo = nullptr;
+-    decltype(&::dwfl_linux_proc_find_elf) dwfl_linux_proc_find_elf = nullptr;
+-
+-    Dwfl_Callbacks callbacks = {};
+-    Dwfl* dwfl = nullptr;
+-
+-    DwflApi() {
+-        handle = ::dlopen("libdw.so.1", RTLD_LAZY | RTLD_LOCAL);
+-        if (handle == nullptr) return;
+-
+-#define DJ_LOAD_DWFL_FUNCTION(name) \
+-        name = reinterpret_cast<decltype(name)>(::dlsym(handle, #name))
+-
+-        DJ_LOAD_DWFL_FUNCTION(dwfl_begin);
+-        DJ_LOAD_DWFL_FUNCTION(dwfl_linux_proc_report);
+-        DJ_LOAD_DWFL_FUNCTION(dwfl_report_end);
+-        DJ_LOAD_DWFL_FUNCTION(dwfl_addrmodule);
+-        DJ_LOAD_DWFL_FUNCTION(dwfl_module_addrname);
+-        DJ_LOAD_DWFL_FUNCTION(dwfl_module_getsrc);
+-        DJ_LOAD_DWFL_FUNCTION(dwfl_lineinfo);
+-        DJ_LOAD_DWFL_FUNCTION(dwfl_linux_proc_find_elf);
+-
+-#undef DJ_LOAD_DWFL_FUNCTION
+-
+-        callbacks.find_elf = dwfl_linux_proc_find_elf;
+-        callbacks.find_debuginfo = +[](
+-            Dwfl_Module*, void**, const char*,
+-            Dwarf_Addr, const char*, const char*,
+-            GElf_Word, char**
+-        ) {
+-            return -1;
+-        };
+-        dwfl = dwfl_begin(&callbacks);
+-    }
+-
+-    bool valid() const {
+-        return handle != nullptr and dwfl != nullptr;
+-    }
+-
+-    void refresh() const {
+-        if (not valid())
+-            return;
+-        dwfl_linux_proc_report(dwfl, ::getpid());
+-        dwfl_report_end(dwfl, nullptr, nullptr);
+-    }
+-
+-    FrameInfo find(const Dwarf_Addr address) const {
+-        FrameInfo result;
+-        if (not valid())
+-            return result;
+-        Dwfl_Module* module = dwfl_addrmodule(dwfl, address);
+-        if (module == nullptr)
+-            return result;
+-
+-        result.function = dwfl_module_addrname(module, address);
+-        Dwfl_Line* line = dwfl_module_getsrc(module, address);
+-        if (line != nullptr) {
+-            int line_number = 0;
+-            const char* file = dwfl_lineinfo(line, nullptr, &line_number, nullptr, nullptr, nullptr);
+-            result.file_line = std::format("{}:{}", file == nullptr ? "??" : file, line_number);
+-        }
+-        return result;
+-    }
+-};
+-
+-inline bool is_python_frame(const Dl_info& info) {
+-    if (info.dli_sname != nullptr) {
+-        const std::string_view symbol(info.dli_sname);
+-        if (symbol.starts_with("Py") or symbol.starts_with("_Py"))
+-            return true;
+-    }
+-    if (info.dli_fname == nullptr)
+-        return false;
+-
+-    std::string_view filename(info.dli_fname);
+-    if (const auto slash = filename.find_last_of('/'); slash != std::string_view::npos)
+-        filename.remove_prefix(slash + 1);
+-    return filename == "python" or filename.starts_with("python3") or filename.starts_with("libpython");
+-}
+-
+-inline std::string demangle(const char* name) {
+-    if (name == nullptr)
+-        return "<unknown function>";
+-    int status = 0;
+-    char* value = abi::__cxa_demangle(name, nullptr, nullptr, &status);
+-    std::string result = status == 0 and value != nullptr ? value : name;
+-    std::free(value);
+-    return result;
+-}
+-
+-template <std::size_t num_frames_to_skip = 0>
+-inline __attribute__((noinline)) std::string get_backtrace() {
+-    static DwflApi api;
+-    static std::mutex mutex;
+-    const std::lock_guard lock(mutex);
+-    api.refresh();
+-
+-    constexpr int max_num_frames = 16;
+-    std::array<void*, max_num_frames + num_frames_to_skip> frames = {};
+-    const int num_frames = ::backtrace(frames.data(), static_cast<int>(frames.size()));
+-    const int first_frame = static_cast<int>(num_frames_to_skip);
+-    std::string result;
+-    for (int i = 0; i < max_num_frames; ++i) {
+-        if (first_frame + i >= num_frames)
+-            break;
+-        const auto address = reinterpret_cast<std::uintptr_t>(frames[first_frame + i]);
+-        const auto lookup_address = address == 0 ? 0 : address - 1;
+-        Dl_info info = {};
+-        ::dladdr(reinterpret_cast<void*>(lookup_address), &info);
+-        if (is_python_frame(info))
+-            break;
+-
+-        const auto dwfl_info = api.find(lookup_address);
+-        const char* function = dwfl_info.function == nullptr ? info.dli_sname : dwfl_info.function;
+-        const auto library_base = reinterpret_cast<std::uintptr_t>(info.dli_fbase);
+-        result += std::format("  #{} {}+{:#x} {} at {}\n",
+-                              i,
+-                              info.dli_fname == nullptr ? "??" : info.dli_fname,
+-                              lookup_address - library_base,
+-                              demangle(function),
+-                              dwfl_info.file_line);
+-    }
+-    return result;
+-}
++template<int Skip> inline std::string get_backtrace() {return {};}
+
+ } // namespace detail
+
+@@ -187,7 +50,7 @@
+ #define DJ_HOST_ASSERT(cond, ...) \
+ do { \
+     if (not (cond)) { \
+-        throw deep_jit::exception::Exception("Assertion", __FILE__, __LINE__, std::string(#cond) __VA_OPT__(+ ": " + std::format(__VA_ARGS__))); \
++        throw deep_jit::exception::Exception("Assertion", __FILE__, __LINE__, std::string(#cond) __VA_OPT__(+ ": " + fmt::format(__VA_ARGS__))); \
+     } \
+ } while (0)
+ #endif
+@@ -195,6 +58,6 @@
+ #ifndef DJ_PANIC
+ #define DJ_PANIC(...) \
+ do { \
+-    throw deep_jit::exception::Exception("Panic", __FILE__, __LINE__, std::format(__VA_ARGS__)); \
++    throw deep_jit::exception::Exception("Panic", __FILE__, __LINE__, fmt::format(__VA_ARGS__)); \
+ } while (0)
+ #endif
+--- a/third-party/deep-jit/include/deep_jit/utils/hash.hpp
++++ b/third-party/deep-jit/include/deep_jit/utils/hash.hpp
+@@ -1,7 +1,7 @@
+ #pragma once
+
+ #include <cstdint>
+-#include <format>
++#include <fmt/format.h>
+ #include <string>
+ #include <string_view>
+
+@@ -33,7 +33,7 @@
+             value = (value ^ (value >> 27)) * 0x94d049bb133111ebull;
+             return value ^ (value >> 31);
+         };
+-        return std::format("{:016x}{:016x}", split_mix(state_0), split_mix(state_1));
++        return fmt::format("{:016x}{:016x}", split_mix(state_0), split_mix(state_1));
+     }
+ };
+
+--- a/third-party/deep-jit/include/deep_jit/utils/uuid.hpp
++++ b/third-party/deep-jit/include/deep_jit/utils/uuid.hpp
+@@ -1,7 +1,7 @@
+ #pragma once
+
+ #include <chrono>
+-#include <format>
++#include <fmt/format.h>
+ #include <random>
+ #include <string>
+ #include <thread>
+@@ -19,7 +19,7 @@
+             static_cast<std::mt19937::result_type>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+     }());
+     thread_local std::uniform_int_distribution<uint32_t> distribution;
+-    return std::format("{}-{:08x}-{:08x}-{:08x}", ::getpid(), distribution(generator), distribution(generator), distribution(generator));
++    return fmt::format("{}-{:08x}-{:08x}-{:08x}", ::getpid(), distribution(generator), distribution(generator), distribution(generator));
+ }
+
+ }  // namespace deep_jit
