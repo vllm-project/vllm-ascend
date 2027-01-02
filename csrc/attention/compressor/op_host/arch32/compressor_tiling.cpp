@@ -1016,6 +1016,8 @@ CMP_EXTERN_C ge::graphStatus TilingCompressor(gert::TilingContext *context)
     if (compressorTiling.RunBigKernelTiling(tilingData) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
+    constexpr int64_t BATCH_CONSISTENCY_LEVEL = 3;
+    tilingData->baseParams.batchInvariant = context->GetDeterministicLevel() == BATCH_CONSISTENCY_LEVEL;
     context->SetTilingKey(compressorContext.tilingKey);
     context->SetBlockDim(compressorContext.blockDim);
     OP_LOGI(compressorContext.opName, "block dim: %u.", compressorContext.blockDim);
