@@ -547,8 +547,14 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             num_new_tokens = (
                 request.num_tokens_with_spec + request.num_output_placeholders - request.num_computed_tokens
             )
-            if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
-                num_new_tokens = self.scheduler_config.long_prefill_token_threshold
+            threshold = self.scheduler_config.long_prefill_token_threshold
+            # A running step with pending drafts is a spec-decode step, not a prefill
+            # chunk. The threshold exists so one long prefill does not starve the other
+            # requests of the token budget, and shortening a decode step does not serve
+            # that purpose: it only drops draft tokens from this request while its peers
+            # keep the full width, so the batch ends up with a ragged spec width.
+            if not request.spec_token_ids and 0 < threshold < num_new_tokens:
+                num_new_tokens = threshold
             num_new_tokens = min(num_new_tokens, token_budget)
 
             # Make sure the input position does not exceed the max model len.
@@ -1011,7 +1017,11 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                             pad_spec_decode = True
 
                     threshold = self.scheduler_config.long_prefill_token_threshold
-                    if 0 < threshold < num_new_tokens:
+                    # A padded spec-decode step is a one-token decode request, not a
+                    # prefill chunk. The threshold exists so one long prefill does not
+                    # starve the other requests of the token budget, and shortening a
+                    # padded step does not serve that purpose.
+                    if not pad_spec_decode and 0 < threshold < num_new_tokens:
                         num_new_tokens = threshold
 
                     # chunked prefill has to be enabled explicitly to allow
@@ -1079,6 +1089,15 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                             self.encoder_cache_manager.free(request)
                         skip_request(request_queue)
                         continue
+
+                    if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
+                        # Encoder planning or the prefill chunk-end clip shortened
+                        # the padded step after the padding decision. A padded step
+                        # is only valid at its full width, so drop the padding and
+                        # keep the plain one-token decode instead of tripping the
+                        # width invariant at the use site.
+                        num_new_tokens = 1
+                        pad_spec_decode = False
 
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
@@ -1217,6 +1236,10 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 if pad_spec_decode:
+                    # The padded width is the contract with the sampler: a step that
+                    # is shorter than 1 + num_spec_tokens would hand the sampler
+                    # draft slots that were never scheduled.
+                    assert num_new_tokens == 1 + self.num_spec_tokens
                     scheduled_spec_decode_tokens[request_id] = [-1] * self.num_spec_tokens
                 # Keep promoted loads tracked until _update_after_schedule finishes the chunk.
                 if num_computed_tokens + num_new_tokens < request.num_tokens or request in self._parked_reservations:
