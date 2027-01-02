@@ -1,0 +1,10 @@
+pr: 29093
+entries:
+  - category: performance
+    text: >-
+      DeepSeek-V4.1 host-offloaded MXFP8 Engram embedding tables now load
+      native safetensors codes and E8M0 scales directly into host memory via
+      bounded multi-threaded `libc.pread` with best-effort `POSIX_FADV_DONTNEED`,
+      accelerating cold-boot table loading while falling back automatically to
+      `safe_open` when unavailable.
+    model: DeepSeek-V4.1

@@ -12,11 +12,21 @@ storage and lookup; upstream rank selection and hash gathering are reused:
   chunked device pointer table.
 """
 
+import contextlib
+import ctypes
+import errno
 import json
 import math
+import os
+import stat
+import struct
+import sys
 import weakref
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from pathlib import Path
+from time import perf_counter
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -72,6 +82,163 @@ _HOST_OFFLOAD_PARAMS = (
     ("weight", "_codes_uva"),
     ("weight_scale_inv", "_scales_uva"),
 )
+
+_MAX_SAFETENSORS_HEADER_BYTES = 100 * (1 << 20)
+_PREAD_STRIPE_BYTES = 32 * (1 << 20)
+_PREAD_MAX_WORKERS = 32
+_MXFP8_SOURCE_DTYPES = ("F8_E4M3", "F8_E4M3FN")
+_MXFP8_SCALE_DTYPES = ("F8_E8M0",)
+
+
+@cache
+def _libc_pread() -> ctypes.CDLL | None:
+    """Load libc ``pread`` for zero-copy parallel reads directly into host memory."""
+    if sys.maxsize <= (1 << 32):
+        return None
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
+        libc.pread.restype = ctypes.c_ssize_t
+        return libc
+    except (OSError, AttributeError):
+        return None
+
+
+def _pread_bytes(fd: int, size: int, offset: int) -> bytes | None:
+    """Read exactly ``size`` bytes from ``fd`` at ``offset``, or return ``None`` on short read."""
+    chunks: list[bytes] = []
+    remaining = size
+    cursor = offset
+    while remaining > 0:
+        try:
+            chunk = os.pread(fd, remaining, cursor)
+        except OSError as exc:
+            if exc.errno == errno.EINTR:
+                continue
+            return None
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+        cursor += len(chunk)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+def _parse_safetensors_header(fd: int, file_size: int) -> tuple[int, dict[str, object]] | None:
+    """Parse and bounds-check the JSON header of an open safetensors shard."""
+    if file_size < 8:
+        return None
+    raw_len = _pread_bytes(fd, 8, 0)
+    if raw_len is None:
+        return None
+    header_len = struct.unpack("<Q", raw_len)[0]
+    if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES or 8 + header_len > file_size:
+        return None
+    raw_header = _pread_bytes(fd, header_len, 8)
+    if raw_header is None:
+        return None
+    try:
+        header = json.loads(raw_header)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(header, dict):
+        return None
+    return 8 + header_len, header
+
+
+def _validated_tensor_meta(
+    header: dict[str, object],
+    key: str,
+    expected_dtypes: tuple[str, ...],
+    file_size: int,
+    data_start: int,
+) -> tuple[list[int], int, int] | None:
+    """Extract and validate 2D tensor metadata from a safetensors header."""
+    meta = header.get(key)
+    if not isinstance(meta, dict):
+        return None
+    if meta.get("dtype") not in expected_dtypes:
+        return None
+    shape = meta.get("shape")
+    if (
+        not isinstance(shape, list)
+        or len(shape) != 2
+        or not all(isinstance(dim, int) and not isinstance(dim, bool) and dim >= 0 for dim in shape)
+    ):
+        return None
+    offsets = meta.get("data_offsets")
+    if (
+        not isinstance(offsets, list)
+        or len(offsets) != 2
+        or not all(isinstance(off, int) and not isinstance(off, bool) for off in offsets)
+    ):
+        return None
+    off0, off1 = int(offsets[0]), int(offsets[1])
+    if off0 < 0 or off1 < off0 or data_start + off1 > file_size:
+        return None
+    return [int(shape[0]), int(shape[1])], off0, off1
+
+
+def _pread_exact_span(
+    libc: ctypes.CDLL,
+    fd: int,
+    dst_ptr: int,
+    total_bytes: int,
+    file_off: int,
+    *,
+    fadvise_dontneed: bool,
+) -> None:
+    """Read one contiguous byte span directly into ``dst_ptr`` with ``EINTR`` handling."""
+    ptr = dst_ptr
+    rem = total_bytes
+    cur_off = file_off
+    while rem > 0:
+        got = int(libc.pread(fd, ctypes.c_void_p(ptr), rem, cur_off))
+        if got < 0:
+            err = ctypes.get_errno()
+            if err == errno.EINTR:
+                continue
+            raise OSError(err, f"libc.pread failed off={cur_off} rem={rem}: {os.strerror(err)}")
+        if got == 0:
+            raise EOFError(f"Unexpected EOF in libc.pread off={cur_off} rem={rem}")
+        ptr += got
+        cur_off += got
+        rem -= got
+    if fadvise_dontneed and total_bytes > 0:
+        with contextlib.suppress(OSError):
+            os.posix_fadvise(fd, file_off, total_bytes, os.POSIX_FADV_DONTNEED)
+
+
+def _pread_parallel(
+    libc: ctypes.CDLL,
+    fd: int,
+    dst_ptr: int,
+    total_bytes: int,
+    file_off: int,
+    *,
+    max_workers: int,
+    fadvise_dontneed: bool,
+) -> None:
+    """Stripe a contiguous read directly into host memory across bounded worker threads."""
+    if total_bytes <= 0:
+        return
+    spans: list[tuple[int, int, int]] = []
+    offset = 0
+    while offset < total_bytes:
+        length = min(_PREAD_STRIPE_BYTES, total_bytes - offset)
+        spans.append((dst_ptr + offset, length, file_off + offset))
+        offset += length
+    if len(spans) == 1 or max_workers <= 1:
+        for span_dst, span_len, span_off in spans:
+            _pread_exact_span(libc, fd, span_dst, span_len, span_off, fadvise_dontneed=fadvise_dontneed)
+        return
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(spans))) as executor:
+        list(
+            executor.map(
+                lambda span: _pread_exact_span(libc, fd, span[0], span[1], span[2], fadvise_dontneed=fadvise_dontneed),
+                spans,
+            )
+        )
 
 
 def register_host_offload_storage(module: nn.Module) -> None:
@@ -706,6 +873,156 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         else:
             parameter.data[offset : offset + len(source)].copy_(source)
 
+    def _load_mxfp8_parallel_pread(
+        self,
+        root: Path,
+        index: dict[str, str],
+        key: str,
+        scale_key: str,
+        start: int,
+        end: int,
+    ) -> bool:
+        """Load contiguous host-resident MXFP8 codes and E8M0 scales via parallel ``libc.pread``.
+
+        Returns ``True`` when the range was loaded directly into host memory, or
+        ``False`` to fall back to the ``safe_open`` chunked copy path.
+        """
+        scales = self.weight_scale_inv
+        if (
+            self.weight.dtype != torch.float8_e4m3fn
+            or not self.weight.is_cpu
+            or not self.weight.is_contiguous()
+            or self.weight.ndim != 2
+            or scales is None
+            or scales.dtype != torch.uint8
+            or not scales.is_cpu
+            or not scales.is_contiguous()
+            or scales.ndim != 2
+            or key not in index
+            or scale_key not in index
+        ):
+            return False
+        libc = _libc_pread()
+        if libc is None:
+            return False
+
+        w_path = root / index[key]
+        s_path = root / index[scale_key]
+        same_shard = w_path == s_path
+        try:
+            w_fd = os.open(os.fspath(w_path), os.O_RDONLY)
+        except OSError:
+            return False
+        s_fd = w_fd
+        did_pread = False
+        fadvise_dontneed = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
+        try:
+            if not same_shard:
+                try:
+                    s_fd = os.open(os.fspath(s_path), os.O_RDONLY)
+                except OSError:
+                    return False
+
+            w_stat = os.fstat(w_fd)
+            s_stat = w_stat if s_fd == w_fd else os.fstat(s_fd)
+            if not (stat.S_ISREG(w_stat.st_mode) and stat.S_ISREG(s_stat.st_mode)):
+                return False
+
+            w_parsed = _parse_safetensors_header(w_fd, w_stat.st_size)
+            if w_parsed is None:
+                return False
+            w_data_start, w_header = w_parsed
+            if s_fd == w_fd:
+                s_data_start, s_header = w_data_start, w_header
+            else:
+                s_parsed = _parse_safetensors_header(s_fd, s_stat.st_size)
+                if s_parsed is None:
+                    return False
+                s_data_start, s_header = s_parsed
+
+            w_meta = _validated_tensor_meta(w_header, key, _MXFP8_SOURCE_DTYPES, w_stat.st_size, w_data_start)
+            s_meta = _validated_tensor_meta(s_header, scale_key, _MXFP8_SCALE_DTYPES, s_stat.st_size, s_data_start)
+            if w_meta is None or s_meta is None:
+                return False
+
+            w_shape, w_off0, w_off1 = w_meta
+            s_shape, s_off0, s_off1 = s_meta
+            if w_shape[0] != s_shape[0] or w_shape[1] != self.weight.shape[1] or s_shape[1] != scales.shape[1]:
+                return False
+
+            w_row_bytes = w_shape[1] * self.weight.element_size()
+            s_row_bytes = s_shape[1] * scales.element_size()
+            if w_off1 - w_off0 != w_shape[0] * w_row_bytes or s_off1 - s_off0 != s_shape[0] * s_row_bytes:
+                return False
+
+            source_start = max(start, 0)
+            source_end = min(end, w_shape[0])
+            if source_end <= source_start:
+                logger.info("Engram rows [%d, %d) loaded from %s", start, end, index[key])
+                return True
+
+            live_rows = source_end - source_start
+            dst_row_offset = source_start - start
+            if dst_row_offset + live_rows > self.weight.shape[0] or dst_row_offset + live_rows > scales.shape[0]:
+                return False
+
+            w_bytes = live_rows * w_row_bytes
+            s_bytes = live_rows * s_row_bytes
+            w_file_off = w_data_start + w_off0 + source_start * w_row_bytes
+            s_file_off = s_data_start + s_off0 + source_start * s_row_bytes
+            if w_file_off + w_bytes > w_data_start + w_off1 or s_file_off + s_bytes > s_data_start + s_off1:
+                return False
+
+            w_dst_ptr = self.weight.data_ptr() + dst_row_offset * w_row_bytes
+            s_dst_ptr = scales.data_ptr() + dst_row_offset * s_row_bytes
+            threads = min(_PREAD_MAX_WORKERS, max(1, os.cpu_count() or 8))
+            started = perf_counter()
+            try:
+                did_pread = True
+                _pread_parallel(
+                    libc,
+                    w_fd,
+                    w_dst_ptr,
+                    w_bytes,
+                    w_file_off,
+                    max_workers=threads,
+                    fadvise_dontneed=fadvise_dontneed,
+                )
+                _pread_parallel(
+                    libc,
+                    s_fd,
+                    s_dst_ptr,
+                    s_bytes,
+                    s_file_off,
+                    max_workers=min(threads, 16),
+                    fadvise_dontneed=fadvise_dontneed,
+                )
+            except (OSError, EOFError) as exc:
+                logger.warning("Engram parallel pread failed for %s (%s); falling back to safe_open", index[key], exc)
+                return False
+
+            elapsed = perf_counter() - started
+            total_gib = (w_bytes + s_bytes) / (1 << 30)
+            logger.info(
+                "Engram rows [%d, %d) loaded via parallel pread from %s (%.2f GiB in %.2fs, %.2f GiB/s, threads=%d)",
+                start,
+                end,
+                index[key],
+                total_gib,
+                elapsed,
+                total_gib / max(elapsed, 1e-6),
+                threads,
+            )
+            return True
+        finally:
+            if did_pread and fadvise_dontneed:
+                for fd in {w_fd, s_fd}:
+                    with contextlib.suppress(OSError):
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            if s_fd != w_fd:
+                os.close(s_fd)
+            os.close(w_fd)
+
     def _load_into_storage(self, model_path, key, chunk_rows) -> None:
         start, end = self.storage_start_idx, self.storage_end_idx
         if start == end:
@@ -713,6 +1030,14 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         root = Path(model_path)
         scale_key = key.removesuffix(".weight") + ".scale"
         index = self._checkpoint_index(root, key)
+        if (
+            self.weight.dtype == torch.float8_e4m3fn
+            and self.weight.is_cpu
+            and self.weight_scale_inv is not None
+            and self.weight_scale_inv.is_cpu
+            and self._load_mxfp8_parallel_pread(root, index, key, scale_key, start, end)
+        ):
+            return
         with torch.device("cpu"), safe_open(root / index[key], framework="pt", device="cpu") as file:
             tensor = file.get_slice(key)
             source_start = max(start, 0)

@@ -4,6 +4,7 @@
 """Focused tests for the Ascend Engram configuration and storage path."""
 
 import ctypes
+import errno
 import gc
 import json
 import logging
@@ -1174,3 +1175,109 @@ def test_update_payload_must_be_the_full_table(monkeypatch):
 
     with pytest.raises(ValueError, match="must be the full table"):
         table._weight_loader(table.weight, shard)
+
+
+def _make_mxfp8_cpu_table(start: int, end: int, rows: int, dim: int = 64, *, contiguous: bool = True):
+    table = object.__new__(embedding_mod.AscendParallelEngramEmbedding)
+    torch.nn.Module.__init__(table)
+    table._shared_group = None
+    table._offload_pool = None
+    table.storage_start_idx, table.storage_end_idx = start, end
+    table.vocab_start_idx, table.vocab_end_idx = start, end
+    table.block_size, table.dim = 32, dim
+    if contiguous:
+        weight = torch.zeros((rows, dim), dtype=torch.float8_e4m3fn)
+        scales = torch.zeros((rows, dim // 32), dtype=torch.uint8)
+    else:
+        weight = torch.zeros((rows * 2, dim), dtype=torch.float8_e4m3fn)[::2]
+        scales = torch.zeros((rows * 2, dim // 32), dtype=torch.uint8)[::2]
+    table.weight = torch.nn.Parameter(weight, requires_grad=False)
+    table.weight_scale_inv = torch.nn.Parameter(scales, requires_grad=False)
+    return table
+
+
+@pytest.mark.parametrize(
+    ("layout", "start", "end", "dst_rows", "split_shards"),
+    [
+        ("full", 0, 32, 32, False),
+        ("slice", 5, 29, 24, False),
+        ("edp_padded", 20, 48, 28, False),
+        ("split_shards", 7, 25, 18, True),
+    ],
+)
+def test_mxfp8_parallel_pread_matches_safe_open(tmp_path, monkeypatch, layout, start, end, dst_rows, split_shards):
+    key = "layers.1.engram.embed.weight"
+    scale_key = "layers.1.engram.embed.scale"
+    codes = torch.linspace(-40, 40, 32 * 64).reshape(32, 64).to(torch.float8_e4m3fn)
+    scale_bits = (torch.arange(32 * 2).reshape(32, 2) % 23 + 115).to(torch.uint8)
+    scales = scale_bits.view(torch.float8_e8m0fnu)
+    if split_shards:
+        save_file({key: codes}, tmp_path / "weights.safetensors")
+        save_file({scale_key: scales}, tmp_path / "scales.safetensors")
+        weight_map = {key: "weights.safetensors", scale_key: "scales.safetensors"}
+    else:
+        save_file({key: codes, scale_key: scales}, tmp_path / "model.safetensors")
+        weight_map = {key: "model.safetensors", scale_key: "model.safetensors"}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+
+    table_fast = _make_mxfp8_cpu_table(start, end, dst_rows)
+    table_ref = _make_mxfp8_cpu_table(start, end, dst_rows)
+
+    # Use a small stripe size so the parallel ThreadPoolExecutor path executes multiple stripes.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(embedding_mod, "_PREAD_STRIPE_BYTES", 256)
+        mp.setattr(embedding_mod, "safe_open", Mock(side_effect=AssertionError("expected parallel pread path")))
+        table_fast._load_into_storage(tmp_path, key, chunk_rows=7)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(embedding_mod, "_libc_pread", lambda: None)
+        table_ref._load_into_storage(tmp_path, key, chunk_rows=7)
+
+    assert torch.equal(table_fast.weight.view(torch.uint8), table_ref.weight.view(torch.uint8))
+    assert torch.equal(table_fast.weight_scale_inv, table_ref.weight_scale_inv)
+
+
+@pytest.mark.parametrize("case", ["libc_unavailable", "pread_oserror", "wrong_scale_dtype", "non_contiguous"])
+def test_mxfp8_parallel_pread_fallbacks(tmp_path, monkeypatch, case):
+    key = "layers.1.engram.embed.weight"
+    scale_key = "layers.1.engram.embed.scale"
+    codes = torch.linspace(-16, 16, 16 * 64).reshape(16, 64).to(torch.float8_e4m3fn)
+    scale_bits = (torch.arange(16 * 2).reshape(16, 2) % 11 + 120).to(torch.uint8)
+    scale_tensor = (
+        torch.ones((16, 2), dtype=torch.float32)
+        if case == "wrong_scale_dtype"
+        else scale_bits.view(torch.float8_e8m0fnu)
+    )
+    save_file({key: codes, scale_key: scale_tensor}, tmp_path / "model.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "model.safetensors", scale_key: "model.safetensors"}})
+    )
+
+    table = _make_mxfp8_cpu_table(2, 14, 12, contiguous=(case != "non_contiguous"))
+    if case == "libc_unavailable":
+        monkeypatch.setattr(embedding_mod, "_libc_pread", lambda: None)
+    elif case == "pread_oserror":
+
+        def failing_pread(*_args):
+            ctypes.set_errno(errno.EIO)
+            return -1
+
+        monkeypatch.setattr(embedding_mod, "_libc_pread", lambda: SimpleNamespace(pread=failing_pread))
+
+    if case == "wrong_scale_dtype":
+        with pytest.raises(ValueError, match="MXFP8 requires E8M0 scales"):
+            table._load_into_storage(tmp_path, key, chunk_rows=5)
+        return
+
+    table._load_into_storage(tmp_path, key, chunk_rows=5)
+    assert torch.equal(table.weight.view(torch.uint8), codes[2:14].view(torch.uint8))
+    assert torch.equal(table.weight_scale_inv, scale_bits[2:14])
+
+
+def test_mxfp8_parallel_pread_rejects_malformed_header(tmp_path):
+    key = "layers.1.engram.embed.weight"
+    scale_key = "layers.1.engram.embed.scale"
+    (tmp_path / "broken.safetensors").write_bytes(b"\x04\x00\x00\x00\x00\x00\x00\x00{bad")
+    index = {key: "broken.safetensors", scale_key: "broken.safetensors"}
+    table = _make_mxfp8_cpu_table(0, 4, 4)
+    assert table._load_mxfp8_parallel_pread(tmp_path, index, key, scale_key, 0, 4) is False
