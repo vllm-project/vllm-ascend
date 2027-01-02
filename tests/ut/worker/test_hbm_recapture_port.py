@@ -42,6 +42,8 @@ def recovery():
         ["AclGraphSleepWakeupManager"],
         acl_graph=NS(_acl_graph_wrappers=[]),
         CudaGraphManager=NS,
+        EncoderCudaGraphManager=type("EncoderCudaGraphManager", (), {}),
+        logger=Mock(),
     )["AclGraphSleepWakeupManager"]
     ns = load_definitions(
         "vllm_ascend/worker/sentinel/graph_recovery.py",

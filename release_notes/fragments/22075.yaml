@@ -1,0 +1,4 @@
+pr: 22075
+entries:
+  - category: bugfix
+    text: Released all ACL graph managers (target, speculative-decoding, encoder-only and breakable piecewise) during sleep-mode cleanup, made sleep/wake idempotent and wake-order independent, so wake-time recapture no longer trips already-captured graph assertions.
