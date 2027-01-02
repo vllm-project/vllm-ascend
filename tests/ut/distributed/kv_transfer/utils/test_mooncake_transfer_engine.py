@@ -434,6 +434,99 @@ class TestGlobalTE(unittest.TestCase):
                         list_mock.assert_called_once_with("peer:1", src.tolist(), dst.tolist(), lens.tolist())
                     self.assertEqual(fn(engine, "peer:1", empty, empty, empty), 0)
 
+    def test_coalesce_transfer_ranges(self):
+        coalesce = self.mte.coalesce_transfer_ranges
+        cases = (
+            # Contiguous sorted descriptors merge into one range.
+            (
+                [0x1000, 0x1100, 0x1200],
+                [0x2000, 0x2100, 0x2200],
+                [256, 256, 256],
+                ([0x1000], [0x2000], [768]),
+            ),
+            # Unordered contiguous descriptors still merge across the whole chain.
+            (
+                [0x1200, 0x1000, 0x1100],
+                [0x2200, 0x2000, 0x2100],
+                [256, 256, 256],
+                ([0x1000], [0x2000], [768]),
+            ),
+            # Unordered contiguous descriptors with unequal lengths must permute
+            # lengths together with src/dst before merging.
+            (
+                [0x1100, 0x1000],
+                [0x2100, 0x2000],
+                [128, 256],
+                ([0x1000], [0x2000], [384]),
+            ),
+            # Merging requires both src and dst to be contiguous.
+            (
+                [0x1000, 0x1100],
+                [0x2000, 0x3000],
+                [256, 256],
+                ([0x1000, 0x1100], [0x2000, 0x3000], [256, 256]),
+            ),
+            # Non-contiguous descriptors are left untouched.
+            (
+                [0x1000, 0x2000],
+                [0x3000, 0x4000],
+                [256, 512],
+                ([0x1000, 0x2000], [0x3000, 0x4000], [256, 512]),
+            ),
+            # Partial chain merges only the contiguous pair.
+            (
+                [0x1000, 0x1100, 0x2000],
+                [0x3000, 0x3100, 0x4000],
+                [256, 256, 128],
+                ([0x1000, 0x2000], [0x3000, 0x4000], [512, 128]),
+            ),
+        )
+        for src, dst, lens, (exp_src, exp_dst, exp_lens) in cases:
+            with self.subTest(src=src):
+                out_src, out_dst, out_lens = coalesce(
+                    np.array(src, dtype=np.uint64),
+                    np.array(dst, dtype=np.uint64),
+                    np.array(lens, dtype=np.uint64),
+                )
+                self.assertEqual(out_src.tolist(), exp_src)
+                self.assertEqual(out_dst.tolist(), exp_dst)
+                self.assertEqual(out_lens.tolist(), exp_lens)
+                for col in (out_src, out_dst, out_lens):
+                    self.assertEqual(col.dtype, np.uint64)
+                    self.assertTrue(col.flags.c_contiguous)
+
+        empty: np.ndarray = np.empty(0, dtype=np.uint64)
+        self.assertEqual(coalesce(empty, empty, empty), (empty, empty, empty))
+
+    def test_batch_transfer_sync_submits_coalesced_descriptors(self):
+        engine = SimpleNamespace(
+            batch_transfer_sync_write_arrays=MagicMock(return_value=0),
+            batch_transfer_sync_read_arrays=MagicMock(return_value=0),
+        )
+        src = np.array([0x1000, 0x1100, 0x2000], dtype=np.uint64)
+        dst = np.array([0x3000, 0x3100, 0x4000], dtype=np.uint64)
+        lens = np.array([256, 256, 128], dtype=np.uint64)
+
+        for fn, array_attr in (
+            (self.mte.batch_transfer_sync_write, "batch_transfer_sync_write_arrays"),
+            (self.mte.batch_transfer_sync_read, "batch_transfer_sync_read_arrays"),
+        ):
+            self.assertEqual(fn(engine, "peer:1", src, dst, lens), 0)
+            call_args = getattr(engine, array_attr).call_args.args
+            self.assertEqual(call_args[0], "peer:1")
+            self.assertEqual(call_args[1].tolist(), [0x1000, 0x2000])
+            self.assertEqual(call_args[2].tolist(), [0x3000, 0x4000])
+            self.assertEqual(call_args[3].tolist(), [512, 128])
+
+        # The legacy list API receives the same coalesced ranges as lists.
+        legacy_engine = SimpleNamespace(
+            batch_transfer_sync_write=MagicMock(return_value=0),
+        )
+        self.mte.batch_transfer_sync_write(legacy_engine, "peer:2", src, dst, lens)
+        legacy_engine.batch_transfer_sync_write.assert_called_once_with(
+            "peer:2", [0x1000, 0x2000], [0x3000, 0x4000], [512, 128]
+        )
+
     def test_batch_transfer_sync_rejects_invalid_columns(self):
         direct = np.array([0x1000, 0xFF00000000200000], dtype=np.uint64)
         engine = SimpleNamespace(
