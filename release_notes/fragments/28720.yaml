@@ -1,0 +1,8 @@
+pr: 28720
+entries:
+  - category: bugfix
+    text: >-
+      Fixed KVPP forward steps repeatedly failing after a transient layer
+      prefetch error or leaking in-flight prefetch work after an aborted
+      step, and prevented errors when no attention layers are assigned.
+      No configuration changes are required.
