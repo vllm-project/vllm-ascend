@@ -15,6 +15,10 @@
 #ifndef SPARSE_FLASH_MLA_VLLM_TORCH_ADPT_H
 #define SPARSE_FLASH_MLA_VLLM_TORCH_ADPT_H
 
+#include <ATen/Context.h>
+#include <torch_npu/csrc/core/npu/NPUFunctions.h>
+#include <torch_npu/csrc/framework/OpParamMaker.h>
+
 namespace vllm_ascend {
 constexpr int64_t DIM_0 = 0;
 constexpr int64_t DIM_1 = 1;
@@ -23,6 +27,12 @@ constexpr int64_t DIM_3 = 3;
 constexpr int64_t DIM_4 = 4;
 
 constexpr int64_t SMLA_METADATA_SIZE = 1024;
+
+inline void ApplySparseFlashMlaDeterminismBeforeWorkspaceQuery()
+{
+    at_npu::native::ApplyDeterministicLevel(static_cast<int64_t>(c10_npu::GetDeterministicLevel()),
+                                           at::globalContext().deterministicAlgorithms(), true);
+}
 
 inline at::Tensor GetValidSparseFlashMlaTensor(
     const c10::optional<at::Tensor> &tensor, const at::Device &device)
@@ -80,6 +90,7 @@ at::Tensor npu_sparse_flash_mla_metadata(
     char *layoutQPtr = const_cast<char *>(layoutQStr.c_str());
     char *layoutKvPtr = const_cast<char *>(layoutKvStr.c_str());
 
+    ApplySparseFlashMlaDeterminismBeforeWorkspaceQuery();
     EXEC_NPU_CMD(aclnnSparseFlashMlaMetadataVllm, cuSeqlensQVal, cuSeqlensOriKvVal, cuSeqlensCmpKvVal, sequsedQVal,
               sequsedOriKvVal, sequsedCmpKvVal, cmpResidualKvVal, oriTopkLengthVal, cmpTopkLengthVal, numHeadsQ,
               numHeadsKv, headDim, batchSize, maxSeqlenQ, maxSeqlenOriKv, maxSeqlenCmpKv, oriTopk, cmpTopk, cmpRatio,
@@ -170,6 +181,7 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla(
     at::Tensor attenOut = std::get<0>(sparseFlashMlaAttenOut);
     at::Tensor softmaxLse = std::get<1>(sparseFlashMlaAttenOut);
 
+    ApplySparseFlashMlaDeterminismBeforeWorkspaceQuery();
     EXEC_NPU_CMD(aclnnSparseFlashMlaVllm, q, oriKv, cmpKv, oriSparseIndices, cmpSparseIndices, oriBlockTable, cmpBlockTable,
               cuSeqlensQ, cuSeqlensOriKv, cuSeqlensCmpKv, sequsedQ, sequsedOriKv, sequsedCmpKv, cmpResidualKv,
               oriTopkLength, cmpTopkLength, sinks, metadata, softmaxScale, cmpRatio, oriMaskMode, cmpMaskMode,

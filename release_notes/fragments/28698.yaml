@@ -1,0 +1,4 @@
+pr: 28698
+entries:
+  - category: bugfix
+    text: Users no longer need to run an unrelated NPU operation for the first Sparse Flash MLA call to honor deterministic level 3 after a level change.

@@ -1,8 +1,13 @@
 import math
+import os
+import subprocess
+import sys
 from functools import partial
+from importlib import import_module
 from unittest.mock import MagicMock, patch
 
 import pytest
+import regex as re
 import torch
 from vllm.config import set_current_vllm_config
 from vllm.forward_context import set_forward_context
@@ -19,6 +24,9 @@ from tests.e2e.pull_request.one_card.attention_utils import (
 )
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.utils import bootstrap_custom_op_env
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +48,112 @@ def default_vllm_config():
 
     with set_current_vllm_config(mock_config):
         yield mock_config
+
+
+@pytest.mark.parametrize("first_op", ["metadata", "attention"])
+def test_sparse_flash_mla_first_plan_after_level_change(first_op):
+    bootstrap_custom_op_env()
+    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        pytest.skip("Sparse Flash MLA schedule regression requires the A2/A3 custom operator")
+    if first_op == "metadata":
+        import_module("vllm_ascend.vllm_ascend_C")
+        _check_first_sparse_flash_mla_plan()
+        return
+
+    probe = "import runpy, sys; runpy.run_path(sys.argv[1])['_run_attention_first'](int(sys.argv[2]))"
+    result = subprocess.run(
+        [sys.executable, "-c", probe, __file__, str(torch.npu.current_device())],
+        env={**os.environ, "ASCEND_GLOBAL_LOG_LEVEL": "0", "ASCEND_SLOG_PRINT_TO_STDOUT": "1"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stdout[-2000:]
+    first_tiling = re.search(
+        r"\[GetNpuInfo\].*?OpName:\[SparseFlashMla(?:Vllm)?\]\s+deterministic_level=(\d+)", result.stdout
+    )
+    assert first_tiling is not None, "Missing Sparse Flash MLA host tiling trace from CANN"
+    assert first_tiling.group(1) == "3", first_tiling.group(0)
+
+
+def _run_attention_first(device):
+    """Start CANN with tracing in a fresh process: attention returns no plan and both levels produce 0.5."""
+    import_module("vllm_ascend.vllm_ascend_C")
+    torch.npu.set_device(device)
+    torch.npu.set_deterministic_level(0)
+    shared = dict(
+        cu_seqlens_q=torch.tensor([0, 2], dtype=torch.int32, device="npu"),
+        seqused_ori_kv=torch.tensor([2], dtype=torch.int32, device="npu"),
+        ori_mask_mode=4,
+        ori_win_left=127,
+        ori_win_right=0,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+    )
+    inputs = dict(
+        **shared,
+        q=torch.zeros((2, 16, 512), dtype=torch.bfloat16, device="npu"),
+        ori_kv=torch.ones((1, 128, 1, 512), dtype=torch.bfloat16, device="npu"),
+        ori_block_table=torch.tensor([[0]], dtype=torch.int32, device="npu"),
+        ori_topk_length=torch.tensor([[1], [1]], dtype=torch.int32, device="npu"),
+        sinks=torch.zeros(16, dtype=torch.float32, device="npu"),
+        softmax_scale=512**-0.5,
+        metadata=torch.ops._C_ascend.npu_sparse_flash_mla_metadata(
+            16, 1, 512, **shared, batch_size=1, max_seqlen_q=2, max_seqlen_ori_kv=2, has_ori_kv=True, has_cmp_kv=False
+        ),
+    )
+    torch.npu.synchronize()
+    torch.npu.set_deterministic_level(3)
+    output, _ = torch.ops._C_ascend.npu_sparse_flash_mla(**inputs)
+    assert torch.all(output.cpu() == 0.5)
+
+
+def _check_first_sparse_flash_mla_plan():
+    inputs = dict(
+        cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32, device="npu"),
+        seqused_ori_kv=torch.tensor([4096], dtype=torch.int32, device="npu"),
+        seqused_cmp_kv=torch.tensor([1024], dtype=torch.int32, device="npu"),
+        cmp_residual_kv=torch.tensor([0], dtype=torch.int32, device="npu"),
+        batch_size=1,
+        max_seqlen_q=1,
+        max_seqlen_ori_kv=4096,
+        max_seqlen_cmp_kv=1024,
+        cmp_topk=1024,
+        cmp_ratio=4,
+        ori_mask_mode=4,
+        cmp_mask_mode=3,
+        ori_win_left=127,
+        ori_win_right=0,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        has_ori_kv=True,
+        has_cmp_kv=True,
+    )
+    metadata = torch.ops._C_ascend.npu_sparse_flash_mla_metadata
+    original_level = torch.npu._get_deterministic_level()
+
+    def warmed_plan(level):
+        torch.npu.set_deterministic_level(level)
+        torch.ones(1, device="npu")
+        torch.npu.synchronize()
+        return metadata(16, 1, 512, **inputs)
+
+    try:
+        zero = warmed_plan(0)
+        torch.npu.synchronize()
+        torch.npu.set_deterministic_level(3)
+        first = metadata(16, 1, 512, **inputs)
+        torch.npu.synchronize()
+        warm = warmed_plan(3)
+        zero_flags, first_flags, warm_flags = [plan.cpu()[:27:9] for plan in (zero, first, warm)]
+        assert not torch.equal(zero_flags, warm_flags), "The input must distinguish level 0 and level 3 schedules"
+        torch.testing.assert_close(first_flags, warm_flags)
+    finally:
+        torch.npu.set_deterministic_level(original_level)
+        torch.ones(1, device="npu")
+        torch.npu.synchronize()
 
 
 BATCH_SPECS = {
