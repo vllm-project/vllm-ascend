@@ -38,7 +38,11 @@ class TestDistributedCommunication(PytestBase):
 
     @pytest.mark.parametrize(
         "input_tensor, output_split_sizes, input_split_sizes",
-        [(torch.randn(8, 16), [2, 2, 2, 2], [2, 2, 2, 2]), (torch.randn(16, 32), None, None)],
+        [
+            (torch.randn(8, 16), [2, 2, 2, 2], [2, 2, 2, 2]),
+            (torch.randn(16, 32), None, None),
+            (torch.randn(32, 16).t(), None, None),
+        ],
     )
     def test_async_all_to_all(self, input_tensor, output_split_sizes, input_split_sizes, mocker: MockerFixture):
         """Test async_all_to_all"""
@@ -54,6 +58,8 @@ class TestDistributedCommunication(PytestBase):
             total_output_size = sum(output_split_sizes)
             expected_shape = [total_output_size] + list(input_tensor.size())[1:]
             assert a2a_out.shape == torch.Size(expected_shape)
+
+        assert a2a_out.is_contiguous()
 
         # Ensure handle is returned from async operation
         assert handle is not None
