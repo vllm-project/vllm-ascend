@@ -12,7 +12,7 @@ from vllm_ascend.ops.triton.fla.fused_gdn_prepare import GdnPrepareWarmupDescrip
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 
-@triton.jit(do_not_specialize=["tokens", "total_tasks"])
+@triton.jit(do_not_specialize=["tokens", "total_tasks", "qkvz_row_stride", "ba_row_stride"])
 def fused_gdn_projection_prepare_kernel(
     mixed_qkv,
     b,
@@ -23,8 +23,8 @@ def fused_gdn_projection_prepare_kernel(
     restore_idx,
     tokens,
     total_tasks,
-    QKVZ_ROW_STRIDE: tl.constexpr,
-    BA_ROW_STRIDE: tl.constexpr,
+    qkvz_row_stride,
+    ba_row_stride,
     QKV_WIDTH: tl.constexpr,
     BA_WIDTH: tl.constexpr,
     CORE_WIDTH: tl.constexpr,
@@ -53,7 +53,7 @@ def fused_gdn_projection_prepare_kernel(
         )
         valid = valid_token[:, None]
         qkv_mask = valid & (offsets[None, :] < QKV_WIDTH)
-        values = tl.load(mixed_qkvz + src_token[:, None] * QKVZ_ROW_STRIDE + offsets[None, :], mask=qkv_mask, other=0)
+        values = tl.load(mixed_qkvz + src_token[:, None] * qkvz_row_stride + offsets[None, :], mask=qkv_mask, other=0)
         tl.store(mixed_qkv + token[:, None] * QKV_WIDTH + offsets[None, :], values, mask=qkv_mask)
         tl.store(
             core_attn_out + token[:, None] * CORE_WIDTH + offsets[None, :],
@@ -63,7 +63,7 @@ def fused_gdn_projection_prepare_kernel(
 
         if block == 0:
             ba_mask = valid & (heads[None, :] < BA_WIDTH)
-            ba_offsets = src_token[:, None] * BA_ROW_STRIDE + heads[None, :]
+            ba_offsets = src_token[:, None] * ba_row_stride + heads[None, :]
             b_values = tl.load(mixed_ba + ba_offsets, mask=ba_mask, other=0)
             a_values = tl.load(mixed_ba + ba_offsets + BA_WIDTH, mask=ba_mask, other=0)
             dense_ba_offsets = token[:, None] * BA_WIDTH + heads[None, :]
