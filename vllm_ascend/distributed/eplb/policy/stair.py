@@ -1244,7 +1244,14 @@ class StairEplbPolicy(AbstractEplbPolicy):
         current_placement = current_placement.astype(np.int64, copy=False)
         slots_per_rank = current_placement.shape[1]
         replicas = cls._prepare_lpt_replicas(replica_counts, num_experts, num_ranks, current_placement.size)
-        expert_sources = [np.where(current_placement == expert)[0].tolist() for expert in range(num_experts)]
+        # Validation above guarantees a permutation when the slot and expert counts match.
+        # With unlimited transfers no placement can exhaust the choices for a later expert.
+        unlimited_single_copy = (
+            current_placement.size == num_experts and rank_transfer_limit == cross_node_transfer_limit == -1
+        )
+        expert_sources = []
+        if not unlimited_single_copy:
+            expert_sources = [np.where(current_placement == expert)[0].tolist() for expert in range(num_experts)]
         constraints = None
         if rank_transfer_limit != -1 or cross_node_transfer_limit != -1:
             constraints = _MigrationConstraints(
@@ -1258,7 +1265,9 @@ class StairEplbPolicy(AbstractEplbPolicy):
         rank_variances: npt.NDArray[np.float64] = np.zeros(num_ranks, dtype=np.float64)
         rank_variance_scales: npt.NDArray[np.float64] = np.zeros(num_ranks, dtype=np.float64)
         scaled_variances = variances / replicas**2
-        scaled_covariance = 2 * covariance / (replicas[:, None] * replicas[None, :])
+        scaled_covariance: npt.NDArray[np.float64] = 2 * covariance
+        if not unlimited_single_copy:
+            scaled_covariance /= replicas[:, None] * replicas[None, :]
         slot_ids = np.arange(slots_per_rank)
         per_replica_risks = cls.expert_risk(means, variances, z_score) / replicas
         experts_by_descending_replica_risk = sorted(
@@ -1283,8 +1292,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
 
         while replica_index < len(replica_order):
             expert = replica_order[replica_index]
-            if len(decisions) == replica_index:
-                valid_ranks = (rank_sizes < slots_per_rank) & ~placed_has_expert[:, expert]
+            if unlimited_single_copy or len(decisions) == replica_index:
+                valid_ranks = rank_sizes < slots_per_rank
+                if not unlimited_single_copy:
+                    valid_ranks &= ~placed_has_expert[:, expert]
                 if constraints is not None and rank_transfer_limit != -1:
                     valid_ranks &= constraints.current_has_expert[:, expert] | (
                         constraints.incoming_counts < rank_transfer_limit
@@ -1306,6 +1317,17 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 updated_variances = np.maximum(updated_variances, 0.0)
                 updated_means = rank_means[rank_ids] + means[expert] / replicas[expert]
                 updated_risks = updated_means + z_score * np.sqrt(updated_variances)
+                if unlimited_single_copy:
+                    # rank_ids is ascending, so the first minimum also wins the rank-ID tie.
+                    best = np.argmin(updated_risks)
+                    rank = rank_ids[best]
+                    placement[rank, rank_sizes[rank]] = expert
+                    rank_sizes[rank] += 1
+                    rank_means[rank] = updated_means[best]
+                    rank_variances[rank] = updated_variances[best]
+                    rank_variance_scales[rank] = updated_scales[best]
+                    replica_index += 1
+                    continue
                 rank_choices = sorted(
                     (
                         float(risk),
@@ -1366,6 +1388,12 @@ class StairEplbPolicy(AbstractEplbPolicy):
             undo_placement(rank_id, slot, previous_state)
 
         aligned_ids = cls._align_target_slots(current_placement, placement)
+        if unlimited_single_copy:
+            # Each expert has exactly one source, including moves across nodes.
+            source: npt.NDArray[np.int64] = np.empty(num_experts, dtype=np.int64)
+            source[current_placement.ravel()] = np.arange(num_experts)
+            ranks, slots = np.divmod(source[aligned_ids], slots_per_rank)
+            return PlacementPlan(aligned_ids, ranks, slots)
         return cls._resolve_placement_sources(
             current_placement, aligned_ids, rank_transfer_limit, cross_node_transfer_limit, expert_sources, node_ids
         )

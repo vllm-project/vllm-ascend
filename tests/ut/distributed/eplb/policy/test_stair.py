@@ -353,6 +353,56 @@ class TestStairLoadStatistics(unittest.TestCase):
         self.assertEqual(len(candidates), 1)
         np.testing.assert_array_equal(candidates[0], np.ones(4, dtype=np.int64))
 
+    def test_unlimited_single_copy_matches_full_search(self):
+        current = np.array([[5, 1], [2, 0], [4, 3]])
+        for samples in (
+            np.ones((2, 6)),
+            np.array([[1, 0, 3, 7, 2, 0], [0, 6, 1, 0, 5, 4]]),
+        ):
+            means, variances, covariance = StairEplbPolicy.weighted_moments(samples, np.array([2, 3]))
+            kwargs = dict(
+                expert_means=means,
+                expert_variances=variances,
+                expert_covariance=covariance,
+                replica_counts=np.ones(6, dtype=np.int64),
+                num_ranks=3,
+                z_score=0.75,
+                current_rank_expert_ids=current,
+                rank_node_ids=np.array([0, 0, 1]),
+                cross_node_transfer_limit=-1,
+                backtrack_limit=0,
+            )
+            # A limit of one full rank exercises the general search without restricting any move.
+            expected = StairEplbPolicy.lpt_placement(**kwargs, rank_transfer_limit=current.shape[1])
+            with patch(
+                "vllm_ascend.distributed.eplb.policy.stair._PlacementDecision",
+                side_effect=AssertionError("single-copy placement does not need a backtracking stack"),
+            ):
+                actual = StairEplbPolicy.lpt_placement(**kwargs, rank_transfer_limit=-1)
+            np.testing.assert_array_equal(actual.rank_expert_ids, expected.rank_expert_ids)
+            np.testing.assert_array_equal(actual.source_rank_ids, expected.source_rank_ids)
+            np.testing.assert_array_equal(actual.source_slot_ids, expected.source_slot_ids)
+            np.testing.assert_array_equal(
+                current[actual.source_rank_ids, actual.source_slot_ids], actual.rank_expert_ids
+            )
+
+    def test_single_copy_still_honors_cross_node_limit(self):
+        current = np.array([[0, 1], [2, 3]])
+        plan = StairEplbPolicy.lpt_placement(
+            np.array([9.0, 8.0, 2.0, 1.0]),
+            np.zeros(4),
+            np.zeros((4, 4)),
+            np.ones(4, dtype=np.int64),
+            num_ranks=2,
+            z_score=1.0,
+            current_rank_expert_ids=current,
+            rank_node_ids=np.array([0, 1]),
+            rank_transfer_limit=-1,
+            cross_node_transfer_limit=0,
+            backtrack_limit=0,
+        )
+        np.testing.assert_array_equal(plan.rank_expert_ids, current)
+
     def test_lpt_placement_co_locates_negatively_correlated_experts(self):
         means = np.zeros(4)
         variances = np.ones(4)
