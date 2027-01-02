@@ -132,6 +132,73 @@ class Transfer:
         self.stream.synchronize()
 
 
+_INT64_MAX_U64 = np.uint64(np.iinfo(np.int64).max)
+
+
+def _coalesce_descriptors(
+    src: np.ndarray,
+    dst: np.ndarray,
+    sizes: np.ndarray,
+    ref_boundaries: list[int] | None = None,
+) -> int:
+    """Merge adjacent descriptors whose src and dst byte spans are contiguous.
+
+    Updates the leading slice of ``src``, ``dst``, and ``sizes`` in-place while
+    preserving exact byte coverage and copy order. Returns the coalesced op
+    count, or ``len(sizes)`` unchanged when no adjacent pairs can merge or a
+    merged span would exceed ``int64`` max. Indices in ``ref_boundaries`` mark
+    descriptor positions across which coalescing is forbidden (e.g. boundaries
+    between distinct KV-cache refs / memory registrations).
+    """
+    n = len(sizes)
+    if n <= 1:
+        return n
+
+    src_u64 = src.view(np.uint64)
+    dst_u64 = dst.view(np.uint64)
+    size_u64 = sizes.view(np.uint64)
+
+    src_end = src_u64[:-1] + size_u64[:-1]
+    can_merge = src_end == src_u64[1:]
+    if ref_boundaries:
+        can_merge[ref_boundaries] = False
+    if not can_merge.any():
+        return n
+
+    dst_end = dst_u64[:-1] + size_u64[:-1]
+    pos_sizes = sizes > 0
+    can_merge &= (
+        (dst_end == dst_u64[1:]) & (src_end > src_u64[:-1]) & (dst_end > dst_u64[:-1]) & pos_sizes[:-1] & pos_sizes[1:]
+    )
+    if not can_merge.any():
+        return n
+
+    boundaries = np.flatnonzero(~can_merge)
+    num_runs = len(boundaries) + 1
+    run_starts: np.ndarray = np.empty(num_runs, dtype=np.intp)
+    run_starts[0] = 0
+    run_starts[1:] = boundaries + 1
+
+    run_ends: np.ndarray = np.empty(num_runs, dtype=np.intp)
+    run_ends[:-1] = boundaries
+    run_ends[-1] = n - 1
+
+    prefix_span = src_u64[run_ends] - src_u64[run_starts]
+    end_sizes = size_u64[run_ends]
+    multi = run_ends > run_starts
+    if np.any(prefix_span[multi] > (_INT64_MAX_U64 - end_sizes[multi])):
+        return n
+
+    merged_src = src[run_starts]
+    merged_dst = dst[run_starts]
+    merged_sizes = (prefix_span + end_sizes).view(np.int64)
+
+    src[:num_runs] = merged_src
+    dst[:num_runs] = merged_dst
+    sizes[:num_runs] = merged_sizes
+    return num_runs
+
+
 def _new_descriptor_buffers(
     num_copy_ops: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -255,7 +322,8 @@ class SingleDirectionNPUOffloadingHandler:
     def _pointer_descriptors(self, device_ptrs: DevicePointers, cpu_spec: LoadStoreSpec):
         """Translate #56076's resolved device addresses into NPU DMA descriptors.
 
-        Keep group/ref/block order, including empty groups and partial chunks.
+        Keep group/ref/block order, including empty groups and partial chunks,
+        then coalesce adjacent contiguous (src, dst) spans into fewer DMA ops.
         CPU chunks retain the original physical stride; copy sizes are unpadded.
         """
         assert isinstance(cpu_spec, BlockIDsLoadStoreSpec)
@@ -275,6 +343,7 @@ class SingleDirectionNPUOffloadingHandler:
         blocks_per_chunk = self.dst_blocks_per_chunk if self.npu_to_cpu else self.src_blocks_per_chunk
         cpu_offset = 0
         op_offset = 0
+        ref_boundaries: list[int] = []
         assert len(device_ptrs.group_block_counts) == len(self.kv_cache_groups_data_refs)
         for group_size, n_refs, block_idx, refs in zip(
             device_ptrs.group_block_counts,
@@ -309,10 +378,14 @@ class SingleDirectionNPUOffloadingHandler:
                     flat = all_ptrs.ravel()
                     cpu_out[op_offset:end] = flat[skip : skip + num_sub_blocks]
                 op_offset = end
+                if end < num_copy_ops:
+                    ref_boundaries.append(end - 1)
             cpu_offset += num_chunks
         assert cpu_offset == len(cpu_blocks)
         assert op_offset == num_copy_ops
-        return batch_src, batch_dst, batch_sizes, num_copy_ops, int(device_ptrs.sizes.sum())
+        total_bytes = int(device_ptrs.sizes.sum())
+        num_copy_ops = _coalesce_descriptors(all_src, all_dst, all_sizes, ref_boundaries=ref_boundaries)
+        return batch_src, batch_dst, batch_sizes, num_copy_ops, total_bytes
 
     def get_finished(self) -> list[TransferResult]:
         results: list[TransferResult] = []
