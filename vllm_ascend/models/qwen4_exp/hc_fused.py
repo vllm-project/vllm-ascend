@@ -17,6 +17,7 @@ from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _grouped_gemma_rmsnorm,
@@ -33,6 +34,10 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     hc_silu,
     try_hc_combine_mix,
 )
+from vllm_ascend.ops.triton.qwen4_exp.hc_small_rows import (
+    CANN_EXT_AVAILABLE as HC_SMALL_ROWS_EXT_AVAILABLE,
+)
+from vllm_ascend.ops.triton.qwen4_exp.hc_small_rows import four_gate_mix
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 
@@ -78,6 +83,7 @@ def _textgr_decomposed_mix(
     use_combine: bool,
     *,
     fuse_down_activation: bool = False,
+    use_four_gate: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run TextGR's projections and gates on an already-normalized input."""
     direct_npu = normalized.device.type == "npu" and not torch.compiler.is_compiling()
@@ -90,7 +96,10 @@ def _textgr_decomposed_mix(
         activated = silu_fn(down_output[:, :lowrank], hc_count)
     gate = F.linear(activated, up)
     mix_fn = _hc_gate_mix if direct_npu else hc_gate_mix
-    mixed = mix_fn(normalized, gate, hc_count)
+    if use_four_gate:
+        mixed = four_gate_mix(normalized, gate)
+    else:
+        mixed = mix_fn(normalized, gate, hc_count)
     if use_combine and not fuse_down_activation:
         logits = down_output[:, lowrank : lowrank + hc_count]
         injection = (2.0 * torch.sigmoid(logits.float() / hc_count)).to(normalized.dtype)
@@ -124,6 +133,7 @@ class AscendTextGatedResidual(GatedResidual):
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
+        self._hc_small_rows_enabled = get_ascend_config().enable_qwen4_hc_small_rows
         self._textgr_gamma = None
         # Must be set before Linear post-load processing; the vendor ABI
         # consumes ND weights, not linear-layer NZ storage.
@@ -136,6 +146,8 @@ class AscendTextGatedResidual(GatedResidual):
         self._textgr_up = None
         self._textgr_nz_down = None
         self._textgr_nz_up = None
+        self._hc_small_nz_down = None
+        self._hc_small_nz_up = None
 
     def prepare_textgr_weights(self) -> None:
         """Prepare immutable inference views after normal checkpoint loading."""
@@ -204,8 +216,68 @@ class AscendTextGatedResidual(GatedResidual):
         refill_derived(self, "_textgr_nz_up", nz_up)
         return True
 
-    def _can_mix_textgr_nz(self, hidden_states: torch.Tensor) -> bool:
+    def prepare_hc_small_rows_weights(self) -> None:
+        """Prepare private padded NZ weights without changing other HC paths."""
+        if (
+            not self._hc_small_rows_enabled
+            or not HC_SMALL_ROWS_EXT_AVAILABLE
+            or not self._textgr_enabled
+            or self._textgr_up is None
+            or self.hc_count != 4
+            or self.hyper_hidden_size != 8192
+            or self.config.hc_lowrank != 256
+            or get_ascend_device_type() != AscendDeviceType.A3
+        ):
+            self._hc_small_nz_down = self._hc_small_nz_up = None
+            return
+        down, up = self._merged_textgr_down(), self._textgr_up
+        logical_rows = 260 if self.use_combine else 256
+        physical_rows = logical_rows + (getattr(self, "pad_size", 0) if self.use_combine else 0)
+        if (
+            down.shape != (physical_rows, 8192)
+            or up.shape != (8192, 256)
+            or down.dtype != torch.bfloat16
+            or up.dtype != down.dtype
+            or down.device.type != "npu"
+            or up.device != down.device
+        ):
+            self._hc_small_nz_down = self._hc_small_nz_up = None
+            return
+        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+        source = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
+        if not all(
+            isinstance(layer.quant_method, UnquantizedLinearMethod) for layer in (source, self.input_mix_weight_up)
+        ):
+            self._hc_small_nz_down = self._hc_small_nz_up = None
+            return
+        import torch_npu
+
+        # Keep checkpoint parameters and the upstream NZ path untouched.
+        down = down[:logical_rows]
+        padded = F.pad(down, (0, 0, 0, 288 - logical_rows))
+        small_down = torch_npu.npu_format_cast(padded, ACL_FORMAT_FRACTAL_NZ)
+        small_up = torch_npu.npu_format_cast(up, ACL_FORMAT_FRACTAL_NZ)
+        refill_derived(self, "_hc_small_nz_down", small_down)
+        refill_derived(self, "_hc_small_nz_up", small_up)
+
+    def _can_mix_small_hc(self, hidden_states: torch.Tensor) -> bool:
         return (
+            self._hc_small_rows_enabled
+            and self._hc_small_nz_down is not None
+            and self._hc_small_nz_up is not None
+            and self._textgr_gamma is not None
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == 8192
+            and 1 <= hidden_states.shape[0] <= 4
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.device == self._textgr_gamma.device
+            and hidden_states.stride(1) == 1
+            and _hc_decomposed_scope_active()
+        )
+
+    def _can_mix_textgr_nz(self, hidden_states: torch.Tensor) -> bool:
+        return self._can_mix_small_hc(hidden_states) or (
             self._textgr_gamma is not None
             and self._textgr_nz_down is not None
             and self._textgr_nz_up is not None
@@ -237,7 +309,10 @@ class AscendTextGatedResidual(GatedResidual):
         ):
             return self.mix(hidden_states)
         if use_nz:
-            down, up = self._textgr_nz_down, self._textgr_nz_up
+            if self._can_mix_small_hc(hidden_states):
+                down, up = self._hc_small_nz_down, self._hc_small_nz_up
+            else:
+                down, up = self._textgr_nz_down, self._textgr_nz_up
             if down is None or up is None:
                 return self.mix(hidden_states)
         else:
@@ -263,6 +338,7 @@ class AscendTextGatedResidual(GatedResidual):
             self.hc_count,
             self.use_combine,
             fuse_down_activation=fuse_down_activation,
+            use_four_gate=self._can_mix_small_hc(hidden_states),
         )
         return hidden_states, mixed, injection
 
@@ -329,6 +405,7 @@ def prepare_model_textgr_weights(model: torch.nn.Module) -> None:
     for module in model.modules():
         if isinstance(module, AscendTextGatedResidual):
             module.prepare_textgr_weights()
+            module.prepare_hc_small_rows_weights()
             if module.prepare_textgr_nz_weights():
                 nz_down, nz_up = module._textgr_nz_down, module._textgr_nz_up
                 if nz_down is None or nz_up is None:

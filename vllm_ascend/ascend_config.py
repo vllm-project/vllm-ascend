@@ -1002,6 +1002,8 @@ class AscendConfig:
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
     # numerical equivalence and performance are qualified on supported NPUs.
     gdn_internal_prefill_checkpoints: bool = False
+    # Qualified BF16 HC4 small-row gate/projection path; off by default.
+    enable_qwen4_hc_small_rows: bool = False
     enable_shared_expert_dp: bool = False
     # Kept for compatibility after vLLM removed the sequence-parallel compilation pass.
     enable_sp_by_pass: bool = False
@@ -1067,6 +1069,8 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.enable_qwen4_hc_small_rows and getattr(vc, "lora_config", None) is not None:
+            raise ValueError("HC small-row weights do not include LoRA adapters")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
