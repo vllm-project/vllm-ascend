@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 
 from vllm_ascend.distributed.ec_transfer.similarity.phash import PHASH_NUM_BANDS, _dct_matrix, bands, compute_phash
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_layout import QwenVLSimilarityLayout
 from vllm_ascend.distributed.ec_transfer.similarity.ssim import _gaussian_kernel, ssim_score
 
 
@@ -34,7 +35,7 @@ def _reference_phash(resized: torch.Tensor, grid: tuple[int, int, int]) -> int:
 def test_phash_matches_original_float32_definition(grid, dtype):
     generator = torch.Generator().manual_seed(123)
     resized = torch.randn(math.prod(grid), 12, generator=generator).to(dtype)
-    assert compute_phash(resized, grid) == _reference_phash(resized, grid)
+    assert compute_phash(resized, grid, QwenVLSimilarityLayout()) == _reference_phash(resized, grid)
 
 
 def test_phash_returns_all_64_bits_and_only_materializes_eight_bytes():
@@ -47,10 +48,10 @@ def test_phash_returns_all_64_bits_and_only_materializes_eight_bytes():
         return original_tolist(tensor)
 
     with patch.object(torch.Tensor, "tolist", record_tolist):
-        result = compute_phash(resized, (1, 4, 4))
+        result = compute_phash(resized, (1, 4, 4), QwenVLSimilarityLayout())
     assert result == 1 << 63
     assert materialized_sizes == [8]
-    assert compute_phash(torch.zeros_like(resized), (1, 4, 4)) == 0
+    assert compute_phash(torch.zeros_like(resized), (1, 4, 4), QwenVLSimilarityLayout()) == 0
 
 
 def test_phash_constants_follow_device_and_are_reused():
@@ -79,8 +80,8 @@ def test_npu_phash_and_ssim_on_non_default_stream():
     stream = torch.npu.Stream()
     with torch.npu.stream(stream):
         resized = torch.ones((16, 12), device="npu")
-        assert compute_phash(resized, (1, 4, 4)) == 1 << 63
-        assert compute_phash(torch.zeros_like(resized), (1, 4, 4)) == 0
+        assert compute_phash(resized, (1, 4, 4), QwenVLSimilarityLayout()) == 1 << 63
+        assert compute_phash(torch.zeros_like(resized), (1, 4, 4), QwenVLSimilarityLayout()) == 0
         plane = torch.ones((1, 1, 8, 8), device=resized.device)
         assert ssim_score(plane, plane) == pytest.approx(1.0)
 

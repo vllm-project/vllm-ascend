@@ -1,0 +1,11 @@
+pr: 27948
+entries:
+  - category: feature
+    text: >-
+      Users can now configure a model-specific similarity layout for the
+      optional pHash/SSIM similarity cache; the default is the Qwen2/3-VL
+      configuration, and DeepSeek V4.1 Flash is supported out of the box.
+  - category: config
+    text: >-
+      `similarity_cache.ssim_data_range` now defaults to the model layout's
+      value instead of a fixed 3.7; set it explicitly to override.

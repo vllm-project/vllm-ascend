@@ -18,6 +18,9 @@ from vllm_ascend.distributed.ec_transfer.similarity.similarity_cache_config impo
 from vllm_ascend.distributed.ec_transfer.similarity.similarity_index import (
     SimilarityIndex,
 )
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_layout import (
+    SimilarityLayout,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
     MemcacheBackend,
 )
@@ -66,7 +69,7 @@ def build_cache_matcher(
     backend: MemcacheBackend,
     config: SimilarityCacheConfig,
     *,
-    merge_size: int,
+    layout: SimilarityLayout,
     model_id: str,
     index: SimilarityIndex | None = None,
 ) -> CacheMatcher:
@@ -74,14 +77,14 @@ def build_cache_matcher(
     factory = _CACHE_MATCHER_FACTORIES.get(config.matcher)
     if factory is None:
         raise ValueError(f"unknown cache matcher: {config.matcher!r}; registered: {sorted(_CACHE_MATCHER_FACTORIES)}")
-    return factory(backend, config, merge_size=merge_size, model_id=model_id, index=index)
+    return factory(backend, config, layout=layout, model_id=model_id, index=index)
 
 
 def _build_phash_ssim(
     backend: MemcacheBackend,
     config: SimilarityCacheConfig,
     *,
-    merge_size: int,
+    layout: SimilarityLayout,
     model_id: str,
     index: SimilarityIndex | None = None,
 ) -> CacheMatcher:
@@ -95,15 +98,16 @@ def _build_phash_ssim(
 
     store = MemcacheResizedTensorStore(
         backend,
-        merge_size,
+        layout,
         model_id,
         config.resized_image_recv_buffer_size,
+        data_range=config.ssim_data_range,
     )
     return PhashSSIMCacheMatcher(
         backend,
         config,
         store=store,
-        merge_size=merge_size,
+        layout=layout,
         index=index,
     )
 

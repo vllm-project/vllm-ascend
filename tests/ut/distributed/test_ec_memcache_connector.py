@@ -28,6 +28,9 @@ from vllm_ascend.distributed.ec_transfer.similarity.similarity_cache_config impo
     SimilarityCacheConfig,
 )
 from vllm_ascend.distributed.ec_transfer.similarity.similarity_index import LocalSimilarityIndex
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_layout import (
+    QwenVLSimilarityLayout,
+)
 
 
 def _make_connector(capacity_tokens: int = 8, hidden_dim: int = 4) -> ECMemcacheConnector:
@@ -162,6 +165,8 @@ def test_similarity_cache_config_uses_default_resized_recv_buffer_size() -> None
         ({"max_hamming": 7}, "max_hamming must be between"),
         ({"max_hamming": 8}, "max_hamming must be between"),
         ({"ssim_threshold": 1.01}, "ssim_threshold must be between"),
+        ({"ssim_data_range": 0}, "ssim_data_range must be greater than 0"),
+        ({"ssim_data_range": True}, "ssim_data_range must be a number or null"),
         (
             {"resized_image_recv_buffer_size": True},
             "resized_image_recv_buffer_size must be an integer",
@@ -208,7 +213,7 @@ def test_build_cache_matcher_rejects_unregistered_name() -> None:
     config = SimilarityCacheConfig(enabled=True, matcher="does_not_exist")
 
     with pytest.raises(ValueError, match="unknown cache matcher.*does_not_exist"):
-        build_cache_matcher(MagicMock(), config, merge_size=2, model_id="model")
+        build_cache_matcher(MagicMock(), config, layout=QwenVLSimilarityLayout(), model_id="model")
 
 
 def test_register_cache_matcher_builds_custom_matcher() -> None:
@@ -217,7 +222,7 @@ def test_register_cache_matcher_builds_custom_matcher() -> None:
     try:
         config = SimilarityCacheConfig(enabled=True, matcher="custom_test_matcher")
 
-        assert build_cache_matcher(MagicMock(), config, merge_size=2, model_id="model") is custom
+        assert build_cache_matcher(MagicMock(), config, layout=QwenVLSimilarityLayout(), model_id="model") is custom
     finally:
         _CACHE_MATCHER_FACTORIES.pop("custom_test_matcher", None)
 
@@ -227,7 +232,7 @@ def test_start_load_caches_reads_store_keys_and_injects_request_keys() -> None:
     connector._similarity_config = SimilarityCacheConfig(enabled=True)
     connector._get_connector_metadata = MagicMock(
         return_value=ECMemcacheConnectorMetadata(
-            mm_hashes_need_loads=["request-exact", "request-similar"],
+            mm_hashes_need_loads={"request-exact": 2, "request-similar": 2},
             mm_hash_to_store_key={"request-similar": "candidate"},
         )
     )
@@ -239,7 +244,7 @@ def test_start_load_caches_reads_store_keys_and_injects_request_keys() -> None:
 
     connector.start_load_caches(encoder_cache)
 
-    connector._ec_get_batch.assert_called_once_with(["request-exact", "candidate"])
+    connector._ec_get_batch.assert_called_once_with(["request-exact", "candidate"], [2, 2])
     connector._ec_put.assert_not_called()
     assert encoder_cache["request-exact"] is exact_embedding
     assert encoder_cache["request-similar"] is similar_embedding
@@ -256,7 +261,7 @@ def _make_scheduler_connector() -> ECMemcacheConnector:
     connector._miss_count = 0
     connector._statistics_index = None
     connector._statistics_id = "test-scheduler"
-    connector._mm_hashes_need_loads = set()
+    connector._mm_hashes_need_loads = {}
     connector._mm_hash_to_store_key = {}
     connector._mm_hashes_need_saves = set()
     return connector
@@ -266,10 +271,11 @@ def test_update_state_after_alloc_uses_cached_ssim_match() -> None:
     connector = _make_scheduler_connector()
     connector._cache_matcher.get_cached_match.return_value = "candidate"
     request = MagicMock(mm_features=[MagicMock(identifier="query", data="query-data")])
+    request.get_num_encoder_embeds.return_value = 2
 
     connector.update_state_after_alloc(request, 0)
 
-    assert connector._mm_hashes_need_loads == {"query"}
+    assert connector._mm_hashes_need_loads == {"query": 2}
     assert connector._mm_hash_to_store_key == {"query": "candidate"}
     assert connector._similarity_hit_count == 1
     connector._cache_matcher.find_match.assert_not_called()
@@ -282,7 +288,7 @@ def test_shared_index_outage_falls_back_to_embedding_save() -> None:
     request = MagicMock(mm_features=[MagicMock(identifier="query", data="query-data")])
     connector.update_state_after_alloc(request, 0)
     assert connector._mm_hashes_need_saves == {"query"}
-    assert connector._mm_hashes_need_loads == set()
+    assert connector._mm_hashes_need_loads == {}
     assert connector._miss_count == 1
 
 
@@ -332,16 +338,16 @@ def test_update_state_after_alloc_records_similarity_miss(
     matcher.persist_miss.assert_called_once_with("query", "query-data")
     assert operation_order == ["persist", "record"]
     assert connector._mm_hashes_need_saves == {"query"}
-    assert connector._mm_hashes_need_loads == set()
+    assert connector._mm_hashes_need_loads == {}
 
 
 @pytest.mark.parametrize(
     ("exists_result", "expected_loads", "expected_saves"),
-    [([1], {"query"}, set()), ([0], set(), {"query"}), ([], set(), {"query"})],
+    [([1], {"query": 2}, set()), ([0], {}, {"query"}), ([], {}, {"query"})],
 )
 def test_update_state_after_alloc_verifies_best_ssim_embedding_exists(
     exists_result: list[int],
-    expected_loads: set[str],
+    expected_loads: dict[str, int],
     expected_saves: set[str],
 ) -> None:
     connector = _make_scheduler_connector()
@@ -350,6 +356,7 @@ def test_update_state_after_alloc_verifies_best_ssim_embedding_exists(
     matcher.find_match.return_value = "candidate"
     connector._backend.exists.return_value = exists_result
     request = MagicMock(mm_features=[MagicMock(identifier="query", data="query-data")])
+    request.get_num_encoder_embeds.return_value = 2
 
     connector.update_state_after_alloc(request, 0)
 
@@ -398,13 +405,14 @@ def test_exact_hit_count_is_recorded_when_cache_is_loaded() -> None:
         ],
         num_prompt_tokens=10,
     )
+    request.get_num_encoder_embeds.return_value = 2
 
     connector.ensure_cache_available(request, 0)
     assert connector._mm_hash_hits == {"request-exact"}
     assert connector._mm_hash_hit_count == 0
 
     connector.update_state_after_alloc(request, 0)
-    assert connector._mm_hashes_need_loads == {"request-exact"}
+    assert connector._mm_hashes_need_loads == {"request-exact": 2}
     assert connector._mm_hash_hit_count == 1
 
     # A later decode step probes the still-running request again, but does
@@ -484,10 +492,12 @@ def test_scheduler_selects_data_client_before_constructing_similarity_matcher() 
     matcher.assert_called_once_with(
         backend,
         connector._similarity_config,
-        merge_size=2,
+        layout=connector._similarity_layout,
         model_id="model",
         index=ANY,
     )
+    assert isinstance(connector._similarity_layout, QwenVLSimilarityLayout)
+    assert connector._similarity_layout.merge_size == 2
 
 
 def test_scheduler_keeps_metadata_client_when_similarity_cache_is_disabled() -> None:
@@ -531,7 +541,7 @@ def test_ec_get_batch_uses_offsets_and_copies_out() -> None:
     base_addr = connector._recv_buffer.data_ptr()
 
     with _mock_npu_allocations(npu):
-        embeddings = connector._ec_get_batch(["key0", "key1"])
+        embeddings = connector._ec_get_batch(["key0", "key1"], [2, 3])
 
     # After two embeddings successfully returned from memcache, assert whether they are equal.
     assert embeddings is not None
@@ -573,7 +583,7 @@ def test_ec_get_batch_splits_requests_by_buffer_capacity() -> None:
 
     base_addr = connector._recv_buffer.data_ptr()
     with _mock_npu_allocations(npu):
-        embeddings = connector._ec_get_batch(["key0", "key1", "key2"])
+        embeddings = connector._ec_get_batch(["key0", "key1", "key2"], [2, 3, 1])
 
     assert embeddings is not None
     assert all(embedding is not None for embedding in embeddings)
@@ -614,7 +624,7 @@ def test_ec_get_batch_reuses_one_temporary_buffer_for_oversized_values() -> None
     npu.Event.side_effect = [first_copy_done, second_copy_done]
 
     with _mock_npu_allocations(npu):
-        embeddings = connector._ec_get_batch(["key0", "key1", "key2"])
+        embeddings = connector._ec_get_batch(["key0", "key1", "key2"], [5, 5, 10])
 
     assert embeddings is not None
     assert [embedding.shape[0] for embedding in embeddings if embedding is not None] == [
@@ -663,7 +673,7 @@ def test_ec_get_batch_preserves_all_mixed_request_outputs() -> None:
     npu.Event.side_effect = [regular_copy_done, oversized_copy_done]
 
     with _mock_npu_allocations(npu):
-        embeddings = connector._ec_get_batch(["regular0", "oversized", "regular1"])
+        embeddings = connector._ec_get_batch(["regular0", "oversized", "regular1"], [2, 5, 2])
 
     assert embeddings is not None
     assert all(embedding is not None for embedding in embeddings)
@@ -696,7 +706,7 @@ def test_ec_get_batch_preserves_indices_when_key_metadata_is_skipped() -> None:
     base_addr = connector._recv_buffer.data_ptr()
 
     with _mock_npu_allocations(npu):
-        embeddings = connector._ec_get_batch(["empty", "unaligned", "valid"])
+        embeddings = connector._ec_get_batch(["empty", "unaligned", "valid"], [0, 1, 2])
 
     assert embeddings is not None
     assert embeddings[0] is None
@@ -725,7 +735,7 @@ def test_ec_get_batch_keeps_failed_or_missing_results_as_none() -> None:
     npu.Event.return_value = copy_done
 
     with _mock_npu_allocations(npu):
-        embeddings = connector._ec_get_batch(["success", "failed", "missing"])
+        embeddings = connector._ec_get_batch(["success", "failed", "missing"], [1, 1, 1])
 
     assert embeddings is not None
     assert embeddings[0] is not None
@@ -739,7 +749,7 @@ def test_ec_get_batch_rejects_mismatched_key_info_count() -> None:
     connector = _make_connector()
     connector._backend.batch_get_key_info.return_value = [_key_info(16)]
 
-    assert connector._ec_get_batch(["key0", "key1"]) is None
+    assert connector._ec_get_batch(["key0", "key1"], [1, 1]) is None
     connector._backend.batch_get_into_buffers.assert_not_called()
 
 
@@ -782,13 +792,13 @@ def test_batch_reports_global_counts_without_changing_local_counts():
     connector._mm_hash_hit_count = 0
     connector._similarity_hit_count = 2
     connector._miss_count = 18
-    connector._mm_hashes_need_loads = {"similar"}
+    connector._mm_hashes_need_loads = {"similar": 2}
     connector._mm_hash_to_store_key = {"similar": "candidate"}
     meta = connector.build_connector_meta(MagicMock())
     snapshot = index.report_cache_statistics("other", CacheStatistics(8, 1, 1))
     assert snapshot.counts == CacheStatistics(8, 3, 19)
     assert connector.hit_rate == pytest.approx(2 / 20)
-    assert meta.mm_hashes_need_loads == ["similar"]
+    assert meta.mm_hashes_need_loads == {"similar": 2}
     assert meta.mm_hash_to_store_key == {"similar": "candidate"}
     assert not connector._mm_hashes_need_loads
 

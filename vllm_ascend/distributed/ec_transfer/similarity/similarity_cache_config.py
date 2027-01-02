@@ -42,7 +42,8 @@ class SimilarityCacheConfig:
     matcher: str = DEFAULT_MATCHER
     max_hamming: int = PHASH_NUM_BANDS - 1
     ssim_threshold: float = 0.99
-    ssim_data_range: float = DEFAULT_DATA_RANGE
+    # None takes the model layout's data range; a number overrides it.
+    ssim_data_range: float | None = None
     resized_image_recv_buffer_size: int = DEFAULT_RESIZED_IMAGE_RECV_BUFFER_SIZE
     max_capacity: int = DEFAULT_SIMILARITY_CACHE_MAX_CAPACITY
     eviction_threshold: float = DEFAULT_SIMILARITY_EVICTION_THRESHOLD
@@ -119,12 +120,13 @@ class SimilarityCacheConfig:
         if not 0.0 <= ssim_threshold <= 1.0:
             raise ValueError("similarity_cache.ssim_threshold must be between 0 and 1")
 
-        ssim_data_range = raw.get("ssim_data_range", DEFAULT_DATA_RANGE)
-        if isinstance(ssim_data_range, bool) or not isinstance(ssim_data_range, (int, float)):
-            raise ValueError("similarity_cache.ssim_data_range must be a number")
-        ssim_data_range = float(ssim_data_range)
-        if ssim_data_range <= 0:
-            raise ValueError("similarity_cache.ssim_data_range must be greater than 0")
+        ssim_data_range = raw.get("ssim_data_range")
+        if ssim_data_range is not None:
+            if isinstance(ssim_data_range, bool) or not isinstance(ssim_data_range, (int, float)):
+                raise ValueError("similarity_cache.ssim_data_range must be a number or null")
+            ssim_data_range = float(ssim_data_range)
+            if ssim_data_range <= 0:
+                raise ValueError("similarity_cache.ssim_data_range must be greater than 0")
 
         resized_image_recv_buffer_size = raw.get(
             "resized_image_recv_buffer_size",

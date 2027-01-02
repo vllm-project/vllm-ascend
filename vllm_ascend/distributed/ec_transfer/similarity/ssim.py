@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """SSIM structural similarity utilities for similar-image decisions in L2
-Computes mean SSIM between patch gray planes restored from resized
-pixel_values (the merge inverse permutation matches compute_phash).
+Computes mean SSIM between patch gray planes restored from the processor
+output by the model's SimilarityLayout (the same restoration as compute_phash).
 Both planes must share a grid; scores feed the ECMemcacheConnector
 SSIM matcher against ``ssim_threshold`` (default 0.99, strict >).
 
-data_range: pixel_values are CLIP-normalized ((x/255 - mean) / std),
-so a single channel spans 1/std ≈ 3.6~3.8 and the patch gray plane
-averaging stays inside it; L is therefore fixed at 3.7. L must stay
-globally fixed — per-pair min/max adaptivity makes scores
-incomparable, and a larger L inflates them toward false positives.
+data_range: the layout reports the normalized pixel span. CLIP-normalized
+models span 1/std ≈ 3.6~3.8 per channel, so L is 3.7; a model normalizing to
+[-1, 1] reports 2.0. L must stay fixed per model — per-pair min/max
+adaptivity makes scores incomparable, and a larger L inflates them toward
+false positives.
 
 A false positive silently injects the candidate's embedding into this
 image, so calibration should prefer misses over false hits.
@@ -22,6 +22,7 @@ import torch
 import torch.nn.functional as F
 
 from .similarity_cache_config import DEFAULT_DATA_RANGE as DEFAULT_DATA_RANGE
+from .similarity_layout import SimilarityLayout
 
 _SSIM_K1 = 0.01
 _SSIM_K2 = 0.03
@@ -47,33 +48,18 @@ def _gaussian_kernel(win: int, device: torch.device | None = None) -> torch.Tens
 
 def build_patch_gray_plane(
     resized: torch.Tensor,
-    grid: tuple[int, ...],
-    merge_size: int = 2,
+    grid: tuple[int, int, int],
+    layout: SimilarityLayout,
 ) -> torch.Tensor | None:
-    """Restore the (1, 1, gh, gw) patch gray plane from (resized tensor,
-    grid_thw).
+    """Restore the (1, 1, gh, gw) patch gray plane via ``layout``.
 
-    Un-permutes the Qwen2/3-VL merge layout (same as compute_phash) and
-    averages patch_dim for gray; video (t > 1) averages frames into a single
-    frame. Returns None on shape mismatch, and the caller gives up L2 for that
-    entry (same behavior as no L2).
+    Video (t > 1) averages frames into a single frame. Returns None when the
+    tensor does not fit the layout, and the caller gives up L2 for that entry
+    (same behavior as no L2).
     """
-    if len(grid) < 3:
+    gray = layout.to_gray_planes(resized, grid)
+    if gray is None:
         return None
-    t, gh, gw = int(grid[0]), int(grid[1]), int(grid[2])
-    if t <= 0 or gh <= 0 or gw <= 0:
-        return None
-    if gh % merge_size or gw % merge_size:
-        return None
-    if resized.numel() == 0 or resized.shape[0] != t * gh * gw:
-        return None
-    x = (
-        resized.detach()
-        .to(dtype=torch.float32)
-        .reshape(t, gh // merge_size, gw // merge_size, merge_size, merge_size, -1)
-    )
-    x = x.permute(0, 1, 3, 2, 4, 5).reshape(t, gh, gw, -1)
-    gray = x.mean(dim=-1)  # (t, gh, gw) patch mean -> gray plane
     img = gray.mean(dim=0)  # average video frames -> (gh, gw)
     return img.unsqueeze(0).unsqueeze(0)
 
