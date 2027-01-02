@@ -1,0 +1,5 @@
+pr: 29716
+entries:
+  - category: performance
+    text: "On Atlas A2, replicated SFA indexer page table preparation takes about 80% less time in eager mode for 30 requests with 8-way decode context parallelism and 1104 columns in a single-card benchmark."
+    hardware: [A2]
