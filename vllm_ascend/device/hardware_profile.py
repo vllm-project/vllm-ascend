@@ -259,6 +259,8 @@ class HardwareCapability(Enum):
     UNRESTRICTED_MLAPO = auto()
     # The device OPP provides the A8W4 GroupedMatmulSituQuantMsd operator.
     GMM1_SITU_QUANT_MSD = auto()
+    # Schedule the local INT8 shared Down projection before EP dispatch.
+    EARLY_SHARED_INT8_DOWN = auto()
     # Enable the custom QSFA route for GLM DSA packed INT8 attention.
     GLM_DSA_PACKED_INT8_QSFA = auto()
 
@@ -480,6 +482,7 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
+    HardwareCapability.EARLY_SHARED_INT8_DOWN,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.KDA_CHUNKED_VERIFY,
     HardwareCapability.KDA_PCP_PACKED_OUTPUT,
