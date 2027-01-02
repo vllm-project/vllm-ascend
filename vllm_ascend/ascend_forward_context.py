@@ -474,10 +474,13 @@ def _select_capacity_and_world_size_moe_comm_method(
                 return MoECommType.FUSED_MC2
     model_config = _moe_routing_model_config(vllm_config, is_draft_model) or vllm_config.model_config
     text_config = model_config.hf_text_config
-    num_experts_per_tok = getattr(
-        text_config,
-        "num_experts_per_tok",
-        getattr(text_config, "num_experts_per_token", None) or getattr(text_config, "top_k_experts", 1),
+    # Match model config field variations (e.g. Kimi K3 uses
+    # num_experts_per_token) and fall through on explicit None/0 values.
+    num_experts_per_tok = (
+        getattr(text_config, "num_experts_per_tok", None)
+        or getattr(text_config, "num_experts_per_token", None)
+        or getattr(text_config, "top_k_experts", None)
+        or 1
     )
     # The EP group spans DP x PCP x TP ranks and never includes PP (each PP
     # stage owns different layers), so divide out pipeline_parallel_size to get
