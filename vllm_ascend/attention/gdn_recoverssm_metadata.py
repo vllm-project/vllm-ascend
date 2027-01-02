@@ -52,6 +52,9 @@ class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
         compare=False,
     )
 
+    mega_decode_page_ids: torch.Tensor | None = None
+    mega_decode_tokens_contiguous: bool = False
+
     def commit_recoverssm_state(
         self,
         num_accepted_tokens: torch.Tensor,
@@ -189,7 +192,44 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             recoverssm_context=(self._get_context() if commit is not None else None),
         )
         self._attach_ascend_metadata(result_meta, meta, base, common_attn_metadata)
+        if commit is not None and not result_meta.num_prefills and not result_meta.num_decodes:
+            if self.vllm_config.additional_config.get("enable_mega_gdn_decode", False):
+                # The builder already refreshes this contiguous column before each replay.
+                result_meta.mega_decode_page_ids = self._checkpoint_indices[: result_meta.num_spec_decodes]
+                if not self._capturing:
+                    self._mark_mega_decode_contiguous(result_meta, m)
         return result_meta
+
+    @staticmethod
+    def _mark_mega_decode_contiguous(meta, common_attn_metadata) -> None:
+        n = meta.num_spec_decodes
+        if n <= 0:
+            return
+        if not (
+            meta.num_prefills == 0
+            and meta.num_decodes == 0
+            and meta.num_prefill_tokens == 0
+            and meta.num_decode_tokens == 0
+            and n == common_attn_metadata.num_reqs
+            and meta.num_spec_decode_tokens == common_attn_metadata.num_actual_tokens
+            and meta.spec_token_indx is not None
+            and meta.spec_token_indx.numel() == meta.num_spec_decode_tokens
+            and (meta.non_spec_token_indx is None or meta.non_spec_token_indx.numel() == 0)
+        ):
+            return
+        # The upstream all-spec branch constructs spec_token_indx = arange(T).
+        # CPU offsets also exclude graph padding/empty requests without a D2H.
+        starts = common_attn_metadata.query_start_loc_cpu
+        if starts.device.type != "cpu":
+            return
+        starts = starts[: n + 1]
+        if (
+            starts.numel() == n + 1
+            and starts[0].item() == 0
+            and starts[-1].item() == meta.num_spec_decode_tokens
+            and bool(torch.all(starts[1:] > starts[:-1]))
+        ):
+            meta.mega_decode_tokens_contiguous = True
 
     @staticmethod
     def _attach_ascend_metadata(
