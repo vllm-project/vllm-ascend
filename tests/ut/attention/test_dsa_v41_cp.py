@@ -1600,7 +1600,7 @@ class TestPCPBatchLifecycle:
                     scatter(cache[1], slots, torch.ones(values.shape[0], 1))
 
                 @staticmethod
-                def qsmla(q, *args, **kwargs):
+                def run_sparse_mla(q, *args, **kwargs):
                     return q.clone()
 
             attn.packed_cache_ops = indexer.packed_cache_ops = PackedBackend()
@@ -1927,7 +1927,7 @@ class TestSparseLayerReuse:
                 cache[slots[valid]] = values[valid]
 
             @staticmethod
-            def qsmla(query, swa_cache, cmp_cache, metadata, indices, **kwargs):
+            def run_sparse_mla(query, swa_cache, cmp_cache, metadata, indices, **kwargs):
                 assert swa_cache is attn.dsa_attn.swa_cache_layer.kv_cache
                 assert cmp_cache is long_cache
                 return attention(query, indices)

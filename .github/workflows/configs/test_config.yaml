@@ -206,6 +206,9 @@ runner_mapping:
   # Exercise the 12-head concatenated Q/K FIA path that leaves empty KV rows unwritten on A5.
   tests/e2e/pull_request/one_card/test_mla_empty_context\.py$:
     default: a5-1
+  # DeepSeek V4.1 FlashInfer MXFP8 projections require Ascend 950.
+  tests/e2e/pull_request/one_card/test_dsv41_flashinfer_projections\.py$:
+    default: a5-1
   # Native padded-head Q_B packing regressed on A3; keep its numerical test there.
   tests/e2e/pull_request/one_card/test_mla_prolog_head_padding\.py$:
     default: a3-2

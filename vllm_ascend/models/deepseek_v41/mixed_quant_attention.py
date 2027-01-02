@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import torch
 
 from vllm_ascend.ops import packaged_attention as ops
@@ -335,9 +337,11 @@ def write_index_cache(
 class MixedQuantPackedCacheOps:
     """Packed mixed-quant cache ABI selected by the hardware adaptor."""
 
+    uses_a5_smla_metadata: ClassVar[bool] = True
+    needs_graph_replay_window_buffer: ClassVar[bool] = False
     build_packed_cache_slot_mapping = staticmethod(build_packed_cache_slot_mapping)
     build_window_indices = staticmethod(build_window_indices_triton)
-    qsmla = staticmethod(qsmla)
+    run_sparse_mla = staticmethod(qsmla)
     run_a5_indexer = staticmethod(run_a5_indexer)
     write_attention_cache = staticmethod(write_attention_cache)
     write_index_cache = staticmethod(write_index_cache)

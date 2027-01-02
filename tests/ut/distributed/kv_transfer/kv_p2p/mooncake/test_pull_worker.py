@@ -2002,6 +2002,42 @@ def test_merged_mla_spans_copy_internal_padding_and_coalesce_only_full_pages(
     torch.testing.assert_close(local_raw, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize(
+    "rows,local_width,remote_width", [(128, 528, 544), (64, 288, 320), (128, 528, 528), (64, 288, 288)]
+)
+def test_dsv41_mla_payloads_with_equal_page_strides(rows, local_width, remote_width) -> None:
+    # The same 128 KiB page can hold either A5 scale format; only the payload lengths differ.
+    # FlashInfer relies on Mooncake's whole-block length check to reject mixed A5 scale formats.
+    stride = 128 * 1024
+    worker = base_worker.MooncakeBaseConnectorWorker.__new__(base_worker.MooncakeBaseConnectorWorker)
+    worker.num_blocks = 4
+
+    def payload(width):
+        cache = torch.empty((4, stride), dtype=torch.uint8)[:, : rows * width].view(4, rows, 1, width)
+        metadata = worker._get_shared_page_metadata((cache,))
+        assert metadata is not None and metadata[1] == stride
+        return metadata[2]
+
+    spec = MLAAttentionSpec(block_size=rows, num_kv_heads=1, head_size=local_width, dtype=torch.uint8)
+    thread = make_thread(
+        kv_cache_specs=[spec],
+        kv_caches_base_addr=[[1000]],
+        block_strides=[[stride]],
+        block_lens=[[payload(local_width)]],
+    )
+    remote = make_pp_metadata(
+        block_strides=[[stride]], block_lens=[[payload(remote_width)]], tp_base_addrs={0: [[5000]]}
+    )
+    entries = {(0, 0): [("request", [1], [3])]}
+    if local_width != remote_width:
+        with pytest.raises(ValueError, match="whole-block length mismatch"):
+            thread._append_spec_transfer_addresses(0, 0, 0, 1, 1, 1, entries, remote, [], [], [])
+    else:
+        lengths: list[npt.NDArray[np.uint64]] = []
+        thread._append_spec_transfer_addresses(0, 0, 0, 1, 1, 1, entries, remote, [], [], lengths)
+        assert concat_uint64_chunks(lengths).tolist() == [rows * local_width]
+
+
 def test_whole_block_mla_address_generation_uses_independent_stride() -> None:
     spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     thread = make_thread(

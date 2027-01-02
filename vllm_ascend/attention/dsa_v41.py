@@ -20,6 +20,7 @@ import torch_npu
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
@@ -62,6 +63,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     SUPPORTED_KV_CACHE_LAYOUTS,
     uses_a5_packed_cache,
 )
+from vllm_ascend.models.deepseek_v41.operator_backend import resolve_packed_cache_ops_cls
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -471,6 +473,27 @@ class AscendDSAV41Impl:
         )
 
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
+        run_prolog = getattr(getattr(attn, "packed_cache_ops", None), "run_prolog", None)
+        if run_prolog is not None:
+            rows = metadata.swa.num_actual_tokens
+            x = hidden_states[:rows]
+            cache = attn.dsa_attn.swa_cache_layer.kv_cache
+            result = run_prolog(attn, x, metadata.positions, cache, metadata)
+            if result is not None:
+                # The kernel has already rotated Q and written the paged SWA cache.
+                q = result.q_full
+                if q is None:
+                    q = torch.cat((result.q_nope, result.q_rope), dim=-1)
+                if result.qr_fp8 is not None:
+                    if result.qr_scale is None:
+                        raise ValueError("FP8 QR requires qr_scale")
+                    qr = (result.qr_fp8, result.qr_scale)
+                else:
+                    qr = result.qr_out
+                cos, sin = metadata.rope(attn.rotary_emb.layername, rows)
+                prepared = self._prepare_indexer_inputs(attn, x, qr, cos, sin)
+                self._prepare_compressed_cache(attn, x, cos, sin, metadata, metadata, prepared)
+                return q, prepared
         return self._preprocess(attn, hidden_states, metadata, metadata)
 
     def _preprocess(
@@ -594,6 +617,23 @@ class AscendDSAV41Impl:
             prepared.quantized_query, prepared.query_scale = attn.indexer.quantize_query(prepared.query)
             prepared.quantize_done = aux_stream.record_event()
 
+    def _finish_output(self, attn, attention_output, hidden_states, metadata, output):
+        """Apply inverse RoPE exactly once, including fallback and empty batches."""
+        rows = attention_output.shape[0]
+        if rows:
+            run_epilogue = getattr(getattr(attn, "packed_cache_ops", None), "run_epilogue", None)
+            if run_epilogue is not None and not oproj_tp_enable() and output.shape == hidden_states.shape:
+                fused = run_epilogue(attn, attention_output, metadata.positions[:rows], metadata)
+                if fused is not None:
+                    if attn.wo_b.reduce_results and attn.wo_b.tp_size > 1:
+                        fused = tensor_model_parallel_all_reduce(fused)
+                    output[:rows].copy_(fused)
+                    output[rows:].zero_()
+                    return
+            cos, sin = metadata.rope(attn.rotary_emb.layername, rows)
+            AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
+        self._project_output(attn, attention_output, hidden_states, projected=output)
+
     def _project_output(self, attn, output, hidden_states, *, projected):
         padded = output
         if output.shape[0] != hidden_states.shape[0]:
@@ -692,13 +732,23 @@ class AscendDSAV41Impl:
             state_metadata = compressor_metadata.state
             if state_metadata.c2_metadata_group_id is not None:
                 wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, state_metadata.c2_metadata_group_id)
-            hidden_states_fp32 = hidden_states.float()
-            # Finish the input cast before query quantization starts on the
-            # auxiliary stream, so the WKV matmul can overlap that quantization.
+            capabilities = getattr(getattr(attn, "packed_cache_ops", None), "capabilities", None)
+            latent = None
+            if (
+                local_metadata is global_metadata
+                and ratio == 2
+                and capabilities is not None
+                and capabilities.compressor
+            ):
+                latent = attn.packed_cache_ops.run_compressor(attn, hidden_states, state_metadata)
+            # Preserve the native cast before the auxiliary-stream query quantization.
+            if latent is None:
+                hidden_states_fp32 = hidden_states.float()
             self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-            kv = compressor.wkv(hidden_states_fp32)
-            score = compressor.wgate(hidden_states_fp32)
-            latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
+            if latent is None:
+                kv = compressor.wkv(hidden_states_fp32)
+                score = compressor.wgate(hidden_states_fp32)
+                latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
             source_cos = state_metadata.c2_source_cos
             source_sin = state_metadata.c2_source_sin
             if source_cos is None or source_sin is None:
@@ -898,7 +948,7 @@ class AscendDSAV41Impl:
             compressed_lengths = None
             if self.role.has_long_context and attn.shared_state.topk_lengths is not None:
                 compressed_lengths = attn.shared_state.topk_lengths[: q.shape[0]]
-            return backend.qsmla(
+            return backend.run_sparse_mla(
                 q,
                 attn.dsa_attn.swa_cache_layer.kv_cache,
                 source_cache,
@@ -1011,17 +1061,15 @@ class AscendDSAV41Impl:
         num_tokens = metadata.swa.num_actual_tokens
         if num_tokens:
             positions = metadata.positions[:num_tokens]
-            cos, sin = metadata.rope(attn.rotary_emb.layername, num_tokens)
             compressed_indices = self._select_sparse_indices(
                 attn, positions, metadata, prepared_indexer=prepared_indexer
             )
             attention_output = self._forward_attention(attn, q, metadata, compressed_indices)
-            AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
         else:
             self._supply_cache_pages(attn, metadata, forward_context)
             heads = attn.n_local_heads
             attention_output = hidden_states.new_empty((0, heads, attn.head_dim))
-        self._project_output(attn, attention_output, hidden_states, projected=output)
+        self._finish_output(attn, attention_output, hidden_states, metadata, output)
         maybe_save_kv_layer_to_connector(attn.v41_layer_name, attn.dsa_attn.swa_cache_layer.kv_cache)
         return output
 
@@ -1126,11 +1174,15 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
+        packed_ops_cls = resolve_packed_cache_ops_cls(vllm_config)
+        uses_a5_smla_metadata = bool(getattr(packed_ops_cls, "uses_a5_smla_metadata", True))
+        needs_replay_window_buffer = bool(getattr(packed_ops_cls, "needs_graph_replay_window_buffer", False))
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(get_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
         spec = getattr(vllm_config, "speculative_config", None)
         self._dspark_num_query_per_req = get_dspark_num_query_per_req(spec) if spec is not None else None
+        has_bounded_replay = False
         if self._cache_kind == "swa" and layer is not None:
             params = layer.layer_config.manager_config.params
             if isinstance(params, SlidingWindowManager.Params):
@@ -1140,6 +1192,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                     "SWA bounded replay pads the layer's sliding_window "
                     f"({spec_window}) while the mask floors on the text config's ({window_size})."
                 )
+                has_bounded_replay = bool(params.bounded_replay)
         query_metadata_size = V41_METADATA_BUFFER_SIZE if build_query_metadata else 0
         compressor_tokens = max_tokens if build_compressor_metadata else 0
         compressor_reqs = max_reqs if build_compressor_metadata else 0
@@ -1163,7 +1216,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._cmp_residual = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._smla_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
         self._qli_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
-        if self._supports_device_ops and self._uses_a5_packed_cache and self._cache_kind == "swa":
+        # Backends that consume sequence lengths and block tables directly skip
+        # A5 SMLA plan buffers while keeping device slot mapping and QLI plans.
+        if (
+            self._supports_device_ops
+            and self._uses_a5_packed_cache
+            and self._cache_kind == "swa"
+            and uses_a5_smla_metadata
+        ):
             self._a5_causal_swa_indices = torch.empty((max_tokens, 1, window_size), dtype=torch.int32, device=device)
             self._a5_causal_swa_lengths = torch.empty((max_tokens, 1), dtype=torch.int32, device=device)
             self._a5_smla_metadata = torch.empty(V41_METADATA_BUFFER_SIZE, dtype=torch.int32, device=device)
@@ -1173,6 +1233,16 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             self._a5_causal_swa_lengths = None
             self._a5_smla_metadata = None
             self._a5_smla_length_rows = None
+        if self._cache_kind == "swa" and has_bounded_replay and needs_replay_window_buffer:
+            self._replay_window_lengths: torch.Tensor | None = torch.full(
+                (max_tokens, 1),
+                max(window_size, 1),
+                dtype=torch.int32,
+                device=device,
+            )
+        else:
+            self._replay_window_lengths = None
+        self._replay_window_views = DecodeReplayPrefixViews()
         self._a5_smla_plans: dict[int, torch.Tensor] = {}
         self._a5_smla_plan_lengths: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._c2_ring_metadata = torch.zeros(5 * compressor_reqs, dtype=torch.int32, device=device)
@@ -1643,7 +1713,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             # distinct masks and therefore distinct A5 execution plans.
             replay_key = (
                 window_size,
-                req.num_reqs,
+                req.num_actual_reqs,
                 req.num_actual_tokens,
                 common.query_start_loc.data_ptr(),
                 req.seq_lens.data_ptr(),
@@ -1652,9 +1722,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             replay_masks = self.common_v41_batch_metadata.setdefault("replay_swa_visible_lens", {})
             cached_replay = replay_masks.get(replay_key)
             if cached_replay is None:
+                # FIA appends dummy query spans for FULL replay. Only the live
+                # spans sum to num_actual_tokens. A5 masks the remaining rows.
                 replay_visible_lens = build_replay_swa_visible_lens(
                     window_size,
-                    common.query_start_loc[: req.num_reqs + 1],
+                    common.query_start_loc[: req.num_actual_reqs + 1],
                     req.seq_lens,
                     replay_start,
                     req.num_actual_tokens,
@@ -1669,6 +1741,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 # planner's own cache keys (row-only or per-ratio FD plans).
                 replay_plans = self.common_v41_batch_metadata.setdefault("replay_smla_plans", {})
                 self.common_v41_smla_metadata = replay_plans.setdefault(replay_key, {})
+        replay_window_lengths = getattr(self, "_replay_window_lengths", None)
         if (
             not noncausal
             and req.ori_sparse_indices is None
@@ -1696,6 +1769,22 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 if replay_visible_lens is None:
                     self.common_v41_batch_metadata[cache_key] = cached_window
             req.ori_sparse_indices, req.ori_topk_length = cached_window
+        elif (
+            not noncausal
+            and req.ori_sparse_indices is None
+            and replay_window_lengths is not None
+            and bool(kwargs.get("full_graph_mode", False))
+        ):
+            # FULL ACLGraphs bind input addresses at capture time. Refresh the
+            # persistent per-token window lengths in place on every graph step
+            # so short bounded-replay floors stay on the captured decode graph.
+            (window_lengths,) = self._replay_window_views.get((replay_window_lengths,), req.num_input_tokens)
+            window_lengths.fill_(max(window_size, 1))
+            if replay_visible_lens is not None:
+                valid_tokens = min(req.num_actual_tokens, replay_visible_lens.shape[0], req.num_input_tokens)
+                if valid_tokens > 0:
+                    window_lengths[:valid_tokens].copy_(replay_visible_lens[:valid_tokens])
+            req.ori_topk_length = window_lengths
         elif replay_visible_lens is not None:
             # Scalar-band backends consume a count from the right edge of the window.
             req.ori_topk_length = replay_visible_lens
@@ -1888,7 +1977,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             and self._a5_smla_length_rows is not None
         ):
             # One plan per distinct visibility contract, in first-use order.
-            # Produce on DeviceMetadataExecutor's stream, never inside qsmla.
+            # Produce on DeviceMetadataExecutor's stream, never inside run_sparse_mla.
             # Index identities are score-dependent; their cardinality is not
             # for dense causal TopK (or a candidate pool with enough coverage).
             ratios = kwargs.get("smla_plan_ratios")

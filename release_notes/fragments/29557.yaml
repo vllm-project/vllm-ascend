@@ -1,0 +1,8 @@
+pr: 29557
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 users on Ascend 950 can use fused input and output
+      projections with `--attention-backend FLASHINFER_MLA_SPARSE_DSV41`
+      and FlashInfer Ascend A5 0.1.0.post2.
+      CEIL scaling may change token selection. C2 compression stays native.
