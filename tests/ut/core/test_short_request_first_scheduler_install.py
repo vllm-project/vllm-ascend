@@ -115,6 +115,166 @@ def test_install_preserves_queued_workload_across_all_lanes(policy):
     assert tally.summary().num_prefill_requests == 0
 
 
+def test_cached_long_request_ages_across_fcfs_reorders():
+    scheduler = make_scheduler()
+    scheduler.cache_aware_window = 2
+    scheduler.cache_aware_threshold = 0.5
+    long = make_request("long", 1281)
+    scheduler.kv_cache_manager = SimpleNamespace(
+        usage=0.75, get_num_cached_tokens=lambda req: 1280 if req is long else 0
+    )
+    with patch("vllm_ascend.core.short_request_first_scheduler.time") as clock:
+        clock.monotonic.return_value = 0.0
+        queue = install_short_request_first_waiting_queue(scheduler, threshold=640, long_max_wait_ms=100)
+        queue.add_request(long)
+        for step in range(1, 5):
+            clock.monotonic.return_value = step * 0.03
+            short = make_request(f"short-{step}", 639)
+            queue.add_request(short)
+            # The cached long prompt sorts before the cold short prompt in
+            # every window, but SRF still visits the short lane first.
+            Scheduler._reorder_waiting_by_cached_prefix(scheduler)
+            assert queue.pop_request() is (short if step < 4 else long)
+
+
+@pytest.mark.parametrize(
+    "now, short_waiting, expected",
+    [
+        (0.120, True, "cold"),
+        (0.210, True, "cold"),
+        (0.120, False, "warm"),
+    ],
+)
+def test_oldest_long_request_promoted_after_cache_reorder(now, short_waiting, expected):
+    scheduler = make_scheduler()
+    scheduler.cache_aware_window = 3
+    scheduler.cache_aware_threshold = 0.5
+    cold = make_request("cold", 1281)
+    warm = make_request("warm", 1281)
+    scheduler.kv_cache_manager = SimpleNamespace(
+        usage=0.75, get_num_cached_tokens=lambda req: 640 if req is warm else 0
+    )
+
+    with patch("vllm_ascend.core.short_request_first_scheduler.time") as clock:
+        clock.monotonic.return_value = 0.0
+        queue = install_short_request_first_waiting_queue(scheduler, threshold=640, long_max_wait_ms=100)
+        queue.add_request(cold)
+        clock.monotonic.return_value = 0.090
+        queue.add_request(warm)
+        short = make_request("short", 639)
+        queue.add_request(short)
+        Scheduler._reorder_waiting_by_cached_prefix(scheduler)
+        assert queue.pop_request() is short
+        assert list(queue) == [warm, cold]
+
+        clock.monotonic.return_value = now
+        if short_waiting:
+            queue.add_request(make_request("next-short", 639))
+        Scheduler._reorder_waiting_by_cached_prefix(scheduler)
+        selected = queue.peek_request()
+        assert selected.request_id == expected
+        assert list(queue)[-2:] == [warm, cold]
+        assert queue.pop_request() is selected
+        assert list(queue)[-1] is (warm if selected is cold else cold)
+
+
+@pytest.mark.parametrize("also_skip_warm", [False, True])
+def test_skipped_promotion_preserves_cache_order(also_skip_warm):
+    tally = QueuedWorkloadTally()
+    scheduler = make_scheduler(tally=tally)
+    scheduler.cache_aware_window = 3
+    scheduler.cache_aware_threshold = 0.5
+    cold, warm = make_request("cold", 1024), make_request("warm", 513)
+    short = make_request("short", 128)
+    scheduler.kv_cache_manager = SimpleNamespace(
+        usage=0.75, get_num_cached_tokens=lambda req: 512 if req is warm else 0
+    )
+
+    with patch("vllm_ascend.core.short_request_first_scheduler.time") as clock:
+        clock.monotonic.return_value = 0.0
+        queue = install_short_request_first_waiting_queue(scheduler, threshold=256, long_max_wait_ms=100)
+        queue.add_request(cold)
+        clock.monotonic.return_value = 0.125
+        queue.add_request(warm)
+        queue.add_request(short)
+        Scheduler._reorder_waiting_by_cached_prefix(scheduler)
+        assert list(queue) == [short, warm, cold]
+        tail = make_request("tail", 768)
+        queue.add_request(tail)
+
+        # max_loras blocks the promoted request. V1 collects skips with appendleft.
+        skipped = [queue.pop_request()]
+        assert skipped == [cold]
+        assert queue.pop_request() is short
+        if also_skip_warm:
+            skipped.insert(0, queue.pop_request())
+            # Advance beyond both temporarily empty slots.
+            assert queue.peek_request() is tail
+        queue.prepend_requests(skipped)
+
+        scheduler.kv_cache_manager.usage = 0.0
+        Scheduler._reorder_waiting_by_cached_prefix(scheduler)
+        assert list(queue) == [warm, cold, tail]
+        assert tally.summary().sum_prefill_tokens == warm.num_tokens + cold.num_tokens + tail.num_tokens
+        queue.remove_request(tail)
+        if also_skip_warm:
+            # Equal new waits must break ties in the restored cache order.
+            clock.monotonic.return_value = 0.250
+            queue.add_request(short)
+        assert queue.pop_request() is warm
+        assert queue.pop_request() is cold
+
+
+def test_long_promotion_keeps_workload_without_scanning_tallied_queue():
+    tally = QueuedWorkloadTally()
+    scheduler = make_scheduler(tally=tally)
+    queue = install_short_request_first_waiting_queue(scheduler, threshold=256, long_max_wait_ms=100)
+    old = make_request("old", 1024)
+    warm = make_request("warm", 512)
+    short = make_request("short", 128)
+    with patch("vllm_ascend.core.short_request_first_scheduler.time") as clock:
+        clock.monotonic.return_value = 0.0
+        queue.add_request(old)
+        queue.add_request(warm)
+        queue.add_request(short)
+        queue.remove_requests([old, warm])
+        queue.prepend_requests([old, warm])
+        assert list(queue) == [short, warm, old]
+        assert tally.summary().sum_prefill_tokens == 1664
+
+        clock.monotonic.return_value = 0.2
+        with patch.object(type(queue._long_queue), "__iter__", side_effect=AssertionError("scanned the queue")):
+            assert queue.peek_request() is old
+            assert queue.pop_request() is old
+        assert tally.summary().sum_prefill_tokens == 640
+        queue.remove_requests([warm])
+        assert queue.pop_request() is short
+        assert tally.summary().num_prefill_requests == 0
+
+
+@pytest.mark.parametrize(
+    "policy, length, computed", [("fcfs", 1024, 0), ("fcfs", 64, 0), ("sjf", 64, 0), ("fcfs", 64, 16), ("sjf", 64, 16)]
+)
+def test_tallied_queue_ignores_stale_bulk_cancel_after_id_reuse(policy, length, computed):
+    tally = QueuedWorkloadTally()
+    queue = install_short_request_first_waiting_queue(
+        make_scheduler(tally=tally), threshold=256, long_max_wait_ms=100, short_queue_policy=policy
+    )
+    cancelled = make_request("same", 512)
+    replacement = make_request("same", length, computed=computed)
+    queue.add_request(cancelled)
+    queue.remove_requests([cancelled])
+    queue.add_request(replacement)
+    queue.remove_requests([cancelled])
+    assert list(queue) == [replacement]
+    assert replacement in queue
+    if not computed:
+        assert tally.summary().sum_prefill_tokens == length
+    queue.remove_request(replacement)
+    assert not queue
+    assert tally.summary().num_prefill_requests == tally.summary().num_decode_requests == 0
+
+
 def test_install_is_idempotent():
     scheduler = make_scheduler()
     queue = install_short_request_first_waiting_queue(
