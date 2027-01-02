@@ -1,0 +1,7 @@
+pr: 28671
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect expert selection when MoE models use grouped top-k routing
+      without the fused operator. Correction bias could cause tokens to use the
+      wrong expert group or an expert from an excluded group.
