@@ -352,17 +352,26 @@ def test_phash_lookup_matches_ordered_brute_force(max_hamming: int) -> None:
 
 
 def test_bands_recall_only_shared_bands_and_filter_false_positives() -> None:
+    compared: set[int] = set()
+
+    class TrackedHash(int):
+        def __lt__(self, other: int) -> bool:
+            compared.update((self, other))
+            return super().__lt__(other)
+
     matcher = _make_matcher(max_hamming=PHASH_NUM_BANDS - 1)
     try:
-        near = _register_phash(matcher, "near", 1)
-        exact = _register_phash(matcher, "exact", 0)
+        near = _register_phash(matcher, "near", TrackedHash(1))
+        exact = _register_phash(matcher, "exact", TrackedHash(0))
         far_hash = ((1 << 64) - 1) ^ ((1 << (64 // PHASH_NUM_BANDS)) - 1)
-        _register_phash(matcher, "shared-band-far", far_hash)
+        _register_phash(matcher, "shared-band-far", TrackedHash(far_hash))
         _register_phash(matcher, "no-shared-band", 0x0101010101010101)
         matcher._index.phash_to_resized_mm_hashes = _DirectLookupOnly(matcher._index.phash_to_resized_mm_hashes)
+        compared.clear()  # Exclude range checks during registration.
         with patch.object(index_module, "hamming", wraps=phash_module.hamming) as hamming_spy:
             assert matcher.find_resized_mm_hashes_by_hamming(0) == [exact, near]
         assert {call.args[1] for call in hamming_spy.call_args_list} == {0, 1, far_hash}
+        assert far_hash not in compared  # Reject false positives before sorting.
         assert hamming_spy.call_count == 3
     finally:
         matcher.shutdown()

@@ -1,0 +1,9 @@
+pr: 28442
+entries:
+  - category: performance
+    text: >-
+      With `ec_connector_extra_config.similarity_cache.enabled=true`, looking
+      up similar images can be faster when many images share a layout but
+      few pass the perceptual hash filter. In a macOS arm64 CPU replay with
+      seven concurrent readers and one writer, P99 index lookup latency for
+      batches of eight screenshots fell from 3.04 ms to 1.52 ms.

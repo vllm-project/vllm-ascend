@@ -112,12 +112,12 @@ class LocalSimilarityIndex:
         candidates: set[int] = set()
         for band in bands(query):
             candidates.update(self._phash_band_index.get(band, ()))
-        return [
-            key
-            for phash in sorted(candidates)
-            if hamming(query, phash) <= self._config.max_hamming
-            for key in self.phash_to_resized_mm_hashes[phash]
-        ]
+        # A shared band only makes a hash a candidate. Sort the matches in
+        # hash order without sorting unrelated images that share the band.
+        max_hamming = self._config.max_hamming
+        matches = [phash for phash in candidates if hamming(query, phash) <= max_hamming]
+        matches.sort()
+        return [key for phash in matches for key in self.phash_to_resized_mm_hashes[phash]]
 
     def record_similarity_scores(self, mm_hash: str, scores: list[tuple[float, str]]) -> None:
         with self._lock:
