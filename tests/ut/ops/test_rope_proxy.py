@@ -123,6 +123,85 @@ def test_plain_rope_disables_yarn_explicitly():
     torch.testing.assert_close(actual, expected)
 
 
+def _reference_full_rope_tables(
+    num_positions: int, rotary_dim: int, inv_freq: torch.Tensor, device: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    positions = torch.arange(num_positions, device=device, dtype=torch.float32)
+    freqs = torch.einsum("i,j -> ij", positions, inv_freq)
+    cos = freqs.cos().repeat_interleave(2, dim=-1).unsqueeze(1).unsqueeze(1)
+    sin = freqs.sin().repeat_interleave(2, dim=-1).unsqueeze(1).unsqueeze(1)
+    return cos, sin
+
+
+@pytest.mark.parametrize("apply_yarn_scaling", [False, True])
+def test_blocked_rope_tables_match_full_construction_at_boundaries(monkeypatch, apply_yarn_scaling):
+    rotary_dim = 8
+    row_scratch_bytes = (rotary_dim + 1) * torch.float32.itemsize
+    monkeypatch.setattr(rope_dsv4, "_ROPE_TABLE_BUILD_SCRATCH_BUDGET_BYTES", 3 * row_scratch_bytes)
+    assert rope_dsv4._rope_table_block_rows(rotary_dim) == 3
+    inv_freq = ComplexExpRotaryEmbedding.precompute_freqs_cis(
+        rotary_dim, 6, 4, 10000, 16, 32, 1, apply_yarn_scaling=apply_yarn_scaling
+    )
+
+    for num_positions in (2, 3, 4, 7):
+        actual_cos, actual_sin = ComplexExpRotaryEmbedding._build_full_rope_tables(
+            num_positions, rotary_dim, inv_freq, "cpu"
+        )
+        expected_cos, expected_sin = _reference_full_rope_tables(num_positions, rotary_dim, inv_freq, "cpu")
+        for actual, expected in ((actual_cos, expected_cos), (actual_sin, expected_sin)):
+            assert actual.dtype is torch.float32
+            assert actual.device == expected.device
+            assert actual.is_contiguous()
+            assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+def test_dsv4_rope_constructor_shares_tables_and_flashmla_buffers(monkeypatch):
+    state = rope_dsv4.RopeGlobalState()
+    monkeypatch.setattr(rope_dsv4, "_ROPE_STATE", state)
+    monkeypatch.setattr(rope_dsv4, "current_platform", SimpleNamespace(device_type="cpu"))
+    rotary_dim = 64
+    row_scratch_bytes = (rotary_dim + 1) * torch.float32.itemsize
+    monkeypatch.setattr(rope_dsv4, "_ROPE_TABLE_BUILD_SCRATCH_BUDGET_BYTES", 3 * row_scratch_bytes)
+    vllm_config = SimpleNamespace(
+        speculative_config=None,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+    )
+
+    def make(name):
+        return ComplexExpRotaryEmbedding(
+            vllm_config,
+            name,
+            head_size=rotary_dim,
+            rotary_dim=rotary_dim,
+            max_position_embeddings=8,
+            base=10000,
+            scaling_factor=1.5,
+            use_flashmla=True,
+        )
+
+    first = make("first.attn")
+    second = make("second.attn")
+    key, _ = state.layer_info["first.attn"]
+    assert state.layer_info["second.attn"][0] == key
+    cos, sin = state.full_rope_cache[key]
+    flashmla = state.flashmla_rope_cache[key]
+
+    for emb in (first, second):
+        assert emb.get_buffer("full_rope_cos") is cos
+        assert emb.get_buffer("full_rope_sin") is sin
+        assert emb.get_buffer("flashmla_rope_table") is flashmla
+        assert not emb.state_dict()
+
+    inv_freq = ComplexExpRotaryEmbedding.precompute_freqs_cis(
+        rotary_dim, 8, 8, 10000, 1.5, 32, 1, apply_yarn_scaling=True
+    )
+    expected_cos, expected_sin = _reference_full_rope_tables(12, rotary_dim, inv_freq, "cpu")
+    for actual, expected in ((cos, expected_cos), (sin, expected_sin)):
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+    expected_flashmla = torch.cat((cos[:, 0, 0, ::2], sin[:, 0, 0, ::2]), dim=-1).float()
+    assert torch.equal(flashmla.view(torch.int32), expected_flashmla.view(torch.int32))
+
+
 # ──────────────────────────────────────────────
 # Equivalence: pad_to + slice  vs  pad-positions + gather + slice
 # ──────────────────────────────────────────────
