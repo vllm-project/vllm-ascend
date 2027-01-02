@@ -1,0 +1,13 @@
+pr: 29685
+entries:
+  - category: config
+    text: >-
+      Removed literal `$NODE_IP` and `$IFACE_NAME` placeholders for
+      `HCCL_IF_IP`, `HCCL_SOCKET_IFNAME`, `GLOO_SOCKET_IFNAME`, and
+      `TP_SOCKET_IFNAME` from the single-node A3 `ascend_a3_mixed` preset's
+      `env` map for DeepSeek-V4-Flash so callers that do not expand shell
+      variables can launch it directly. If hostname resolution picks an
+      unreachable NIC, set those variables explicitly using the Troubleshooting
+      section in the preset runbook.
+    model: DeepSeek-V4-Flash
+    hardware: [A3]

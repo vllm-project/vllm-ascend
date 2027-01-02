@@ -410,14 +410,6 @@ presets:
       Speculative decoding uses MTP with 1 draft token. Expert parallelism and INT8 indexer KV cache.
     select:
       frontend: python
-    # HCCL still builds communicators across the 16 local dies, so the engine
-    # needs a reachable NIC even on one node. Without these the hostname may
-    # resolve to an unrelated interface and hcclGetRootInfo fails with error 19.
-    env:
-      HCCL_IF_IP: $NODE_IP
-      HCCL_SOCKET_IFNAME: $IFACE_NAME
-      GLOO_SOCKET_IFNAME: $IFACE_NAME
-      TP_SOCKET_IFNAME: $IFACE_NAME
     source:
       label: "vLLM Ascend DeepSeek-V4-Flash tutorial"
       href: "https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html"
@@ -436,6 +428,19 @@ presets:
       the context at 1048576 tokens. `--speculative-config` selects mtp with 1 draft token. `--kv-cache-dtype
       auto` applies to the main KV cache. The Lightning Indexer uses INT8. Expert parallelism distributes the
       MoE experts across devices.
+
+      ## Troubleshooting
+
+      If hostname resolution selects an unreachable NIC on a single-node A3 host and `hcclGetRootInfo` fails
+      with error 19 (see #28006), set explicit overrides to your actual local IP and interface name before
+      launching:
+
+      ```bash
+      export HCCL_IF_IP="<LOCAL_IP>"
+      export HCCL_SOCKET_IFNAME="<IFACE_NAME>"
+      export GLOO_SOCKET_IFNAME="<IFACE_NAME>"
+      export TP_SOCKET_IFNAME="<IFACE_NAME>"
+      ```
   ascend_a3_w8a8_pd:
     label: 2 nodes PD 1024K
     hardware: ascend_910c
