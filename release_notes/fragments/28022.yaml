@@ -1,0 +1,4 @@
+pr: 28022
+entries:
+  - category: bugfix
+    text: CPU weight offload with the prefetch backend can now run together with ACL graph capture for FRACTAL_NZ weights; previously this combination had to use enforce_eager or weight_nz_mode=0.
