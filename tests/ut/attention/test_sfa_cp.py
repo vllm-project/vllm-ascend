@@ -747,6 +747,26 @@ def test_sfa_pcp_dcp_empty_local_prefill_uses_global_kv_view(global_has_prefill:
         assert metadata.dcp_context.kv_gather_block_table is None
 
 
+def test_sfa_dcp_split_history_preserves_page_and_feature_order():
+    impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
+    impl.dcp_group = object()
+    impl.qk_rope_head_dim = 64
+    impl.enable_sparse_sfa_c8 = impl.enable_sparse_sfa_turboquant = False
+    impl._start_dcp_gather = Mock()
+    metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
+    metadata.num_actual_tokens = 1
+    ids = torch.tensor([2, 0], dtype=torch.int32)
+    metadata.dcp_context = SimpleNamespace(kv_gather_block_ids=ids, kv_gather_block_table=ids[None])
+    nope = torch.arange(12).view(3, 2, 1, 2)
+    rope = torch.arange(6).view(3, 2, 1, 1)
+    impl._record_dcp_kv_gather_context((nope, rope), metadata)
+    send = impl._start_dcp_gather.call_args.args[0]
+    assert impl._start_dcp_gather.call_args.kwargs == {"dim": 0, "split_sizes": (2, 1)}
+    assert send.is_contiguous()
+    assert torch.equal(send[..., :2], nope[ids])
+    assert torch.equal(send[..., 2:], rope[ids])
+
+
 def test_sfa_pcp_dcp_empty_local_prefill_joins_dcp_kv_gather() -> None:
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl._sharded_indexer = False

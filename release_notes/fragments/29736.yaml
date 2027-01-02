@@ -1,0 +1,5 @@
+pr: 29736
+entries:
+  - category: performance
+    text: On Atlas A2, SFA prefill with decode context parallelism uses less temporary memory when gathering long BF16 or FP16 histories with separate latent and rotary caches.
+    hardware: [A2]

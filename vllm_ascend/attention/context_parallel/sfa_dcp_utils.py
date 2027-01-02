@@ -7,8 +7,12 @@ layout without depending on the attention implementation or metadata builders.
 from typing import Any
 
 import torch
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
+
+if HAS_TRITON:
+    from vllm_ascend.ops.triton.dcp.sfa_dcp_pack import try_pack_sfa_history
 
 
 def as_byte_view(x: torch.Tensor) -> torch.Tensor:
@@ -21,6 +25,23 @@ def as_byte_view(x: torch.Tensor) -> torch.Tensor:
 def _index_select_kv_blocks(cache: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
     # FP8 block movement must preserve bytes, including NaN bit patterns.
     return torch.index_select(as_byte_view(cache), 0, indices).view(cache.dtype)
+
+
+def pack_sfa_dcp_history(nope: torch.Tensor, rope: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    """Pack the selected NoPE and RoPE pages for a single rank-major gather."""
+    if HAS_TRITON:
+        packed = try_pack_sfa_history(nope, rope, ids)
+        if packed is not None:
+            return packed
+
+    kv = _index_select_kv_blocks(nope, ids)
+    key_rope = _index_select_kv_blocks(rope, ids)
+    if kv.shape[:-1] != key_rope.shape[:-1] or kv.dtype != key_rope.dtype:
+        raise RuntimeError(
+            "Cannot fuse DCP KV gather for KV/nope and KV/rope caches with "
+            f"shapes {tuple(kv.shape)} / {tuple(key_rope.shape)} and dtypes {kv.dtype} / {key_rope.dtype}."
+        )
+    return torch.cat([kv, key_rope], dim=-1).contiguous()
 
 
 def build_sfa_dcp_compact_kv_metadata(
