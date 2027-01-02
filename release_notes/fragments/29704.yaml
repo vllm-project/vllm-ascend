@@ -1,0 +1,4 @@
+pr: 29704
+entries:
+  - category: bugfix
+    text: With ShortRequestFirst and a positive `long_max_wait_ms`, long requests could keep waiting past the threshold when a short request could not fit in the KV cache. The scheduler now rechecks their priority on the next scheduling step.

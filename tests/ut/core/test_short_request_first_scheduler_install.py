@@ -34,7 +34,9 @@ from vllm_ascend.core.short_request_first_scheduler import (
 
 
 def make_scheduler(policy: SchedulingPolicy = SchedulingPolicy.FCFS, *, tally: QueuedWorkloadTally | None = None):
-    return SimpleNamespace(
+    return Mock(
+        spec=Scheduler,
+        current_step=0,
         policy=policy,
         queued_workload_tally=tally,
         waiting=create_request_queue(policy, tally),
@@ -113,6 +115,27 @@ def test_install_preserves_queued_workload_across_all_lanes(policy):
     assert tally.summary().sum_prefill_tokens == 1024
     queue.remove_requests([long])
     assert tally.summary().num_prefill_requests == 0
+
+
+@pytest.mark.parametrize("policy", ["fcfs", "sjf"])
+def test_failed_admission_rechecks_aging_on_next_step(policy):
+    scheduler = make_scheduler()
+    queue = install_short_request_first_waiting_queue(
+        scheduler, threshold=256, long_max_wait_ms=100, short_queue_policy=policy
+    )
+    short, long = make_request("short", 32), make_request("long", 512)
+    with patch("vllm_ascend.core.short_request_first_scheduler.time") as clock:
+        clock.monotonic.return_value = 0.0
+        queue.add_request(long)
+        queue.add_request(short)
+        assert queue.peek_request() is short
+        clock.monotonic.return_value = 0.2
+        assert queue.peek_request() is short
+
+        # A failed KV allocation ends the step without popping the short request.
+        scheduler.current_step += 1
+        assert queue.peek_request() is queue.pop_request() is long
+        assert queue.pop_request() is short
 
 
 def test_install_is_idempotent():

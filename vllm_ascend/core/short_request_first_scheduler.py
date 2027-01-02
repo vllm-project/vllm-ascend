@@ -22,6 +22,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from itertools import count
 from typing import Literal, cast
+from weakref import proxy
 
 from vllm.logger import logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -90,7 +91,7 @@ class ShortRequestFirstRequestQueue(RequestQueue):
     The queue implements vLLM's standard ``RequestQueue`` contract directly.
     ``peek_request`` pins the selected lane so its corresponding
     ``pop_request`` removes the same request even when aging changes lane
-    priority between those two scheduler calls.
+    priority within a scheduling step.
     """
 
     STATS_LOG_INTERVAL_S = 5.0
@@ -105,6 +106,7 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         *,
         short_queue_policy: Literal["fcfs", "sjf"] = "fcfs",
         tally: QueuedWorkloadTally | None = None,
+        scheduler: Scheduler | None = None,
     ) -> None:
         self.policy = policy
         self.threshold = threshold
@@ -123,6 +125,8 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         self._queue_index: dict[str, RequestQueue] = {}
         self._pinned_queue: RequestQueue | None = None
         self._pinned_request_id: str | None = None
+        self._scheduler = scheduler
+        self._pinned_step = 0
         self._aged_long_promotions = 0
         self._consecutive_aged_long_promotions = 0
         self._last_stats_log_at = time.monotonic()
@@ -298,6 +302,8 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         request = queue.peek_request()
         self._pinned_queue = queue
         self._pinned_request_id = request.request_id
+        if self._scheduler is not None:
+            self._pinned_step = self._scheduler.current_step
         return request
 
     def prepend_request(self, request: Request) -> None:
@@ -372,6 +378,10 @@ class ShortRequestFirstRequestQueue(RequestQueue):
     def _get_pinned_queue(self) -> RequestQueue | None:
         if self._pinned_queue is None or self._pinned_request_id is None:
             return None
+        # KV allocation can end a step after peek without a matching pop.
+        if self._scheduler is not None and self._pinned_step != self._scheduler.current_step:
+            self._clear_pin()
+            return None
         try:
             request = self._pinned_queue.peek_request()
         except IndexError:
@@ -417,6 +427,7 @@ def install_short_request_first_waiting_queue(
         immediate_predicate=is_recovery_request,
         short_queue_policy=short_queue_policy,
         tally=scheduler.queued_workload_tally,
+        scheduler=proxy(scheduler) if long_max_wait_ms > 0 else None,
     )
     if short_queue_policy == "sjf" and getattr(scheduler, "cache_aware_window", 0) > 0:
         scheduler.cache_aware_window = 0
