@@ -714,10 +714,11 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 slot_mappings,
             )
         if attn_metadata is not None:
-            for metadata in attn_metadata.values():
-                if metadata is None:
-                    continue
-                metadata.attn_state = AscendAttentionState.DecodeOnly
+            if self.attn_architecture != "FA3":
+                for metadata in attn_metadata.values():
+                    if metadata is None:
+                        continue
+                    metadata.attn_state = AscendAttentionState.DecodeOnly
             # Only draft decode steps (step > 0) update CPU-side lengths.
             # Step 0 is draft prefill and skips this decode update.
             if step > 0 and not self.supports_decode_metadata_update:

@@ -18,7 +18,6 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
-    needs_layer_aware_fia_graph_replay,
     requires_contiguous_pa_kv_cache,
     using_paged_attention,
 )
@@ -464,8 +463,6 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.config_patcher.start()
         self.optional_config_patcher.start()
         self.utils_config_patcher.start()
-        needs_layer_aware_fia_graph_replay.cache_clear()
-        self.addCleanup(needs_layer_aware_fia_graph_replay.cache_clear)
         self.addCleanup(self.utils_config_patcher.stop)
         self.addCleanup(self.optional_config_patcher.stop)
         self.addCleanup(self.config_patcher.stop)

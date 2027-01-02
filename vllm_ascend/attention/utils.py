@@ -409,21 +409,6 @@ class PagedAttentionGraphParam:
         return iter(self.params)
 
 
-@lru_cache(maxsize=1)
-def needs_layer_aware_fia_graph_replay() -> bool:
-    vllm_config = get_current_vllm_config()
-    model_config = vllm_config.model_config
-    hf_config = getattr(model_config, "hf_config", None)
-    hf_text_config = getattr(model_config, "hf_text_config", None)
-    text_config = getattr(hf_config, "text_config", None)
-    model_types = (
-        getattr(hf_config, "model_type", None),
-        getattr(hf_text_config, "model_type", None),
-        getattr(text_config, "model_type", None),
-    )
-    return any(model_type in {"gemma4", "gemma4_text"} for model_type in model_types)
-
-
 def ascend_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
     return MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size(vllm_config)
 

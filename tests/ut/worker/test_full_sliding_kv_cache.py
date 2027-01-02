@@ -278,26 +278,24 @@ def _make_fake_fa3_backend():
 
 @pytest.mark.parametrize("model_type", ["gemma4", "gemma4_text", "gemma4_mtp", "gemma4_unified", "gemma4_unified_text"])
 @pytest.mark.parametrize("layout_name", ["LBNHC", "LBHNC"])
-@pytest.mark.parametrize("full_backend_kind", ["fa3", "fia"])
-def test_gemma4_uses_unified_kv_cache_and_keeps_blocks_isolated(
-    monkeypatch, model_type, layout_name, full_backend_kind
-):
+@pytest.mark.parametrize("backend_kind", ["all_fa3", "fia"])
+def test_gemma4_uses_unified_kv_cache_and_keeps_blocks_isolated(monkeypatch, model_type, layout_name, backend_kind):
     layout = getattr(KVCacheLayout, layout_name)
-    full_backend = _make_fake_fa3_backend() if full_backend_kind == "fa3" else AscendAttentionBackend
+    backend = _make_fake_fa3_backend() if backend_kind == "all_fa3" else AscendAttentionBackend
     cache = _cache_config(head_size=512)
     full_layer_name = cache.kv_cache_groups[0].layer_names[0]
     sliding_layer_name = cache.kv_cache_groups[1].layer_names[0]
 
     owners = {
         name: SimpleNamespace(
-            get_attn_backend=lambda b=(full_backend if spec.sliding_window is None else AscendAttentionBackend): b,
+            get_attn_backend=lambda b=backend: b,
             num_heads=4,
             kv_sharing_target_layer_name=None,
         )
-        for name, spec in _specs(cache).items()
+        for name in _specs(cache)
     }
     owners["g0.shared"] = SimpleNamespace(
-        get_attn_backend=lambda b=full_backend: b,
+        get_attn_backend=lambda b=backend: b,
         num_heads=4,
         kv_sharing_target_layer_name=full_layer_name,
     )

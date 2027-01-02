@@ -229,11 +229,12 @@ runner_mapping:
   tests/e2e/pull_request/two_card/ops:
     default: a3-2-ops
     also: a5-1
-  # Gemma 4 full attention requires flash_attn_npu_3; isolate it in its own
-  # partition so installing flash-attn-npu does not affect co-located A3 tests
-  # (e.g. DFlash/DSpark).
+  # Gemma 4 decoder attention requires flash_attn_npu_3; isolate it in its own
+  # partition so installing flash-attn-npu does not affect co-located tests
+  # (e.g. DFlash/DSpark on A3). ``also`` reruns the suite on A5.
   tests/e2e/pull_request/two_card/test_gemma4\.py$:
     default: a3-2-gemma4
+    also: a5-2-gemma4
   tests/e2e/pull_request/two_card:
     default: a3-2
     310p: 310p-2
@@ -259,6 +260,10 @@ partition:
     runner_label: linux-a5-1
     count: 1
   a5-2:
+    runner_label: linux-a5-2
+    count: 1
+  # Dedicated A5 2-card partition for Gemma 4 so flash-attn-npu stays isolated.
+  a5-2-gemma4:
     runner_label: linux-a5-2
     count: 1
   a5-4:
