@@ -47,7 +47,6 @@ class AscendKimiModelState(AscendMambaHybridModelState):
             draft is None
             or draft_config is None
             or "Qwen3DSparkModel" not in (draft_config.architectures or ())
-            or getattr(self, "device_metadata", None) is None
             or getattr(draft, "use_dcp", True)
         ):
             return False
@@ -55,7 +54,16 @@ class AscendKimiModelState(AscendMambaHybridModelState):
         from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 
         backends = getattr(draft, "attn_backends", {})
-        return bool(backends) and all(backend is AscendFlashAttentionBackend for backend in backends.values())
+        if not backends or not all(backend is AscendFlashAttentionBackend for backend in backends.values()):
+            return False
+        if getattr(self, "device_metadata", None) is not None:
+            return True
+
+        # Allow unsharded targets whose length consumers use device state.
+        # Exact post-rejection lengths remain on the device; host values are upper bounds.
+        return runner.parallel_config.decode_context_parallel_size == 1 and self._target_uses_device_lengths(
+            runner, set(backends), require_matching_sfa=True
+        )
 
     @staticmethod
     def _target_uses_device_lengths(
