@@ -597,7 +597,8 @@
             "vllm-ascend/DeepSeek-V4-Flash-DSpark-BF16",
             "Eco-Tech/MiniMax-M3.1-Flash-w4a8c8",
             "vllm-ascend/DeepSeek-V4.1-flash-bf16-top32",
-            "vllm-ascend/DeepSeek-V4.1-flash-bf16"
+            "vllm-ascend/DeepSeek-V4.1-flash-bf16",
+            "Inferact/Kimi-K3.1-Pro-DSpark"
         ],
         "a5": [
             "Eco-Tech/DeepSeek-V3.1-w4a4c8-mxfp4",
