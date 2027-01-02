@@ -2229,6 +2229,43 @@ class TestNPUPlatform(TestBase):
         mock_npu.is_initialized.assert_called_once_with()
         mock_npu.mem_get_info.assert_called_once_with(1)
 
+    def test_set_additional_forward_context_empty_attn_metadata(self):
+        vllm_config = TestNPUPlatform.mock_vllm_config()
+        vllm_config.parallel_config.prefill_context_parallel_size = 1
+
+        with (
+            patch("vllm_ascend.platform.is_moe_model", return_value=False),
+            patch("vllm.distributed.get_tensor_model_parallel_world_size", return_value=1),
+            patch("vllm.distributed.get_dp_group", return_value=MagicMock(world_size=1)),
+            patch("vllm_ascend.ascend_forward_context.get_mrv2_in_profile_run", return_value=False),
+            patch("vllm_ascend.ascend_forward_context.get_mrv2_draft_routing_config", return_value=None),
+            patch("vllm_ascend.ascend_forward_context.select_target_moe_comm_routes", return_value=(None, {})),
+            patch("vllm_ascend.ascend_forward_context.should_run_megamoe_for_batch", return_value=False),
+            patch("vllm_ascend.ascend_forward_context._is_decode_only_node", return_value=False),
+            patch("vllm_ascend.ascend_forward_context.get_mc2_mask", return_value=None),
+            patch("vllm_ascend.ops.fused_moe.moe_comm_method.get_moe_comm_method", return_value=None),
+            patch("vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg", return_value=0),
+        ):
+            empty_kwargs = self.platform.set_additional_forward_context(
+                attn_metadata={},
+                vllm_config=vllm_config,
+                dp_metadata=None,
+                num_tokens=None,
+            )
+            populated_kwargs = self.platform.set_additional_forward_context(
+                attn_metadata={"layer_0": SimpleNamespace(num_actual_tokens=3)},
+                vllm_config=vllm_config,
+                dp_metadata=None,
+                num_tokens=None,
+            )
+
+        self.assertIsNone(empty_kwargs["num_tokens"])
+        self.assertIsNone(empty_kwargs["max_tokens_across_dp"])
+        self.assertIsNone(empty_kwargs["padded_num_tokens"])
+        self.assertEqual(populated_kwargs["num_tokens"], 3)
+        self.assertEqual(populated_kwargs["max_tokens_across_dp"], 3)
+        self.assertEqual(populated_kwargs["padded_num_tokens"], 3)
+
     def test_set_additional_forward_context_v2_includes_required_moe_fields(self):
         from vllm_ascend.ops.fused_moe.moe_comm_method import FusedMC2CommImpl
         from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
