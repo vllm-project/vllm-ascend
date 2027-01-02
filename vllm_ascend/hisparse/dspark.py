@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Draft cache grouping optimization for DSpark."""
 
-from collections import defaultdict
 from dataclasses import replace
 
 from vllm.config import VllmConfig
@@ -44,7 +43,7 @@ def _hisparse_device_cost(
     if builder is None:
         builder = kv_cache_planning.DefaultKVCacheConfigBuilder()
     device_bytes = kv_cache_planning._max_memory_usage_bytes_from_groups(builder, vllm_config, groups)
-    stride = kv_cache_planning._pool_bytes_per_block(vllm_config, groups)
+    stride = kv_cache_planning._pool_bytes_per_block_from_builder(builder, vllm_config, groups)
     return device_bytes, stride
 
 
@@ -132,13 +131,9 @@ def _pick_best_draft_groups(
 
 
 def _are_uniform_draft_layers(draft_layers: dict[str, KVCacheLayerConfig]) -> bool:
-    sample = next(iter(draft_layers.values()))
-    return all(
-        layer.manager_config == sample.manager_config
-        and layer.spec.block_size == sample.spec.block_size
-        and layer.spec.dcp_sharded == sample.spec.dcp_sharded
-        and layer.spec.page_size_bytes == sample.spec.page_size_bytes
-        for layer in draft_layers.values()
+    return (
+        kv_cache_planning.can_share_block_table(draft_layers)
+        and len({layer.spec.page_size_bytes for layer in draft_layers.values()}) == 1
     )
 
 
@@ -183,13 +178,13 @@ def _non_uniform_candidates(
     enable_kv_transfer: bool,
 ) -> list[list[KVCacheGroup]]:
     """Generate fully-split and one-group-per-compatible-bucket candidates for non-uniform draft layers."""
-    buckets: dict[tuple, dict[str, KVCacheLayerConfig]] = defaultdict(dict)
-    for name, layer in draft_layers.items():
-        buckets[(layer.manager_config, layer.spec.block_size, layer.spec.dcp_sharded)][name] = layer
     return [
         [
             KVCacheGroup.from_layers({name: layer}, enable_kv_transfer=enable_kv_transfer)
             for name, layer in draft_layers.items()
         ],
-        [KVCacheGroup.from_layers(layers, enable_kv_transfer=enable_kv_transfer) for layers in buckets.values()],
+        [
+            KVCacheGroup.from_layers(layers, enable_kv_transfer=enable_kv_transfer)
+            for layers in kv_cache_planning._bucket_layers(draft_layers)
+        ],
     ]
