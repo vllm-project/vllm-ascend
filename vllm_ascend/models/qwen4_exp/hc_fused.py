@@ -324,11 +324,27 @@ class AscendTextGatedResidual(GatedResidual):
 
 
 def prepare_model_textgr_weights(model: torch.nn.Module) -> None:
+    # TextGR FRACTAL_NZ copies are only consumed inside ACLGraph warmup/capture
+    # or torch.compile scopes (_hc_decomposed_scope_active). Under enforce_eager
+    # (e.g., disaggregated Prefill workers), those scopes never run, so skipping
+    # duplicate FRACTAL_NZ allocation reclaims 700+ MB of KV-cache HBM.
+    skip_nz = False
+    try:
+        from vllm.config import get_current_vllm_config
+
+        model_config = getattr(get_current_vllm_config(), "model_config", None)
+        skip_nz = bool(getattr(model_config, "enforce_eager", False))
+    except Exception:
+        skip_nz = False
     nz_bytes = 0
     nz_modules = 0
     for module in model.modules():
         if isinstance(module, AscendTextGatedResidual):
             module.prepare_textgr_weights()
+            if skip_nz:
+                module._textgr_nz_down = None
+                module._textgr_nz_up = None
+                continue
             if module.prepare_textgr_nz_weights():
                 nz_down, nz_up = module._textgr_nz_down, module._textgr_nz_up
                 if nz_down is None or nz_up is None:
