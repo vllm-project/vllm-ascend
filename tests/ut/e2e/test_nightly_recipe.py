@@ -98,6 +98,59 @@ class TestNightlyRecipe(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not validated"):
             nightly_recipe.apply_render(self.config, self.render)
 
+    def test_single_node_resolves_network_envs(self) -> None:
+        socket_keys = ("HCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME", "TP_SOCKET_IFNAME")
+        self.render["env"] = {
+            "HCCL_IF_IP": "$NODE_IP",
+            **dict.fromkeys(socket_keys, "$IFACE_NAME"),
+            "VLLM_HOST_IP": "192.0.2.2",
+            "NETWORK_CARD_NAME": "eth1",
+        }
+        for nic in ("eth0", "$IFACE_NAME", ""):
+            with self.subTest(nic=nic), patch.dict(os.environ, {"LOCAL_IP": "192.0.2.1", "NIC_NAME": nic}, clear=True):
+                envs = nightly_recipe.apply_render(self.config, self.render)["test_cases"][0]["envs"]
+                expected = {
+                    "HCCL_IF_IP": "192.0.2.1",
+                    "VLLM_HOST_IP": "192.0.2.2",
+                    "NETWORK_CARD_NAME": "eth1",
+                    "SERVER_PORT": "DEFAULT_PORT",
+                }
+                if nic == "eth0":
+                    expected.update(dict.fromkeys(socket_keys, nic))
+                self.assertEqual(envs, expected)
+
+    def test_single_node_network_aliases_in_env_and_args(self) -> None:
+        self.render["argv"].extend(["--data-parallel-address", "$LOCAL_SERVICE_IP", "--master-addr", "$LOCAL_IP"])
+        self.render["env"] = {
+            "VLLM_HOST_IP": "${NODE_IP}",
+            "HCCL_IF_IP": "$HOST_IP",
+            "GLOO_SOCKET_IFNAME": "$SERVICE_NIC",
+            "TP_SOCKET_IFNAME": "${NIC_NAME}",
+        }
+        with patch.dict(os.environ, {"HOST_IP": "192.0.2.3", "IFACE_NAME": "eth2"}, clear=True):
+            case = nightly_recipe.apply_render(self.config, self.render)["test_cases"][0]
+        self.assertEqual(case["envs"]["VLLM_HOST_IP"], "192.0.2.3")
+        self.assertEqual(case["envs"]["HCCL_IF_IP"], "192.0.2.3")
+        self.assertEqual(case["envs"]["GLOO_SOCKET_IFNAME"], "eth2")
+        self.assertEqual(case["envs"]["TP_SOCKET_IFNAME"], "eth2")
+        self.assertEqual(
+            case["server_cmd"][-6:],
+            ["--data-parallel-address", "192.0.2.3", "--master-addr", "192.0.2.3", "--port", "$SERVER_PORT"],
+        )
+
+    def test_single_node_rejects_unresolved_network_placeholders(self) -> None:
+        for value in ("prefix-$IFACE_NAME", "${NODE_IP}:1234"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "HCCL_IF_IP"):
+                nightly_recipe.recipe_envs({"HCCL_IF_IP": value})
+        with (
+            patch.object(nightly_recipe, "_resolve_single_node_ip", return_value="$NODE_IP"),
+            self.assertRaisesRegex(ValueError, "HCCL_IF_IP"),
+        ):
+            nightly_recipe.recipe_envs({"HCCL_IF_IP": "$NODE_IP"})
+        self.render["argv"].extend(["--interface", "$IFACE_NAME"])
+        with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(ValueError, "IFACE_NAME"):
+            nightly_recipe.apply_render(self.config, self.render)
+
     def test_env_references_are_expanded(self) -> None:
         with patch.dict(os.environ, {"LD_PRELOAD": "/opt/keep.so", "LD_LIBRARY_PATH": "/opt/lib"}):
             envs = nightly_recipe.recipe_envs(
@@ -238,9 +291,10 @@ class TestNightlyPDRecipe(unittest.TestCase):
         self.config["templates"][0]["envs"][key] = '{"version":"1.3"}'
         self.render["prefill"]["node_commands"][0]["env"][key] = "$ASCEND_LOCAL_COMM_RES"
         self.render["decode"]["node_commands"][0]["env"][key] = "published"
-        result = nightly_recipe.apply_render(self.config, self.render)
+        with patch.dict(os.environ, {"NIC_NAME": "eth0"}):
+            result = nightly_recipe.apply_render(self.config, self.render)
         self.assertEqual([t["envs"][key] for t in result["templates"]], ['{"version":"1.3"}', "published"])
-        self.assertEqual(result["templates"][0]["envs"]["HCCL_SOCKET_IFNAME"], "$NIC_NAME")
+        self.assertEqual([t["envs"]["HCCL_SOCKET_IFNAME"] for t in result["templates"]], ["$NIC_NAME", "$NIC_NAME"])
 
     def test_pd_rejects_unresolved_comm_resources(self) -> None:
         self.render["decode"]["node_commands"][0]["env"]["ASCEND_LOCAL_COMM_RES"] = "${ASCEND_LOCAL_COMM_RES}"
