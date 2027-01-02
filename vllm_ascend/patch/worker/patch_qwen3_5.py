@@ -18,6 +18,7 @@
 
 
 import os
+from dataclasses import replace
 from functools import wraps
 
 import torch
@@ -28,6 +29,7 @@ from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCa
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextForCausalLM, Qwen3NextSparseMoeBlock
 
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
+from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
@@ -363,6 +365,22 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
         _patch_gdn_model_state_classmethods(_model_cls)
 
     _GDN_PATCH_TARGET._split_ba_for_tp = AscendGatedDeltaNetAttention._split_ba_for_tp
+    _gdn_original_config = _GDN_PATCH_TARGET.get_kv_cache_config
+
+    # TODO: Drop this override when upstream can size checkpoint pages independently of tree width.
+    def _tree_gdn_cache_config(self, vllm_config):
+        cfg = _gdn_original_config(self, vllm_config)
+        tree = get_tree_spec_config(vllm_config)
+        if cfg is None or tree is None or not tree.gdn_recoverssm:
+            return cfg
+        if getattr(getattr(self, "tree_state", None), "recover", None) is None:
+            return cfg
+        if cfg.manager_config.params.enable_prefix_caching:
+            raise ValueError("Single-page GDN requires prefix caching disabled")
+        # Preserve the convolution shape and target verification width.
+        return replace(cfg, manager_config=cfg.manager_config.replace_params(num_speculative_blocks=0))
+
+    _GDN_PATCH_TARGET.get_kv_cache_config = _tree_gdn_cache_config
     _GDN_PATCH_TARGET.get_state_shape = AscendGatedDeltaNetAttention.get_state_shape
     _GDN_PATCH_TARGET.get_state_dtype = AscendGatedDeltaNetAttention.get_state_dtype
     _GDN_PATCH_TARGET.get_attn_backend = AscendGatedDeltaNetAttention.get_attn_backend

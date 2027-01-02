@@ -34,6 +34,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
+from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.fla.utils import (
@@ -471,6 +472,7 @@ def _split_gdn_batch(
 
 
 class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
+    spec_state_indices_tensor: torch.Tensor
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     build_device_chunk_metadata = True
     batch_follower_finalize = False
@@ -506,6 +508,20 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         context = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
+
+        # Only collapse the page table for groups whose layers all own tree replay state.
+        tree = get_tree_spec_config(vllm_config)
+        if (
+            tree is not None
+            and tree.gdn_recoverssm
+            and layer_names
+            and all(
+                getattr(getattr(context.get(name), "tree_state", None), "recover", None) is not None
+                for name in layer_names
+            )
+        ):
+            self.num_speculative_blocks = 0
+            self.spec_state_indices_tensor = self.spec_state_indices_tensor.new_empty((self.decode_cudagraph_max_bs, 1))
         self._ascend_gdn_checkpoints = self.checkpoint_alignment is not None
         if self._ascend_gdn_checkpoints and (
             not layer_names

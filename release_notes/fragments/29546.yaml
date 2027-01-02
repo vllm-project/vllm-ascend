@@ -1,0 +1,7 @@
+pr: 29546
+entries:
+  - category: feature
+    text: >-
+      Qwen hybrid models on Model Runner V2 can now use RecoverSSM with DFlash2
+      tree decoding by passing `--use-replayssm`. This reserves one recurrent
+      checkpoint per request for trees with up to 32 draft nodes.

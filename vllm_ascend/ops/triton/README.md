@@ -47,6 +47,9 @@ examples and links together.
 | [sample/thinking_budget.py](sample/thinking_budget.py) | `triton_kernel_overrides.py` | [thinking_budget.md](docs/thinking_budget.md) |
 | [spec_decode/prepare_dflash_inputs.py](spec_decode/prepare_dflash_inputs.py) | `worker/v2/spec_decode/dflash/speculator.py` | [prepare_dflash_inputs.md](docs/prepare_dflash_inputs.md) |
 | [spec_decode/resample.py](spec_decode/resample.py) | `worker/v2/spec_decode/rejection_sampler_utils.py` | [resample.md](docs/resample.md) |
+| [spec_decode/tree/prepare.py](spec_decode/tree/prepare.py) | Packed GDN inputs for MegaTree verification | [tree_prepare.md](docs/tree_prepare.md) |
+| [spec_decode/tree/recover_ssm.py](spec_decode/tree/recover_ssm.py) | MRV2 MegaTree GDN verification and commit | [tree_recover_ssm.md](docs/tree_recover_ssm.md) |
+| [spec_decode/tree/visit_order.py](spec_decode/tree/visit_order.py) | MRV2 MegaTree GDN traversal | [tree_visit_order.md](docs/tree_visit_order.md) |
 | [spec_decode/suffix_local_scan.py](spec_decode/suffix_local_scan.py) | MRV2 Suffix launch interface | [suffix_local_scan.md](docs/suffix_local_scan.md) |
 | [spec_decode/suffix_corpus.py](spec_decode/suffix_corpus.py) | MRV2 Suffix launch interface | [suffix_corpus.md](docs/suffix_corpus.md) |
 | [spec_decode/suffix_observe.py](spec_decode/suffix_observe.py) | MRV2 Suffix launch interface | [suffix_observe.md](docs/suffix_observe.md) |

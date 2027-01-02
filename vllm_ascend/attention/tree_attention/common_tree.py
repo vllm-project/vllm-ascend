@@ -27,6 +27,7 @@ class TreeSpecConfig:
 
     budget: int | None = Field(default=None, ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
+    gdn_recoverssm: bool = Field(default=False, strict=True)
 
     # TODO(vllm-project/vllm): [PATCH] Remove this copy when vLLM separates tree budget from draft depth.
     def target_config(self, config: VllmConfig) -> VllmConfig:
@@ -68,13 +69,13 @@ class TreeSpecConfig:
             or spec.prefill_context_kv_only
         ):
             raise ValueError("MegaTree requires fixed-depth speculative decoding on the target")
+        if self.gdn_recoverssm and (self.budget or spec.num_speculative_tokens) > 32:
+            raise ValueError("Dual-state tree RecoverSSM supports at most 32 draft nodes plus the root")
         parallel = vllm_config.parallel_config
         if parallel.pipeline_parallel_size != 1 or parallel.prefill_context_parallel_size != 1:
             raise ValueError("MegaTree does not support pipeline or prefill context parallelism")
         if parallel.decode_context_parallel_size != 1 or spec.draft_decode_context_parallel_size not in (None, 1):
             raise ValueError("MegaTree does not support decode context parallelism")
-        if getattr(vllm_config.cache_config, "use_replayssm", False):
-            raise ValueError("MegaTree requires standard GDN state storage")
         if vllm_config.cache_config.enable_prefix_caching:
             raise ValueError("MegaTree requires --no-enable-prefix-caching")
 

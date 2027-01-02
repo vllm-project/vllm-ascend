@@ -316,6 +316,19 @@ def test_gdn_fixed_spec_recurrent_fallback_policy(device_type, expected_min_quer
 
 
 @pytest.mark.parametrize(
+    "device_type,min_tokens",
+    [
+        (AscendDeviceType.A2, None),
+        (AscendDeviceType.A3, None),
+        (AscendDeviceType.A5, 65),
+        (AscendDeviceType._310P, None),
+    ],
+)
+def test_gdn_tree_value_layout(device_type, min_tokens):
+    assert get_hardware_profile(device_type).gdn_tree_contiguous_v_min_tokens == min_tokens
+
+
+@pytest.mark.parametrize(
     "device_type,expected_min_rows",
     [
         (AscendDeviceType.A2, 2048),

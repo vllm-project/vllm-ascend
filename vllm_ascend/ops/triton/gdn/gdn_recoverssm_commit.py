@@ -6,10 +6,10 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.gdn import RECOVERSSM_HEAD_DIM, RECOVERSSM_VALUE_TILE
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes
 
 # A5 groups two 128-wide heads. A3 unrolls at most the MTP3 window.
-RECOVERSSM_HEAD_DIM = 128
 RECOVERSSM_MAX_UNROLLED_WINDOW = 4
 _HEAD_DIM = tl.constexpr(RECOVERSSM_HEAD_DIM)
 _MAX_UNROLLED_WINDOW = tl.constexpr(RECOVERSSM_MAX_UNROLLED_WINDOW)
@@ -21,7 +21,6 @@ RECOVERSSM_COMMIT_UB_MATRICES = 2
 RECOVERSSM_BOUNDARY_COMMIT_UB_MATRICES = 6
 # Reserve tile rows for FP32 vectors and other temporary workspace.
 RECOVERSSM_COMMIT_UB_HEADROOM_ROWS = 2
-RECOVERSSM_VALUE_TILE = 64
 _GROUPED_MAX_BV = tl.constexpr(RECOVERSSM_VALUE_TILE)
 
 

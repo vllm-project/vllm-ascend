@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Select Ascend's GLM and Kimi KDA RecoverSSM implementations."""
+"""Select Ascend's GDN and KDA RecoverSSM implementations."""
 
+from copy import copy
 from functools import wraps
 
 from pydantic.dataclasses import rebuild_dataclass
 from vllm.config import VllmConfig
 
+from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 from vllm_ascend.models.glm5next.recoverssm_config import is_glm_recoverssm_model, validate_glm_recoverssm
 from vllm_ascend.models.kimi_k3.recoverssm_config import (
     use_request_indexed_kda_recoverssm,
@@ -21,6 +23,17 @@ _original_validate = VllmConfig.validate_mamba_cached_kernel
 def validate_mamba_cached_kernel(config):
     if config.cache_config.use_replayssm:
         if is_gdn_model(config):
+            tree = get_tree_spec_config(config)
+            if tree is not None:
+                # TODO: Until upstream separates replay selection from linear buffer
+                # allocation, consume the flag here. Keep shared draft config intact.
+                config.additional_config = {
+                    **config.additional_config,
+                    "tree_spec_config": {**vars(tree), "gdn_recoverssm": True},
+                }
+                config.cache_config = copy(config.cache_config)
+                config.cache_config.use_replayssm = False
+                return _original_validate(config)
             validate_qwen_gdn_recoverssm(config)
             # Upstream's historical name selects the generic RecoverSSMState
             # lifecycle as well as single-slot metadata, not a particular kernel.

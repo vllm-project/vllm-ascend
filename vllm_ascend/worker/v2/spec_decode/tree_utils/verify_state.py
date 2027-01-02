@@ -8,6 +8,8 @@ import torch
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 
+from vllm_ascend.ops.triton.spec_decode.tree import GROUPED_VALUE_HEADS_PER_KEY
+
 from .commit import AscendKeyValueCommit, AscendMambaCommit
 from .tree import AscendTreeState
 
@@ -51,7 +53,16 @@ class AscendTreeVerifyMixin(_TreeVerifyBase):
         super().initialize_kv_cache(kv_cache_config, block_tables)
         layers = self.vllm_config.compilation_config.static_forward_context
         for commit, names in self._tree_commits:
-            # GDN commits shared history indices, not per-layer cache tensors.
+            if isinstance(commit, AscendMambaCommit) and self.tree.recover is not None:
+                # Only share a key when every participating layer has the same 3:1 grouping.
+                grouped = all(
+                    getattr(layers[name], "num_v_heads", -1)
+                    == GROUPED_VALUE_HEADS_PER_KEY * getattr(layers[name], "num_k_heads", 0)
+                    for name in names
+                )
+                self.tree.recover.bind([layers[name].kv_cache[1] for name in names], grouped=grouped)
+                for index, name in enumerate(names):
+                    layers[name].tree_recover_index = index
             if isinstance(commit, AscendKeyValueCommit):
                 commit.bind_kv_caches(kv_cache_config, {name: layers[name].kv_cache for name in names})
 
@@ -77,6 +88,14 @@ class AscendTreeVerifyMixin(_TreeVerifyBase):
     def commit_tree_step(self, input_batch, num_sampled):
         idx_mapping = input_batch.idx_mapping
         path = input_batch.spec_tree_path
+        if self.tree.recover is not None and not input_batch.num_draft_tokens:
+            # No rejection sampler and no draft compaction. Only decode roots
+            # have records. Keep the public path unset on this branch.
+            for commit, _ in self._tree_commits:
+                if isinstance(commit, AscendMambaCommit):
+                    commit.commit_roots()
+            self.tree.history[idx_mapping] = self.tree.initial
+            return
         if path is None:
             return
         if self.tree.slot_mappings is None:

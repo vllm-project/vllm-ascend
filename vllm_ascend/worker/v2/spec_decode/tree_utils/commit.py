@@ -69,12 +69,18 @@ class AscendMambaCommit:
     def __init__(self, tree: AscendTreeState):
         self.tree = tree
 
+    def commit_roots(self):
+        assert self.tree.recover is not None
+        self.tree.recover.commit(None, None)
+
     def commit(self, batch, num_sampled):
         idx_mapping = batch.idx_mapping
         tree = self.tree
         path = tree.path
         assert path is not None
         n = idx_mapping.shape[0]
+        if tree.recover is not None:
+            tree.recover.commit(path, num_sampled)
         taps = tree.width - 1
         depth = num_sampled[:n, None] - taps + tree.initial
         nodes = path.gather(1, depth.clamp_min(0).long())
