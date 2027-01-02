@@ -1,0 +1,8 @@
+pr: 28901
+entries:
+  - category: performance
+    hardware: [A2, A3]
+    text: >-
+      Batch-invariant attention can write mixed decode and prefill results directly
+      into the output buffer for eligible BF16 batches. This avoids two output copies
+      when both phases run.
