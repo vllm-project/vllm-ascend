@@ -88,6 +88,35 @@ def test_partial_rotary_preserves_storage_and_adapts_native_signature(device, sh
         assert op.call_args.kwargs["negate_sin"] is inverse
 
 
+@pytest.mark.parametrize(
+    "enabled,namespace", [(False, "registered"), (True, "missing"), (True, "empty"), (True, "registered")]
+)
+def test_gemma_rms_norm_applies_unit_offset_once(enabled, namespace):
+    x = torch.randn(2, 8)
+    weight = torch.randn(8)
+    eps = 1e-6
+    custom = mock.Mock(return_value=(x, None))
+    ops = None if namespace == "missing" else SimpleNamespace()
+    if ops is not None and namespace == "registered":
+        ops.npu_gemma_rms_norm = custom
+    with (
+        mock.patch("vllm_ascend.utils.enable_custom_op", return_value=enabled),
+        mock.patch.object(torch.ops, "_C_ascend", ops, create=True),
+        mock.patch.object(torch_npu, "npu_rms_norm", return_value=(x, None)) as native,
+    ):
+        assert BaseDeviceAdaptor.npu_gemma_rms_norm(x, weight, eps) is x
+    if enabled and namespace == "registered":
+        custom.assert_called_once_with(x, weight, eps)
+        native.assert_not_called()
+    else:
+        custom.assert_not_called()
+        native.assert_called_once()
+        value, scale, epsilon = native.call_args.args
+        assert value is x
+        torch.testing.assert_close(scale, 1 + weight)
+        assert epsilon == eps
+
+
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("custom_ops", [False, True])
 def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops):
