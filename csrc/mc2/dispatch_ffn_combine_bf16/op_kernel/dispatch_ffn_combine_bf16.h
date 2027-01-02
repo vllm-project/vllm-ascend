@@ -72,6 +72,7 @@ private:
     GM_ADDR outGM_;
     GM_ADDR gmExpertTokenNums_;
     GM_ADDR workspaceGM_;
+    GM_ADDR mc2InitTiling_;
 
     GM_ADDR moeInitRoutingQuantV2Scale = nullptr;
     GM_ADDR moeInitRoutingQuantV2Offset = nullptr;
@@ -133,6 +134,7 @@ __aicore__ inline void DispatchFFNCombineBF16<TemplateMMA2ACFunc>::Init(GM_ADDR 
     gmExpertTokenNums_ = expertTokenNums;
 
     workspaceGM_ = workspaceGM;
+    mc2InitTiling_ = reinterpret_cast<GM_ADDR>(&(tiling->mc2InitTiling));
 
     aivNum = tilingData.dispatchFFNCombineBF16Info.aivNum;
 
@@ -280,7 +282,7 @@ __aicore__ inline void DispatchFFNCombineBF16<TemplateMMA2ACFunc>::Process()
         outGM_, layoutD1, layoutD2,
         expertIdGM_, moeInitRoutingQuantV2Scale, moeInitRoutingQuantV2Offset,
         expertTokensBeforeCapacity, probs_,
-        workspaceGM_, gmExpertTokenNums_, ubMoveNum, moeInitRoutingQuantV2TilingData};
+        workspaceGM_, gmExpertTokenNums_, ubMoveNum, moeInitRoutingQuantV2TilingData, nullptr, mc2InitTiling_};
     //Call kernel
     MatmulKernel kernel(params);
     kernel(params);
