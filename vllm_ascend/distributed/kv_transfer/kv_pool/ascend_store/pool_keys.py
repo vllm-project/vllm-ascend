@@ -125,3 +125,59 @@ def block_hash_to_bytes(block_hash: BlockHash | str) -> bytes:
                 pass
         return block_hash.encode("utf-8")
     return bytes(block_hash)
+
+
+# Suffix fields of a whole-block key, right-to-left, as emitted by
+# PoolKey.to_string() and ChunkedTokenDatabase._get_key_prefix().
+# Those three places must stay in sync.
+_WHOLE_BLOCK_KEY_SUFFIX_MARKERS = (
+    "@cache_family:",
+    "@cache_role:",
+    "@group:",
+    "@pp_rank:",
+    "@head_or_tp_rank:",
+    "@dcp:",
+)
+
+
+def parse_model_name_and_hash_from_whole_block_key(key: str) -> tuple[str, str] | None:
+    """Split a whole-block pool key into ``(model_name, chunk_hash)``.
+
+    ``key`` must be a ``str``. Other types are outside the contract: a falsy
+    value returns ``None``, and any other non-string raises instead of
+    returning ``None`` (``bytes`` raises ``TypeError``).
+
+    The key layout is ``{model_name}@dcp:..@head_or_tp_rank:..@pp_rank:..@group:..
+    @cache_role:..@cache_family:..@{chunk_hash}``. Known fields are stripped
+    from the right, so a model name that contains ``@`` or marker-like text
+    (``model@cp-span-v2``, ``name@dcp:5``) is kept intact. Keep this in sync
+    with ``PoolKey.to_string()`` and ``ChunkedTokenDatabase._get_key_prefix()``.
+
+    Returns ``None`` when ``key`` does not follow the layout: a missing or
+    empty field, or a chunk hash that is empty or contains ``@``. The chunk
+    hash is opaque and is not assumed to be hexadecimal.
+    """
+    if not key:
+        return None
+    # The chunk hash is the last '@'-separated field.
+    hash_sep = key.rfind("@")
+    chunk_hash = key[hash_sep + 1 :]
+    rest = key[:hash_sep]
+    if not chunk_hash:
+        return None
+    for marker in _WHOLE_BLOCK_KEY_SUFFIX_MARKERS:
+        # rfind picks the rightmost marker, which is always the real field
+        # because every field sits to the right of the model name.
+        idx = rest.rfind(marker)
+        if idx < 0:
+            return None
+        value = rest[idx + len(marker) :]
+        # A field value never contains '@'; this is how a chunk hash that
+        # contains '@' shows up, since it lands in the cache_family value.
+        if not value or "@" in value:
+            return None
+        rest = rest[:idx]
+    model_name = rest
+    if not model_name:
+        return None
+    return model_name, chunk_hash

@@ -19,6 +19,7 @@ import unittest
 from copy import copy
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -53,6 +54,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     infer_group_block_sizes,
     infer_tp_mismatch_info,
     uses_hybrid_kv_cache,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
+    parse_model_name_and_hash_from_whole_block_key,
 )
 
 
@@ -270,6 +274,78 @@ class TestPoolKey(unittest.TestCase):
             self.assertIsInstance(lk, LayerPoolKey)
             self.assertEqual(lk.layer_id, i)
             self.assertEqual(lk.chunk_hash, "hash1")
+
+
+class TestWholeBlockKeyParser(unittest.TestCase):
+    """``parse_model_name_and_hash_from_whole_block_key`` stays in sync with the
+    whole-block layouts of ``PoolKey.to_string`` and ``_get_key_prefix``."""
+
+    AT_MODELS = ["llama", "Qwen3-32B", "model@cp-span-v2", "foo@bar@baz"]
+    MARKER_MODELS = [
+        "m@dcp:5",
+        "x@group:",
+        "y@head_or_tp_rank:2",
+        "z@pp_rank:9",
+        "w@cache_role:kv",
+        "v@cache_family:swa",
+    ]
+    # Chunk hash is opaque (hex-ness must not be required); both layouts pin
+    # the suffix order. Right-to-left marker stripping keeps '@' model names.
+    VARIANTS = [("a" * 64, "kv", "default", 0), ("pd_state_128_DEADBEef", "state", "swa", 2)]
+
+    def test_roundtrip_preserves_model_and_opaque_hash(self):
+        for model in [*self.AT_MODELS, *self.MARKER_MODELS]:
+            for chunk_hash, role, family, group in self.VARIANTS:
+                with self.subTest(model=model, chunk_hash=chunk_hash):
+                    meta = replace(
+                        KeyMetadata(model, 1, 3, 0), cache_role=role, cache_family=family, kv_cache_group_id=group
+                    )
+                    key = PoolKey(meta, chunk_hash).to_string()
+                    self.assertEqual(parse_model_name_and_hash_from_whole_block_key(key), (model, chunk_hash))
+        # ChunkedTokenDatabase emits the same suffix layout; prefix + hash parses.
+        db = ChunkedTokenDatabase([KeyMetadata("llama", 1, 3, 0)], [16], None)
+        self.assertEqual(
+            parse_model_name_and_hash_from_whole_block_key(db._get_key_prefix(0) + "hash1"), ("llama", "hash1")
+        )
+
+    def test_malformed_keys_return_none(self):
+        standard = PoolKey(KeyMetadata("llama", 1, 3, 0), "hash1").to_string()
+        cases = {
+            "empty": "",
+            "at_only": "@",
+            "no_at_sign": "plainkey",
+            "single_field": "a@b",
+            "empty_hash": standard[:-5],
+            "layerwise_key": LayerPoolKey(KeyMetadata("llama", 1, 3, 0), "hash1", 5).to_string(),
+            # An '@' inside the chunk hash lands in the cache_family value.
+            "hash_with_at": standard + "@extra",
+            "empty_model": standard[len("llama") :],
+        }
+        # Marker values are plain strings so f-string concatenation and mypy
+        # both see tuple[str, str] across the two loops (3 stays "3").
+        for marker, value in (("@dcp:", "3"), ("@head_or_tp_rank:", "1"), ("@pp_rank:", "0"), ("@group:", "0")):
+            cases[f"missing{marker}"] = standard.replace(f"{marker}{value}", "", 1)
+            cases[f"empty{marker}"] = standard.replace(f"{marker}{value}", marker, 1)
+        for marker, value in (("@cache_role:", "kv"), ("@cache_family:", "default")):
+            cases[f"missing{marker}"] = standard.replace(f"{marker}{value}", "", 1)
+            cases[f"empty{marker}"] = standard.replace(f"{marker}{value}", marker, 1)
+        for name, key in cases.items():
+            with self.subTest(case=name):
+                # None, never an exception: group tagging degrades on it.
+                self.assertIsNone(parse_model_name_and_hash_from_whole_block_key(key))
+
+    def test_non_string_inputs_follow_the_documented_contract(self):
+        # Falsy returns None; other non-strings raise (bytes TypeError from
+        # bytes.rfind(str), AttributeError for missing rfind) instead of a
+        # silent None that would hide caller bugs.
+        falsy_values: tuple[Any, ...] = ("", b"", None, 0, [], {})
+        for falsy in falsy_values:
+            with self.subTest(falsy=falsy):
+                self.assertIsNone(parse_model_name_and_hash_from_whole_block_key(cast(Any, falsy)))
+        with self.assertRaises(TypeError):
+            parse_model_name_and_hash_from_whole_block_key(cast(Any, b"llama@dcp:3@hash1"))
+        with self.assertRaises(AttributeError):
+            parse_model_name_and_hash_from_whole_block_key(cast(Any, 1))
 
 
 class TestLayerPoolKey(unittest.TestCase):

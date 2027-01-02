@@ -40,6 +40,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import infer_kv_head_put_step
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_sharded_mamba_group_ids
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
+    parse_model_name_and_hash_from_whole_block_key,
+)
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import QOS_KEY
 from vllm_ascend.distributed.parallel_state import get_global_rank
@@ -47,6 +50,9 @@ from vllm_ascend.distributed.parallel_state import get_global_rank
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_TENANT_ID = "default"
+# Prefix of the Mooncake group id derived from a whole-block key; the model
+# name and chunk hash follow it (see MooncakeBackend._compute_group_ids).
+WHOLE_BLOCK_GROUP_ID_PREFIX = "vllm-ascend-kvpool:"
 MOONCAKE_LAYERWISE_CLIENT_METHODS = (
     "batch_put_session_start",
     "batch_put_from_multi_buffer_ranges",
@@ -122,6 +128,20 @@ def _mooncake_setup_has_config_dict() -> bool:
     if not isinstance(doc, str):
         return False
     return "Supported keys:" in doc and "enable_ssd_prefetch" in doc
+
+
+@functools.lru_cache(maxsize=1)
+def _mooncake_supports_group_semantics() -> bool:
+    """True when ``ReplicateConfig`` carries ``group_ids`` (kvcache-ai/Mooncake#2180)."""
+    try:
+        # pybind11 exposes the attribute on the class. A Python class may only
+        # set it in __init__, so fall back to an instance; a constructor that
+        # needs arguments cannot be probed that way and stays unsupported.
+        if hasattr(ReplicateConfig, "group_ids"):
+            return True
+        return hasattr(ReplicateConfig(), "group_ids")
+    except Exception:
+        return False
 
 
 def _stringify_setup_cfg(cfg: dict[str, object]) -> dict[str, str]:
@@ -311,6 +331,11 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
 class MooncakeBackend(Backend):
     layerwise_data_plane: str | None = "block_key"
     LAYERWISE_SEND_FENCE_BACKLOG = 8
+    # Group semantics is opt-in and resolved by __init__. The class defaults keep
+    # puts ungrouped on instances that were built without __init__.
+    _group_semantics_enabled: bool = False
+    _group_ids_unparsed_warned: bool = False
+    _group_ids_assign_warned: bool = False
 
     @classmethod
     def bind_layerwise_keys(
@@ -424,6 +449,17 @@ class MooncakeBackend(Backend):
         self._store_initialized = False
         self._store_init_lock = threading.Lock()
         self._prefetch_conf = SsdPrefetchConf.disabled()
+        # Group eviction needs both the mooncake.json opt-in and a Mooncake
+        # client whose ReplicateConfig accepts group_ids. Resolved once per
+        # backend so put() does not probe the SDK on every call.
+        self._group_semantics_enabled = self.config.enable_group_semantics and _mooncake_supports_group_semantics()
+        if self.config.enable_group_semantics and not self._group_semantics_enabled:
+            logger.warning(
+                "enable_group_semantics is true, but the installed Mooncake ReplicateConfig has no group_ids "
+                "(kvcache-ai/Mooncake#2180). Whole-block objects will be stored without group semantics."
+            )
+        self._group_ids_unparsed_warned = False
+        self._group_ids_assign_warned = False
 
         if not self._lazy_init:
             self.store = self._setup_store()
@@ -735,6 +771,69 @@ class MooncakeBackend(Backend):
         config.prefer_alloc_in_same_node = self.config.prefer_alloc_in_same_node
         return config
 
+    def _compute_group_ids(self, keys: list[str]) -> list[str] | None:
+        """Map whole-block keys to Mooncake group ids; ``None`` leaves puts ungrouped.
+
+        Every key that carries the same ``{model_name}@{chunk_hash}`` shares
+        one group id, so Mooncake manages the lease and eviction of the
+        TP/PP/DCP shards of a chunk as a group on a best-effort basis, which
+        reduces partially evicted chunks compared with key-by-key eviction
+        (kvcache-ai/Mooncake#2180). Group eviction is not atomic: a shard that
+        is leased, pinned, or in flight is not safe to evict and can remain. A key that
+        does not follow the whole-block layout maps to ``""``, which Mooncake
+        treats as ungrouped. The result is always aligned with ``keys``.
+        """
+        if not keys or not self._group_semantics_enabled:
+            return None
+        group_ids: list[str] = []
+        unparsed_count = 0
+        for key in keys:
+            parsed = parse_model_name_and_hash_from_whole_block_key(key)
+            if parsed is None:
+                unparsed_count += 1
+                group_ids.append("")
+            else:
+                group_ids.append(f"{WHOLE_BLOCK_GROUP_ID_PREFIX}{parsed[0]}@{parsed[1]}")
+        if unparsed_count and not self._group_ids_unparsed_warned:
+            self._group_ids_unparsed_warned = True
+            logger.warning(
+                "Skipped Mooncake group ids for %d of %d whole-block keys that do not follow the "
+                "model_name@...@chunk_hash layout; those objects are stored ungrouped. "
+                "Further occurrences are not logged.",
+                unparsed_count,
+                len(keys),
+            )
+        return group_ids
+
+    def _apply_group_ids(self, config: ReplicateConfig, group_ids: list[str] | None) -> None:
+        """Attach ``group_ids`` to a replicate config; a failed assignment warns once.
+
+        Group ids are an optional metadata enhancement, so this method never
+        raises: an SDK without the attribute rejects the assignment with
+        ``AttributeError``, and a pybind11 binding that refuses the value
+        raises ``TypeError`` (or any other error). Either way the caller must
+        still reach its put, ungrouped. ``put()`` would otherwise report the
+        whole batch as failed, and the MemFabric path would terminate the
+        worker as if the transfer state were unknown.
+        """
+        if group_ids is None:
+            return
+        try:
+            config.group_ids = group_ids
+        except Exception as e:
+            # Old SDKs raise AttributeError, pybind11 bindings raise
+            # TypeError when they reject the value; the put itself must still
+            # go through, ungrouped. Only this assignment is forgiven: a
+            # failure of the put itself keeps its caller's error handling.
+            if not self._group_ids_assign_warned:
+                self._group_ids_assign_warned = True
+                logger.warning(
+                    "enable_group_semantics is true, but the installed Mooncake ReplicateConfig rejected "
+                    "group_ids (kvcache-ai/Mooncake#2180, error=%s). Whole-block objects will be stored "
+                    "without group semantics. Further occurrences are not logged.",
+                    type(e).__name__,
+                )
+
     def validate_layerwise_support(self) -> None:
         """Fail before serving traffic when the installed client is too old."""
         self.ensure_initialized()
@@ -832,6 +931,8 @@ class MooncakeBackend(Backend):
         assert self.store is not None
         try:
             config = self._build_replicate_config()
+            group_ids = self._compute_group_ids(keys)
+            self._apply_group_ids(config, group_ids)
             _emit_whole_key_debug_event("put", len(keys))
             res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, config)
             failed_codes = [int(value) for value in res if value < 0]
@@ -933,6 +1034,8 @@ class MooncakeStoreConfig:
     # Mooncake keeps its own default (cooldown 5s, dedup 30s).
     ssd_prefetch_cooldown_sec: int | None = None
     ssd_prefetch_dedup_ttl_sec: int | None = None
+    # Opt-in Mooncake group ids for whole-block puts (kvcache-ai/Mooncake#2180).
+    enable_group_semantics: bool = False
 
     def __post_init__(self) -> None:
         if not self.enable_ssd_offload:
@@ -979,6 +1082,9 @@ class MooncakeStoreConfig:
                 if config.get("ssd_prefetch_dedup_ttl_sec") is not None
                 else None
             ),
+            enable_group_semantics=_parse_strict_bool(
+                config.get("enable_group_semantics", False), "enable_group_semantics"
+            ),
         )
 
     @staticmethod
@@ -996,6 +1102,15 @@ def _normalize_tenant_id(value: Any) -> str:
         raise TypeError(f"tenant_id must be a string or null, got {type(value).__name__}: {value!r}")
     tenant_id = value.strip()
     return tenant_id if tenant_id else DEFAULT_TENANT_ID
+
+
+def _parse_strict_bool(value: Any, field_name: str) -> bool:
+    """Accept only a JSON/Python boolean; never coerce strings or ints like bool() does."""
+    if isinstance(value, bool):
+        return value
+    raise TypeError(
+        f"{field_name} in mooncake.json must be a boolean (true or false), got {type(value).__name__}: {value!r}"
+    )
 
 
 def _parse_global_segment_size(value) -> int:
