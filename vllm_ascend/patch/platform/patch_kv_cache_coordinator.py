@@ -39,6 +39,16 @@ def get_kv_cache_coordinator(
     num_hash_lookahead_tokens=0,
     allow_partial_hash_hits=True,
 ):
+    # Smaller draft pages can otherwise enable partial hits on the target,
+    # triggering copy-on-write across layers and additional prefill splits.
+    # Keep hash generation and the transfer layout unchanged.
+    if getattr(kv_cache_config, "dflash_full_block_hits", False):
+        allow_partial_hash_hits = False
+        from vllm.logger import logger
+
+        logger.info(
+            "DFlash producer using full prefix blocks: scheduler=%s, hash=%s", scheduler_block_size, hash_block_size
+        )
     # Bounded-replay SWA can allocate private pages without caching a prefix.
     has_cacheable_groups = any(group.prefix_cacheable for group in kv_cache_config.kv_cache_groups)
     return _native_factory(

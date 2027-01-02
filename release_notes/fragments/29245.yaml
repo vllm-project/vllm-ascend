@@ -1,0 +1,7 @@
+pr: 29245
+entries:
+  - category: performance
+    text: >-
+      DFlash deployments can opt into single-pool MXFP8 consumer grouping with
+      VLLM_ASCEND_DFLASH_GROUP_WIDTH or producer full-block prefix matching with
+      VLLM_ASCEND_DFLASH_FULL_BLOCK_HITS=1. Both options default to disabled.
