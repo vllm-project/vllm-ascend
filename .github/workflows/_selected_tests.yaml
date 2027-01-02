@@ -127,6 +127,10 @@ jobs:
         VLLM_USE_MODELSCOPE: True
         HF_HUB_OFFLINE: 1
         MAX_JOBS: 4
+        # Match the vllm-ascend images (Dockerfile sets OMP_NUM_THREADS=1).
+        # This job runs in a raw CANN image; without a cap, OpenMP/PyTorch
+        # can spawn one thread per host CPU and hit CFS CPU quota throttling.
+        OMP_NUM_THREADS: 1
         UV_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://download.pytorch.org/whl/cpu/"
         UV_INDEX_STRATEGY: unsafe-best-match
         UV_HTTP_TIMEOUT: 120
