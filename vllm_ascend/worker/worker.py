@@ -1050,10 +1050,13 @@ class NPUWorker(GPUWorker):
             all_gather_group = None
         else:
             all_gather_group = get_tp_group()
-        self._pp_send_work = get_pp_group().isend_tensor_dict(
+        # Match GPUWorker: metadata is retained and reaped lazily by the
+        # GroupCoordinator; only tensor sends are waited at the next step.
+        handles = get_pp_group().isend_tensor_dict(
             output.tensors,
             all_gather_group=all_gather_group,
         )
+        self._pp_send_work = handles[1:]
 
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()  # type: ignore
