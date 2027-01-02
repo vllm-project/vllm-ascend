@@ -1,0 +1,8 @@
+pr: 29712
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an issue on Model Runner V2 where `draft_tensor_parallel_size=1` with target TP > 1 was
+      silently ignored for speculative decoding. Standalone draft models now run replicated at TP=1
+      on each target TP rank, and unsupported draft methods or incompatible DCP/EP settings fail
+      fast with a clear `ValueError`.

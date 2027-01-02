@@ -287,3 +287,47 @@ def _install_draft_aux_hidden_state_forwarding() -> None:
 if vllm_version_is("0.36.0"):
     _install_qwen4_exp_speculative_patch()
     _install_draft_aux_hidden_state_forwarding()
+
+
+_REPLICATE_DRAFT_COMPILE_FACTORS_PATCH_MARK = "_ascend_replicate_draft_compile_factors_patch"
+
+
+def _install_replicate_draft_patch() -> None:
+    """Expose ``SpeculativeConfig.replicate_draft`` and isolate its compile cache.
+
+    Upstream vLLM tracks ``draft_tensor_parallel_size`` in ``ignored_factors``
+    until vllm-project/vllm#78025 lands. Mirror ``replicate_draft`` and include
+    it in ``compile_factors`` so a replicated TP=1 standalone draft never shares
+    a compile cache entry with a TP=N draft. Becomes a no-op once upstream adds
+    ``SpeculativeConfig.replicate_draft``.
+    """
+    if hasattr(SpeculativeConfig, "replicate_draft"):
+        return
+
+    def _replicate_draft(self) -> bool:
+        draft_parallel = getattr(self, "draft_parallel_config", None)
+        target_parallel = getattr(self, "target_parallel_config", None)
+        return (
+            draft_parallel is not None
+            and target_parallel is not None
+            and draft_parallel.tensor_parallel_size == 1
+            and target_parallel.tensor_parallel_size > 1
+        )
+
+    SpeculativeConfig.replicate_draft = property(_replicate_draft)  # type: ignore[attr-defined]
+
+    orig_compile_factors = SpeculativeConfig.compile_factors
+    if getattr(orig_compile_factors, _REPLICATE_DRAFT_COMPILE_FACTORS_PATCH_MARK, False):
+        return
+
+    def _ascend_compile_factors(self, _upstream=orig_compile_factors):
+        factors = _upstream(self)
+        if self.replicate_draft:
+            factors["replicate_draft"] = True
+        return factors
+
+    setattr(_ascend_compile_factors, _REPLICATE_DRAFT_COMPILE_FACTORS_PATCH_MARK, True)
+    SpeculativeConfig.compile_factors = _ascend_compile_factors  # type: ignore[method-assign]
+
+
+_install_replicate_draft_patch()

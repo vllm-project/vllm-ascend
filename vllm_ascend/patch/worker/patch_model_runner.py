@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -189,28 +189,30 @@ def initialize_kv_cache(
     if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
         self.fast_prefill = upstream.FastPrefillHelper(self.cudagraph_manager, self.max_num_tokens)
     upstream.check_attention_cp_compatibility(self.vllm_config, target_attn_layer_names)
-    if isinstance(self.speculator, upstream.DraftModelSpeculator):
-        # HACK(woosuk)
-        self.speculator.set_attn(
-            self.model_state,
-            self.kv_cache_config,
-            self.block_tables,
-            self.input_buffers,
-            self.attn_groups,
-            kernel_block_sizes=self.kernel_block_sizes,
-        )
-    if self.speculator is not None:
-        # After set_attn, so the speculator can size its cudagraph mode
-        # to its own attention support.
-        if vllm_version_is("0.36.0"):
-            self.speculator.init_cudagraph_manager(cudagraph_mode)
-        else:
-            # A full draft graph cannot hold the PCP sparse indexer, so the
-            # draft runs eagerly on PCP (prefill) instances.
-            draft_cudagraph_mode = cudagraph_mode
-            if self.parallel_config.prefill_context_parallel_size > 1:
-                draft_cudagraph_mode = CUDAGraphMode.NONE
-            self.speculator.init_cudagraph_manager(draft_cudagraph_mode)
+    draft_ctx = self.draft_context() if getattr(self, "_replicate_draft", False) else nullcontext()
+    with draft_ctx:
+        if isinstance(self.speculator, upstream.DraftModelSpeculator):
+            # HACK(woosuk)
+            self.speculator.set_attn(
+                self.model_state,
+                self.kv_cache_config,
+                self.block_tables,
+                self.input_buffers,
+                self.attn_groups,
+                kernel_block_sizes=self.kernel_block_sizes,
+            )
+        if self.speculator is not None:
+            # After set_attn, so the speculator can size its cudagraph mode
+            # to its own attention support.
+            if vllm_version_is("0.36.0"):
+                self.speculator.init_cudagraph_manager(cudagraph_mode)
+            else:
+                # A full draft graph cannot hold the PCP sparse indexer, so the
+                # draft runs eagerly on PCP (prefill) instances.
+                draft_cudagraph_mode = cudagraph_mode
+                if self.parallel_config.prefill_context_parallel_size > 1:
+                    draft_cudagraph_mode = CUDAGraphMode.NONE
+                self.speculator.init_cudagraph_manager(draft_cudagraph_mode)
 
     # Capture warmup providers that depend on allocated KV-cache strides.
     # Ascend allocates the backend's kernel-block views directly.

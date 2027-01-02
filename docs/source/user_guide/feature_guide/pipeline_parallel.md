@@ -315,7 +315,9 @@ across PP stages. Therefore, the last stage can contain:
 
 If the last rank is constrained by memory or latency, reduce its target hidden
 layers with a custom partition. `draft_tensor_parallel_size` controls only the
-draft model's TP size; it does not define a draft-model PP partition.
+draft model's TP size (setting `1` replicates a standalone `draft_model` on each
+target TP rank; other model-based drafts require the target TP size) and does
+not define a draft-model PP partition.
 
 The following matrix lists the features that can be stacked with PP. Support
 describes each individual feature combination with PP and remains subject to

@@ -78,6 +78,42 @@ _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
 }
 
 
+def is_replicated_draft(speculative_config: Any) -> bool:
+    """Whether the draft runs replicated at TP=1 on each target TP > 1 rank."""
+    if speculative_config is None:
+        return False
+    replicate = getattr(speculative_config, "replicate_draft", None)
+    if isinstance(replicate, bool):
+        return replicate
+    draft_parallel = getattr(speculative_config, "draft_parallel_config", None)
+    target_parallel = getattr(speculative_config, "target_parallel_config", None)
+    return (
+        draft_parallel is not None
+        and target_parallel is not None
+        and draft_parallel.tensor_parallel_size == 1
+        and target_parallel.tensor_parallel_size > 1
+    )
+
+
+def validate_replicated_draft(speculative_config: Any) -> None:
+    """Reject unsupported draft_tensor_parallel_size=1 with target TP > 1."""
+    if not is_replicated_draft(speculative_config):
+        return
+    speculator_config = getattr(speculative_config, "speculator_config", None)
+    if not getattr(speculator_config, "draft_has_own_vocab", False):
+        raise ValueError(
+            "Only a standalone draft can use draft_tensor_parallel_size=1 "
+            "with target TP > 1. Omit it to use the target TP size."
+        )
+    dcp = getattr(speculative_config, "draft_decode_context_parallel_size", 1)
+    if dcp is None:
+        dcp = 1
+    draft_parallel = getattr(speculative_config, "draft_parallel_config", None)
+    draft_ep = bool(getattr(draft_parallel, "enable_expert_parallel", False))
+    if dcp != 1 or draft_ep:
+        raise ValueError("Replicated drafts need DCP=1 and EP disabled")
+
+
 def can_reuse_speculator(vllm_config: VllmConfig) -> bool:
     """Keep vLLM's instance when Ascend changes neither its class nor its compilation mode."""
     spec = vllm_config.speculative_config
@@ -100,6 +136,7 @@ def init_speculator(
     """Build the Ascend or upstream MRV2 speculator selected by vllm_config."""
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
+    validate_replicated_draft(speculative_config)
     if speculative_config.enforce_eager:
         vllm_config = copy.copy(vllm_config)
         vllm_config.compilation_config = copy.copy(vllm_config.compilation_config)

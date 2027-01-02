@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # This file is a part of the vllm-ascend project.
 
+import copy
 from collections.abc import Mapping
 from typing import Any
 
@@ -15,12 +16,30 @@ from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
     build_attn_metadata_wrapper,
 )
+from vllm_ascend.worker.v2.spec_decode import is_replicated_draft
 
 
 class AscendStandaloneARSpeculator(StandaloneARSpeculator):
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
         return False
+
+    def load_draft_model(
+        self,
+        target_model: torch.nn.Module,
+        target_attn_layer_names: set[str],
+    ) -> torch.nn.Module:
+        model = super().load_draft_model(target_model, target_attn_layer_names)
+        draft_vllm_config = getattr(self, "_draft_vllm_config", None)
+        if (
+            is_replicated_draft(self.speculative_config)
+            and draft_vllm_config is not None
+            and self.vllm_config.parallel_config is not draft_vllm_config.parallel_config
+        ):
+            # Use the loader's TP=1 config with the worker's own compile cache rank.
+            self.vllm_config = copy.copy(self.vllm_config)
+            self.vllm_config.parallel_config = draft_vllm_config.parallel_config
+        return model
 
     def _build_attn_metadata(
         self,
