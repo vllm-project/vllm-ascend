@@ -41,7 +41,7 @@ def test_mhc_native_ops_preserve_deferred_mixing_and_input_norm(monkeypatch, pos
         return y, post.squeeze(-1), comb
 
     def native_post(x, residual, post, comb):
-        assert post.ndim == 3 and residual.ndim == 4
+        assert post.shape == residual.shape[:-1] and residual.ndim == 4
         return mhc_post_torch(x, residual, post.unsqueeze(-1), comb)
 
     monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_pre_v2", native_pre, raising=False)
@@ -54,7 +54,7 @@ def test_mhc_native_ops_preserve_deferred_mixing_and_input_norm(monkeypatch, pos
     if with_norm:
         expected_y = _rms_norm(expected_y, weight, norm_eps)
     post, comb, y = layer.hc_pre(residual, fn, scale, base, norm_weight=weight, norm_eps=norm_eps)
-    for actual, expected in zip((post, comb, y), (expected_post, expected_comb, expected_y)):
+    for actual, expected in zip((post, comb, y), (expected_post.squeeze(-1), expected_comb, expected_y)):
         torch.testing.assert_close(actual, expected)
 
     mixed = mhc_post_torch(expected_y, residual, expected_post, expected_comb)
@@ -64,6 +64,6 @@ def test_mhc_native_ops_preserve_deferred_mixing_and_input_norm(monkeypatch, pos
     if with_norm:
         next_y = _rms_norm(next_y, weight, norm_eps)
     actual = layer.hc_post_pre(y, residual, post, comb, fn, scale, base, norm_weight=weight, norm_eps=norm_eps)
-    for value, expected in zip(actual, (mixed, next_post, next_comb, next_y)):
+    for value, expected in zip(actual, (mixed, next_post.squeeze(-1), next_comb, next_y)):
         torch.testing.assert_close(value, expected)
     torch.testing.assert_close(residual, original)

@@ -81,7 +81,7 @@ class _DeferredStateLayer(nn.Module):
         return (
             hidden_states + 1,
             residual,
-            torch.full((hidden_states.shape[0], N_STREAMS, 1), 2.0),
+            torch.full((hidden_states.shape[0], N_STREAMS), 2.0),
             torch.full((hidden_states.shape[0], N_STREAMS, N_STREAMS), 3.0),
         )
 
@@ -186,11 +186,12 @@ def test_non_last_rank_ships_state_the_next_rank_loads(monkeypatch, mhc):
     assert set(out.tensors) == expected_keys
     torch.testing.assert_close(out["hidden_states"], inputs_embeds + 1)
     if mhc:
-        assert out["post"].dtype == torch.float32
+        torch.testing.assert_close(out["post"], torch.full((3, N_STREAMS, 1), 2.0))
         assert out["comb"].dtype == torch.float32
 
 
-def test_non_first_rank_continues_deferred_mhc_state(monkeypatch):
+@pytest.mark.parametrize("has_state", [True, False])
+def test_non_first_rank_continues_deferred_mhc_state(monkeypatch, has_state):
     model = _stub_model(mhc=True)
     layer = _DeferredStateLayer()
     model._active_layers = [layer]
@@ -198,16 +199,20 @@ def test_non_first_rank_continues_deferred_mhc_state(monkeypatch):
     monkeypatch.setattr(glm5next_model, "get_pp_group", _pp_group(is_first_rank=False, is_last_rank=True))
     hidden_states = torch.zeros(3, HIDDEN_SIZE, dtype=torch.bfloat16)
     residual = torch.zeros(3, N_STREAMS, HIDDEN_SIZE, dtype=torch.bfloat16)
-    post = torch.ones(3, N_STREAMS, 1)
-    comb = torch.ones(3, N_STREAMS, N_STREAMS)
+    post = torch.ones(3, N_STREAMS, 1) if has_state else None
+    comb = torch.ones(3, N_STREAMS, N_STREAMS) if has_state else None
     payload = IntermediateTensors({"hidden_states": hidden_states, "residual": residual, "post": post, "comb": comb})
 
     out = model(input_ids=None, positions=torch.arange(3), intermediate_tensors=payload)
 
-    # The receiving first layer must run hc_post_pre on the previous rank's
-    # state instead of falling back to a standalone pre.
+    # Only a deferred state should take the receiving layer's hc_post_pre path.
     assert layer.incoming is not None
-    assert layer.incoming[0] is post
+    if post is None:
+        assert layer.incoming[0] is None
+    else:
+        assert layer.incoming[0] is not None
+        torch.testing.assert_close(layer.incoming[0], post.squeeze(-1))
+        assert layer.incoming[0].data_ptr() == post.data_ptr()
     assert layer.incoming[1] is comb
     torch.testing.assert_close(out, hidden_states + 1)
 
@@ -236,7 +241,7 @@ def test_aux_hidden_states_follow_global_layer_order(monkeypatch, stage_sizes):
     monkeypatch.setattr(
         Glm5NextModel,
         "_aux_hidden_state",
-        lambda self, hidden, residual, post, comb: hidden if post is None else hidden + post[:, 0] + comb[:, 0, :1],
+        lambda self, hidden, residual, post, comb: hidden if post is None else hidden + post[:, :1] + comb[:, 0, :1],
     )
     positions = torch.arange(3)
     inputs = torch.zeros(3, HIDDEN_SIZE)
