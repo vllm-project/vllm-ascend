@@ -1038,26 +1038,37 @@ class SharedPoolTransfer:
         self._abort_all()
 
     def close(self):
-        if self._lookup_executor is not None:
-            self._lookup_executor.shutdown()
         errors = []
+        if self._lookup_executor is not None:
+            try:
+                self._lookup_executor.shutdown()
+            except Exception as error:
+                errors.append(error)
         try:
             self._abort_all()
         except Exception as error:
             errors.append(error)
         finally:
-            if self._sender is not None:
-                self._sender.stop()
-                self._sender.join()
-            if self._receiver is not None:
-                self._receiver.stop()
-                self._receiver.join()
+            for thread in (self._sender, self._receiver):
+                if thread is None:
+                    continue
+                try:
+                    thread.stop()
+                except Exception as error:
+                    errors.append(error)
+                try:
+                    thread.join()
+                except Exception as error:
+                    errors.append(error)
         try:
             self.io.retry_cleanup()
-            if self.regions:
-                self.worker.m_store.unregister_buffer(list(self.regions), list(self.regions.values()))
-                self.regions.clear()
         except Exception as error:
             errors.append(error)
+        if self.regions:
+            try:
+                self.worker.m_store.unregister_buffer(list(self.regions), list(self.regions.values()))
+                self.regions.clear()
+            except Exception as error:
+                errors.append(error)
         if errors:
             raise RuntimeError("Shared pool shutdown failed") from errors[0]
