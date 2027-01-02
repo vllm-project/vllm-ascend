@@ -10,8 +10,9 @@ compare D1 with a cold load and restored D0 with the initial startup state.
 """
 
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import copy
+from dataclasses import replace
 from datetime import timedelta
 from functools import partial
 from typing import TypedDict
@@ -33,6 +34,9 @@ from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.draft import WeightUpdateClient, run_draft_weight_transfer
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     UPDATE_ROUNDS,
+    WORKER_EXTENSION_ARGS,
+    _worker_results,
+    assert_graph_execution_reused,
     assert_weight_update_matches_reference,
     generation_signature,
     reference_signature,
@@ -121,7 +125,12 @@ def _ipc_trainer_peer(
 
 
 def run_npu_ipc_weight_transfer_transaction(
-    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str | None = None, distinct_updates: bool = False
+    case: WeightUpdateModelCase,
+    packed: bool,
+    *,
+    reload_mode: str | None = None,
+    distinct_updates: bool = False,
+    check_graph_reuse: bool = False,
 ):
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() < INFERENCE_DEVICE_INDEX + INFERENCE_WORLD_SIZE:
         pytest.skip("NPU IPC weight transfer e2e test requires 2 consecutive NPUs for TP=2.")
@@ -136,6 +145,9 @@ def run_npu_ipc_weight_transfer_transaction(
     }
     if reload_mode is not None:
         env_dict.update(VLLM_RELOAD_MODE=reload_mode, VLLM_USE_V2_MODEL_RUNNER="1")
+
+    if check_graph_reuse:
+        case = replace(case, extra_server_args=(*case.extra_server_args, *WORKER_EXTENSION_ARGS))
 
     settings = _IPCServerSettings(
         tensor_parallel_size=INFERENCE_WORLD_SIZE,
@@ -154,7 +166,10 @@ def run_npu_ipc_weight_transfer_transaction(
             source_b, case, payload_seed=source_b.seed, port=get_open_port(), **settings
         )
 
-    with weight_transfer_servers(source, case, backend="npu_ipc", **settings) as (server, reference, dummy_signature):
+    with (
+        weight_transfer_servers(source, case, backend="npu_ipc", **settings) as (server, reference, dummy_signature),
+        ExitStack() as cleanup,
+    ):
         client = server.get_client()
 
         from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
@@ -189,6 +204,11 @@ def run_npu_ipc_weight_transfer_transaction(
                 source=source,
             )
 
+            if check_graph_reuse:
+                # Start before the first sleep so recapture during wake-up cannot go unnoticed.
+                previous = _worker_results(server, "start_graph_execution_capture", INFERENCE_WORLD_SIZE)
+                cleanup.callback(_worker_results, server, "finish_graph_execution_capture", INFERENCE_WORLD_SIZE)
+
             signatures = []
             for seed in seeds:
                 source.seed = seed
@@ -222,6 +242,12 @@ def run_npu_ipc_weight_transfer_transaction(
                 signatures.append(
                     generation_signature(client, case.model, prompts=case.prompts, image_prompt=case.image_prompt)
                 )
+                if check_graph_reuse:
+                    current = _worker_results(server, "snapshot_graph_execution", INFERENCE_WORLD_SIZE)
+                    assert_graph_execution_reused(
+                        previous, current, tensor_parallel_size=INFERENCE_WORLD_SIZE, roles=("target",)
+                    )
+                    previous = current
             if not peer.join(timeout=CONTROL_TIMEOUT):
                 raise TimeoutError("IPC trainer peer did not exit after the two updates")
         finally:
