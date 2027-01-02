@@ -227,6 +227,299 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
                     self.assertEqual(layer.weight.data_ptr(), checkpoint.data_ptr())
                 torch.testing.assert_close(layer.weight, expected)
 
+    def test_single_group_nz_conversion_allocates_fresh_2d_layout(self):
+        """Single-group BF16 wo_a packs as fresh 2D contiguous [K, N] under weight_nz_mode=2."""
+        from vllm_ascend.device.hardware_profile import WeightLayoutPolicy
+
+        original = torch.arange(16 * 64, dtype=torch.float32).reshape(16, 64).to(torch.bfloat16)
+        expected_2d = original.transpose(1, 0).contiguous()
+        expected_3d = expected_2d.unsqueeze(0)
+        profile = SimpleNamespace(
+            supports=lambda capability: False, weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE
+        )
+
+        for mode in (2, 1):
+            with self.subTest(mode=mode):
+                layer = SimpleNamespace(
+                    prefix="model.layers.0.self_attn.wo_a",
+                    weight=torch.nn.Parameter(original.clone(), requires_grad=False),
+                    n_local_groups=1,
+                    o_lora_rank=16,
+                )
+                checkpoint = layer.weight.detach()
+
+                def convert(final_weight, fmt, checkpoint=checkpoint):
+                    self.assertNotEqual(final_weight.data_ptr(), checkpoint.data_ptr())
+                    self.assertEqual(tuple(final_weight.shape), (64, 16))
+                    self.assertTrue(final_weight.is_contiguous())
+                    torch.testing.assert_close(final_weight, expected_2d)
+                    return final_weight.clone()
+
+                with (
+                    patch.object(linear, "get_current_hardware_profile", return_value=profile),
+                    patch("vllm_ascend.utils.get_current_hardware_profile", return_value=profile),
+                    patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=mode)),
+                    patch("torch_npu.npu_format_cast", side_effect=convert) as cast,
+                ):
+                    AscendUnquantizedLinearMethod().process_weights_after_loading(layer)
+
+                if mode == 2:
+                    cast.assert_called_once()
+                    self.assertEqual(tuple(layer.weight.shape), (64, 16))
+                    torch.testing.assert_close(layer.weight, expected_2d)
+                else:
+                    cast.assert_not_called()
+                    self.assertEqual(layer.weight.data_ptr(), checkpoint.data_ptr())
+                    self.assertEqual(tuple(layer.weight.shape), (1, 64, 16))
+                    torch.testing.assert_close(layer.weight, expected_3d)
+
+    def test_grouped_wo_a_projection_dispatches_2d_nz_to_matmul(self):
+        """2D BF16 single-group weights use torch.matmul regardless of batch size or NZ format."""
+        from vllm_ascend.models.deepseek_v4 import grouped_wo_a
+
+        x = torch.randn(256, 1, 32, dtype=torch.float32)
+        w2d = torch.randn(32, 16, dtype=torch.float32)
+        w3d = w2d.unsqueeze(0)
+        expected = torch.matmul(x.squeeze(1), w2d).unsqueeze(1)
+
+        with (
+            patch.object(grouped_wo_a, "is_internal_npu_format", return_value=True),
+            patch("torch_npu.npu_transpose_batchmatmul", side_effect=AssertionError("unexpected 3D BMM")),
+        ):
+            out = grouped_wo_a.grouped_wo_a_projection(x, w2d, None, n_local_groups=1, support_fp8_attention=False)
+        torch.testing.assert_close(out, expected)
+
+        # 3D NZ weights still use npu_transpose_batchmatmul.
+        with (
+            patch.object(grouped_wo_a, "is_internal_npu_format", return_value=True),
+            patch("torch_npu.npu_transpose_batchmatmul", return_value=expected) as bmm,
+        ):
+            out_3d = grouped_wo_a.grouped_wo_a_projection(x, w3d, None, n_local_groups=1, support_fp8_attention=False)
+        bmm.assert_called_once()
+        torch.testing.assert_close(out_3d, expected)
+
+    def test_single_group_nz_process_weights_after_loading_is_idempotent(self):
+        """Calling process_weights_after_loading twice must not re-transpose 2D-packed wo_a."""
+        from vllm_ascend.device.hardware_profile import WeightLayoutPolicy
+
+        original = torch.arange(16 * 64, dtype=torch.float32).reshape(16, 64).to(torch.bfloat16)
+        expected_2d = original.transpose(1, 0).contiguous()
+        profile = SimpleNamespace(
+            supports=lambda capability: False, weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE
+        )
+        layer = SimpleNamespace(
+            prefix="model.layers.0.self_attn.wo_a",
+            weight=torch.nn.Parameter(original.clone(), requires_grad=False),
+            n_local_groups=1,
+            o_lora_rank=16,
+        )
+
+        with (
+            patch.object(linear, "get_current_hardware_profile", return_value=profile),
+            patch("vllm_ascend.utils.get_current_hardware_profile", return_value=profile),
+            patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=2)),
+            patch("torch_npu.npu_format_cast", side_effect=lambda w, fmt: w.clone()),
+        ):
+            method = AscendUnquantizedLinearMethod()
+            method.process_weights_after_loading(layer)
+            first_pass = layer.weight.detach().clone()
+            self.assertTrue(getattr(layer, "_wo_a_packed_2d", False))
+            torch.testing.assert_close(first_pass, expected_2d)
+
+            # Second pass must preserve exact shape and values rather than transposing again.
+            method.process_weights_after_loading(layer)
+            self.assertEqual(tuple(layer.weight.shape), (64, 16))
+            torch.testing.assert_close(layer.weight, expected_2d)
+
+    def test_single_group_nz_online_weight_loader_reloads_packed_2d_layout(self):
+        """Online weight reload via weight_loader works after single-group 2D NZ packing."""
+        from vllm_ascend.ops.linear import AscendColumnParallelLinear
+
+        profile = self._profile_supporting(False)
+        layer = object.__new__(AscendColumnParallelLinear)
+        torch.nn.Module.__init__(layer)
+        layer.prefix = "model.layers.0.self_attn.wo_a"
+        layer.n_local_groups = 1
+        layer.o_lora_rank = 16
+        layer.tp_rank = 1
+        layer._wo_a_packed_2d = True
+        layer._wo_a_packed_2d_shape = (64, 16)
+        layer.register_parameter("weight", torch.nn.Parameter(torch.zeros((64, 16), dtype=torch.bfloat16), False))
+        original_ptr = layer.weight.data_ptr()
+
+        full_ckpt = torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64).to(torch.bfloat16)
+        expected_rank1 = full_ckpt[16:32].transpose(1, 0).contiguous()
+        pre_sharded = torch.arange(16 * 64, dtype=torch.float32).reshape(16, 64).to(torch.bfloat16) + 1.0
+        expected_sharded = pre_sharded.transpose(1, 0).contiguous()
+
+        with patch.object(linear, "get_current_hardware_profile", return_value=profile):
+            layer.weight_loader(layer.weight, full_ckpt)
+            self.assertEqual(layer.weight.data_ptr(), original_ptr)
+            torch.testing.assert_close(layer.weight, expected_rank1)
+
+            layer.weight_loader(layer.weight, pre_sharded)
+            self.assertEqual(layer.weight.data_ptr(), original_ptr)
+            torch.testing.assert_close(layer.weight, expected_sharded)
+
+    def test_weight_switch_guards_packed_2d_wo_a(self):
+        """weight_switch rejects resharding 2D-packed wo_a and delegates world_size=1 reload."""
+        from vllm_ascend.weight_switch.linear import WeightLoadPartition, WeightSwitchConfig
+
+        method = AscendUnquantizedLinearMethod()
+
+        def make_layer():
+            layer = torch.nn.Module()
+            layer.prefix = "model.layers.0.self_attn.wo_a"
+            layer.output_size_per_partition = 16
+            layer.output_partition_sizes = [16]
+            layer.o_lora_rank = 16
+            layer._wo_a_packed_2d = True
+            layer._wo_a_packed_2d_shape = (64, 16)
+            param = torch.nn.Parameter(torch.zeros((64, 16), dtype=torch.bfloat16), requires_grad=False)
+            param.output_dim = 0
+            orig_loader = MagicMock()
+            param.weight_loader = orig_loader
+            layer.register_parameter("weight", param)
+            return layer, orig_loader
+
+        layer_ws2, _ = make_layer()
+        with self.assertRaisesRegex(RuntimeError, "2D-packed wo_a"):
+            method.prepare_layer_for_parallel_output_weight_load(
+                layer_ws2,
+                WeightSwitchConfig(group=MagicMock(), world_size=2, rank=0),
+                WeightLoadPartition(rank=0, world_size=2),
+            )
+
+        layer_ws1, orig_loader = make_layer()
+        method.prepare_layer_for_parallel_output_weight_load(
+            layer_ws1,
+            WeightSwitchConfig(group=MagicMock(), world_size=1, rank=0),
+            WeightLoadPartition(rank=0, world_size=1),
+        )
+        loaded = torch.ones((16, 64), dtype=torch.bfloat16)
+        layer_ws1.weight.weight_loader(layer_ws1.weight, loaded)
+        orig_loader.assert_called_once()
+        self.assertIs(orig_loader.call_args.args[1], loaded)
+
+    def test_sharded_wo_a_with_one_local_group_keeps_3d_layout(self):
+        """Two groups split across two ranks must still gather into [groups, K, N]."""
+        from vllm_ascend.device.hardware_profile import WeightLayoutPolicy
+        from vllm_ascend.ops.linear import AscendColumnParallelLinear
+        from vllm_ascend.weight_switch.linear import WeightLoadPartition, WeightSwitchConfig
+
+        profile = SimpleNamespace(
+            supports=lambda capability: False, weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE
+        )
+        layer = object.__new__(AscendColumnParallelLinear)
+        torch.nn.Module.__init__(layer)
+        layer.prefix = "model.layers.0.self_attn.wo_a"
+        layer.n_local_groups = 2
+        layer.o_lora_rank = 16
+        layer.tp_size = 1
+        layer.tp_rank = 0
+        layer.input_size = layer.input_size_per_partition = 64
+        layer.output_size = layer.output_size_per_partition = 32
+        layer.output_partition_sizes = [32]
+        param = torch.nn.Parameter(torch.empty((32, 64), dtype=torch.bfloat16), requires_grad=False)
+        param.output_dim = 0
+        param.weight_loader = layer.weight_loader
+        layer.register_parameter("weight", param)
+
+        method = AscendUnquantizedLinearMethod()
+        config = WeightSwitchConfig(group=MagicMock(), world_size=2, rank=1)
+        checkpoint = torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64).to(torch.bfloat16)
+        with (
+            patch.object(linear, "get_current_hardware_profile", return_value=profile),
+            patch("vllm_ascend.utils.get_current_hardware_profile", return_value=profile),
+            patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=2)),
+            patch("torch_npu.npu_format_cast", side_effect=lambda w, fmt: w.clone()),
+        ):
+            method.prepare_layer_for_parallel_output_weight_load(
+                layer, config, WeightLoadPartition(rank=1, world_size=2)
+            )
+            # ParallelOProjection.prepare_weight_load does this after sharding.
+            layer.n_local_groups = 1
+            layer.weight.weight_loader(layer.weight, checkpoint)
+            method.process_weights_after_loading(layer)
+
+        self.assertEqual(tuple(layer.weight.shape), (1, 64, 16))
+        torch.testing.assert_close(layer.weight.detach(), checkpoint[16:].transpose(1, 0).unsqueeze(0))
+        state = method.enable_weight_switch(layer, config)
+        self.assertEqual(tuple(state.gather_parts["weight"].full_tensor.shape), (2, 64, 16))
+
+    def test_single_group_nz_layerwise_reload(self):
+        """Two consecutive vLLM layerwise reloads must repack 2D NZ into original storage."""
+        self._check_layerwise_reload(hidden_size=64, expected_shape=(64, 16))
+
+    def test_square_single_group_layerwise_reload_keeps_3d_layout(self):
+        """Raw and 2D-packed square weights share one shape, so they must stay on the 3D path."""
+        self._check_layerwise_reload(hidden_size=16, expected_shape=(1, 16, 16))
+
+    def _check_layerwise_reload(self, hidden_size, expected_shape):
+        from vllm.model_executor.model_loader.reload.layerwise import (
+            finalize_layerwise_reload,
+            initialize_layerwise_reload,
+            record_metadata_for_reloading,
+        )
+
+        from vllm_ascend.device.hardware_profile import WeightLayoutPolicy
+        from vllm_ascend.ops.linear import AscendColumnParallelLinear
+
+        profile = SimpleNamespace(
+            supports=lambda capability: False, weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE
+        )
+
+        class _SingleWoAModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                wo_a = object.__new__(AscendColumnParallelLinear)
+                torch.nn.Module.__init__(wo_a)
+                wo_a.prefix = "model.layers.0.self_attn.wo_a"
+                wo_a.n_local_groups = 1
+                wo_a.o_lora_rank = 16
+                wo_a.tp_size = 2
+                wo_a.tp_rank = 1
+                wo_a.output_dim = 0
+                wo_a.quant_method = AscendUnquantizedLinearMethod()
+                param = torch.nn.Parameter(torch.empty((16, hidden_size), dtype=torch.bfloat16), requires_grad=False)
+                param.output_dim = 0
+                param.weight_loader = wo_a.weight_loader
+                wo_a.register_parameter("weight", param)
+                self.wo_a = wo_a
+
+        model = _SingleWoAModel()
+        # Record initial raw [o_lora_rank, K] metadata before initial loading/processing,
+        # matching vLLM's initialize_model -> record_metadata_for_reloading order.
+        record_metadata_for_reloading(model)
+
+        initial_full = torch.arange(32 * hidden_size, dtype=torch.float32).reshape(32, hidden_size).to(torch.bfloat16)
+        with (
+            patch.object(linear, "get_current_hardware_profile", return_value=profile),
+            patch("vllm_ascend.utils.get_current_hardware_profile", return_value=profile),
+            patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=2)),
+            patch("torch_npu.npu_format_cast", side_effect=lambda w, fmt: w.clone()),
+        ):
+            model.wo_a.weight.weight_loader(model.wo_a.weight, initial_full)
+            model.wo_a.quant_method.process_weights_after_loading(model.wo_a)
+            expected_init = initial_full[16:32].transpose(1, 0).reshape(expected_shape)
+            self.assertEqual(tuple(model.wo_a.weight.shape), expected_shape)
+            torch.testing.assert_close(model.wo_a.weight.detach(), expected_init)
+            original_param = model.wo_a.weight
+            storage_ptr = original_param.untyped_storage().data_ptr()
+
+            for offset in (100.0, 200.0):
+                initialize_layerwise_reload(model)
+                self.assertTrue(model.wo_a.weight.is_meta)
+                self.assertEqual(model.wo_a.weight.weight_loader.__name__, "online_process_loader")
+                new_full = initial_full + offset
+                model.wo_a.weight.weight_loader(model.wo_a.weight, new_full)
+                finalize_layerwise_reload(model, SimpleNamespace(dtype=torch.bfloat16))
+                self.assertEqual(tuple(model.wo_a.weight.shape), expected_shape)
+                self.assertEqual(model.wo_a.weight.untyped_storage().data_ptr(), storage_ptr)
+                expected_new = new_full[16:32].transpose(1, 0).reshape(expected_shape)
+                torch.testing.assert_close(model.wo_a.weight.detach(), expected_new)
+                torch.testing.assert_close(original_param.detach(), expected_new)
+
 
 class TestAscendRowParallelLinear(BaseLinearTest):
     @torch.inference_mode()

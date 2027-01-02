@@ -63,6 +63,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
+from vllm_ascend.weight_switch.linear import is_wo_a_packed_2d
 
 if TYPE_CHECKING:
     from vllm.config import ParallelGroup
@@ -144,14 +145,36 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         # its ND variant. Finish the reshape before creating private storage;
         # a subsequent contiguous() would otherwise materialize ND again.
         # This also covers dummy loading, where weight_loader never runs.
-        if _should_reshape_wo_a_to_3d(layer.prefix, layer.weight.data.dtype) and layer.weight.data.ndim == 2:
-            weight = layer.weight.data.view(layer.n_local_groups, layer.o_lora_rank, -1).transpose(2, 1).contiguous()
-            if not skip_weight_nz_conversion and _should_trans_nz(weight):
-                # NZ packing uses the storage's base shape. A 3D view of the 2D checkpoint loses the group axis.
-                layer.weight.data = weight
+        if (
+            _should_reshape_wo_a_to_3d(layer.prefix, layer.weight.data.dtype)
+            and layer.weight.data.ndim == 2
+            and not is_wo_a_packed_2d(layer)
+        ):
+            if (
+                layer.n_local_groups == 1
+                # A square weight has the same shape before and after 2D packing, so a
+                # layerwise reload could not tell them apart. Keep it on the 3D path.
+                and layer.weight.data.shape[0] != layer.weight.data.shape[1]
+                # Sharded wo_a is gathered along the group axis, which 2D packing drops.
+                and not getattr(layer, "_output_weight_sharded", False)
+                and not skip_weight_nz_conversion
+                and _should_trans_nz(layer.weight.data)
+            ):
+                # Allocate a fresh 2D contiguous [K, N] storage so FRACTAL_NZ gets 4D
+                # storageShapeDim for torch.matmul instead of 5D TransposeBatchMatMulWeightNz.
+                layer.weight.data = layer.weight.data.view(layer.o_lora_rank, -1).transpose(1, 0).contiguous()
+                layer._wo_a_packed_2d = True
+                layer._wo_a_packed_2d_shape = tuple(layer.weight.data.shape)
             else:
-                # ND direct reload must preserve the address captured by ACLGraph.
-                replace_parameter(layer, "weight", weight)
+                weight = (
+                    layer.weight.data.view(layer.n_local_groups, layer.o_lora_rank, -1).transpose(2, 1).contiguous()
+                )
+                if not skip_weight_nz_conversion and _should_trans_nz(weight):
+                    # NZ packing uses the storage's base shape. A 3D view of the 2D checkpoint loses the group axis.
+                    layer.weight.data = weight
+                else:
+                    # ND direct reload must preserve the address captured by ACLGraph.
+                    replace_parameter(layer, "weight", weight)
 
         keep_nd_weight = _should_keep_nd_for_compatibility_weight(layer.weight.data)
         # must use fp32 to avoid accuracy degradation in dsv4.
@@ -613,27 +636,32 @@ class AscendColumnParallelLinear(ColumnParallelLinear):
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
         if _should_reshape_wo_a_to_3d(self.prefix, loaded_weight.dtype):
-            if self.weight.ndim == 2:
-                # Keep the raw 2D layout here. The 2D -> 3D reshape happens in
-                # process_weights_after_loading so it also runs for
-                # load-format=dummy, where weight_loader is never called.
+            is_packed_2d = is_wo_a_packed_2d(self)
+            if self.weight.ndim == 2 and not is_packed_2d:
+                # Keep the raw 2D layout here. The 2D -> 3D (or single-group 2D NZ)
+                # reshape happens in process_weights_after_loading so it also runs
+                # for load-format=dummy, where weight_loader is never called.
                 super().weight_loader(param, loaded_weight)
             else:
-                # In RL update flows, wo_a can be loaded again after being
-                # transformed into [n_local_groups, hidden_size, o_lora_rank].
+                # In RL / online update flows, wo_a can be loaded again after being
+                # transformed into [n_local_groups, hidden_size, o_lora_rank] (or
+                # [hidden_size, o_lora_rank] when packed as single-group 2D NZ).
                 shard_size = self.n_local_groups * self.o_lora_rank
                 start_idx = self.tp_rank * shard_size
                 if loaded_weight.shape[0] != shard_size:
                     loaded_weight = loaded_weight.narrow(0, start_idx, shard_size)
-                loaded_weight = (
-                    loaded_weight.view(
-                        self.n_local_groups,
-                        self.o_lora_rank,
-                        -1,
+                if is_packed_2d:
+                    loaded_weight = loaded_weight.view(self.o_lora_rank, -1).transpose(1, 0).contiguous()
+                else:
+                    loaded_weight = (
+                        loaded_weight.view(
+                            self.n_local_groups,
+                            self.o_lora_rank,
+                            -1,
+                        )
+                        .transpose(2, 1)
+                        .contiguous()
                     )
-                    .transpose(2, 1)
-                    .contiguous()
-                )
 
                 if loaded_weight.shape != self.weight.shape:
                     raise ValueError(

@@ -23,6 +23,25 @@ import torch
 from vllm.model_executor.utils import copy_weight_
 
 
+def is_wo_a_packed_2d(layer: torch.nn.Module) -> bool:
+    """Whether ``layer.weight`` currently holds the single-group 2D-packed ``[K, o_lora_rank]`` layout.
+
+    Checking both the marker and the live 2D shape ensures that vLLM layerwise
+    reload—which restores ``layer.weight`` to its raw ``[o_lora_rank, K]`` shape
+    without clearing custom attributes—still sees the parameter as unpacked.
+    """
+    if not getattr(layer, "_wo_a_packed_2d", False):
+        return False
+    weight = getattr(layer, "weight", None)
+    if weight is None or weight.ndim != 2 or weight.is_meta:
+        return False
+    packed_shape = getattr(layer, "_wo_a_packed_2d_shape", None)
+    if packed_shape is not None:
+        return tuple(weight.shape) == packed_shape
+    o_lora_rank = getattr(layer, "o_lora_rank", 0)
+    return o_lora_rank > 0 and weight.shape[1] == o_lora_rank and weight.shape[0] != o_lora_rank
+
+
 @dataclass(frozen=True)
 class WeightSwitchGatherSpec:
     """Tensor attribute that should be all-gathered across the selected domain."""
@@ -298,6 +317,13 @@ class WeightSwitchMixin:
                 )
 
             physical_shape = list(param.shape)
+            is_packed_2d = shard_axis == "output" and is_wo_a_packed_2d(layer)
+            if is_packed_2d and config.world_size > 1:
+                raise RuntimeError(
+                    "Cannot reshard single-group 2D-packed wo_a parameter across "
+                    f"world_size={config.world_size}: layer={getattr(layer, 'prefix', layer)}, "
+                    f"shape={tuple(param.shape)}."
+                )
             if physical_shape[shard_dim] % config.world_size != 0:
                 raise RuntimeError(
                     f"Cannot resize {shard_axis}-sharded parameter for direct checkpoint loading: "
@@ -328,6 +354,11 @@ class WeightSwitchMixin:
             ) -> Any:
                 target_shard_dim = getattr(target_param, dim_attr, None)
                 if target_shard_dim is None:
+                    return _original_loader(target_param, loaded_weight, *args, **kwargs)
+                if shard_axis == "output" and is_wo_a_packed_2d(layer):
+                    # Single-group 2D-packed wo_a has transposed shape [hidden_size, o_lora_rank],
+                    # so dim 0 is no longer the checkpoint output axis; delegate slicing and
+                    # transpose directly to AscendColumnParallelLinear.weight_loader.
                     return _original_loader(target_param, loaded_weight, *args, **kwargs)
 
                 if _is_v2_parameter:
@@ -423,6 +454,10 @@ class WeightSwitchMixin:
             "output",
         )
         layer.output_partition_sizes = [size // config.world_size for size in layer.output_partition_sizes]
+        if config.world_size > 1:
+            # Weight switching gathers grouped wo_a along its leading group axis,
+            # so a shard left with one local group must keep the 3D layout.
+            layer._output_weight_sharded = True
 
     def enable_weight_switch(
         self,
