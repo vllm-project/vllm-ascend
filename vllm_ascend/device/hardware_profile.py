@@ -101,6 +101,8 @@ class HardwareCapability(Enum):
     DISTRIBUTED_COMMUNICATION_ADAPTATION = auto()
     # Use DSA C128-state kernel block sizes ``[4, 8, 16]`` instead of ``[8, 16, 32]``.
     DSA_C128_STATE_SMALL_BLOCK_SIZES = auto()
+    # Support compile-only DSpark request warmup with Triton block batching.
+    DSPARK_REQUEST_WARMUP = auto()
     # Use the DeepSeek-V4/DSA compressed-KV-cache layout and compressor/indexer flow.
     DSV4_COMPRESSED_CACHE = auto()
     # Use the DeepSeek-V4.1 mixed-quant cache and packaged QLI/QSMLA ABI.
@@ -633,6 +635,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,
                     HardwareCapability.CLUSTER_CPU_TOPOLOGY,
                     HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
+                    HardwareCapability.DSPARK_REQUEST_WARMUP,
                     HardwareCapability.DSV4_COMPRESSED_CACHE,
                     HardwareCapability.DSV41_PACKED_CACHE,
                     HardwareCapability.ENGRAM_UNROTATED_GATE,

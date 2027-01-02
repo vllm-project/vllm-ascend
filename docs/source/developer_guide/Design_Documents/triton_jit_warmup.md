@@ -119,6 +119,25 @@ with runner.jit_warmup_registry.activate():
     component = ExampleComponent(runner.vllm_config)
 ```
 
+## DSpark fallback on A5
+
+The V2 worker normally warms up request kernels with a dummy prefill and
+decode before graph capture. When the runner explicitly reports that this
+forward is unsupported, DeepSeek V4 Flash with BF16, a 129280-token
+vocabulary and DSpark K15 can use a compile-only fallback. It requires
+Triton-Ascend block batching and follows `kernel_config.enable_jit_warmup`.
+
+The fallback registers KV block zeroing and local logits statistics after
+KV initialization. Adaptive verification also registers block-table gathering.
+Representative grids allow the backend to evaluate block batching during
+warmup. The temporary pointer tables describe tensor layouts only. The
+worker never launches a kernel against them.
+
+Check the per-worker `DSpark JIT warmup` debug logs and compare startup cost
+with first-batch selection calls. Unseen specializations may still compile
+on demand. If a supported dummy forward runs out of memory, the worker
+retains its existing behavior and skips it.
+
 ## Validation
 
 - Verify expected keys for supported configurations and specialization boundaries.
