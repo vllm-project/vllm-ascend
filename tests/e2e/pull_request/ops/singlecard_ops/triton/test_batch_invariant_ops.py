@@ -11,6 +11,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.batch_invariant.matmul import (
     addmm_batch_invariant,
     bmm_batch_invariant,
+    bmm_out_batch_invariant,
     linear_batch_invariant,
     linear_persistent,
     matmul_batch_invariant,
@@ -267,6 +268,64 @@ def test_batched_matmul_out_parameter(use_matmul):
 
     assert result is out
     assert_kernel_close(out, expected)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_bmm_strides_and_tails(dtype):
+    torch.manual_seed(SEED)
+    a = (torch.randn(17, 3, 65) * 0.2).to(device=DEVICE, dtype=dtype).transpose(0, 1)
+    b = (torch.randn(3, 129, 65) * 0.2).to(device=DEVICE, dtype=dtype).transpose(1, 2)
+    ab_expected = torch.bmm(a.cpu().float(), b.cpu().float()).to(dtype)
+    assert_kernel_close(bmm_batch_invariant(a, b), ab_expected)
+    empty_out = torch.empty(0, dtype=dtype, device=DEVICE)
+    assert bmm_out_batch_invariant(a, b, out=empty_out) is empty_out
+    assert_kernel_close(empty_out, ab_expected)
+    for x, y in (
+        (a[..., ::2], b[:, ::2, ::2]),
+        (a[:1].expand_as(a), b[:1, :, :1].expand_as(b)),
+        (a, b[..., :1].contiguous()),
+    ):
+        expected = torch.bmm(x.cpu().float(), y.cpu().float()).to(dtype)
+        assert_kernel_close(bmm_batch_invariant(x, y), expected)
+    col_out = a.new_empty((3, 129, 17)).transpose(1, 2)
+    bmm_batch_invariant(a, b, out=col_out)
+    assert_kernel_close(col_out, ab_expected)
+    out = torch.full((3, 17, 258), torch.nan, device=DEVICE, dtype=dtype)
+    bmm_batch_invariant(a, b, out=out[..., ::2])
+    assert_kernel_close(out[..., ::2], ab_expected)
+    assert torch.isnan(out[..., 1::2]).all()
+    row_out = a.new_empty((3, 129)).as_strided((3, 1, 129), (129, 0, 1))
+    bmm_batch_invariant(a[:, :1], b, out=row_out)
+    assert_kernel_close(row_out, ab_expected[:, :1])
+    if dtype == torch.float32:
+        x = torch.randint(32768, (2, 17, 65), dtype=dtype)
+        y = torch.randint(2, (2, 65, 33), dtype=dtype)
+        assert torch.equal(bmm_batch_invariant(x.to(DEVICE), y.to(DEVICE)).cpu(), torch.bmm(x, y))
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_bmm_batch_invariance(dtype):
+    torch.manual_seed(SEED)
+    row = torch.randn(3, 1, 257, device=DEVICE, dtype=dtype)
+    b = torch.randn(3, 129, 257, device=DEVICE, dtype=dtype).transpose(1, 2)
+    weights = (b.contiguous(), b)
+    expected = bmm_batch_invariant(row, weights[0])[:, 0]
+    for m in (1, 17, 65, 129, 257):
+        a = torch.randn(m, 3, 257, device=DEVICE, dtype=dtype).transpose(0, 1)
+        positions = {0, m // 2, m - 1}
+        for pos in positions:
+            a[:, pos].copy_(row[:, 0])
+        for weight in weights:
+            out = torch.full((m, 3, 129), torch.nan, device=DEVICE, dtype=dtype).transpose(0, 1)
+            bmm_batch_invariant(a, weight, out=out)
+            for pos in positions:
+                assert torch.equal(out[:, pos], expected)
 
 
 @pytest.mark.skipif(

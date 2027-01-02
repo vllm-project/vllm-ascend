@@ -2,8 +2,8 @@
 
 ## Description
 
-- **Location**: `vllm_ascend/ops/triton/batch_invariant/matmul.py` — `matmul_bias_persistent_kernel`, 1:1 wrapper `matmul_persistent`, convenience wrappers `mm_batch_invariant` / `bmm_batch_invariant` / `addmm_batch_invariant` / `matmul_batch_invariant`
-- **Function**: Batch-invariant GEMM `x @ y (+ bias)` with fp32 accumulation and TF32 disabled, so the result is deterministic and independent of batch composition. It is one of the four Triton kernels of the batch-invariant family adapted from vllm for NPU. In batch-invariant mode the vllm-ascend facade (`vllm_ascend/batch_invariant.py::enable_batch_invariant_mode`) registers it as an `aten` implementation on the NPU dispatch key: `aten::addmm` and `aten::bmm` whenever Triton is available, plus `aten::mm` and `aten::matmul` when the AscendC `batch_invariant_ops` package is absent (the AscendC ops take priority when present). Mode activation: `--additional-config '{"enable_batch_invariant": true}'` (sets `VLLM_BATCH_INVARIANT=1`), initialized per rank in `vllm_ascend/worker/worker.py` (`init_batch_invariance`).
+- **Location**: `vllm_ascend/ops/triton/batch_invariant/matmul.py` — `matmul_bias_persistent_kernel`, 1:1 wrapper `matmul_persistent`, convenience wrappers `mm_batch_invariant` / `addmm_batch_invariant` / `matmul_batch_invariant` (batched 3D `bmm_batch_invariant` and `bmm_out_batch_invariant` use the dedicated `_bmm_persistent_kernel`, documented in [`bmm_persistent.md`](bmm_persistent.md))
+- **Function**: Batch-invariant GEMM `x @ y (+ bias)` with fp32 accumulation and TF32 disabled, so the result is deterministic and independent of batch composition. It is one of the Triton kernels of the batch-invariant family adapted from vllm for NPU. In batch-invariant mode the vllm-ascend facade (`vllm_ascend/batch_invariant.py::enable_batch_invariant_mode`) registers `addmm_batch_invariant` for `aten::addmm` whenever Triton is available, plus `mm_batch_invariant` and `matmul_batch_invariant` for `aten::mm` and `aten::matmul` when the AscendC `batch_invariant_ops` package is absent (the AscendC ops take priority when present). Mode activation: `--additional-config '{"enable_batch_invariant": true}'` (sets `VLLM_BATCH_INVARIANT=1`), initialized per rank in `vllm_ascend/worker/worker.py` (`init_batch_invariance`).
 - **Formula** (per output element, computed in fp32):
     - `out[m, n] = Σ_k x[m, k] · y[k, n] + bias[n]` (bias term only when `bias` is given)
     - Inputs are cast to fp32 on load; `tl.dot(..., allow_tf32=False)` accumulates into an fp32 register tile; the result is stored in the input dtype.
@@ -12,7 +12,7 @@
   2. Per output tile: loop over `K` in `BLOCK_K` chunks; load the `x` row-block and `y` column-block with boundary masks (`other=0.0`), cast to fp32, accumulate `tl.dot` into `acc`.
   3. If `has_bias`: load the `bias[n]` slice (row-broadcast) and add it to `acc`.
   4. Store `acc` cast to the input dtype with an `(m < M) & (n < N)` mask, so arbitrary (non-aligned) `M`/`N`/`K` are handled without padding.
-- **Supported modes**: Atlas A2 and Atlas A3. Used by every model layer that goes through `torch.mm` / `torch.addmm` / `torch.bmm` / `torch.matmul` while batch-invariant mode is enabled (e.g. linear layers, attention score/value projections); works in both eager and graph-capture modes.
+- **Supported modes**: Atlas A2 and Atlas A3. Used by every model layer that goes through `torch.mm` / `torch.addmm` / `torch.matmul` (2D and 3D-by-2D paths) while batch-invariant mode is enabled (e.g. linear layers, attention projections); works in both eager and graph-capture modes.
 
 ## Parameters
 
@@ -29,7 +29,7 @@
 ## Constraints
 
 - `x` and `y` must be 2D with `x.shape[1] == y.shape[0]`; `bias` must be 1D with `bias.shape[0] == N` (asserted by the wrapper).
-- Only 2D × 2D is implemented in the kernel; batched/higher-rank cases are handled by the convenience wrappers (`bmm` loops over the batch dim, `matmul` reshapes 3D/4D combos, `addmm` falls back to `matmul + scale` unless `alpha == beta == 1` with a 1D `input`).
+- Only 2D × 2D is implemented in `matmul_bias_persistent_kernel`; batched and higher-rank cases in `matmul_batch_invariant` delegate 3D and 4D combinations to `bmm_batch_invariant` (`_bmm_persistent_kernel`), while `addmm_batch_invariant` falls back to `matmul_persistent` plus scaling unless `alpha == beta == 1` with a 1D `input`.
 - Tiling is fixed at compile time (`BLOCK_M/N/K = 128/128/64`); non-aligned shapes are masked, not padded.
 - Accumulation is always fp32 with `allow_tf32=False`; the output dtype equals the input dtype.
 - Only for inference on NPU with batch-invariant mode enabled.

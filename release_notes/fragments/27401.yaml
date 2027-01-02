@@ -1,0 +1,6 @@
+pr: 27401
+entries:
+  - category: performance
+    text: >-
+      Users running inference with batch-invariant mode enabled (`VLLM_BATCH_INVARIANT=1`) now get faster batched matrix multiplication on Ascend Atlas A2 and Atlas A3, with median operator latency reduced by 10.5x to 13.0x on Atlas A2 and 10.5x to 27.3x on Atlas A3 in ACL graph replay across BF16, FP16, and FP32 (up to +22.0% end-to-end 60-layer MLA decode throughput on Atlas A2). No configuration changes are required.
+    hardware: [A2, A3]

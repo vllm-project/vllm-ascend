@@ -22,6 +22,7 @@ import torch
 
 # Now import the module under test
 import vllm_ascend.batch_invariant as batch_invariant
+from vllm_ascend.ops.triton.batch_invariant import matmul
 
 
 class TestBatchInvariant:
@@ -175,6 +176,7 @@ class TestBatchInvariant:
             patch.object(batch_invariant.torch.library, "Library", return_value=mock_library),
             patch.object(batch_invariant, "addmm_batch_invariant", kernels["addmm_batch_invariant"], create=True),
             patch.object(batch_invariant, "bmm_batch_invariant", kernels["bmm_batch_invariant"], create=True),
+            patch.object(batch_invariant, "bmm_out_batch_invariant", create=True) as bmm_out,
             patch.object(batch_invariant, "mm_batch_invariant", kernels["mm_batch_invariant"], create=True),
             patch.object(batch_invariant, "matmul_batch_invariant", kernels["matmul_batch_invariant"], create=True),
             patch.object(batch_invariant, "linear_batch_invariant", kernels["linear_batch_invariant"], create=True),
@@ -186,15 +188,71 @@ class TestBatchInvariant:
 
             # Verify operator registrations
             assert mock_torch_npu.npu_add_rms_norm is batch_invariant.add_rms_norm
-            assert mock_library.impl.call_count == 8
+            assert mock_library.impl.call_count == 9
             mock_library.impl.assert_any_call("aten::addmm", kernels["addmm_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::bmm", kernels["bmm_batch_invariant"], "NPU")
+            mock_library.impl.assert_any_call("aten::bmm.out", bmm_out, "NPU")
             mock_library.impl.assert_any_call("aten::mm", kernels["mm_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::matmul", kernels["matmul_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::linear", kernels["linear_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::mean.dim", mean, "NPU")
             mock_library.impl.assert_any_call("aten::softmax", kernels["softmax_batch_invariant"], "NPU")
             mock_library.impl.assert_any_call("aten::_softmax", kernels["softmax_batch_invariant"], "NPU")
+
+    @patch.object(matmul, "init_device_properties_triton", lambda: None)
+    @patch.object(matmul, "get_aicore_num", lambda: 24)
+    @patch.object(matmul, "_BMM_BATCH_INVARIANT_KERNEL")
+    def test_bmm_batch_invariant(self, launch):
+        bmm = matmul.bmm_batch_invariant
+        bmm_out = matmul.bmm_out_batch_invariant
+        a, b = torch.randn(3, 2, 4), torch.randn(3, 4, 4)
+        out = torch.empty(3, 4, 2).transpose(1, 2)
+
+        for x, y in ((a[0], b), (a[:1], b), (a, b[:, :2]), (a, b.half()), (a, b.to("meta"))):
+            with pytest.raises(ValueError):
+                bmm(x, y)
+        for invalid in (object(), out.half(), out.to("meta"), out[:1].expand_as(out)):
+            with pytest.raises(ValueError):
+                bmm(a[..., :0], b[:, :0], out=invalid)
+        with pytest.raises(ValueError, match="bmm out cannot have overlapping elements"):
+            bmm(a, b, out=a[:1].expand_as(out))
+        with pytest.raises(NotImplementedError):
+            bmm(a.double(), b.double())
+        for x, y in ((a[:0], b[:0]), (a[:, :0], b), (a, b[..., :0]), (a[..., :0], b[:, :0])):
+            expected = torch.bmm(x, y)
+            assert torch.equal(bmm(x, y), expected)
+            for target in (torch.empty(0), torch.full((3, 2, 4), float("nan")), a.view(-1)[:6]):
+                assert bmm_out(x, y, out=target) is target
+                assert target.shape == expected.shape
+                assert torch.equal(target, expected)
+        launch.assert_not_called()
+
+        base = torch.randn(3, 2, 5)
+        a = base[..., :4]
+        buf = torch.randn(30)
+        a_view, out_view = buf[6:30].view(3, 2, 4), buf[:0]
+
+        launch.side_effect = lambda x, y, dst, *_: dst.copy_(torch.bmm(x, y))
+        for x, target, direct in (
+            (a, out, True),
+            (a, torch.empty(0), True),
+            (a, torch.empty(1, 1, 1), True),
+            (a_view, out_view, False),
+            (a, base[..., 1:], False),
+            (a, b[:, :2], False),
+            (a, base.view(-1)[:6], False),
+            (a, b, False),
+        ):
+            expected = torch.bmm(x, b)
+            assert bmm_out(x, b, out=target) is target
+            launch.assert_called_once()
+            assert (launch.call_args.args[2] is target) == direct
+            assert target.shape == expected.shape
+            assert torch.equal(target, expected)
+            launch.reset_mock()
+
+        assert not matmul._bmm_large_offset((2, 1, 1), ((1 << 31) - 255, 1, 1))
+        assert matmul._bmm_large_offset((2, 1, 1), ((1 << 31) - 254, 1, 1))
 
     @patch("vllm_ascend.batch_invariant.HAS_TRITON", False)
     @patch("vllm_ascend.batch_invariant.HAS_ASCENDC_BATCH_INVARIANT", False)
