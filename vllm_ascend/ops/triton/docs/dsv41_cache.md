@@ -8,7 +8,8 @@ indices are different coordinate systems; callers must not interchange them.
 
 | Source / entry point | Inputs and outputs | Operation |
 | --- | --- | --- |
-| `packed_cache_slot_mapping.py`: `build_packed_cache_slot_mapping` | INT64 physical slots and positions, INT32 query boundaries; coordinate `[T,2]` and flat `[T]` output buffers | Convert physical slots to page/row coordinates. Ratio 2 writes only completed pairs. Mask negative slots, graph padding and skipped state updates to `-1`. |
+| `packed_cache_slot_mapping.py`: `build_packed_cache_slot_mapping` | INT32 or INT64 physical slots, INT64 positions, INT32 query boundaries, coordinate `[T,2]` and flat `[T]` output buffers | Convert physical slots to page/row coordinates. Ratio 2 writes only completed pairs. Mask negative slots, graph padding and skipped state updates to `-1`. |
+| `packed_cache_slot_mapping.py`: [`build_grouped_slot_coordinates`](packed_cache_slot_mapping.md) | Physical slots `[C,T]`, group IDs and page sizes `[G,2]`, coordinate output `[G,T,2]` | Prepare SWA write coordinates once per distinct group and page size for compact PCP prefill. |
 | `build_window_indices.py`: `build_window_indices_triton` | Positions `[T]`; INT32 indices `[T,1,W]` and lengths `[T,1]` | Enumerate visible positions within each query's sliding window; unused entries are `-1`. Optional output buffers retain their addresses for graph replay. |
 | `c2_ring_metadata.py`: `build_c2_ring_metadata` | Request boundaries, positions, block tables and ring controls | Derive compressor state addresses and request controls on device, avoiding per-request host synchronization. |
 | `compressor/compressor_triton.py`: [compressor_from_projected](#c2-pooling) | FP32 KV/gate projections and ring controls; token-aligned BF16 output | Pool C2 pairs, reading leading predecessors from gathered rows or the persistent ring. |
@@ -27,7 +28,7 @@ layout or operation; it does not enable a kernel on additional hardware.
 
 | Source / entry point | Current call path |
 | --- | --- |
-| `packed_cache_slot_mapping.py` | A5 packed cache only, selected by the packed cache backend. A3 keeps its existing slot mapping path. |
+| `packed_cache_slot_mapping.py` | A5 packed cache through the packed cache backend. A2/A3 use the grouped coordinate entry point during compact PCP prefill. |
 | `build_window_indices.py` | A5 causal sliding-window indices through the packed cache backend. |
 | `c2_ring_metadata.py` | A5 packed cache compressor metadata branch with device RoPE inputs. |
 | `quantize_mxfp4_indexer.py` (query quantization and cache writes) | A5 MXFP4 packed indexer path. A3 uses its existing non-packed quantization path. |
@@ -49,8 +50,9 @@ input/output storage and update its contents before replay. Output padding is
 part of the contract, because stale rows can otherwise overwrite a live cache.
 
 The physical byte strides in cache writers and folding use 64-bit arithmetic.
-Compression ratio and page size are compile-time layout parameters; token counts
-and request lengths may change between steps.
+Packed-cache groups specialize on compression ratio and page size. Compact
+PCP prefill reads the page size per SWA group. Token counts and request
+lengths may change between steps.
 
 ## Compressor ring address regression
 

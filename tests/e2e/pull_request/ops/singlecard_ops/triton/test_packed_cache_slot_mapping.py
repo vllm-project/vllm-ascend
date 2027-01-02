@@ -9,11 +9,43 @@ import torch
 from vllm_ascend.ops.triton import packed_cache_slot_mapping
 from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
     PackedCacheSlotMapping,
+    build_grouped_slot_coordinates,
     flush_packed_cache_slot_mappings,
 )
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
+requires_a5 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
+
+
+@pytest.mark.skipif(get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires A2/A3")
+@pytest.mark.parametrize(("dtype", "stride"), [(torch.int32, 1), (torch.int64, 2)])
+def test_grouped_slot_coordinates(dtype, stride):
+    # Five physical SWA groups in a different order from the source cache groups.
+    groups = [8, 0, 11, 3, 5]
+    sizes = torch.tensor([128, 64, 128, 64, 128])
+    specs = torch.stack((torch.tensor(groups), sizes), dim=1).int().npu()
+    capacity = 4096
+    buffer = torch.full((len(groups) * capacity, 2), -77, dtype=torch.int32, device="npu")
+    source = torch.arange(12 * capacity * stride, dtype=dtype).view(12, -1)
+    if dtype == torch.int64:
+        source[8] += 2**32
+    source[:, ::8] = -1
+    source[0, 2::8] = -5
+    slots = source.npu()[:, ::stride]
+    build_grouped_slot_coordinates(slots[:, :1], specs, buffer[: len(groups)].view(-1, 1, 2), warmup=True)
+    assert torch.all(buffer.cpu() == -77)
+
+    # Reuse the output across growing and shrinking batches, including partial tiles.
+    for tokens in (0, 1, 128, 318, 4096, 257):
+        buffer.fill_(-77)
+        end = len(groups) * tokens
+        coords = buffer[:end].view(len(groups), tokens, 2)
+        build_grouped_slot_coordinates(slots[:, :tokens], specs, coords)
+        selected = source[groups, : tokens * stride : stride]
+        expected = torch.stack((selected // sizes[:, None], selected % sizes[:, None]), dim=-1)
+        expected = torch.where(selected.unsqueeze(-1) >= 0, expected, -1).int()
+        torch.testing.assert_close(coords.cpu(), expected, rtol=0, atol=0)
+        assert torch.all(buffer[end:].cpu() == -77)
 
 
 def _strided(values: torch.Tensor) -> torch.Tensor:
@@ -39,6 +71,7 @@ def _expected(
     return torch.where(valid[:, None], coordinates, -1).to(torch.int32), torch.where(valid, physical, -1)
 
 
+@requires_a5
 @pytest.mark.parametrize(
     ("tokens", "actual_tokens", "query_end", "strided"),
     [
@@ -121,6 +154,7 @@ def test_packed_cache_slots_batch_matches_single(tokens, actual_tokens, query_en
             flat.fill_(-77)
 
 
+@requires_a5
 def test_packed_cache_slots_keep_compression_validation():
     values = torch.zeros(1, dtype=torch.int64, device="npu")
     ends = torch.tensor([0, 1], dtype=torch.int32, device="npu")
@@ -133,6 +167,7 @@ def test_packed_cache_slots_keep_compression_validation():
     assert torch.all(flat.cpu() == -77)
 
 
+@requires_a5
 def test_packed_cache_slots_bucket_by_slot_dtype(monkeypatch):
     launches = []
     kernel = packed_cache_slot_mapping._build_packed_cache_slot_mapping_batch_kernel
@@ -175,6 +210,7 @@ def test_packed_cache_slots_bucket_by_slot_dtype(monkeypatch):
         assert torch.all(job.flat_slots[tokens:].cpu() == -79)
 
 
+@requires_a5
 def test_packed_cache_slots_keep_order_when_outputs_alias():
     positions = torch.arange(8, dtype=torch.int64, device="npu")
     ends = torch.tensor([0, 8], dtype=torch.int32, device="npu")
@@ -188,6 +224,7 @@ def test_packed_cache_slots_keep_order_when_outputs_alias():
     assert torch.equal(flat.cpu(), expected_flat)
 
 
+@requires_a5
 @pytest.mark.parametrize("overlap", ["coordinates", "flat_slots"])
 def test_packed_cache_slots_keep_order_for_offset_views(monkeypatch, overlap):
     tokens = 8
@@ -231,6 +268,7 @@ def test_packed_cache_slots_keep_order_for_offset_views(monkeypatch, overlap):
     assert torch.equal(flat.cpu(), expected_flat)
 
 
+@requires_a5
 def test_packed_cache_slots_respect_replaced_device_backend():
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder, DecodeReplayPrefixViews
 

@@ -14,6 +14,19 @@ if TYPE_CHECKING:
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 
 _SLOT_BLOCK_SIZE = 256
+# With five physical SWA groups on Atlas A2, an 8-token tile had the lowest
+# mean kernel time across 42 replay lengths (128 to 4096 tokens), both with
+# warm buffers and after L2 eviction. Use the same tile for warmup and serving.
+_GROUPED_SLOT_BLOCK_SIZE = 8
+
+
+@triton.jit
+def _store_slot_coordinates(coordinates_ptr, tokens, mask, physical, valid, page_size):
+    safe = tl.maximum(physical, 0)
+    pages = safe // page_size
+    rows = safe - pages * page_size
+    tl.store(coordinates_ptr + tokens * 2, tl.where(valid, pages, -1), mask=mask)
+    tl.store(coordinates_ptr + tokens * 2 + 1, tl.where(valid, rows, -1), mask=mask)
 
 
 @triton.jit(
@@ -63,13 +76,8 @@ def _build_packed_cache_slot_mapping_kernel(
     else:
         physical = slots
 
-    safe_physical = tl.maximum(physical, 0)
-    flat_slots = tl.where(valid, physical, -1)
-    pages = tl.where(valid, safe_physical // PAGE_SIZE, -1)
-    rows = tl.where(valid, safe_physical % PAGE_SIZE, -1)
-    tl.store(flat_slots_ptr + tokens, flat_slots, mask=mask)
-    tl.store(coordinates_ptr + tokens * 2, pages, mask=mask)
-    tl.store(coordinates_ptr + tokens * 2 + 1, rows, mask=mask)
+    tl.store(flat_slots_ptr + tokens, tl.where(valid, physical, -1), mask=mask)
+    _store_slot_coordinates(coordinates_ptr, tokens, mask, physical, valid, PAGE_SIZE)
 
 
 def build_packed_cache_slot_mapping(
@@ -159,6 +167,45 @@ def _build_packed_cache_slot_mapping_batch_kernel(
         COMPRESS_RATIO,
         BLOCK_SIZE,
     )
+
+
+@triton.jit(do_not_specialize=["num_tokens", "group_stride", "token_stride"])
+def _build_grouped_slot_coordinates_kernel(
+    slots_ptr,
+    specs_ptr,
+    coords_ptr,
+    num_tokens,
+    group_stride,
+    token_stride,
+    BLOCK_SIZE: tl.constexpr,
+):
+    group = tl.program_id(1)
+    source = tl.load(specs_ptr + 2 * group)
+    page_size = tl.load(specs_ptr + 2 * group + 1).to(tl.int64)
+    tokens = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = tokens < num_tokens
+    slots = tl.load(slots_ptr + source * group_stride + tokens * token_stride, mask=mask, other=-1)
+    coords = coords_ptr + group * num_tokens * 2
+    _store_slot_coordinates(coords, tokens, mask, slots.to(tl.int64), slots >= 0, page_size)
+
+
+def build_grouped_slot_coordinates(
+    global_slots: torch.Tensor, group_specs: torch.Tensor, coords: torch.Tensor, *, warmup: bool = False
+) -> None:
+    """Write contiguous [groups, tokens, 2] coordinates for (slot row, page size) pairs."""
+    num_groups, num_tokens = group_specs.shape[0], global_slots.shape[1]
+    if num_groups and num_tokens:
+        _build_grouped_slot_coordinates_kernel.run(
+            global_slots,
+            group_specs,
+            coords,
+            num_tokens,
+            global_slots.stride(0),
+            global_slots.stride(1),
+            BLOCK_SIZE=_GROUPED_SLOT_BLOCK_SIZE,
+            grid=(triton.cdiv(num_tokens, _GROUPED_SLOT_BLOCK_SIZE), num_groups),
+            warmup=warmup,
+        )
 
 
 @dataclass(slots=True)

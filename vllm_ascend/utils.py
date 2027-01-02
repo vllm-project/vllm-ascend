@@ -891,10 +891,18 @@ def current_stream() -> torch.npu.Stream:
 def _busy_stream_ids(device: torch.device) -> set[int]:
     from vllm.utils.torch_utils import current_stream as vllm_current_stream
 
+    # CPU unit tests may install torch.npu mocks without an NPU-enabled PyTorch.
+    try:
+        accelerator_stream = torch.accelerator.current_stream(device.index)
+    except RuntimeError as exc:
+        if str(exc) != "PyTorch is not linked with support for npu devices":
+            raise
+        return set()
+
     # Different Python wrappers can refer to the same stream in the NPU pool.
     busy = {
         torch.npu.default_stream(device).stream_id,
-        torch.accelerator.current_stream(device.index).stream_id,
+        accelerator_stream.stream_id,
     }
     vllm_stream = vllm_current_stream()
     if vllm_stream.device == device:
