@@ -1,0 +1,8 @@
+pr: 28364
+entries:
+  - category: dependency
+    text: >-
+      Users of A2, A3 and A5 Ubuntu and openEuler images now receive the
+      December 24, 2026 CANN 9.3.0 ops-transformer build instead of the
+      December 14 build on both aarch64 and x86_64.
+    hardware: [A2, A3, A5]
