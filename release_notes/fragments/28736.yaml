@@ -1,0 +1,8 @@
+pr: 28736
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Mooncake EC worker shutdown aborting early when one cleanup step
+      fails, ensuring remaining executors, connections, and preserved
+      reservations continue to be released and preventing resource leaks.
+      No configuration changes are required.

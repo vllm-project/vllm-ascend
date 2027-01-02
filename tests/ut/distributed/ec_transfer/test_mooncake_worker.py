@@ -1193,3 +1193,77 @@ def test_shutdown_keeps_direct_send_dependencies_alive_until_async_get_settles(f
         worker._release_preserved_reservations.assert_called_once_with(parked)
         worker._cleanup_executor.shutdown.assert_called_once_with(wait=True)
     worker._control_client.close.assert_called_once()
+
+
+@pytest.mark.parametrize("failure_step", ["abort_retries", "release_reservation", "cleanup_executor"])
+def test_shutdown_isolates_non_036_cleanup_errors(failure_step):
+    worker = _make_lifecycle_worker()
+    worker._retain_native_owners = MagicMock()
+    worker._async_store_get = MagicMock()
+    worker._get_executor = MagicMock()
+    worker._cleanup_executor = MagicMock()
+    worker._output_store = MagicMock()
+    output_store = worker._output_store
+    worker._control_server = MagicMock()
+    worker._reservations = MagicMock()
+    worker._reservations.wait_for_writers.return_value = True
+    first_parked = MagicMock()
+    second_parked = MagicMock()
+    released = []
+    expected_error = RuntimeError(f"{failure_step} failed")
+
+    if failure_step == "abort_retries":
+        worker._producer_pushes.abort_retries.side_effect = expected_error
+    else:
+        worker._producer_pushes.abort_retries.return_value = [first_parked, second_parked]
+
+    def release(record):
+        released.append(record)
+        if failure_step == "release_reservation" and record is first_parked:
+            raise expected_error
+
+    worker._release_preserved_reservations = MagicMock(side_effect=release)
+    if failure_step == "cleanup_executor":
+        worker._cleanup_executor.shutdown.side_effect = expected_error
+
+    with (
+        patch.object(worker_module, "vllm_version_is", return_value=False),
+        pytest.raises(RuntimeError, match=f"{failure_step} failed") as raised,
+    ):
+        worker.close()
+
+    assert raised.value is expected_error
+    worker._control_executor.shutdown.assert_called_once_with(wait=True)
+    worker._producer_pushes.abort_retries.assert_called_once()
+    if failure_step == "abort_retries":
+        assert released == []
+    else:
+        assert released == [first_parked, second_parked]
+    worker._get_executor.shutdown.assert_called_once_with(wait=True)
+    worker._io_executor.shutdown.assert_called_once_with(wait=True)
+    worker._control_client.close.assert_called_once()
+    worker._cleanup_executor.shutdown.assert_called_once_with(wait=True)
+    output_store.shutdown.assert_called_once()
+    assert worker._output_store is None
+    worker._reservations.wait_for_writers.assert_called_once()
+    worker._control_server.close.assert_called_once()
+    worker._retain_native_owners.assert_called_once()
+
+
+def test_shutdown_skips_non_036_cleanup_steps_on_036():
+    worker = _make_lifecycle_worker()
+    worker._retain_native_owners = MagicMock()
+    worker._async_store_get = MagicMock()
+    worker._get_executor = MagicMock()
+    worker._cleanup_executor = MagicMock()
+    worker._release_preserved_reservations = MagicMock()
+
+    with patch.object(worker_module, "vllm_version_is", return_value=True):
+        worker.close()
+
+    worker._producer_pushes.abort_retries.assert_not_called()
+    worker._release_preserved_reservations.assert_not_called()
+    worker._cleanup_executor.shutdown.assert_not_called()
+    worker._get_executor.shutdown.assert_called_once_with(wait=True)
+    worker._control_client.close.assert_called_once()
+    worker._retain_native_owners.assert_called_once()
