@@ -673,13 +673,27 @@ class TestBatchJobAwareRequestQueue(TestBase):
             ("short_first_mixed", 3000, [("job_a", 100)], [("job_b", 10)], [("job_b", 10), ("job_a", 100)]),
             ("only_long_high_budget", 5000, [("job_b", 50), ("job_a", 100)], [], [("job_a", 100), ("job_b", 50)]),
             ("only_long_low_budget", 3000, [("job_a", 100), ("job_b", 50)], [], [("job_b", 50), ("job_a", 100)]),
-            ("only_short_high_budget", 5000, [], [("job_b", 5), ("job_a", 10)], [("job_a", 10), ("job_b", 5)]),
+            (
+                "only_short_high_budget",
+                5000,
+                [],
+                [("job_a", 10), ("job_c", 5), ("job_b", 5)],
+                [("job_c", 5), ("job_b", 5), ("job_a", 10)],
+            ),
             ("only_short_low_budget", 3000, [], [("job_a", 10), ("job_b", 5)], [("job_b", 5), ("job_a", 10)]),
         ]
         for name, budget, long_jobs, short_jobs, expected in cases:
             with self.subTest(case=name):
                 ordered = self.queue._sort_jobs(budget, list(long_jobs), list(short_jobs))
                 self.assertEqual(ordered, expected)
+
+    def test_short_only_admission_prefers_shorter_decode_with_high_budget(self):
+        for name, decode in (("longer", 20), ("shorter", 10)):
+            self.job_decode_estimator.observe(name, decode)
+            self.queue.add_request(self._make_request(f"r#job_name[{name}]#"))
+        self.queue._cold_start_reqs.clear()
+        with patch.object(self.queue, "_admission_budget", return_value=4097):
+            self.assertEqual(self.queue.peek_request().request_id, "r#job_name[shorter]#")
 
     def test_admission_budget_zero_when_no_free_blocks(self):
         type(self.mock_scheduler).kv_cache_manager = PropertyMock(
