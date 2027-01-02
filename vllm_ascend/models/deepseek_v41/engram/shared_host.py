@@ -69,7 +69,12 @@ class MemfabricRuntime:
             config.start_store = owner
             with torch.npu.device(device):
                 runtime.check(bm.initialize(store_url, world_size, device.index, config), "BM initialize")
-            runtime.rank = bm.bm_rank_id()
+            try:
+                runtime.rank = bm.bm_rank_id()
+            except BaseException:
+                with torch.npu.device(device):
+                    bm.uninitialize()
+                raise
             cls._active = runtime
             return runtime
 
@@ -79,6 +84,8 @@ class MemfabricRuntime:
 
     def close(self):
         with self._lock:
+            if self.references <= 0:
+                return
             if self.references > 1:
                 self.references -= 1
                 return
@@ -87,7 +94,8 @@ class MemfabricRuntime:
             with torch.npu.device(self.device):
                 self.bm.uninitialize()
             self.references = 0
-            type(self)._active = None
+            if type(self)._active is self:
+                type(self)._active = None
             # mf.uninitialize() is not refcounted and would also disable other
             # MemFabric users, including an independently owned TransferEngine.
 
@@ -107,8 +115,9 @@ class MappedHostBuffer:
             or (space_rows is not None and space_rows < rows)
         ):
             raise ValueError("Shared Engram requires positive INT8/FP32/BF16 dimensions")
-        if not 0 <= object_id < 64 or object_id in runtime.objects:
-            raise ValueError("Duplicate or invalid MemFabric Engram object id")
+        with runtime._lock:
+            if not 0 <= object_id < 64 or object_id in runtime.objects:
+                raise ValueError("Duplicate or invalid MemFabric Engram object id")
         self.runtime, self.object_id = runtime, object_id
         self.rows, self.width, self.dtype = rows, width, dtype
         self.owner, self.device = owner, runtime.device
@@ -131,7 +140,8 @@ class MappedHostBuffer:
                 )
                 if self.handle is None:
                     raise RuntimeError("MemFabric failed to create an Engram mapping")
-                runtime.objects.add(object_id)
+                with runtime._lock:
+                    runtime.objects.add(object_id)
                 runtime.check(self.handle.join(), "join")
                 self._left = False
                 rank = runtime.rank if owner else owner_rank
@@ -206,7 +216,8 @@ class MappedHostBuffer:
                 self.runtime.check(self.handle.leave(), "leave")
                 self._left = True
             self.handle.destroy()
-        self.runtime.objects.remove(self.object_id)
+        with self.runtime._lock:
+            self.runtime.objects.discard(self.object_id)
         self.closed = True
 
 
