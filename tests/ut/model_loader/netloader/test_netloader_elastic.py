@@ -90,7 +90,7 @@ def _mock_client_socket(mock_socket, recv_return=None, recv_side_effect=None, ca
     else:
         mock_socket_instance.recv.return_value = recv_return
     if capture_send is not None:
-        mock_socket_instance.send.side_effect = lambda data: capture_send.append(json.loads(data.decode()))
+        mock_socket_instance.sendall.side_effect = lambda data: capture_send.append(json.loads(data.decode()))
     mock_socket_instance.getsockname.return_value = ("127.0.0.1", 12346)
     mock_socket_instance.__enter__.return_value = mock_socket_instance
     mock_socket_instance.__exit__.return_value = None
@@ -747,9 +747,10 @@ def test_client_handler_invalid_requests(server_config, invalid_data, should_sen
         mock_addr = ("192.168.1.1", 12345)
 
         if isinstance(invalid_data, (str, bytes)):
-            mock_conn.recv.return_value = invalid_data if isinstance(invalid_data, bytes) else invalid_data.encode()
+            encoded = invalid_data if isinstance(invalid_data, bytes) else invalid_data.encode()
+            mock_conn.recv.side_effect = [encoded, b""]
         else:
-            mock_conn.recv.return_value = json.dumps(invalid_data).encode("utf-8")
+            mock_conn.recv.side_effect = [json.dumps(invalid_data).encode("utf-8"), b""]
 
         server.register_handler(mock_conn, mock_addr)
 
@@ -766,6 +767,40 @@ def test_client_handler_invalid_requests(server_config, invalid_data, should_sen
 
         # Any warning in the log is acceptable
         assert "Failed to load" in log_output or "does not contain" in log_output
+        mock_conn.close.assert_called_once()
+
+
+def test_client_handler_reads_join_message_larger_than_recv_buffer(server_config, mock_model):
+    server_config["model"] = mock_model
+    server_config["model_path"] = "/test/model/" + "a" * 1500
+    with (
+        patch("vllm_ascend.model_loader.netloader.interaction.elastic.socket.socket"),
+        patch("vllm_ascend.model_loader.netloader.interaction.elastic.P2PSend") as mock_p2p_send,
+    ):
+        mock_conn = MagicMock()
+        mock_addr = ("192.168.1.1", 12345)
+        join_content = {
+            "device_id": 0,
+            "model_path": server_config["model_path"],
+            "tp": 1,
+            "pp": 1,
+            "port": 9090,
+        }
+        payload = json.dumps({"label": "JOIN", "content": join_content}).encode("utf-8")
+        assert len(payload) > 1024
+        mock_conn.recv.side_effect = [payload[:1024], payload[1024:]]
+
+        ElasticServer(**server_config).register_handler(mock_conn, mock_addr)
+
+        expected_ack = {"label": "JOIN_ACK", "content": {"name": "192.168.1.1:12345"}}
+        mock_conn.sendall.assert_called_once_with(json.dumps(expected_ack).encode("utf-8"))
+        mock_p2p_send.assert_called_once_with(
+            "127.0.0.1",
+            9090,
+            "192.168.1.1:12345",
+            "netloader",
+            send_processed_weights=False,
+        )
         mock_conn.close.assert_called_once()
 
 
@@ -825,6 +860,54 @@ def test_validate_transfer_items_numel_against_manifest(items, manifest, expecte
     from vllm_ascend.model_loader.netloader.executor.elastic_load import validate_transfer_items_numel_against_manifest
 
     assert validate_transfer_items_numel_against_manifest(items, manifest) is expected
+
+
+# Fake client socket whose send() only accepts a few bytes per call.
+class FakeShortWriteSocket:
+    def __init__(self, chunk_size=7):
+        self.chunk_size = chunk_size
+        self.received = bytearray()
+
+    def send(self, payload):
+        count = min(self.chunk_size, len(payload))
+        self.received.extend(payload[:count])
+        return count
+
+    def sendall(self, payload):
+        while payload:
+            sent = self.send(payload)
+            if sent <= 0:
+                raise OSError("socket send returned no bytes")
+            payload = payload[sent:]
+
+    def close(self):
+        pass
+
+
+def test_elastic_client_send_str_sends_complete_payload():
+    client = ElasticClient.__new__(ElasticClient)
+    client.s = FakeShortWriteSocket()
+    payload = "模型路径/mock-path " * 8
+    client.send_str(payload)
+    assert bytes(client.s.received) == payload.encode("utf-8")
+
+
+def test_elastic_client_send_str_without_socket_raises():
+    client = ElasticClient.__new__(ElasticClient)
+    client.s = None
+    with pytest.raises(RuntimeError, match="Socket was not created"):
+        client.send_str("message")
+
+
+@pytest.mark.parametrize("error", [OSError("broken pipe"), TimeoutError("timed out")])
+def test_elastic_client_send_str_send_failure_propagates(error):
+    sock = MagicMock()
+    sock.send.side_effect = error
+    sock.sendall.side_effect = error
+    client = ElasticClient.__new__(ElasticClient)
+    client.s = sock
+    with pytest.raises(type(error)):
+        client.send_str("message")
 
 
 if __name__ == "__main__":
