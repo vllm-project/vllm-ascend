@@ -51,9 +51,9 @@ def test_loading_decode_prefill_and_capacity_fallback(expert_factory, manager_fa
         ids = torch.tensor(logical, dtype=torch.int32)
         before = binding.slot_to_expert
         weights = torch.ones_like(ids, dtype=torch.float32)
+        full_pool = prefill or binding in manager.full_pool.owners or ids.unique().numel() > binding.num_slots
         view, physical, actual_weights, _ = binding.prepare(layer, ids, weights)
         assert actual_weights is weights
-        full_pool = prefill or ids.unique().numel() > binding.num_slots
         assert manager.get_comm.call_args.args[-1] == (binding.num_experts if full_pool else binding.num_slots)
         if full_pool:
             assert torch.equal(physical, ids)
@@ -184,12 +184,16 @@ def test_full_pool_fallback_counts_host_loads_on_rebuild_and_reuse(
     bytes_per_expert = sum(t.expert_bytes for t in binding.host_store.prepared.values())
     assert bytes_per_expert > 0
     residents = binding.slot_to_expert
-    ids, weights = torch.tensor([[0, 1], [2, 3]]), torch.full((2, 2), 0.5)
+    ids, weights = torch.tensor([[0, 2], [2, 3]]), torch.full((2, 2), 0.5)
 
     for calls, host_loads, device_loads in ((1, 4, 2), (2, 0, 0)):
         native_runtime.calls.clear()
         manager.prepare_cache_observation(2, has_prefill=False)
+        if calls == 2:
+            # An already loaded layer wins even when the new batch would fit in slots.
+            ids = torch.tensor([[4, 5], [5, 4]])
         view, physical, _, _ = binding.prepare(layer, ids, weights)
+        assert binding.lrc.layer_step(0) == 2 * calls
         copies = [call for call in native_runtime.calls if isinstance(call, tuple)]
         assert sum(size for direction, size in copies if direction == ACL_MEMCPY_HOST_TO_DEVICE) == (
             host_loads * bytes_per_expert

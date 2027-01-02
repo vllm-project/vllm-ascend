@@ -13,6 +13,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 
 if TYPE_CHECKING:
     from vllm_ascend.ascend_config import ExpertOffloadConfig
+    from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
 
 
 class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
@@ -45,7 +46,7 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
         topk_ids: torch.Tensor,
         shared_experts=None,
         shared_experts_input: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> FusedExpertsResult:
         original_comm = _EXTRA_CTX.moe_comm_method
         try:
             execution_layer, physical_topk_ids, execution_weights, execution_comm = (

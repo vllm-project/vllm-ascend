@@ -138,20 +138,23 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
 
 def test_load_preserves_parent_contract_and_accounts_pool_memory(load_hook_class, warmups):
     manager = Mock()
-    manager.initialize.side_effect = lambda _model: warmups.nz_warmup.join_nz_warm_thread.assert_called_once()
+    manager.initialize.side_effect = lambda _model, **kw: warmups.nz_warmup.join_nz_warm_thread.assert_called_once()
     runner, events = make_runner(load_hook_class, manager=manager)
     with patch(
         "vllm_ascend.distributed.expert_transfer.expert_offload_manager.ExpertOffloadManager", return_value=manager
     ):
         runner.load_model(False, "extra", reload=False)
     assert events == [("parent_load", False, ("extra",), {"reload": False})]
-    manager.initialize.assert_called_once_with(runner.model)
+    manager.initialize.assert_called_once_with(runner.model, runner=runner)
     assert runner.model_memory_usage == 1064
     assert runner.pd_dspark_aux_layer_ids == [9]
+    runner.cudagraph_manager = Mock()
     manager.unsubscribe_graph_streams.side_effect = lambda: events.append("unsubscribe_reports")
-    manager.shutdown.side_effect = lambda: manager.unsubscribe_graph_streams()
+    runner.cudagraph_manager.release_graphs.side_effect = lambda: events.append("release_graphs")
+    manager.vmm.close.side_effect = lambda: events.append("close_vmm")
+    manager.shutdown.side_effect = lambda graphs: ExpertOffloadManager.shutdown(manager, graphs)
     runner.shutdown()
-    assert events[-2:] == ["unsubscribe_reports", "parent_shutdown"]
+    assert events[-4:] == ["unsubscribe_reports", "release_graphs", "close_vmm", "parent_shutdown"]
     assert expert_offload.get_manager(runner.model) is None
     assert not hasattr(runner, "expert_offload_manager")
 

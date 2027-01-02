@@ -1,0 +1,8 @@
+pr: 23481
+entries:
+  - category: performance
+    text: >-
+      On a single Ascend 950, eligible W4A8-MXFP and W8A8-MXFP layers can reuse
+      prefill storage for overflow experts in one eager decode pass. Full decode
+      graphs can use the same virtual memory mappings with synchronous or
+      asynchronous scheduling. No new flags are needed.

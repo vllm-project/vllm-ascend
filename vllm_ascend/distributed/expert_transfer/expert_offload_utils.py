@@ -140,5 +140,5 @@ def prepare_graph_capture(graph_manager: ModelAclGraphManager, needs_capture: Ca
 def shutdown(runner: NPUModelRunner) -> None:
     expert_offload_manager = get_manager(getattr(runner, "model", None))
     if expert_offload_manager is not None:
-        expert_offload_manager.shutdown()
+        expert_offload_manager.shutdown(getattr(runner, "cudagraph_manager", None))
         del runner.model._expert_offload_manager

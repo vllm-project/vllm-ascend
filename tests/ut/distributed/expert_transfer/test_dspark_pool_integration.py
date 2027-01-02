@@ -93,7 +93,7 @@ def test_manager_owns_one_pool_and_only_compatible_bindings_expose_it(expert_fac
     )
     initialize = getattr(manager, "initialize_dspark_expert_pool", None)
     assert callable(initialize), "The offload manager must initialize its shared pool"
-    initialize(runner)
+    initialize(runner, layers)
     pool = manager.dspark_expert_pool
     assert isinstance(pool, DSparkExpertPool)
     assert pool.protected_positions == 2 and pool.suffix_experts == suffix
@@ -110,7 +110,7 @@ def test_omitted_pool_parameters_do_not_allocate_a_pool(expert_factory, offload_
     runner.ascend_config.expert_offload_config = ExpertOffloadConfig(
         enabled=offload_enabled, num_device_experts=84 if offload_enabled else None
     )
-    manager.initialize_dspark_expert_pool(runner)
+    manager.initialize_dspark_expert_pool(runner, layers)
     assert manager.dspark_expert_pool is None
     assert all(layer._expert_offload_binding.dspark_expert_pool is None for layer in layers)
 
@@ -119,7 +119,7 @@ def test_pool_shutdown_clears_binding_access(expert_factory, native_runtime):
     manager, runner, layers = _make_pool_runner(expert_factory)
     initialize = getattr(manager, "initialize_dspark_expert_pool", None)
     assert callable(initialize), "The offload manager must own the pool lifecycle"
-    initialize(runner)
+    initialize(runner, layers)
     assert layers[0]._expert_offload_binding.dspark_expert_pool is not None
     expert_offload.shutdown(runner)
     assert expert_offload.get_manager(runner.model) is None
@@ -129,9 +129,9 @@ def test_pool_shutdown_clears_binding_access(expert_factory, native_runtime):
 
 def test_pool_reinitialization_does_not_discover_routers_as_expert_layers(expert_factory):
     manager, runner, layers = _make_pool_runner(expert_factory)
-    manager.initialize_dspark_expert_pool(runner)
+    manager.initialize_dspark_expert_pool(runner, layers)
     first = manager.dspark_expert_pool
-    manager.initialize_dspark_expert_pool(runner)
+    manager.initialize_dspark_expert_pool(runner, layers)
     assert manager.dspark_expert_pool is not first
     assert layers[0]._expert_offload_binding.dspark_expert_pool is manager.dspark_expert_pool
     assert layers[1]._expert_offload_binding.dspark_expert_pool is None
@@ -141,7 +141,7 @@ def test_initial_pool_allocation_is_counted_by_offload_loading(expert_factory, m
     manager, runner, _ = _make_pool_runner(expert_factory)
     runner.model_memory_usage = 1000
     # Weight storage is outside this test; keep the real pool allocation and accounting.
-    monkeypatch.setattr(manager, "initialize", lambda model: None)
+    monkeypatch.setattr(manager.full_pool, "allocate", Mock())
     monkeypatch.setattr(manager_module, "ExpertOffloadManager", lambda: manager)
     observed = []
 
@@ -159,7 +159,7 @@ def test_initial_pool_allocation_is_counted_by_offload_loading(expert_factory, m
 @pytest.mark.parametrize("layout", ["verify", "decode_verify", "prefix_verify", "padding"])
 def test_router_captures_final_ids_once_and_preserves_requested_dtype(expert_factory, monkeypatch, layout):
     manager, runner, layers = _make_pool_runner(expert_factory)
-    manager.initialize_dspark_expert_pool(runner)
+    manager.initialize_dspark_expert_pool(runner, layers)
     router, pool = layers[0].router, manager.dspark_expert_pool
     mixed = layout == "decode_verify"
     real = 7 if layout in ("decode_verify", "prefix_verify") else 6
@@ -201,7 +201,7 @@ def test_router_captures_final_ids_once_and_preserves_requested_dtype(expert_fac
 @pytest.mark.parametrize("reason", ["uninitialized", "incompatible", "inactive", "draft", "profile"])
 def test_router_retains_native_fallback_and_capture(expert_factory, monkeypatch, reason):
     manager, runner, layers = _make_pool_runner(expert_factory)
-    manager.initialize_dspark_expert_pool(runner)
+    manager.initialize_dspark_expert_pool(runner, layers)
     router, pool = layers[0].router, manager.dspark_expert_pool
     pool.active = reason != "inactive"
     pool.route = Mock(side_effect=AssertionError("fallback must not launch the pool"))
