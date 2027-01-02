@@ -32,6 +32,8 @@ from ..executor.elastic_load import (
 )
 from ..utils import find_free_port
 
+DEFAULT_SERVER_SOCKET_TIMEOUT = 60
+
 
 def _recv_json_message(sock: socket.socket, max_size: int = 64 * 1024 * 1024) -> dict:
     """Receive one complete JSON object from a TCP socket."""
@@ -407,7 +409,13 @@ class ElasticServer:
             logger.info("Accept new connection from %s:%s...", *addr)
             self.register_handler(conn, addr)
 
-    def register_handler(self, conn, addr, buffer_size=1024):
+    def register_handler(
+        self,
+        conn,
+        addr,
+        buffer_size=1024,
+        timeout: float = DEFAULT_SERVER_SOCKET_TIMEOUT,
+    ):
         """
         Handles the registration of a client.
 
@@ -415,15 +423,28 @@ class ElasticServer:
         - conn: The connection socket.
         - addr: The address of the client.
         - buffer_size: The size of the buffer for receiving data.
+        - timeout: Socket timeout in seconds for client registration I/O.
         """
-        data_str = conn.recv(buffer_size).decode("utf-8")
+        try:
+            self._handle_register(conn, addr, buffer_size=buffer_size, timeout=timeout)
+        finally:
+            conn.close()
+
+    def _handle_register(self, conn, addr, buffer_size=1024, timeout: float = DEFAULT_SERVER_SOCKET_TIMEOUT):
+        """Perform bounded registration I/O and send JOIN_ACK/JOIN_NACK."""
+        try:
+            conn.settimeout(timeout)
+            data_str = conn.recv(buffer_size).decode("utf-8")
+        except (TimeoutError, OSError, UnicodeDecodeError) as e:
+            logger.warning("Failed to receive registration data from %s: %s", addr, e)
+            return
+
         if not data_str:
             return
         try:
             data = json.loads(data_str)
         except Exception:
             logger.error("Failed to load %s as JSON string from %s", data_str, addr)
-            conn.close()
             return
 
         def is_valid_data(data):
@@ -468,11 +489,14 @@ class ElasticServer:
                 and int(self.pp) == pp
             ):
                 if int8_cache is not None and self.int8_cache != int8_cache:
-                    msg = f"Received int8_cache {int8_cache} does not consist with this server {self.int8_cache}"
-                    logger.warning(msg)
+                    logger.warning(
+                        "Received int8_cache %s does not consist with this server %s",
+                        int8_cache,
+                        self.int8_cache,
+                    )
                     ack = {
                         "label": "JOIN_NACK",
-                        "content": msg,
+                        "content": "int8_cache configuration mismatch with server",
                     }
                 else:
                     comm_name = str(addr[0]) + ":" + str(addr[1])
@@ -489,28 +513,32 @@ class ElasticServer:
             else:
                 server_desc = (int(self.device_id), self.model_path, int(self.tp), int(self.pp))
                 client_desc = (device_id, model_path, tp, pp)
-                msg = f"Received data {client_desc} does not consist with this server {server_desc}"
-                logger.warning(msg)
+                logger.warning(
+                    "Received data %s does not consist with this server %s",
+                    client_desc,
+                    server_desc,
+                )
                 ack = {
                     "label": "JOIN_NACK",
-                    "content": msg,
+                    "content": "Client configuration does not match server configuration",
                 }
         else:
             logger.warning("Received data does not contain required fields: %s", data)
-            ack = {"label": "JOIN_NACK", "content": f"Received data does not contain required fields: {data}"}
+            ack = {
+                "label": "JOIN_NACK",
+                "content": "Invalid JOIN request: missing or invalid required fields",
+            }
 
         try:
             ack_str = json.dumps(ack).encode("utf-8")
         except Exception as e:
             logger.error("Failed to convert %s to JSON format, details: %s", ack, e)
-            conn.close()
             return
 
         try:
             conn.sendall(ack_str)
         except Exception as e:
             logger.error("Failed to send %s to %s, details: %s", ack, addr, e)
-            conn.close()
             return
 
         if ack["content"] and isinstance(ack["content"], dict) and "name" in ack["content"]:
@@ -529,4 +557,3 @@ class ElasticServer:
                 )
             except Exception as e:
                 logger.error("P2PSend Failed to send model to %s, details: %s", self.addr, e)
-        conn.close()
