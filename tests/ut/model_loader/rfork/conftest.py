@@ -136,6 +136,10 @@ def tensor_runtime(monkeypatch, local_weights):
 
 @pytest.fixture
 def rfork_helpers(monkeypatch, local_weights):
+    return load_rfork_helpers(monkeypatch)
+
+
+def load_rfork_helpers(monkeypatch):
     """Load the real RFork helpers with only their external imports stubbed."""
 
     def install(name, **attributes):
