@@ -158,6 +158,23 @@ class GroupCoordinatorPatch(GroupCoordinator):
                 logger.exception("Failed to clean up partially initialized GroupCoordinatorPatch")
             raise
 
+    # TODO: Remove this override once supported vLLM versions include vllm-project/vllm#75201.
+    def _reap_completed_isends(self) -> None:
+        pending = getattr(self, "_pending_isends", None)
+        if getattr(self, "group_name", None) != "pp" or pending is None:
+            # Keep upstream's lazy queue initialization and non-PP behavior.
+            super()._reap_completed_isends()
+            return
+
+        while pending:
+            handles, _ = pending[0]
+            if not all(h.is_completed() for h in handles[1:]):
+                break
+            # Empty PCP shards have only a Gloo metadata send. Dropping it
+            # before the peer receives it can cancel the send and stall PP.
+            handles[0].wait()
+            pending.popleft()
+
     def _init_device_groups(self, create_cpu_group: bool) -> None:
         reuse_domain = _resolve_reuse_domain(self.group_name)
         self_device_group = None

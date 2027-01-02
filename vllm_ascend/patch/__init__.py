@@ -461,6 +461,19 @@
 #    Future Plan:
 #       Remove this patch once upstream exposes process-group reuse and teardown
 #       hooks.
+#   2. `vllm.distributed.parallel_state.GroupCoordinator._reap_completed_isends`
+#    Why:
+#       A PCP rank with no tokens still sends metadata to the next pipeline
+#       stage. Dropping the Gloo handle too early can leave that stage waiting
+#       for metadata during decode warmup or inference.
+#    How:
+#       For PP groups, wait for metadata before removing each completed FIFO
+#       entry, even when it has no tensor sends. Keep the upstream completion
+#       check for tensor sends and delegate other groups to vLLM.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/75201
+#    Future Plan:
+#       Remove only this override once all supported vLLM versions include the fix.
 #
 # ** 4. File: worker/patch_idex_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

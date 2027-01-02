@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import sys
 import weakref
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -144,7 +145,7 @@ def _load_patch_distributed_module():
     parallel_state_module: Any = ModuleType("vllm.distributed.parallel_state")
 
     class BaseGroupCoordinator:
-        pass
+        _reap_completed_isends = MagicMock()
 
     def _get_unique_name(group_name: str) -> str:
         unique_name_counter["value"] += 1
@@ -288,6 +289,43 @@ def _calls_with_backend(module_env, backend: str) -> list[dict[str, object]]:
 
 def test_group_coordinator_is_patched(module_env):
     assert module_env.parallel_state_module.GroupCoordinator is module_env.module.GroupCoordinatorPatch
+
+
+def test_pp_waits_for_consecutive_metadata_only_sends(module_env):
+    group = _make_group(module_env, group_name="pp")
+    metadata = MagicMock()
+    group._pending_isends = deque([([metadata.first], []), ([metadata.second], [])])
+
+    group._reap_completed_isends()
+
+    assert metadata.mock_calls == [call.first.wait(), call.second.wait()]
+    assert not group._pending_isends
+
+
+def test_pp_keeps_metadata_behind_an_incomplete_tensor_send(module_env):
+    group = _make_group(module_env, group_name="pp")
+    metadata, tensor = MagicMock(), MagicMock()
+    tensor.is_completed.side_effect = [False, True]
+    group._pending_isends = deque([([metadata.first, tensor], [object()]), ([metadata.second], [])])
+
+    group._reap_completed_isends()
+    assert len(group._pending_isends) == 2
+    assert not metadata.mock_calls
+
+    group._reap_completed_isends()
+    assert metadata.mock_calls == [call.first.wait(), call.second.wait()]
+    assert not group._pending_isends
+
+
+def test_non_pp_delegates_isend_reaping_to_vllm(module_env):
+    group = _make_group(module_env, group_name="tp")
+    metadata = MagicMock()
+    group._pending_isends = deque([([metadata], [])])
+
+    group._reap_completed_isends()
+
+    module_env.module.GroupCoordinator._reap_completed_isends.assert_called_once_with()
+    metadata.wait.assert_not_called()
 
 
 def test_group_coordinator_preserves_backend_for_inherited_helpers(module_env):
