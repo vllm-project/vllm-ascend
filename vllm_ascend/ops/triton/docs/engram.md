@@ -34,6 +34,13 @@ the unfused PyTorch gate. Moving
 these kernels into `ops/triton` does not change their hardware routing. These
 call-path descriptions do not establish A3 runtime validation or CI coverage.
 
+`AscendEngram.forward` uses `ENGRAM_ROTATED_GATE` for a shared 2-D checkpoint
+rotation block and contiguous hidden/KV channels on A2/A3. Per-block rotation
+tables and other layouts use the PyTorch gate. The fused path reuses the
+existing 1,024-channel Triton tile and specialization keys; changing the token
+count changes the launch grid. The nightly `triton/test_engram_gate.py` covers
+numerics, hardware dispatch and ACLGraph replay.
+
 An explicit `engram_offload` pool uses the encode, native `entry_gather`, and
 decode sequence on A2/A5, and as a fallback when mapped addresses are unavailable.
 On A3, a successful mapped-pool query selects `mapped_engram_gather_dequant()`.
