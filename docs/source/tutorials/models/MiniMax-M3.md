@@ -344,7 +344,6 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --max-num-seqs 32 \
       --data-parallel-size 4 \
       --data-parallel-size-local 2 \
-      --data-parallel-start-rank 0 \
       --data-parallel-address $node0_ip \
       --distributed-executor-backend "mp" \
       --gpu-memory-utilization 0.92 \
@@ -426,7 +425,6 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --max-num-seqs 32 \
       --data-parallel-size 8 \
       --data-parallel-size-local 4 \
-      --data-parallel-start-rank 0 \
       --data-parallel-address $node0_ip \
       --distributed-executor-backend "mp" \
       --gpu-memory-utilization 0.92 \
