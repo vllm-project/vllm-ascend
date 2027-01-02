@@ -1,0 +1,8 @@
+pr: 28853
+entries:
+  - category: bugfix
+    text: >-
+      Fixed speculative decoding state and query-boundary corruption on hybrid
+      GDN/KDA models when an inactive zero-token request row precedes an active
+      speculative decode request.
+    hardware: [A2, A3, A5]

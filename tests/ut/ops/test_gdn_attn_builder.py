@@ -144,9 +144,11 @@ def _assert_reused_gdn_metadata_matches(actual, expected):
         ([24, 48], [4, 4], [3, 3], False),
         ([24, 48, 8], [4, 7, 1], [3, -1, -1], False),
         ([17, 34, 24], [5, 1, 3], [-1, 0, 2], False),  # Prefill, zero draft, then MTP.
+        ([34, 16, 24], [1, 0, 3], [0, -1, 2], False),  # Zero draft, zero-token non-spec row, then MTP.
         ([24, 48], [1, 1], [0, 0], False),
         ([24, 48, 0, 0], [4, 4, 0, 0], [3, 3, -1, -1], True),
         ([24, 48, 0, 0], [1, 1, 0, 0], [0, 0, -1, -1], True),
+        ([34, 16, 24, 0], [1, 0, 3, 0], [0, -1, 2, -1], True),
     ],
 )
 def test_rebind_gdn_group_matches_full_build(
@@ -172,7 +174,7 @@ def test_rebind_gdn_group_matches_full_build(
     kwargs = dict(
         num_decode_draft_tokens_cpu=None if draft_tokens is None else torch.tensor(draft_tokens, dtype=torch.int32),
         num_accepted_tokens=None if draft_tokens is None else torch.ones(len(seq_lens), dtype=torch.int32),
-        num_actual_reqs=2 if full_graph else len(seq_lens),
+        num_actual_reqs=sum(length > 0 for length in seq_lens) if full_graph else len(seq_lens),
     )
     source = builders[0].build(0, common, **kwargs)
     expected = builders[2].build(0, other_common, **kwargs)
@@ -1813,6 +1815,8 @@ def test_spec_rows_preserve_previous_accepted_state(builder_cls, graph_mode, cac
     "query_lens,draft_counts,expected_mask",
     [
         ([1, 4, 0], [0, 3, -1], [True, True, False]),
+        ([0, 1, 4], [-1, 0, 3], [False, True, True]),
+        ([1, 0, 4], [0, -1, 3], [True, False, True]),
         ([1, 1], [0, 0], [True, True]),
     ],
 )
@@ -1840,12 +1844,120 @@ def test_static_trimmed_drafts_preserve_accepted_state(
         num_actual_reqs=num_reqs,
     )
 
-    assert metadata.num_spec_decodes == sum(expected_mask)
+    mask_tensor = torch.tensor(expected_mask, dtype=torch.bool)
+    num_spec = sum(expected_mask)
+    expected_query_lens = torch.tensor(query_lens, dtype=torch.int32)[mask_tensor]
+    expected_query_start_loc = [0, *expected_query_lens.cumsum(0).tolist()]
+    assert metadata.num_spec_decodes == num_spec
     assert metadata.spec_sequence_masks[:num_reqs].tolist() == expected_mask
-    assert (
-        metadata.num_accepted_tokens[: metadata.num_spec_decodes].tolist()
-        == accepted[torch.tensor(expected_mask)].tolist()
+    assert metadata.num_accepted_tokens[:num_spec].tolist() == accepted[mask_tensor].tolist()
+    assert metadata.spec_query_start_loc[: num_spec + 1].tolist() == expected_query_start_loc
+    assert torch.equal(
+        metadata.spec_state_indices_tensor[:num_spec],
+        common.block_table_tensor[mask_tensor, :4],
     )
+
+
+@pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY])
+def test_host_fused_metadata_handles_non_prefix_zero_token_rows(graph_mode):
+    builder_kwargs = dict(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        num_speculative_blocks=3,
+        builder_cls=AscendGDNHostMetadataBuilder,
+        mamba_cache_mode="align",
+        cudagraph_mode=graph_mode,
+    )
+    leader, follower, reference = (_make_builder(**builder_kwargs) for _ in range(3))
+    for current in (leader, follower, reference):
+        current.compilation_config.static_forward_context = {
+            "layer0": SimpleNamespace(use_contiguous_conv_indices=True)
+        }
+    common = create_common_attn_metadata(BatchSpec([32, 16, 48, 0], [1, 0, 4, 0]), 16, torch.device("cpu"))
+    common.block_table_tensor = torch.arange(64, dtype=torch.int32).view(4, 16) + 10
+    other_table = common.block_table_tensor + 500
+    other_common = common.replace(block_table_tensor=other_table)
+    accepted = torch.tensor([3, 1, 4, 1], dtype=torch.int32)
+    drafts = torch.tensor([0, -1, 3, -1], dtype=torch.int32)
+
+    def emulate_prepare_gdn(
+        block_table,
+        seq_lens,
+        query,
+        accepted_in,
+        layout,
+        spec_states,
+        non_spec_states,
+        conv_indices,
+        sequence_masks,
+        spec_query,
+        non_spec_query,
+        spec_lengths,
+        non_spec_lengths,
+        accepted_out,
+        spec_tokens,
+        non_spec_tokens,
+        _initial_state,
+        _prefill_query,
+        _conv_output,
+        *,
+        num_reqs,
+        spec_width,
+        mixed_spec,
+        block_size,
+        pad_block_id,
+        **_kwargs,
+    ):
+        assert mixed_spec and layout is not None
+        spec_query[0] = 0
+        spec_lengths[0] = 0
+        for row in range(num_reqs):
+            begin, end = int(query[row]), int(query[row + 1])
+            length = end - begin
+            start_block = max((int(seq_lens[row]) - 1) // block_size, 0)
+            group_row, dst_begin = int(layout[row, 0]), int(layout[row, 1])
+            is_spec = group_row >= 0
+            sequence_masks[row] = is_spec
+            if is_spec:
+                spec_states[group_row] = block_table[row, start_block : start_block + spec_width]
+                conv_indices[group_row] = block_table[row, start_block]
+                accepted_out[group_row] = accepted_in[row]
+                spec_query[group_row + 1] = dst_begin + length
+                spec_lengths[group_row + 1] = length
+                spec_tokens[dst_begin : dst_begin + length] = torch.arange(begin, end, dtype=spec_tokens.dtype)
+            else:
+                dst = -group_row - 1
+                non_spec_states[dst] = block_table[row, start_block]
+                non_spec_query[dst + 1] = dst_begin + length
+                non_spec_lengths[dst + 1] = length
+                non_spec_tokens[dst_begin : dst_begin + length] = torch.arange(begin, end, dtype=non_spec_tokens.dtype)
+
+    with patch.object(ascend_gdn_attn_builder, "prepare_gdn", side_effect=emulate_prepare_gdn) as prepare_mock:
+        source = leader.build(0, common, accepted, drafts, num_actual_reqs=3)
+        expected = reference.build(0, other_common, accepted, drafts, num_actual_reqs=3)
+
+    if graph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
+        prepare_mock.assert_not_called()
+        assert source.spec_state_indices_tensor.shape == (4, 4)
+        assert source.spec_sequence_masks.tolist() == [True, False, True, False]
+    else:
+        assert prepare_mock.call_count == 2
+        assert source.non_spec_state_indices_tensor is None
+        assert source.non_spec_query_start_loc is None
+        assert source.spec_token_indx.data_ptr() == leader.spec_token_indx.data_ptr()
+        assert source.non_spec_token_indx.untyped_storage().data_ptr() == (
+            leader.non_spec_token_indx.untyped_storage().data_ptr()
+        )
+    assert source.spec_sequence_indices.tolist() == [0, 2]
+    assert source.num_accepted_tokens[:2].tolist() == [3, 4]
+    assert source.spec_query_start_loc[:3].tolist() == [0, 1, 5]
+
+    updates: list | None = [] if graph_mode == CUDAGraphMode.FULL_DECODE_ONLY else None
+    actual = follower.update_block_table(source, other_table, graph_state_updates=updates)
+    if updates is not None:
+        leader.graph_state_updater.apply(updates)
+    _assert_reused_gdn_metadata_matches(actual, expected)
 
 
 @pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY])
