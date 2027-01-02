@@ -619,6 +619,98 @@ void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
     return;
 }
 
+
+std::tuple<at::Tensor, at::Tensor> hc_prefill_combine_norm_bf16(
+    const at::Tensor &residual,
+    const at::Tensor &block_out,
+    const at::Tensor &injection,
+    const at::Tensor &gamma,
+    double eps)
+{
+    TORCH_CHECK(residual.device().type() == c10::DeviceType::PrivateUse1,
+                "hc_prefill_combine_norm_bf16 requires NPU tensors");
+    TORCH_CHECK(block_out.device() == residual.device() &&
+                    injection.device() == residual.device() &&
+                    gamma.device() == residual.device(),
+                "hc_prefill_combine_norm_bf16 inputs must be on the same NPU device");
+    TORCH_CHECK(residual.dim() == 2 && block_out.dim() == 2 &&
+                    injection.dim() == 2 && gamma.dim() == 1,
+                "hc_prefill_combine_norm_bf16 expects 2D residual/block_out/injection and 1D gamma");
+    TORCH_CHECK(residual.scalar_type() == torch::kBFloat16 &&
+                    block_out.scalar_type() == torch::kBFloat16 &&
+                    injection.scalar_type() == torch::kBFloat16 &&
+                    gamma.scalar_type() == torch::kFloat32,
+                "hc_prefill_combine_norm_bf16 requires BF16 residual/block_out/injection and FP32 gamma");
+    TORCH_CHECK(residual.is_contiguous() && block_out.is_contiguous() &&
+                    injection.is_contiguous() && gamma.is_contiguous(),
+                "hc_prefill_combine_norm_bf16 requires contiguous tensors");
+    TORCH_CHECK(vllm_ascend::NPUBridge::GetNpuStorageImplDesc(residual).npu_format_ == ACL_FORMAT_ND &&
+                    vllm_ascend::NPUBridge::GetNpuStorageImplDesc(block_out).npu_format_ == ACL_FORMAT_ND &&
+                    vllm_ascend::NPUBridge::GetNpuStorageImplDesc(injection).npu_format_ == ACL_FORMAT_ND &&
+                    vllm_ascend::NPUBridge::GetNpuStorageImplDesc(gamma).npu_format_ == ACL_FORMAT_ND,
+                "hc_prefill_combine_norm_bf16 requires physical ACL_FORMAT_ND tensors");
+    TORCH_CHECK(std::isfinite(eps) && eps > 0.0, "eps must be finite and positive");
+
+    const int64_t rows64 = residual.size(0);
+    const int64_t width64 = residual.size(1);
+    const int64_t hidden64 = block_out.size(1);
+    const int64_t streams64 = injection.size(1);
+    TORCH_CHECK(block_out.size(0) == rows64 && injection.size(0) == rows64,
+                "hc_prefill_combine_norm_bf16 row counts must match");
+    TORCH_CHECK(streams64 >= 1 && streams64 <= 8,
+                "hc_prefill_combine_norm_bf16 requires 1 <= streams <= 8");
+    TORCH_CHECK(hidden64 >= 64 && hidden64 <= 4096 && (hidden64 % 64 == 0),
+                "hc_prefill_combine_norm_bf16 requires 64 <= hidden <= 4096 and hidden % 64 == 0");
+    TORCH_CHECK(width64 == streams64 * hidden64 && gamma.numel() == width64,
+                "hc_prefill_combine_norm_bf16 width/gamma size mismatch");
+    TORCH_CHECK(rows64 <= std::numeric_limits<int32_t>::max() / width64,
+                "hc_prefill_combine_norm_bf16 row count exceeds safe index range");
+
+    // Validate exact UB usage against conservative 184 KiB budget (192 KiB UB minus 8 KiB reserve).
+    constexpr int64_t kSafeUbBytes = 192 * 1024 - 8 * 1024;
+    const int64_t ub_bytes = (4 * streams64 + 26) * hidden64 + 384 * streams64 + 2112;
+    TORCH_CHECK(ub_bytes <= kSafeUbBytes,
+                "hc_prefill_combine_norm_bf16 exceeds UB budget: required ", ub_bytes,
+                " bytes > ", kSafeUbBytes, " bytes");
+
+    const c10_npu::OptionalNPUGuard npu_guard(residual.device());
+    auto combined = at::empty_like(residual);
+    auto normalized = at::empty_like(residual);
+    if (rows64 == 0) {
+        return std::make_tuple(combined, normalized);
+    }
+
+    const uint32_t rows = static_cast<uint32_t>(rows64);
+    const uint32_t streams = static_cast<uint32_t>(streams64);
+    const uint32_t hidden = static_cast<uint32_t>(hidden64);
+    void *res_ptr = residual.data_ptr();
+    void *blk_ptr = block_out.data_ptr();
+    void *inj_ptr = injection.data_ptr();
+    void *gam_ptr = gamma.data_ptr();
+    void *comb_ptr = combined.data_ptr();
+    void *norm_ptr = normalized.data_ptr();
+    float eps_f = static_cast<float>(eps);
+    const int device_id = static_cast<int>(residual.device().index());
+    aclrtStream stream = c10_npu::getCurrentNPUStream(device_id).stream();
+    at_npu::native::OpCommand cmd;
+    cmd.Name("hc_prefill_combine_norm_bf16");
+    cmd.SetCustomHandler([device_id, stream, res_ptr, blk_ptr, inj_ptr, gam_ptr, comb_ptr, norm_ptr,
+                          rows, streams, hidden, eps_f]() -> int {
+        int64_t aiv_num = 0;
+        TORCH_CHECK(
+            aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS &&
+                aiv_num > 0,
+            "Failed to query vector core count for device ", device_id);
+        uint32_t blockDim = static_cast<uint32_t>(
+            rows < static_cast<uint32_t>(aiv_num) ? rows : static_cast<uint32_t>(aiv_num));
+        vllm_ascend::hc_prefill_combine_norm_bf16_impl(
+            stream, blockDim, res_ptr, blk_ptr, inj_ptr, gam_ptr, comb_ptr, norm_ptr, rows, streams, hidden, eps_f);
+        return 0;
+    });
+    cmd.Run();
+    return std::make_tuple(combined, normalized);
+}
+
 void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Tensor &y,
                  int64_t slice_offset, int64_t slice_size)
 {
@@ -3126,6 +3218,10 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "bgmv_expand(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y,"
         "            int slice_offset, int slice_size) -> ()");
     ops.impl("bgmv_expand", torch::kPrivateUse1, &vllm_ascend::bgmv_expand);
+
+    ops.def("hc_prefill_combine_norm_bf16(Tensor residual, Tensor block_out, "
+            "Tensor injection, Tensor gamma, float eps) -> (Tensor, Tensor)");
+    ops.impl("hc_prefill_combine_norm_bf16", torch::kPrivateUse1, &vllm_ascend::hc_prefill_combine_norm_bf16);
 
     ops.def("sgmv_shrink(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y, float scale) -> ()");
     ops.impl("sgmv_shrink", torch::kPrivateUse1, &vllm_ascend::sgmv_shrink);
