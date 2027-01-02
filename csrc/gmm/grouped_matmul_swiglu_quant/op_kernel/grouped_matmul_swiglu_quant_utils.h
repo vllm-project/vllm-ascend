@@ -309,7 +309,15 @@ __aicore__ inline void CastFp32ToInt8Template(LocalTensor<int8_t> &dstLocal, Loc
                                               LocalTensor<int8_t> &oneBlockWorkspace, int32_t dstOffset,
                                               int32_t srcOffset, int32_t count)
 {
+#if defined(GMM_SWIGLU_QUANT_A8W8)
+    // Round before narrowing to half; the rounded [-127, 127] codes are exact in half.
+    auto codes = srcLocal[srcOffset].ReinterpretCast<int16_t>();
+    Cast(codes, srcLocal[srcOffset], RoundMode::CAST_RINT, count);
+    PipeBarrier<PIPE_V>();
+    Cast(codes.ReinterpretCast<half>(), codes, RoundMode::CAST_NONE, count);
+#else
     Cast(srcLocal[srcOffset].ReinterpretCast<half>(), srcLocal[srcOffset], RoundMode::CAST_RINT, count);
+#endif
     PipeBarrier<PIPE_V>();
     if ((dstOffset & MOD_32_MASK) == 0) {
         Cast(dstLocal[dstOffset], srcLocal[srcOffset].ReinterpretCast<half>(), RoundMode::CAST_RINT, count);

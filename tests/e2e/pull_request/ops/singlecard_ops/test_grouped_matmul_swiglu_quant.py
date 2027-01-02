@@ -169,3 +169,32 @@ def test_grouped_matmul_swiglu_quant_kernel():
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="This local GMM SwiGLU kernel is configured for Ascend A2/A3",
+)
+@torch.inference_mode()
+def test_grouped_matmul_swiglu_quant_w8a8_rounding():
+    # A common nonzero SiLU gate cancels under per-token scaling. The last up
+    # value (127) fixes the max, so all other target codes equal the up scales.
+    targets = torch.tensor([64.51, 65.49, -64.51, -65.49, 1.49, -1.51, 0.0, 127.0])
+    x = torch.zeros(8, 2048, dtype=torch.int8)
+    x[:, 0] = 1
+    w = torch.zeros(4, 2048, 1024, dtype=torch.int8)
+    w[:, 0, :512] = 1
+    w[:, 0, 512:] = targets.sign().to(torch.int8).repeat(64)
+    scales = torch.ones(4, 1024)
+    scales[:, 512:] = targets.abs().repeat(64)
+    codes, s, _ = torch.ops._C_ascend.grouped_matmul_swiglu_quant_weight_nz(
+        x=x.npu(),
+        weight=torch_npu.npu_format_cast(w.npu(), 29),
+        weight_scale=scales.npu(),
+        x_scale=torch.ones(8, device="npu"),
+        group_list=torch.tensor([3, 3, 5, 8], device="npu", dtype=torch.int64),
+    )
+    actual = codes.cpu()
+    expected = targets.round().to(torch.int8).repeat(8, 64)
+    torch.testing.assert_close(s.cpu(), torch.full((8,), torch.nn.functional.silu(torch.tensor(1.0)).item()))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
