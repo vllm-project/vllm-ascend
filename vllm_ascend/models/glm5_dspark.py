@@ -21,10 +21,27 @@ from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
 
 
+def _draft_attention(config, num_layers: int) -> list[tuple[int | None, bool]]:
+    """Resolve window and causality in draft-local order, independent of target layer IDs."""
+    layer_types = getattr(config, "layer_types", None)
+    if layer_types is None:
+        return [(None, False)] * num_layers
+    if len(layer_types) != num_layers or any(t not in ("full_attention", "sliding_attention") for t in layer_types):
+        raise ValueError("GLM MLA DSpark requires one supported attention type per draft layer.")
+
+    window = getattr(config, "sliding_window", None)
+    if "sliding_attention" in layer_types and (type(window) is not int or window <= 0):
+        raise ValueError("GLM MLA DSpark sliding attention requires a positive sliding_window.")
+    # Full layers see the entire draft block, regardless of the sliding-only flag.
+    causal = not getattr(config, "sliding_window_non_causal", False)
+    return [(window, causal) if t == "sliding_attention" else (None, False) for t in layer_types]
+
+
 class Glm5DSparkMLAAttention(DeepseekV2MLAAttention):
     """Reuse the patched dense MLA attention, not the Qwen GQA backbone."""
 
-    def __init__(self, *, vllm_config: VllmConfig, config, prefix: str) -> None:
+    def __init__(self, *, vllm_config: VllmConfig, config, prefix: str, layer_index: int = 0) -> None:
+        window, causal = _draft_attention(config, config.num_hidden_layers)[layer_index]
         super().__init__(
             vllm_config=vllm_config,
             config=config,
@@ -39,7 +56,8 @@ class Glm5DSparkMLAAttention(DeepseekV2MLAAttention):
             cache_config=vllm_config.cache_config,
             quant_config=None,
             prefix=prefix,
-            non_causal_multi_token_decode=True,
+            non_causal_multi_token_decode=not causal,
+            sliding_window=window,
         )
         self.attn = self.mla_attn.mla_attn
 
@@ -50,10 +68,10 @@ class Glm5DSparkMLAAttention(DeepseekV2MLAAttention):
 class Glm5DSparkDecoderLayer(DFlashQwen3DecoderLayer):
     """Keep the upstream residual/normalization flow with dense MLA components."""
 
-    def __init__(self, *, vllm_config: VllmConfig, config, prefix: str) -> None:
+    def __init__(self, *, vllm_config: VllmConfig, config, prefix: str, layer_index: int) -> None:
         nn.Module.__init__(self)
         self.self_attn = Glm5DSparkMLAAttention(
-            vllm_config=vllm_config, config=config, prefix=maybe_prefix(prefix, "self_attn")
+            vllm_config=vllm_config, config=config, prefix=maybe_prefix(prefix, "self_attn"), layer_index=layer_index
         )
         self.mlp = DeepseekV2MLP(
             hidden_size=config.hidden_size,
@@ -100,7 +118,10 @@ class Glm5DSparkModel(nn.Module):
         self.context_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.layers = nn.ModuleList(
             Glm5DSparkDecoderLayer(
-                vllm_config=vllm_config, config=config, prefix=maybe_prefix(prefix, f"layers.{start_layer_id + index}")
+                vllm_config=vllm_config,
+                config=config,
+                prefix=maybe_prefix(prefix, f"layers.{start_layer_id + index}"),
+                layer_index=index,
             )
             for index in range(config.num_hidden_layers)
         )
@@ -234,10 +255,7 @@ class Glm5DSparkForCausalLM(AscendQwen3DSparkForCausalLM):
         return [self]
 
     def get_draft_attn_causal(self) -> list[bool]:
-        # GLM MLA DFlash training exposes the whole current draft block to each
-        # query. sliding_window_non_causal only controls sliding-window layers;
-        # it does not make this checkpoint's full-attention layers causal.
-        return [False] * len(self.model.layers)
+        return [causal for _, causal in _draft_attention(self.config, len(self.model.layers))]
 
     def process_weights_after_loading(self) -> None:
         # GLM MLA projects context KV per layer and needs no fused Qwen KV buffers.

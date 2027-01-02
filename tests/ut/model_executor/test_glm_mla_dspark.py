@@ -50,7 +50,11 @@ def test_full_mla_draft_block_is_bidirectional(sliding_window_non_causal):
     assert Glm5DSparkForCausalLM.get_draft_attn_causal(model) == [False] * 5
 
 
-def test_mla_cache_spec_matches_bidirectional_query_metadata(monkeypatch):
+@pytest.mark.parametrize(
+    "index,non_causal,expected_window,expected_causal",
+    [(0, False, None, False), (1, False, 2048, True), (1, True, 2048, False)],
+)
+def test_mla_cache_spec_matches_query_metadata(monkeypatch, index, non_causal, expected_window, expected_causal):
     config = SimpleNamespace(
         hidden_size=32,
         num_attention_heads=4,
@@ -64,6 +68,9 @@ def test_mla_cache_spec_matches_bidirectional_query_metadata(monkeypatch):
         rms_norm_eps=1e-5,
         rope_parameters={"rope_type": "default", "rope_theta": 8000000},
     )
+    config.layer_types = ["full_attention", "sliding_attention"] + ["full_attention"] * 3
+    config.sliding_window = 2048
+    config.sliding_window_non_causal = non_causal
     attention = object()
     model = Glm5DSparkMLAAttention.__new__(Glm5DSparkMLAAttention)
     nn.Module.__init__(model)
@@ -82,10 +89,30 @@ def test_mla_cache_spec_matches_bidirectional_query_metadata(monkeypatch):
                 cache_config=object(), parallel_config=SimpleNamespace(decode_context_parallel_size=1)
             ),
             config=config,
-            prefix="draft.layers.0.self_attn",
+            prefix=f"draft.layers.{78 + index}.self_attn",
+            layer_index=index,
         )
-    assert initialize.call_args.kwargs.get("non_causal_multi_token_decode", False) is True
     assert model.attn is attention
+    assert initialize.call_args.kwargs.get("sliding_window") == expected_window
+    assert initialize.call_args.kwargs["non_causal_multi_token_decode"] is not expected_causal
+    draft = SimpleNamespace(model=SimpleNamespace(layers=[object()] * 5), config=config)
+    assert Glm5DSparkForCausalLM.get_draft_attn_causal(draft) == [False, not non_causal, False, False, False]
+
+
+@pytest.mark.parametrize("window", [None, 0, -1, True, 1.5])
+def test_sliding_draft_rejects_invalid_window(window):
+    config = SimpleNamespace(layer_types=["sliding_attention"], sliding_window=window)
+    draft = SimpleNamespace(model=SimpleNamespace(layers=[object()]), config=config)
+    with pytest.raises(ValueError, match="positive sliding_window"):
+        Glm5DSparkForCausalLM.get_draft_attn_causal(draft)
+
+
+@pytest.mark.parametrize("layer_types", [[], ["unknown"], ["full_attention"] * 2])
+def test_glm_draft_rejects_inconsistent_layer_types(layer_types):
+    config = SimpleNamespace(layer_types=layer_types)
+    draft = SimpleNamespace(model=SimpleNamespace(layers=[object()]), config=config)
+    with pytest.raises(ValueError, match="per draft layer"):
+        Glm5DSparkForCausalLM.get_draft_attn_causal(draft)
 
 
 def test_aux_projection_preserves_order_not_mean_pooling():

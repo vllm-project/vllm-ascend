@@ -467,6 +467,12 @@ vllm serve /path/to/Qwen3-8B \
 
 #### DSpark
 
+GLM MLA DSpark drafts use the checkpoint's `layer_types` in draft-layer order.
+Each `sliding_attention` layer requires a positive integer `sliding_window` and
+uses causal attention unless `sliding_window_non_causal` is true. A
+`full_attention` layer sees the entire draft block. Checkpoints without
+`layer_types` retain bidirectional full attention.
+
 Set `method` to `dspark`, `model` to a matching draft checkpoint, and `K` to
 a length supported by that checkpoint. If an MLA draft uses BF16 while the
 target uses FP8 KV cache, set `"kv_cache_dtype":"bfloat16"` in

@@ -93,6 +93,7 @@ def _deepseek_v2_mla_attention_init(
     reduce_results: bool = True,
     index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     non_causal_multi_token_decode: bool = False,
+    sliding_window: int | None = None,
 ) -> None:
     # Zero-argument super() is unavailable because this function is defined
     # outside the class and assigned to DeepseekV2MLAAttention.__init__.
@@ -293,6 +294,8 @@ def _deepseek_v2_mla_attention_init(
         prefix,
         skip_topk=_skip_topk and not mtp_layer,
         non_causal_multi_token_decode=non_causal_multi_token_decode,
+        # Only the Ascend wrapper takes a per-layer window for GLM MLA drafts.
+        **({"sliding_window": sliding_window} if sliding_window is not None else {}),
     )
 
 
