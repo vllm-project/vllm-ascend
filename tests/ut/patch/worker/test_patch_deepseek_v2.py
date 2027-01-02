@@ -76,6 +76,53 @@ def test_mla_constructor_preserves_decode_mask_flag(monkeypatch, non_causal):
     assert wrapper.call_args.kwargs["non_causal_multi_token_decode"] is (non_causal is True)
 
 
+@pytest.mark.parametrize(
+    ("extra_rope_params", "expected_rope_type", "expect_mscale_applied"),
+    [
+        ({"attention_factor": 1.0}, "deepseek_llama_scaling", False),
+        ({"apply_yarn_scaling": False}, "deepseek_llama_scaling", False),
+        ({}, "deepseek_yarn", True),
+    ],
+)
+def test_mla_constructor_honors_attention_factor_unscaled_rope(
+    monkeypatch, extra_rope_params, expected_rope_type, expect_mscale_applied
+):
+    for name in ("DeepSeekV2FusedQkvAProjLinear", "ColumnParallelLinear", "RowParallelLinear", "RMSNorm"):
+        monkeypatch.setattr(patch_deepseek_v2, name, lambda *args, **kwargs: torch.nn.Identity())
+    monkeypatch.setattr(patch_deepseek_v2, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(patch_deepseek_v2, "get_rope", lambda *args, **kwargs: torch.nn.Identity())
+    wrapper = Mock(return_value=torch.nn.Identity())
+    monkeypatch.setattr(patch_deepseek_v2, "MultiHeadLatentAttentionWrapper", wrapper)
+
+    rope_parameters = {
+        "rope_type": "yarn",
+        "factor": 128.0,
+        "mscale_all_dim": 1.0,
+        **extra_rope_params,
+    }
+    attention = torch.nn.Module()
+    patch_deepseek_v2._deepseek_v2_mla_attention_init(
+        attention,
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=1)),
+        config=_config(rms_norm_eps=1e-6, rope_parameters=rope_parameters),
+        hidden_size=4096,
+        num_heads=32,
+        qk_nope_head_dim=64,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        q_lora_rank=1024,
+        kv_lora_rank=256,
+        prefix="model.layers.0.self_attn",
+    )
+    assert rope_parameters["rope_type"] == expected_rope_type
+    base_scale = 128**-0.5
+    if expect_mscale_applied:
+        mscale = patch_deepseek_v2.yarn_get_mscale(128.0, 1.0)
+        assert attention.scaling == pytest.approx(base_scale * mscale * mscale)
+    else:
+        assert attention.scaling == pytest.approx(base_scale)
+
+
 def test_glm51_skip_topk_keeps_per_layer_indexer():
     assert not _should_skip_indexer_init(
         _config(),
