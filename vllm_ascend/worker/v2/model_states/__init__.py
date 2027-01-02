@@ -100,10 +100,13 @@ def _resolve_ascend_model_state_cls(
     # 310P uses Triton-free states under ``vllm_ascend._310p.worker.v2.model_state``.
     if vllm_config.model_config.is_hybrid:
         if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
-            # Hybrid models that also declare ENCODER_ONLY layers are not
-            # adapted on 310P; that combination is owned by the 310P team.
-            from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelState
+            from vllm_ascend._310p.worker.v2.model_state import (
+                Ascend310PHybridEncoderModelState,
+                Ascend310PMambaHybridModelState,
+            )
 
+            if _has_encoder_only_layers(vllm_config):
+                return Ascend310PHybridEncoderModelState
             return Ascend310PMambaHybridModelState
 
         # Hybrid models that also declare bidirectional, KV-cache-less layers
