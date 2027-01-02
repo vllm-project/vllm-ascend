@@ -1,0 +1,7 @@
+pr: 28935
+entries:
+  - category: bugfix
+    text: >-
+      Users no longer hit worker crashes during async EPLB weight migration when
+      pinned host memory is exhausted under high concurrency; EPLB now falls
+      back to unpinned host buffers and synchronous host-device copies.

@@ -32,6 +32,7 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from vllm_ascend.distributed.eplb.eplb_communicator import (
     AscendGlooEplbCommunicator,
     AscendHixlEplbCommunicator,
+    is_host_pin_allocation_error,
 )
 from vllm_ascend.distributed.eplb.eplb_state import (
     ASYNC_EPLB_CYCLE_COMMITTED_LOG,
@@ -792,10 +793,24 @@ def _move_changed_layer_to_workspace(model_state, ep_rank: int) -> None:
     result.consumed_event.record()
 
 
-def _pin_host_map(src: torch.Tensor) -> torch.Tensor:
-    if PIN_MEMORY and src.is_cpu and not src.is_pinned():
+def _pin_host_map(model_state: Any, src: torch.Tensor) -> torch.Tensor:
+    if not PIN_MEMORY or getattr(model_state, "_host_map_pin_oom", False) or not src.is_cpu or src.is_pinned():
+        return src
+    try:
         return src.pin_memory()
-    return src
+    except (RuntimeError, MemoryError) as exc:
+        if not is_host_pin_allocation_error(exc):
+            raise
+        # One overloaded model must not disable pinned transfers for other
+        # models or a later reload in the same process.
+        model_state._host_map_pin_oom = True
+        logger.warning(
+            "EPLB failed to pin routing map %s for %s (%s). Using unpinned host maps for this model.",
+            tuple(src.shape),
+            getattr(model_state, "model_name", "model"),
+            exc,
+        )
+        return src
 
 
 def _prepare_commit_maps(
@@ -812,14 +827,19 @@ def _prepare_commit_maps(
     if padding:
         logical_map = torch.nn.functional.pad(logical_map, (0, padding), value=-1)
     return (
-        _pin_host_map(physical_map),
-        _pin_host_map(logical_map),
-        _pin_host_map(replica_count),
+        _pin_host_map(model_state, physical_map),
+        _pin_host_map(model_state, logical_map),
+        _pin_host_map(model_state, replica_count),
     )
 
 
 def _copy_host_map(src: torch.Tensor, dst: torch.Tensor) -> None:
-    dst.copy_(src, non_blocking=True)
+    # Avoid CachingHostAllocator pinned bounce allocation when src fell back to unpinned CPU.
+    if not src.is_cpu or src.is_pinned():
+        dst.copy_(src, non_blocking=True)
+    else:
+        with gpu_sync_allowed():
+            dst.copy_(src, non_blocking=False)
 
 
 def _commit_ascend_maps_for_layer(
