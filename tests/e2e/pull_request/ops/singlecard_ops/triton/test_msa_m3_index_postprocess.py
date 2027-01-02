@@ -641,3 +641,40 @@ def test_sorted_topk_unaligned_multihead_repeated(init_blocks: int, local_blocks
                 tmp_path / f"unaligned-topk-trial-{trial}.pt",
             )
             raise
+
+
+def _assert_decode_gbsa_counts(counts, lengths, query_len, heads, width):
+    assert counts.is_contiguous() and counts.dtype == torch.int32
+    visible = lengths[:, None] - torch.arange(query_len - 1, -1, -1)
+    expected = (torch.arange(min(16, width)) * 128 < visible[..., None]).sum(-1, dtype=torch.int32)
+    torch.testing.assert_close(counts.cpu(), expected.flatten().expand(heads, -1))
+
+
+@pytest.mark.parametrize(
+    "lengths,query_len,heads,width",
+    [
+        ([], 1, 1, 16),
+        ([129], 1, 1, 0),
+        ([0, 127, 128, 129, 4096], 1, 1, 32),
+        ([0, 127, 128, 129, 1028, 4096] * 6, 8, 2, 32),  # 288 tokens span two tiles.
+    ],
+)
+def test_decode_gbsa_block_counts(lengths, query_len, heads, width):
+    lengths = torch.tensor(lengths, dtype=torch.int32)
+    counts = msa_m3_npu._decode_gbsa_block_counts(lengths.npu(), query_len, heads, 16, width)
+    _assert_decode_gbsa_counts(counts, lengths, query_len, heads, width)
+
+
+def test_decode_gbsa_block_counts_replay():
+    query_len, heads, width = 7, 2, 3
+    lengths = torch.zeros(5, 2, device="npu", dtype=torch.int32)[:, 0]
+    args = (lengths, query_len, heads, 16, width)
+    msa_m3_npu._decode_gbsa_block_counts(*args)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        counts = msa_m3_npu._decode_gbsa_block_counts(*args)
+    for start in (0, 3):
+        values = torch.arange(5, dtype=torch.int32) * 128 + start
+        lengths.copy_(values.npu())
+        graph.replay()
+        _assert_decode_gbsa_counts(counts, values, query_len, heads, width)
