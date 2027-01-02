@@ -36,7 +36,7 @@ def triton_rms_kernel(
 
     for row_start in tl.range(start_batch, end_batch, BLOCK_M):
         offset_row = row_start + tl.arange(0, BLOCK_M)
-        mask_r = offset_row < total_batch
+        mask_r = offset_row < end_batch
         mask_row = mask_r[:, None]
         offset_hidden = offset_row[:, None] * hidden_state_stride_bs + offset_d[None, :]
 
