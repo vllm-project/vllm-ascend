@@ -1,9 +1,9 @@
 import math
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from enum import Enum
-from typing import Any
+from typing import Any, TypeGuard
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none, set_current_vllm_config
@@ -51,6 +51,8 @@ _MRV2_DRAFT_ROUTING_CONFIG: ContextVar[VllmConfig | None] = ContextVar("_MRV2_DR
 _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
 _DISPATCH_FFN_COMBINE_TOKENS_PER_RANK_LIMIT = 512
 _MC2_TOKENS_PER_RANK_LIMIT = 512
+_SINGLE_NODE_ALLGATHER_MAX_EP_SIZE = 8
+_SINGLE_NODE_LORA_ALLGATHER_MAX_TOKENS = 4096
 
 
 def _is_decode_only_node(vllm_config: VllmConfig) -> bool:
@@ -437,6 +439,238 @@ def _select_capacity_and_expert_density_moe_comm_method(
     return MoECommType.ALLGATHER
 
 
+def _is_positive_int(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _get_model_num_experts(model_config: Any) -> int | None:
+    get_num_experts = getattr(model_config, "get_num_experts", None)
+    if callable(get_num_experts):
+        num_experts = get_num_experts()
+        if _is_positive_int(num_experts):
+            return num_experts
+    return None
+
+
+def _get_model_top_k(model_config: Any) -> int | None:
+    get_top_k = getattr(model_config, "get_num_experts_per_tok", None)
+    if callable(get_top_k):
+        value = get_top_k()
+        if _is_positive_int(value):
+            return value
+    text_config = getattr(model_config, "hf_text_config", None)
+    if text_config is None:
+        return None
+    for attr in ("num_experts_per_tok", "num_experts_per_token", "top_k_experts", "moe_k"):
+        value = getattr(text_config, attr, None)
+        if _is_positive_int(value):
+            return value
+    return None
+
+
+def _is_non_negative_int(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_single_node_ep_group(vllm_config: VllmConfig, ep_group: Any, tp_size: int) -> bool:
+    local_world_size = getattr(vllm_config.parallel_config, "local_world_size", None)
+    if not _is_positive_int(local_world_size) or local_world_size < tp_size:
+        return False
+    ep_ranks = getattr(ep_group, "ranks", None)
+    if not isinstance(ep_ranks, (list, tuple)) or len(ep_ranks) != tp_size:
+        return False
+    if not all(_is_non_negative_int(rank) for rank in ep_ranks):
+        return False
+    return len({rank // local_world_size for rank in ep_ranks}) == 1
+
+
+def _is_linear_expert_map(
+    owner: Any,
+    expert_map: Any,
+    ep_rank: int,
+    num_experts: int,
+    num_local_experts: int,
+) -> bool:
+    if expert_map is None:
+        return False
+    first_expert = ep_rank * num_local_experts
+    last_expert = first_expert + num_local_experts
+    if isinstance(expert_map, torch.Tensor):
+        if expert_map.ndim != 1 or expert_map.numel() != num_experts:
+            return False
+        cache_key = (id(expert_map), getattr(expert_map, "_version", -1), ep_rank, num_experts, num_local_experts)
+        cached = getattr(owner, "_allgather_linear_expert_map_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+            return bool(cached[1])
+        if expert_map.device.type != "cpu" and torch.npu.is_current_stream_capturing():
+            return False
+        values = expert_map.detach().cpu().tolist()
+        is_linear = values == [
+            idx - first_expert if first_expert <= idx < last_expert else -1 for idx in range(num_experts)
+        ]
+        with suppress(AttributeError, TypeError):
+            owner._allgather_linear_expert_map_cache = (cache_key, is_linear)
+        return is_linear
+    if isinstance(expert_map, (list, tuple)):
+        if len(expert_map) != num_experts:
+            return False
+        return list(expert_map) == [
+            idx - first_expert if first_expert <= idx < last_expert else -1 for idx in range(num_experts)
+        ]
+    return False
+
+
+def _has_unsupported_allgather_moe_layers(vllm_config: VllmConfig, ep_group: Any, tp_size: int) -> bool:
+    """Reject MoE layer layouts incompatible with non-SP AllGather dispatch.
+
+    Guards against sequence-parallel layers (config- or model-forced),
+    input-weighted routing (TokenDispatcherWithAllGather unpermute would apply
+    router weights a second time), missing or non-linear expert ownership
+    metadata, redundant experts, and target/draft registry key aliasing with
+    different top-k widths.
+    """
+    if getattr(vllm_config.parallel_config, "use_sequence_parallel_moe", False):
+        return True
+
+    model_configs: list[Any] = [getattr(vllm_config, "model_config", None)]
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    if speculative_config is not None:
+        # Standalone AR drafting reserves extra correction slots per request,
+        # which lets upstream GPUModelRunner._dummy_run truncate capacity-sized
+        # profiling below reachable single-request AllGather batches.
+        draft_slots = getattr(
+            getattr(speculative_config, "speculator_config", None),
+            "max_num_new_slots_for_drafting",
+            None,
+        )
+        if draft_slots is None:
+            draft_slots = getattr(speculative_config, "max_num_new_slots_for_drafting", 0)
+        if _is_positive_int(draft_slots):
+            return True
+        model_configs.extend(
+            (
+                getattr(speculative_config, "target_model_config", None),
+                getattr(speculative_config, "draft_model_config", None),
+            )
+        )
+    topk_by_num_experts: dict[int, int] = {}
+    for model_config in model_configs:
+        num_experts = _get_model_num_experts(model_config)
+        if num_experts is None:
+            continue
+        if num_experts % tp_size != 0:
+            return True
+        top_k = _get_model_top_k(model_config)
+        if top_k is not None:
+            prev_top_k = topk_by_num_experts.get(num_experts)
+            if prev_top_k is not None and prev_top_k != top_k:
+                return True
+            topk_by_num_experts[num_experts] = top_k
+
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    static_ctx = getattr(compilation_config, "static_forward_context", None)
+    moe_layers = getattr(compilation_config, "static_all_moe_layers", None)
+    if not isinstance(static_ctx, dict) or not moe_layers:
+        return True
+
+    ep_rank_default = getattr(ep_group, "rank_in_group", None)
+    topk_by_comm_key: dict[tuple[int, int, int], int] = {}
+    for name in moe_layers:
+        layer = static_ctx.get(name)
+        if layer is None:
+            return True
+        routed = getattr(layer, "routed_experts", None) or layer
+        if (
+            getattr(layer, "apply_router_weight_on_input", False)
+            or getattr(routed, "apply_router_weight_on_input", False)
+            or getattr(layer, "enable_eplb", False)
+            or getattr(routed, "enable_eplb", False)
+            or getattr(getattr(layer, "router", None), "eplb_state", None) is not None
+            or getattr(getattr(routed, "router", None), "eplb_state", None) is not None
+            or bool(getattr(layer, "global_redundant_expert_num", 0))
+            or bool(getattr(routed, "global_redundant_expert_num", 0))
+            or getattr(layer, "_static_logical_to_local_slot", None) is not None
+            or getattr(routed, "_static_logical_to_local_slot", None) is not None
+        ):
+            return True
+        moe_config = getattr(layer, "moe_config", None) or getattr(routed, "moe_config", None)
+        if moe_config is None:
+            return True
+        if getattr(moe_config, "is_sequence_parallel", False):
+            return True
+        num_experts = getattr(moe_config, "num_experts", None)
+        num_local_experts = getattr(moe_config, "num_local_experts", None)
+        if (
+            not _is_positive_int(num_experts)
+            or not _is_positive_int(num_local_experts)
+            or num_experts % tp_size != 0
+            or num_local_experts * tp_size != num_experts
+        ):
+            return True
+        ep_rank = getattr(moe_config, "ep_rank", None)
+        if (
+            not _is_non_negative_int(ep_rank)
+            or ep_rank >= tp_size
+            or not _is_non_negative_int(ep_rank_default)
+            or ep_rank != ep_rank_default
+        ):
+            return True
+        expert_map = getattr(routed, "ascend_expert_map", None)
+        if expert_map is None:
+            expert_map = getattr(routed, "_expert_map", None)
+        if expert_map is None:
+            expert_map = getattr(layer, "ascend_expert_map", None)
+        if expert_map is None:
+            expert_map = getattr(layer, "_expert_map", None)
+        if not _is_linear_expert_map(routed, expert_map, ep_rank, num_experts, num_local_experts):
+            return True
+        top_k = getattr(moe_config, "experts_per_token", None)
+        if _is_positive_int(top_k):
+            comm_key = (
+                int(num_experts),
+                int(num_local_experts),
+                int(bool(getattr(moe_config, "deepgemm_mega_moe", False))),
+            )
+            prev_top_k = topk_by_comm_key.get(comm_key)
+            if prev_top_k is not None and prev_top_k != top_k:
+                return True
+            topk_by_comm_key[comm_key] = top_k
+    return False
+
+
+def _should_use_single_node_allgather(vllm_config: VllmConfig) -> bool:
+    """Use AllGather when EP coincides with a single-node non-SP TP group of size <= 8 (DP=1, PCP=1).
+
+    In this topology (standard single-node Atlas A3 layout), every EP rank
+    already holds identical full-batch inputs, so AllGather avoids
+    prepare/finalize collectives and replaces MC2's dispatch, combine, routed
+    TP AllGather, and separate shared-expert TP AllReduce with a single fused
+    TP AllReduce.
+    """
+    parallel_config = vllm_config.parallel_config
+    tp_size = parallel_config.tensor_parallel_size
+    if (
+        getattr(parallel_config, "data_parallel_size", 1) != 1
+        or getattr(parallel_config, "prefill_context_parallel_size", 1) != 1
+        or not (1 < tp_size <= _SINGLE_NODE_ALLGATHER_MAX_EP_SIZE)
+    ):
+        return False
+    ep_group = get_ep_group()
+    ascend_config = get_ascend_config()
+    return (
+        ep_group.world_size == tp_size
+        and _is_single_node_ep_group(vllm_config, ep_group, tp_size)
+        and not getattr(parallel_config, "enable_eplb", False)
+        and not getattr(parallel_config, "enable_fault_tolerance", False)
+        and not getattr(ascend_config, "mix_placement", False)
+        and not getattr(ascend_config, "enable_prefill_mc2", False)
+        and not getattr(ascend_config, "mc2_comm_alg", "")
+        and not getattr(ascend_config, "enable_shared_expert_dp", False)
+        and getattr(parallel_config, "expert_placement_strategy", "linear") == "linear"
+        and not _has_unsupported_allgather_moe_layers(vllm_config, ep_group, tp_size)
+    )
+
+
 def _select_fused_or_capacity_moe_comm_method(
     num_tokens: int,
     vllm_config: VllmConfig,
@@ -450,6 +684,8 @@ def _select_fused_or_capacity_moe_comm_method(
         return MoECommType.FUSED_MC2
 
     if num_tokens is None or num_tokens <= mc2_tokens_capacity:
+        if _should_use_single_node_allgather(vllm_config):
+            return MoECommType.ALLGATHER
         return MoECommType.MC2
 
     return MoECommType.ALLTOALL
@@ -548,7 +784,15 @@ def select_moe_comm_method(
             cudagraph_runtime_mode == CUDAGraphMode.NONE and torch.npu.is_current_stream_capturing()
         )
         # MC2 and FusedMC2 lack the routed expert LoRA hooks.
-        moe_comm_type = MoECommType.ALLGATHER if full_graph else MoECommType.ALLTOALL
+        # On single-node non-SP Atlas A3 (DP=1, PCP=1, TP=EP<=8), eager batches
+        # within the AllGather HBM token bound also use AllGather to avoid
+        # AlltoAllV's per-layer host synchronization.
+        eager_allgather = (
+            cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+            and (num_tokens is None or num_tokens <= _SINGLE_NODE_LORA_ALLGATHER_MAX_TOKENS)
+            and _should_use_single_node_allgather(vllm_config)
+        )
+        moe_comm_type = MoECommType.ALLGATHER if (full_graph or eager_allgather) else MoECommType.ALLTOALL
     elif moe_comm_policy is MoECommPolicy.ALLGATHER or requires_per_route_post_gemm2(vllm_config, is_draft_model):
         # Per-route finalization uses the all-gather routing metadata.
         moe_comm_type = MoECommType.ALLGATHER
