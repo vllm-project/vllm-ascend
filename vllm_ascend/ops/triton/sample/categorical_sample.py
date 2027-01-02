@@ -470,7 +470,7 @@ def _fused_sample_kernel(
         # block_mass is derivable from fine_mass, so no separate workspace.
         block_mass_v = tl.sum(fine_mass_v, axis=1)
         greedy_block = tl.argmax(block_max_v, axis=0)
-        greedy_token = tl.sum(tl.where(block_ids == greedy_block, block_argmax_v, 0), axis=0)
+        greedy_token = tl.max(tl.where(block_ids == greedy_block, block_argmax_v, 0), axis=0)
 
         stored_mass = tl.where(valid_block_mask & is_random, block_mass_v, 0.0)
         global_max = tl.max(
