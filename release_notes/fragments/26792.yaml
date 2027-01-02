@@ -1,0 +1,9 @@
+pr: 26792
+entries:
+  - category: performance
+    text: >-
+      On Atlas 310P, standard vocabulary embeddings skip an unused NZ weight copy.
+      For Qwen3.5 and Qwen3.5 MoE with FP16 vocabulary weights on Model Runner V2,
+      use --hf-overrides '{"enable_310p_single_nz_vocab":true}' to also release
+      the LM head's ND copy. This option skips speculative decoding and offloading
+      configurations and does not support in-place weight reload after compaction.
