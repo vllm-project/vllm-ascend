@@ -1,0 +1,8 @@
+pr: 29531
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a `KeyError: 'q_b_proj'` at startup when running HYV4 sequence
+      parallelism on Ascend A2 with BF16 and the `fp8_ds_mla` KV cache.
+    model: HYV4
+    hardware: [A2]

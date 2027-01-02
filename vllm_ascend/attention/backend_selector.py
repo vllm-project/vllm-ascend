@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from importlib import import_module, util
 from typing import TYPE_CHECKING
 
@@ -20,6 +21,8 @@ from vllm_ascend.models.config import _MINIMAX_M3_ARCHITECTURES
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.selector import AttentionSelectorConfig
 
 _STEP3P5_ARCHITECTURES = frozenset(
     {
@@ -418,7 +421,18 @@ def _validate_fa3_backend(key, _attn_selector_config):
     return True
 
 
-def _select_attn_backend_cls(attn_selector_config) -> str:
+# Models register once at module import. A model load never changes another
+# model's selection: vLLM includes the requested backend in its cache key.
+_SPARSE_MLA_SELECTORS: dict[AttentionBackendEnum, Callable[[AttentionSelectorConfig], str | None]] = {}
+
+
+def register_sparse_mla_selector(
+    backend: AttentionBackendEnum, selector: Callable[[AttentionSelectorConfig], str | None]
+) -> None:
+    _SPARSE_MLA_SELECTORS[backend] = selector
+
+
+def _select_attn_backend_cls(attn_selector_config, selected_backend=None) -> str:
     use_compress = getattr(attn_selector_config, "use_compress", False)
     use_mla = attn_selector_config.use_mla
     use_sparse = attn_selector_config.use_sparse
@@ -465,5 +479,10 @@ def _select_attn_backend_cls(attn_selector_config) -> str:
         if pcp_backend is None:
             raise NotImplementedError(f"Ascend MRV2 PCP does not support attention backend {backend_key}.")
         return pcp_backend
+
+    if backend_key == (True, True, False) and selected_backend is not None:
+        selector = _SPARSE_MLA_SELECTORS.get(selected_backend)
+        if selector is not None and (backend := selector(attn_selector_config)) is not None:
+            return backend
 
     return backend_map[backend_key]

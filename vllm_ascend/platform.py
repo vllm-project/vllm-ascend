@@ -372,7 +372,7 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
-        backend = _select_attn_backend_cls(attn_selector_config)
+        backend = _select_attn_backend_cls(attn_selector_config, selected_backend)
         # TODO(vllm-project/vllm#71940): [PATCH] Keep FA3 routing when adopting check_spec_tree_support.
         backend = _resolve_tree_fa3_backend(backend, attn_selector_config)
 
