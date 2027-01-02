@@ -213,16 +213,27 @@ def kernel_warmup(worker: NPUWorker) -> None:
     dspark_registered = 0
     if HAS_TRITON:
         # Cache-dependent keys are unavailable during model construction.
+        from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
         from vllm_ascend.ops.triton.apply_grammar_bitmask import register_grammar_bitmask_warmup
         from vllm_ascend.ops.triton.paged_mqa_rows import register_paged_mqa_rows_warmup
+        from vllm_ascend.ops.triton.qfa_quant_cache import register_qfa_quant_cache_warmup
 
         with registry.activate():
             register_grammar_bitmask_warmup(worker.model_runner)
             register_paged_mqa_rows_warmup(worker.model_runner)
 
             for layer in worker.vllm_config.compilation_config.static_forward_context.values():
-                indexer = getattr(getattr(layer, "impl", None), "indexer", None)
+                impl = getattr(layer, "impl", None)
+                if (
+                    isinstance(impl, AscendQFA3Int8Impl)
+                    and impl._fused_quant_cache
+                    and impl.kv_sharing_target_layer_name is None
+                ):
+                    register_qfa_quant_cache_warmup(
+                        worker.vllm_config.model_config.dtype, impl.num_heads, layer.kv_cache[0]
+                    )
+                indexer = getattr(impl, "indexer", None)
                 if isinstance(indexer, AscendSFAIndexerBackend):
                     indexer.register_k_cache_warmup()
 

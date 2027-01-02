@@ -178,6 +178,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [pcp_kv_cache.py](pcp_kv_cache.py) | Model/attention primitive or shared utility |
 | [prepare_indexer_indices.py](prepare_indexer_indices.py) | Model/attention primitive or shared utility |
 | [prepare_nonempty_keypool_inputs.py](prepare_nonempty_keypool_inputs.py) | Model/attention primitive or shared utility |
+| [qfa_quant_cache.py](qfa_quant_cache.py) | [A3 INT8 QFA preparation and PA_NZ cache writes](docs/qfa_quant_cache.md) |
 | [quantize_indexer_query.py](quantize_indexer_query.py) | Model/attention primitive or shared utility |
 | [quantize_mxfp4_indexer.py](quantize_mxfp4_indexer.py) | DeepSeek V4.1 [MXFP4 index cache writer](docs/quantize_mxfp4_indexer.md) |
 | [query_gather_prep.py](query_gather_prep.py) | Model/attention primitive or shared utility |
