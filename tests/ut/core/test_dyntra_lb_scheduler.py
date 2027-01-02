@@ -33,7 +33,12 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     get_dyntra_lb_request_block_num,
     print_scheduler_summary,
 )
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    LegacyMambaSpec,
+    register_all_kvcache_specs,
+)
 from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
     DyntraLBRecomputeScheduler,
@@ -1632,6 +1637,63 @@ def test_dyntra_lb_freeze_and_newly_added_out_blk():
     assert scheduler.lb_freeze is False
     assert scheduler._lb_admit_req_ids is None
     assert scheduler._can_admit_waiting_request(first) is True
+
+
+def _spec_decode_scheduler(has_mamba: bool) -> DyntraLBScheduler:
+    """Sync DyntraLB scheduler with 2-token n-gram drafts and an optional Mamba group."""
+    vllm_config = create_vllm_config(block_size=16, speculative_method="ngram", num_speculative_tokens=2)
+    vllm_config.kv_transfer_config = None
+    vllm_config.cache_config.enable_prefix_caching = False
+    vllm_config.cache_config.num_gpu_blocks = 128
+    register_all_kvcache_specs(None)
+    groups = [
+        KVCacheGroupSpec(
+            ["attention"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+        )
+    ]
+    if has_mamba:
+        groups.append(
+            KVCacheGroupSpec(
+                ["state"],
+                LegacyMambaSpec(block_size=16, shapes=((1,),), dtypes=(torch.float32,), num_speculative_blocks=2),
+            )
+        )
+    return DyntraLBScheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=KVCacheConfig(num_blocks=128, kv_cache_tensors=[], kv_cache_groups=groups),
+        block_size=16,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+
+
+@pytest.mark.parametrize("has_mamba", [False, True])
+def test_dyntra_lb_keeps_hybrid_spec_decode_request_running(has_mamba):
+    # The worker re-adds a resumed request with num_accepted_tokens=1, but after a
+    # verify step a Mamba layer's committed state is in slot num_accepted - 1.
+    scheduler = _spec_decode_scheduler(has_mamba)
+    request = create_request(request_id=1, num_tokens=20, block_size=16)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output([request]))
+    scheduler.update_draft_token_ids(DraftTokenIds([request.request_id], [[11, 12]]))
+    output = scheduler.schedule()
+    assert output.scheduled_spec_decode_tokens[request.request_id] == [11, 12]
+    runner_output = create_model_runner_output([request])
+    runner_output.sampled_token_ids = [[11, 13]]  # one accepted draft and a bonus token
+    scheduler.update_from_output(output, runner_output)
+
+    block_num = get_dyntra_lb_request_block_num(scheduler, request)
+    scheduler.modifications = {"out_blk": [block_num], "in_blk": [], "freeze": False}
+    output = scheduler.schedule()
+
+    if has_mamba:
+        assert request.status == RequestStatus.RUNNING
+        assert request.request_id not in scheduler._lb_paused_req_ids
+        assert request.request_id not in output.preempted_req_ids
+        assert request.request_id in output.num_scheduled_tokens
+    else:
+        assert request.status == RequestStatus.PREEMPTED
+        assert request.request_id in output.preempted_req_ids
 
 
 def test_dyntra_lb_lifecycle_hooks_clear_paused_state(monkeypatch):

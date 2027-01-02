@@ -280,7 +280,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
                 if not remaining_out:
                     break
                 blk_num = req_blk_num(req)
-                if blk_num in remaining_out and priority_filter(req):
+                if blk_num in remaining_out and priority_filter(req) and self._can_lb_pause(req):
                     remaining_out.remove(blk_num)
                     self.running.remove(req)
                     self._lb_pause_request(req, scheduled_timestamp)
@@ -298,6 +298,22 @@ class DyntraLBPolicyMixin(_SchedulerBase):
 
     def _can_admit_waiting_request(self, request: Request) -> bool:
         return self._lb_admit_req_ids is None or request.request_id in self._lb_admit_req_ids
+
+    def _can_lb_pause(self, request: Request) -> bool:
+        """Whether a running request can be paused with its KV cache kept.
+
+        A paused request resumes as a new worker request, and the worker
+        resets ``num_accepted_tokens`` to 1 when it re-adds it. With
+        speculative decoding, a verify step leaves a Mamba layer's state
+        after each verified position in its speculative state slots, and the
+        committed state is in slot ``num_accepted_tokens - 1``. A resumed
+        request would then read the state after the first verified position
+        and lose the accepted drafts. Keep such requests running.
+        """
+        # TODO: Allow pausing hybrid requests under speculative decoding once
+        # the committed state is moved to the slot a re-added request reads,
+        # as the preempt-offload restore does with its accepted-token index.
+        return not (self.has_mamba_layers and self.num_spec_tokens > 0)
 
     @staticmethod
     def _scheduler_output_supports(field_name: str) -> bool:
