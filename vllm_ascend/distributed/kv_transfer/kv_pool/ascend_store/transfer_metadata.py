@@ -43,6 +43,8 @@ class RequestTransferState:
     # critical path never pays it; pickled, it shares identity with
     # ReqMeta.block_ids_by_group and costs no extra payload bytes.
     ids_source: list[list[int]] | None = None
+    # Worker-only compact rows for Core-owned checkpoint blocks outside the live block table.
+    boundary_tokens: list[list[int]] | None = None
 
     @classmethod
     def from_legacy_fields(cls, **fields: Any) -> RequestTransferState:

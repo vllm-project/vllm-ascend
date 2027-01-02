@@ -448,6 +448,8 @@ class AscendConnectorMetadata(KVConnectorMetadata):
 class AscendStoreKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     completed_events: dict[int, int] = field(default_factory=dict)
     """key: event_id, value: completed worker count"""
+    # Layerwise read leases and pinned saves have independent event ID spaces.
+    completed_save_events: dict[int, int] = field(default_factory=dict)
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, AscendStoreKVConnectorWorkerMetadata), (
@@ -460,4 +462,7 @@ class AscendStoreKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
                 merged[event_id] = other.completed_events[event_id]
             else:
                 merged[event_id] = merged[event_id] + other.completed_events[event_id]
-        return AscendStoreKVConnectorWorkerMetadata(merged)
+        saves = self.completed_save_events.copy()
+        for event_id, count in other.completed_save_events.items():
+            saves[event_id] = saves.get(event_id, 0) + count
+        return AscendStoreKVConnectorWorkerMetadata(merged, saves)

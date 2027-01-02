@@ -11,8 +11,13 @@ from typing import Any
 from vllm.config import ModelConfig, VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec, is_quantized_kv_cache
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    get_layerwise_reuse_backing_bytes,
+    get_layerwise_reuse_layout,
+)
 
 
 def is_kv_save_role(kv_role: str, save_decode_cache: bool) -> bool:
@@ -55,6 +60,9 @@ class PoolCachePolicy:
     """Shared transfer settings and block layout for the pool scheduler and worker."""
 
     capacity_only = False
+    vllm_config: VllmConfig
+    use_layerwise = False
+    enable_partial_hash_hits = False
 
     def _init_transfer_policy(self, vllm_config: VllmConfig, use_layerwise: bool) -> None:
         transfer = vllm_config.kv_transfer_config
@@ -98,12 +106,45 @@ class PoolCachePolicy:
         for group_id in self.cacheable_group_ids:
             group_block_size = self.grouped_block_size[group_id]
             assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
-        self.enable_partial_hash_hits = (
-            not self.use_layerwise
-            and prefix_groups is None
-            and not hisparse
-            and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
+        fine_grained = (
+            prefix_groups is None and not hisparse and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
+        self.enable_partial_hash_hits = fine_grained and (
+            not self.use_layerwise or self._supports_layerwise_pmu(kv_cache_config)
+        )
+
+    def _supports_layerwise_pmu(self, config: KVCacheConfig) -> bool:
+        # Core resolves APC and manager support into the hit alignment, including
+        # when the hash size is inferred from the cache groups.
+        engine = self.vllm_config
+        parallel = engine.parallel_config
+        extra = engine.kv_transfer_config.kv_connector_extra_config
+        spec = engine.speculative_config
+        managers = {config.kv_cache_groups[g].manager_cls for g in self.cacheable_group_ids}
+        layout = get_layerwise_reuse_layout(config)
+        # TODO: Each clause guards a distinct unsupported layout or correctness
+        # assumption, but bundling them into one boolean hides which constraint
+        # fails. Split into named per-constraint checks so a rejecting
+        # configuration can report the violated clause, once the supported
+        # configuration matrix is finalized.
+        supported = (
+            config.cache_hit_alignment_tokens == self.hash_block_size
+            and managers == {FullAttentionManager, MambaManager}
+            # Tail byte ranges assume each attention component scales with the token count.
+            and not is_quantized_kv_cache(engine.cache_config.cache_dtype)
+            # Other drafters may require additional cache groups or checkpoint handling.
+            and (spec is None or spec.method == "mtp")
+            and parallel.pipeline_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and extra.get("backend", "mooncake").lower() in ("memcache", "mooncake")
+            and "store_tp_size" not in extra
+            and not (engine.additional_config or {}).get("enable_kvpp", False)
+            # The scheduler sees the backing size, the worker sees the resolved reuse layout.
+            and get_layerwise_reuse_backing_bytes(config) is None
+            and (layout is None or not layout.has_layer_reuse)
+        )
+        return supported
 
 
 @dataclass(frozen=True)

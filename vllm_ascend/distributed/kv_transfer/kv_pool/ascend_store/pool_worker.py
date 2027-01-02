@@ -643,7 +643,37 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                     if combined is not None
                     else [self._get_cache_transfer_segments(cache, num_blocks=num_blocks) for cache in caches]
                 )
-                for segments in cache_segments:
+                for cache_index, segments in enumerate(cache_segments):
+                    if (
+                        self.use_layerwise
+                        and self.enable_partial_hash_hits
+                        and group_id in self.cacheable_group_ids
+                        and not self.group_uses_align_state[group_id]
+                    ):
+                        cache = caches[cache_index]
+                        layout = getattr(self.kv_cache_config, "kv_cache_layout", None) or envs.VLLM_KV_CACHE_LAYOUT
+                        scale = cache.shape[0] // (num_blocks or self.num_blocks)
+                        page = self.grouped_block_size[group_id]
+                        if not cache[0].is_contiguous():
+                            raise ValueError("Layerwise PMU requires contiguous rows within each kernel page")
+                        # Compressed indices retain their token-major view even with HND main KV.
+                        if (
+                            layout in ("HND", "LBHNC", "BLHNC")
+                            and cache.ndim == 4
+                            and cache.shape[2] * scale == page
+                            and cache.shape[1] > 1
+                        ):
+                            # A prefix spans one interval per head per kernel page.
+                            # Preserve the full object's physical order and byte offsets.
+                            stride = cache.stride(0) * cache.element_size()
+                            head_bytes = cache.stride(1) * cache.element_size()
+                            for kernel in range(scale):
+                                for head in range(cache.shape[1]):
+                                    group_cache_entry_segments.append((kernel, scale))
+                                    group_addrs.append(cache.data_ptr() + kernel * stride + head * head_bytes)
+                                    group_block_lens.append(head_bytes)
+                                    group_block_strides.append(stride * scale)
+                            continue
                     for segment_index, (base_addr, block_len, block_stride) in enumerate(segments):
                         group_cache_entry_segments.append((segment_index, len(segments)))
                         group_addrs.append(base_addr)

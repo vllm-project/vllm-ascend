@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_utils import BlockHash
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -14,6 +16,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     PoolKey,
+    get_block_hashes,
 )
 
 if TYPE_CHECKING:
@@ -92,6 +95,84 @@ class LayerPoolKey(PoolKey):
             f"@layer_id:{self.layer_id}"
             f"@{self.chunk_hash}"
         )
+
+
+def select_block_indices(
+    start: int, end: int, mask: Sequence[bool] | None, *, required_ids: Sequence[int] | np.ndarray | None = None
+) -> range | list[int]:
+    """Keep pages beyond a short mask and require a live destination for every selected PMU page."""
+    indices: range | list[int]
+    if mask is None or start >= min(end, len(mask)):
+        indices = range(start, end)
+    else:
+        mask_end = min(end, len(mask))
+        if isinstance(mask, np.ndarray):
+            indices = (np.flatnonzero(mask[start:mask_end]) + start).tolist()
+        else:
+            indices = [index for index in range(start, mask_end) if mask[index]]
+        indices.extend(range(mask_end, end))
+    if required_ids is not None and any(i >= len(required_ids) or required_ids[i] <= 0 for i in indices):
+        raise RuntimeError("Layerwise PMU restore requires allocated destination blocks")
+    return indices
+
+
+def load_page_count(request: ReqMeta, page: int, unit: int, cached: int) -> int:
+    """Only a coordinator-selected tail can extend a load past the last full page."""
+    if request.load_spec is not None and request.load_spec.tail_key_boundaries:
+        return cdiv(cached, page)
+    return min(cached // page, len(request.block_hashes) * unit // page)
+
+
+def load_hashes(
+    request: ReqMeta, group: int, page: int, unit: int, cached: int
+) -> tuple[Sequence[BlockHash | str], int]:
+    """Select the stored key K for the page containing R, including K > R."""
+    count = load_page_count(request, page, unit, cached)
+    spec = request.load_spec
+    tail_hash_count = None
+    if spec is not None and spec.tail_key_boundaries:
+        end = dict(spec.tail_key_boundaries).get(group, 0)
+        if not 0 < cached <= end <= count * page or end % unit or end // unit > len(request.block_hashes):
+            raise ValueError(f"Invalid layerwise tail key {end} for group {group} at {cached}")
+        if end < count * page:
+            tail_hash_count = end // unit
+    return get_block_hashes(request.block_hashes, page, unit, tail_hash_count=tail_hash_count), count
+
+
+def prepare_pmu_requests(requests: list[ReqMeta], num_groups: int, unit: int) -> list[ReqMeta]:
+    """Keep live tables for loads and full pages. Only checkpoint saves need detached source IDs."""
+    result = [r for r in requests if r.save_end_token or r.load_spec is not None]
+    for req in requests:
+        if not req.can_save or not req.boundary_puts:
+            continue
+        ids: list[list[int]] = [[] for _ in range(num_groups)]
+        ends: list[list[int]] = [[] for _ in range(num_groups)]
+        for group, block, end in dict.fromkeys(req.boundary_puts):
+            if block <= 0 or end <= 0 or end % unit or end // unit > len(req.block_hashes):
+                raise ValueError(f"Invalid layerwise save source for group {group} at {end}")
+            ids[group].append(block)
+            ends[group].append(end)
+        result.append(
+            ReqMeta(
+                req.req_id,
+                session_id=req.session_id,
+                can_save=True,
+                is_last_chunk=req.is_last_chunk,
+                block_ids_by_group=ids,
+                ids_source=ids,
+                block_hashes=req.block_hashes,
+                boundary_tokens=ends,
+            )
+        )
+    return result
+
+
+def save_hashes(request: ReqMeta, group: int, page: int, unit: int) -> tuple[Sequence[BlockHash | str], int]:
+    """Return page hashes and the exclusive save end for both layerwise backends."""
+    ends = request.transfer.boundary_tokens
+    if ends is not None:
+        return [request.block_hashes[end // unit - 1] for end in ends[group]], len(ends[group])
+    return get_block_hashes(request.block_hashes, page, unit), request.save_end_token // page
 
 
 def get_partial_block_index(
@@ -206,6 +287,8 @@ class SharedBlockData:
     block_keys: list[str] | None = None
     save_keys: list[str] = field(default_factory=list)
     load_keys: list[str] = field(default_factory=list)
+    # Row in the deduplicated transfer batch -> valid tokens in the final KV page.
+    tail_rows: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass

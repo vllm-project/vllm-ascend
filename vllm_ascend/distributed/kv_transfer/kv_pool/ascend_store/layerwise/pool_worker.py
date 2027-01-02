@@ -74,7 +74,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LayerTransferTask,
     SharedBlockData,
     get_partial_block_index,
+    load_page_count,
     masked_block_runs,
+    prepare_pmu_requests,
     sliding_window_pages,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
@@ -117,6 +119,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         kv_cache_config: KVCacheConfig,
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        # Async scheduling may already have submitted another step for a bad prefix.
+        self.pmu_blocked_saves: set[str] = set()
         self.external_slot_release_waiter: Callable[[int], None] | None = None
         self._put_started_keys: set[str] = set()
         self._put_started_keys_lock = threading.Lock()
@@ -155,9 +159,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._step_load_keys: set[str] = set()
         self._scheduler_gva_read_lease: SchedulerGvaReadLease | None = None
         self._uses_scheduler_lease = False
-        # Pending scheduler read lease completions: event_id -> 1 for this worker.
-        # build_connector_worker_meta() drains these so each completion is reported once.
-        self._completed_scheduler_read_leases: dict[int, int] = {}
+        self._completed_transfers = AscendStoreKVConnectorWorkerMetadata()
         # Request ID -> cache group ID -> request block index -> private pool key.
         self._snapshot_keys: dict[str, dict[int, dict[int, str]]] = {}
         self._snapshot_batch_id: str | None = None
@@ -686,18 +688,24 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return
 
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
+        if self.enable_partial_hash_hits:
+            self.pmu_blocked_saves.difference_update(finished_req_ids)
         if self._snapshot_keys or self._block_key_snapshots:
             for req_id in finished_req_ids | meta.preempted_req_ids:
                 self._snapshot_keys.pop(req_id, None)
                 self._block_key_snapshots.pop(req_id, None)
         plane = getattr(self, "_data_plane", None)
-        if (
+        saves = [r for r in meta.requests if r.event_id is not None] if self.enable_partial_hash_hits else ()
+        has_sessions = (
             self._step_load_keys
             or self._uses_scheduler_lease
             or (isinstance(plane, GvaDataPlane) and plane.has_temporary_saves)
-        ):
-            if self.kv_recv_thread is not None:
+        )
+        if has_sessions or saves:
+            if has_sessions and self.kv_recv_thread is not None:
                 self._drain_attention_transfers(full=True)
+            elif saves:
+                self._drain_attention_transfers(drain_recv=False, full=True)
             if isinstance(plane, GvaDataPlane):
                 plane.finish_sessions(writes_complete=True)
             if self._step_load_keys:
@@ -705,19 +713,24 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 result = self.m_store.batch_remove_lease(keys)
                 if result != 0:
                     logger.error("AscendStore lease cleanup returned %s; backend TTL will reclaim leases", result)
+        # Report pinned sources only after all layer writes complete.
+        for request in saves:
+            assert request.event_id is not None
+            self._completed_transfers.completed_save_events[request.event_id] = 1
+            request.event_id = None
         if self.use_block_key_layerwise:
             self._release_layerwise_requests_terminal(finished_req_ids)
         scheduler_lease = meta.scheduler_gva_read_lease
         if scheduler_lease is not None:
-            self._completed_scheduler_read_leases[scheduler_lease.event_id] = 1
+            self._completed_transfers.completed_events[scheduler_lease.event_id] = 1
             meta.scheduler_gva_read_lease = None
         return super().get_finished(finished_req_ids, meta)
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
-        if self._completed_scheduler_read_leases:
-            completed_events = self._completed_scheduler_read_leases
-            self._completed_scheduler_read_leases = {}
-            return AscendStoreKVConnectorWorkerMetadata(completed_events)
+        meta = self._completed_transfers
+        if meta.completed_events or meta.completed_save_events:
+            self._completed_transfers = AscendStoreKVConnectorWorkerMetadata()
+            return meta
         return super().build_connector_worker_meta()
 
     def _build_lookup_keys(
@@ -747,6 +760,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         """Prepare per-step hook state when the runner binds metadata."""
         assert self.use_layerwise
         self.wait_for_previous_save()
+        if self.enable_partial_hash_hits and self.pmu_blocked_saves:
+            # A preempted request resumes with fresh blocks and may publish again.
+            self.pmu_blocked_saves.difference_update(metadata.preempted_req_ids)
+            for request in metadata.requests:
+                if request.req_id in self.pmu_blocked_saves:
+                    request.can_save = False
+
         # Record a deadline before the step allocates its write leases.
         if getattr(self, "_restore_sources_by_group", None):
             self._write_lease_deadline = time.monotonic() + LAYERWISE_READ_LEASE_TTL_MS / 1000
@@ -1146,6 +1166,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         except Exception as exc:
             logger.error("Layerwise batch_get_start failed keys=%s error=%s", keys, exc)
             self._release_failed_layerwise_get_attempts(request_ids_by_key)
+            if self.enable_partial_hash_hits:
+                for request, _, _, _ in request_key_slots:
+                    self._record_failed_request(request)
+                return
             self._record_invalid_blocks_ids([block_id for _, _, block_id, _ in request_key_slots])
             for request, _, _, slot in request_key_slots:
                 if slot is None:
@@ -1170,6 +1194,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     request_load_keys[request_identity].append(key)
                     request_seen_keys[request_identity].add(key)
                 continue
+            if self.enable_partial_hash_hits:
+                # A block ID alone cannot identify the failed group or its request.
+                self._record_failed_request(request)
+                continue
             self._record_invalid_blocks_ids([block_id])
             if slot is None:
                 request.transfer.load_last_block_key = None
@@ -1191,6 +1219,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         request_block_ranges = []
         for request in requests:
             if request.can_save is None or not request.can_save:
+                continue
+            if self.enable_partial_hash_hits and request.transfer.boundary_tokens is not None:
+                count = len(request.transfer.boundary_tokens[group_id])
+                if count:
+                    request_block_ranges.append(LayerBlockRange(request, 0, count))
                 continue
             if self.use_block_key_layerwise and self.layerwise_offload:
                 start = request.transfer.save_key_block_offset
@@ -1441,6 +1474,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         Start with the coordinator's checkpoint mask. Rotating sliding-window
         groups also save the live pages the next step will need.
         """
+        if self.enable_partial_hash_hits:
+            # Exact checkpoints have separate transfer rows. Never infer MTP state from positions.
+            if not request.save_end_token:
+                return None
+            return self.token_database.store_mask(request.save_end_token, request.num_prompt_tokens)
+
         masks: tuple[Sequence[bool] | None, ...] | None = None
         if getattr(self, "block_key_hybrid", False) and request.can_save and request.save_end_token > 0:
             if self.cache_coordinator is None or request.save_end_token % self.cache_transfer_granularity:
@@ -1548,19 +1587,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     "Reqid: %s full-hit tail recompute path, tail block will be re-stored",
                     request.req_id,
                 )
-            group_block_hashes = get_block_hashes(
-                request.block_hashes,
-                block_size,
-                self.hash_block_size,
-            )
             load_start_block = request.load_spec.vllm_cached_tokens // block_size if not reuses_buffer else 0
-            cached_full_blocks = cached_tokens // block_size
-            full_blocks = min(cached_full_blocks, len(group_block_hashes))
+            full_blocks = load_page_count(request, block_size, self.hash_block_size, cached_tokens)
             partial_block_index = None
             if self.layerwise_offload and request.load_spec.layerwise_previous_step:
                 if not reuses_buffer:
                     continue
-                full_blocks = cached_full_blocks
+                full_blocks = cached_tokens // block_size
                 partial_block_index = self._resolve_layerwise_load_partial(cached_tokens, block_size)
             partial_gva = (
                 request.transfer.partial_load_gva_per_group[group_id]
@@ -1636,8 +1669,39 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return cached_tokens // block_size
         return None
 
+    def _sync_pmu_load_failures(self, requests: list[ReqMeta]) -> set[str]:
+        """Suppress publication on every TP rank if a shard disappeared before loading."""
+        # Use scheduler order, including requests whose local lease already failed.
+        loads = [r for r in requests if r.load_spec is not None]
+        if not loads:
+            return set()
+        with self._invalid_block_ids_lock:
+            failed = self._failed_requests.intersection(r.req_id for r in loads)
+        if self.tp_size > 1:
+            flags = torch.tensor([r.req_id in failed for r in loads], dtype=torch.int32, device="cpu")
+            torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX, group=get_tp_group().cpu_group)
+            failed = {r.req_id for r, missing in zip(loads, flags.tolist(), strict=True) if missing}
+        if failed:
+            self.pmu_blocked_saves.update(failed)
+            with self._invalid_block_ids_lock:
+                self._failed_requests.update(failed)
+            self._save_disabled.set()
+            for request in loads:
+                if request.req_id in failed:
+                    assert request.load_spec is not None
+                    request.load_spec.can_load = False
+        return failed
+
     def _check_hybrid_load_errors(self) -> None:
-        # Memcache reports invalid blocks through the existing scheduler policy.
+        if self.enable_partial_hash_hits:
+            # Preparation failures have request IDs and go to Core. Unattributed
+            # block failures and errors during the copy still require an abort.
+            with self._invalid_block_ids_lock:
+                failed = bool(self._invalid_block_ids) or not self._failed_requests.issubset(self.pmu_blocked_saves)
+            if failed or (self.kv_recv_thread and self.kv_recv_thread.load_disabled.is_set()):
+                self._layer_load_aborted.set()
+                raise RuntimeError("Incomplete Layerwise PMU restore across cache groups")
+            return
         if self.use_layerwise_transfer and not self.layerwise_offload:
             return
         if self.layerwise_offload:
@@ -1860,6 +1924,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             store_masks = [self._compute_reachable_store_masks(request) for request in requests]
         for request, masks in zip(requests, store_masks, strict=True):
             request.transfer.store_masks = masks
+        if self.enable_partial_hash_hits:
+            requests = prepare_pmu_requests(requests, self.num_kv_cache_groups, self.hash_block_size)
         if prefetch_first_layer:
             assert isinstance(self._data_plane, BlockKeyDataPlane)
             group_requests = self._data_plane.prepare_sessions(
@@ -1886,7 +1952,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             for task in last_loads.values():
                 task.final_group_layer = True
         self._build_shared_load_data()
-        if self.layerwise_offload:
+        if self.layerwise_offload or self.enable_partial_hash_hits:
             self._check_hybrid_load_errors()
         if getattr(self, "_restore_sources_by_group", None):
             try:
@@ -2167,7 +2233,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self.kv_recv_thread.raise_if_failed()
             elif self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(self.current_layer)
-            if getattr(self, "layerwise_offload", False) or getattr(self, "block_key_hybrid", False):
+            if (
+                self.enable_partial_hash_hits
+                or getattr(self, "layerwise_offload", False)
+                or getattr(self, "block_key_hybrid", False)
+            ):
                 self._check_hybrid_load_errors()
         except Exception:
             if hasattr(self, "_layer_load_aborted"):
@@ -2182,6 +2252,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             raise
         if (
             self._enable_early_tail_save
+            and not self.enable_partial_hash_hits
             and self.can_put
             and self.current_layer == num_local - 1
             and self.current_layer not in self._recurrent_layers

@@ -8,11 +8,12 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorMetadata,
     KVConnectorRole,
     SupportsHMA,
     supports_hma,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector, MultiKVConnectorMetadata
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
@@ -262,6 +263,22 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         self.requires_mamba_state_copy_after_load = any(
             getattr(connector, "requires_mamba_state_copy_after_load", False) for connector in self._connectors
         )
+
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        # Pool leases are resolved at bind. Filter Mooncake V2 pushes after all
+        # children bind, before start_load_kv can enqueue KV for the decoder.
+        assert isinstance(connector_metadata, MultiKVConnectorMetadata)
+        for child in self._connectors:
+            worker = getattr(child, "connector_worker", None)
+            blocked = getattr(worker, "pmu_blocked_saves", None)
+            if not blocked:
+                continue
+            for meta in connector_metadata.metadata:
+                sends = getattr(meta, "push_send_requests", None)
+                if sends:
+                    for req_id in blocked:
+                        sends.pop(req_id, None)
 
     def update_connector_output(self, connector_output) -> None:
         # Pull must ACK the producer as soon as the receive finishes, regardless

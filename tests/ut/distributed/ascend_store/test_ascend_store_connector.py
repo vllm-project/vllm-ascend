@@ -560,11 +560,18 @@ class TestAscendStoreConnector(unittest.TestCase):
         store.restore_kv_caches.assert_called_once_with()
 
     def test_hybrid_failures_use_request_results(self):
-        for layerwise in (False, True):
-            with self.subTest(layerwise=layerwise):
+        # A shared pool can submit copies per layer while using a bulk worker.
+        for layerwise, worker_layerwise, partial_hits in (
+            (False, False, True),
+            (True, True, False),
+            (True, False, True),
+        ):
+            with self.subTest(layerwise=layerwise, worker_layerwise=worker_layerwise, partial_hits=partial_hits):
                 connector = AscendStoreConnector.__new__(AscendStoreConnector)
                 connector.use_layerwise = layerwise
-                connector.connector_worker = MagicMock(load_async=True)
+                connector.connector_worker = MagicMock(
+                    load_async=True, use_layerwise=worker_layerwise, enable_partial_hash_hits=partial_hits
+                )
                 connector.connector_worker.get_failed_requests.return_value = {"r1"}
                 connector.get_finished = MagicMock(return_value=(set(), set()))
                 with patch(

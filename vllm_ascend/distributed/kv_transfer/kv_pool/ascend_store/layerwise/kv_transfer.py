@@ -38,6 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
     ChunkedTokenDatabase,
+    segment_byte_range,
 )
 
 MEMCACHE_LAYERWISE_G2L = 1
@@ -132,6 +133,8 @@ class _LayerRevokeTask:
 
 
 class LayerBatchBuilder:
+    _pmu_page = 0
+
     def __init__(
         self,
         token_database: ChunkedTokenDatabase,
@@ -144,6 +147,11 @@ class LayerBatchBuilder:
         self.num_layers = num_layers
         self.group_id = group_id
         self.layer_byte_offset = layer_byte_offset
+        coord = getattr(token_database, "cache_coordinator", None)
+        if getattr(coord, "enable_partial_hash_hits", False) is True and group_id not in coord.mamba_group_ids:
+            # Recurrent state is always transferred as a complete snapshot.
+            self._pmu_page = token_database.get_block_size(group_id)
+            self._pmu_segments = token_database.group_cache_entry_segments.get(group_id)
         self._block_len_np = np.asarray(token_database.group_block_len[group_id], dtype=np.int64)
         self._kv_caches_base_addr_np = np.asarray(
             token_database.group_kv_caches_base_addr[group_id],
@@ -270,6 +278,35 @@ class LayerBatchBuilder:
             )
         return block_ids_np, block_gvas_np
 
+    def _tail_rows(self, span: LayerBlockRange, is_save: bool) -> dict[int, int]:
+        """Map request block indices to valid KV rows before the backend compacts them."""
+        req = span.request
+        page = self._pmu_page
+        if is_save and req.transfer.boundary_tokens is not None:
+            ends = req.transfer.boundary_tokens[self.group_id]
+            return {i: ends[i] % page for i in range(span.start_block, span.end_block) if ends[i] % page}
+        if not is_save and req.load_spec is not None and req.load_spec.tail_key_boundaries:
+            index, rows = divmod(req.load_spec.kvpool_cached_tokens, page)
+            if rows and span.start_block <= index < span.end_block:
+                return {index: rows}
+        return {}
+
+    def _tail_sizes(self, shared: SharedBlockData, layer: int) -> dict[int, list[int]]:
+        """Clip the KV payload in place in the wire layout, retaining all component offsets."""
+        page = self._pmu_page
+        segments = self._pmu_segments
+        start, stop = self._layer_cache_entry_offsets_np[layer : layer + 2]
+        by_length = {}
+        for tokens in set(shared.tail_rows.values()):
+            sizes = []
+            for entry in range(start, stop):
+                segment = segments[entry] if segments else (0, 1)
+                overlap = segment_byte_range(page, segment, int(self._block_len_np[entry]), 0, tokens, exact=True)
+                # Keep empty segments in the wire layout so later offsets stay unchanged.
+                sizes.append(overlap[1] if overlap else 0)
+            by_length[tokens] = sizes
+        return {row: by_length[tokens] for row, tokens in shared.tail_rows.items()}
+
     def build_shared(self, task: LayerTransferTask, is_save: bool = True) -> SharedBlockData | None:
         """Pre-compute shared block data that is identical across all layers."""
         if not task.block_ranges:
@@ -284,7 +321,8 @@ class LayerBatchBuilder:
             if block_range.partial_block_index is not None:
                 total += 1
 
-        block_ids_arr, block_gvas_arr = self._ensure_buf(total)
+        raw_ids, raw_gvas = self._ensure_buf(total)
+        tail_rows: dict[int, int] = {}
         req_ids: list[str] = []
         is_last_chunks: list[bool | None] = []
         all_save_keys: list[str] = []
@@ -316,8 +354,11 @@ class LayerBatchBuilder:
                         f"with offset {gva_block_offset}"
                     )
                 end = offset + num_blocks
-                block_ids_arr[offset:end] = block_ids_np[block_range.start_block : block_range.end_block]
-                block_gvas_arr[offset:end] = block_gvas_np[gva_start:gva_end]
+                raw_ids[offset:end] = block_ids_np[block_range.start_block : block_range.end_block]
+                raw_gvas[offset:end] = block_gvas_np[gva_start:gva_end]
+                if self._pmu_page:
+                    for index, tokens in self._tail_rows(block_range, is_save).items():
+                        tail_rows[offset + index - block_range.start_block] = tokens
                 offset = end
 
             if block_range.partial_block_index is not None:
@@ -332,12 +373,12 @@ class LayerBatchBuilder:
                 if partial_block_gva is None:
                     partial_block_gva = request.last_block_gva
                 assert partial_block_gva is not None
-                block_ids_arr[offset] = block_ids_np[block_range.partial_block_index]
-                block_gvas_arr[offset] = partial_block_gva
+                raw_ids[offset] = block_ids_np[block_range.partial_block_index]
+                raw_gvas[offset] = partial_block_gva
                 offset += 1
 
-        block_ids_slice = block_ids_arr[:offset]
-        block_gvas_slice = block_gvas_arr[:offset]
+        block_ids_slice = raw_ids[:offset]
+        block_gvas_slice = raw_gvas[:offset]
         valid_mask = block_gvas_slice > 0
         if not np.all(valid_mask):
             # Zero GVAs are the designed sentinel for blocks that are not
@@ -353,6 +394,14 @@ class LayerBatchBuilder:
             block_gvas_slice = block_gvas_slice[valid_mask]
 
         block_ids_arr, block_gvas_arr = self._dedupe_transfer_blocks(block_ids_slice, block_gvas_slice)
+        if tail_rows and len(block_ids_arr) != offset:
+            # Only filtering or deduplication can change GVA row positions.
+            tails = {(raw_ids[i], raw_gvas[i]): tokens for i, tokens in tail_rows.items()}
+            tail_rows = {
+                row: tails[pair]
+                for row, pair in enumerate(zip(block_ids_arr, block_gvas_arr, strict=True))
+                if pair in tails
+            }
 
         logger.debug(
             "[KVPOOL] build_shared req_ids=%s block_gvas_arr=%s block_ids_arr=%s",
@@ -367,6 +416,7 @@ class LayerBatchBuilder:
             is_last_chunks=is_last_chunks,
             save_keys=all_save_keys,
             load_keys=all_load_keys,
+            tail_rows=tail_rows,
         )
 
     @staticmethod
@@ -406,6 +456,7 @@ class LayerBatchBuilder:
         is_last_chunks: list[bool | None] = []
         all_load_keys: list[str] = []
         seen_save_keys: set[str] = set()
+        tail_rows: dict[int, int] = {}
 
         for block_range in task.block_ranges:
             request = block_range.request
@@ -433,14 +484,14 @@ class LayerBatchBuilder:
                     f"{block_range.end_block}) with offset {key_block_offset}"
                 )
 
-            for block_id, key in zip(
-                request_block_ids[block_range.start_block : block_range.end_block],
-                request_keys[key_start:key_end],
-                strict=True,
-            ):
+            tails = self._tail_rows(block_range, is_save) if self._pmu_page else None
+            for index in range(block_range.start_block, block_range.end_block):
+                key = request_keys[index - key_block_offset]
                 if key is None or (is_save and key in seen_save_keys):
                     continue
-                block_ids.append(block_id)
+                if tails and index in tails:
+                    tail_rows[len(block_ids)] = tails[index]
+                block_ids.append(request_block_ids[index])
                 block_keys.append(key)
                 if is_save:
                     seen_save_keys.add(key)
@@ -462,6 +513,7 @@ class LayerBatchBuilder:
             req_ids=req_ids,
             is_last_chunks=is_last_chunks,
             load_keys=all_load_keys,
+            tail_rows=tail_rows,
         )
 
     def build_addrs(
@@ -470,6 +522,7 @@ class LayerBatchBuilder:
         layer_id: int,
     ) -> LayerBatchReqMeta | LayerRangeReqMeta:
         """Compute per-layer addresses from pre-computed shared block data."""
+        tails = self._tail_sizes(shared, layer_id) if shared.tail_rows else {}
         if shared.block_keys is not None:
             base_offset = int(self._layer_cache_entry_offsets_np[layer_id])
             end_offset = int(self._layer_cache_entry_offsets_np[layer_id + 1])
@@ -485,6 +538,9 @@ class LayerBatchBuilder:
             # Build the whole layer's address table in one NumPy operation.
             # A prefix read may carry hundreds of block IDs in this hot path.
             all_buffers = (layer_base_addrs + shared.block_ids_arr[:, None] * layer_block_stride).tolist()
+            all_sizes = [sizes] * len(all_buffers)
+            for row, clipped in tails.items():
+                all_sizes[row] = clipped
             return LayerRangeReqMeta(
                 req_ids=shared.req_ids,
                 layer_id=layer_id,
@@ -493,7 +549,7 @@ class LayerBatchBuilder:
                 all_buffers=all_buffers,
                 # A layer has one read-only range layout. Only buffer addresses
                 # vary across blocks. Keep the row order aligned with the keys.
-                all_sizes=[sizes] * len(all_buffers),
+                all_sizes=all_sizes,
                 all_offsets=[offsets] * len(all_buffers),
                 load_keys=shared.load_keys,
             )
@@ -507,6 +563,13 @@ class LayerBatchBuilder:
             shared.temporary_entry_offset,
             shared.temporary_block_mask,
         )
+        if tails:
+            size_array = size_array.copy()
+            by_row = size_array.reshape(len(shared.block_ids_arr), -1)
+            for row, clipped in tails.items():
+                by_row[row] = clipped
+            active = size_array > 0
+            addr_array, size_array, gvas_array = addr_array[active], size_array[active], gvas_array[active]
 
         return LayerBatchReqMeta(
             req_ids=shared.req_ids,

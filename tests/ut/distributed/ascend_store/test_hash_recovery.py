@@ -3,19 +3,42 @@
 
 import ctypes
 import importlib
+import threading
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
+import numpy as np
 import pytest
 import torch
+from vllm.config import KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKVConnectorMetadata
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
+from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import LayerBatchBuilder
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    LAYERWISE_REUSE_BACKING_BYTES,
+    apply_layerwise_kv_cache_plan,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    LayerBlockRange,
+    LayerTransferTask,
+    load_hashes,
+    prepare_pmu_requests,
+    save_hashes,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import BlockKeyDataPlane
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import GvaDataPlane
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
@@ -27,15 +50,513 @@ else:
     CORE = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store"
 
 
-def groups():
+def groups(attention_block_size=16):
     return [
         KVCacheGroupSpec(
-            ["attention"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+            ["attention"],
+            FullAttentionSpec(block_size=attention_block_size, num_kv_heads=1, head_size=1, dtype=torch.float32),
         ),
         KVCacheGroupSpec(
             ["mamba"], LegacyMambaSpec(block_size=16, shapes=((2,),), dtypes=(torch.float32,), mamba_cache_mode="align")
         ),
     ]
+
+
+@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
+@pytest.mark.parametrize(
+    "unit,attention_page,apc,method,dtype,pp,reuse,enabled",
+    [
+        (4, 16, True, None, "auto", 1, False, True),
+        (4, 16, True, "mtp", "bfloat16", 1, False, True),
+        (4, 16, True, None, "float16", 1, False, True),
+        (None, 4, True, None, "auto", 1, False, True),  # Core derives a four-token hash from the two page sizes.
+        (None, 16, True, None, "auto", 1, False, False),
+        (4, 16, False, None, "auto", 1, False, False),
+        (4, 16, True, "dspark", "auto", 1, False, False),
+        (4, 16, True, None, "fp8", 1, False, False),
+        (4, 16, True, None, "auto", 4, False, False),
+        (4, 16, True, None, "auto", 1, True, False),
+    ],
+)
+def test_layerwise_pmu_capability(backend, unit, attention_page, apc, method, dtype, pp, reuse, enabled):
+    engine = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=apc, prefix_match_unit=unit, cache_dtype=dtype),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=pp, prefill_context_parallel_size=1, decode_context_parallel_size=1
+        ),
+        kv_transfer_config=SimpleNamespace(kv_connector_extra_config={"backend": backend}),
+        speculative_config=SimpleNamespace(method=method, num_speculative_tokens=3) if method else None,
+        additional_config={},
+    )
+    config = make_resolved_cache_config(
+        engine, SimpleNamespace(kv_cache_groups=groups(attention_page), prefix_cache_retention_interval=None)
+    )
+    for cls in (LayerwiseKVPoolScheduler, LayerwiseKVPoolWorker):
+        policy = object.__new__(cls)
+        policy.vllm_config = engine
+        policy.use_layerwise = True
+        policy.num_hash_lookahead_tokens = 1 if method else 0
+        if reuse:
+            if cls is LayerwiseKVPoolScheduler:
+                config.kv_transfer_config = SimpleNamespace(
+                    kv_connector_extra_config={LAYERWISE_REUSE_BACKING_BYTES: 2048}
+                )
+            else:
+                layout = SimpleNamespace(kv_cache_tensors=[], has_layer_reuse=True)
+                config = apply_layerwise_kv_cache_plan(config, KVTransferConfig(), layout)
+        policy._init_cache_blocks(config, 16, 1, hisparse=False)
+        assert policy.enable_partial_hash_hits is enabled
+
+
+@pytest.mark.parametrize("cached, key_end", [(28, 32), (32, 32), (28, 28), (20, 24)])
+def test_layerwise_load_keeps_hashes_lazy(cached, key_end):
+    hashes = MagicMock()
+    hashes.__len__.return_value = 8
+    hashes.__getitem__.side_effect = list(range(8)).__getitem__
+    request = SimpleNamespace(
+        block_hashes=hashes, load_spec=metadata.LoadSpec(16, cached, True, tail_key_boundaries=((0, key_end),))
+    )
+    values, count = load_hashes(request, 0, 16, 4, cached)
+    assert len(values) == count == 2
+    hashes.__getitem__.assert_not_called()
+    assert values[-1] == key_end // 4 - 1
+    hashes.__getitem__.assert_called_once_with(key_end // 4 - 1)
+    assert values[:] == [3, key_end // 4 - 1]
+
+
+@pytest.mark.parametrize("block_key", [False, True])
+@pytest.mark.parametrize("last_id", [9, 0, -1, None])
+def test_layerwise_pmu_load_beyond_short_mask(block_key, last_id):
+    # Page 0 is local and page 1 is masked. The tail beyond the mask still needs a GET.
+    ids = [[1, 0] if last_id is None else [1, 0, last_id]]
+    request = metadata.ReqMeta(
+        "short-mask",
+        block_ids_by_group=ids,
+        ids_source=ids,
+        block_hashes=[BlockHash(bytes([i])) for i in range(10)],
+        load_spec=metadata.LoadSpec(16, 36, True, tail_key_boundaries=((0, 40),)),
+    )
+    worker = Mock(
+        kv_role="kv_producer",
+        backend_name="mooncake" if block_key else "memcache",
+        num_kv_cache_groups=1,
+        cacheable_group_ids=[0],
+        grouped_block_size=[16],
+        hash_block_size=4,
+        group_num_layers={0: 1},
+        use_eagle=False,
+        enable_partial_hash_hits=True,
+        layerwise_offload=False,
+        block_key_hybrid=True,
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(architectures=[])),
+    )
+    worker._compute_reachable_load_masks.return_value = ([True, False],)
+    worker._make_layerwise_full_key.side_effect = lambda group, value: value
+
+    def plan():
+        if block_key:
+            BlockKeyDataPlane(worker)._prepare_group_sessions([request])
+            return [key for _, key, _, _ in worker._open_layerwise_get_sessions.call_args.args[0]]
+        groups, _ = GvaDataPlane(worker)._plan_load_gvas_for_request(request)
+        return groups[0].keys
+
+    if last_id == 9:
+        assert plan() == ["09"]
+    else:
+        with pytest.raises(RuntimeError, match="allocated destination"):
+            plan()
+
+
+@pytest.mark.parametrize("block_key", [False, True])
+def test_layerwise_tail_lookup_restores_shorter_exact_state(block_key):
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler.layerwise_offload = False
+    scheduler.enable_partial_hash_hits = True
+    scheduler.use_block_key_layerwise = block_key
+    scheduler.use_layerwise_transfer = not block_key
+    scheduler.kv_role = "kv_both"
+    scheduler.hash_block_size = 4
+    scheduler.grouped_block_size = [16, 16]
+    scheduler.cache_coordinator = coordinator.AscendStoreCoordinator(
+        groups(), 16, 4, [16, 16], ["default"] * 2, enable_partial_hash_hits=True, num_hash_lookahead_tokens=1
+    )
+    hashes = [BlockHash(bytes([i]) * 8) for i in range(1, 4)]
+    request = SimpleNamespace(prompt_token_ids=list(range(13)), block_hashes=hashes)
+    scheduler._make_layerwise_hit_check_keys = lambda group, value: [(group, value, rank) for rank in range(2)]
+    keys = [value.hex() for value in hashes]
+    present = {(group, keys[i], rank) for group, i in [(0, 2), (1, 1)] for rank in range(2)}
+    scheduler.store_scheduler = SimpleNamespace(exists=lambda values: [int(key in present) for key in values])
+    result = scheduler._lookup_external_hit_tokens(request, 0)
+    assert result.hit_length == 8
+    assert result.tail_key_boundaries == ((0, 12), (1, 8))
+    request.load_spec = metadata.LoadSpec(0, 8, True, tail_key_boundaries=result.tail_key_boundaries)
+    for group, expected in enumerate((hashes[2], hashes[1])):
+        values, count = load_hashes(request, group, 16, 4, 8)
+        assert count == 1 and list(values) == [expected]
+    with pytest.raises(ValueError, match="Invalid layerwise tail key"):
+        load_hashes(SimpleNamespace(block_hashes=hashes[:2], load_spec=request.load_spec), 0, 16, 4, 8)
+    present.remove((1, keys[1], 1))
+    assert scheduler._lookup_external_hit_tokens(request, 0).hit_length == 0
+
+
+@pytest.mark.parametrize("state", ["cold", "warm", "shorter", "missing_rank", "local", "retained"])
+def test_layerwise_lookup_probes_only_needed_keys(state):
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler.enable_partial_hash_hits = True
+    scheduler.layerwise_offload = False
+    scheduler.kv_role = "kv_producer"
+    scheduler.hash_block_size = 4
+    scheduler.cache_coordinator = coordinator.AscendStoreCoordinator(
+        groups(), 16, 4, [16, 16], ["default"] * 2, enable_partial_hash_hits=True, num_hash_lookahead_tokens=2
+    )
+    # 71 tokens leave a reusable boundary at 68. The local prefix covers the first page.
+    hashes = [BlockHash(bytes([end])) for end in range(4, 73, 4)]
+    request = SimpleNamespace(prompt_token_ids=list(range(71)), block_hashes=hashes)
+    scheduler._make_layerwise_hit_check_keys = lambda g, h: [(g, int(h, 16), rank) for rank in range(2)]
+    available = {(0, 32), (0, 44), (1, 40)}
+    if state in ("warm", "missing_rank"):
+        available.update([(0, 48), (0, 64), (0, 68), (1, 68)])
+    if state == "retained":
+        request.kv_transfer_params = {"do_remote_decode": True, "retained_window_start": 44}
+    if state == "cold":
+        available.clear()
+    batches = []
+
+    def exists(keys):
+        batches.append(keys)
+        return [
+            int((g, end) in available and not (state == "missing_rank" and (g, end, r) == (1, 68, 1)))
+            for g, end, r in keys
+        ]
+
+    scheduler.store_scheduler = SimpleNamespace(exists=exists)
+    local = 68 if state == "local" else 16
+    result = scheduler._lookup_external_hit_tokens(request, local)
+    if state == "local":
+        assert result.hit_length == local and not batches
+        return
+    queried = [key for batch in batches for key in batch]
+    assert len(queried) == len(set(queried))
+    assert all(local < end <= 68 for _, end, _ in queried)
+    if state == "retained":
+        assert result.hit_length == 40
+        assert all(end <= 44 for _, end, _ in queried)
+        assert scheduler._lookup_external_hit_tokens(request, 44) is None
+    elif state in ("cold", "warm"):
+        assert result.hit_length == (68 if state == "warm" else local)
+        assert len(batches) == 1
+        assert len(queried) == 16  # Eight candidates across two ranks.
+    else:
+        assert result.hit_length == 40
+        assert result.tail_key_boundaries == ((0, 44), (1, 40))
+        assert len(batches) == 2
+        if state == "shorter":
+            # A missing page at 48 rules out later checkpoints.
+            assert all(end <= 48 for _, end, _ in batches[1])
+
+
+def test_pmu_scheduler_lease_resolves_addresses_after_pinning():
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler.use_layerwise = scheduler.enable_partial_hash_hits = True
+    scheduler._scheduler_read_leases = {}
+    scheduler._read_lease_ids = iter([42])
+    scheduler._read_lease_worker_count = 1
+    scheduler._scheduler_read_keys = Mock(return_value=["live", "gone", "empty"])
+    store = scheduler.store_scheduler = Mock()
+    store.batch_add_lease.return_value = [0, -3102, 0]
+    store.batch_get_key_info.return_value = [SimpleNamespace(size=lambda: 64, gva_list=lambda: [202]), None]
+    lease = scheduler._prepare_scheduler_read_lease(metadata.AscendConnectorMetadata(set()))
+    assert lease.key_gva_map == {"live": 202}
+    store.batch_get_key_info.assert_called_once_with(["live", "empty"])
+    store.batch_remove_lease.assert_called_once_with(["empty"])
+    assert scheduler._scheduler_read_leases[42][0] == ["live"]
+
+
+@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
+@pytest.mark.parametrize("failure", ["missing", "remote", "exception"])
+def test_pmu_key_lost_after_lookup(backend, failure):
+    worker = object.__new__(LayerwiseKVPoolWorker)
+    worker.use_layerwise = worker.enable_partial_hash_hits = True
+    worker.load_async = False
+    worker.use_layerwise_transfer = True
+    worker.layerwise_offload = worker.use_eagle = False
+    worker.tp_size = 2 if failure == "remote" else 1
+    worker.num_kv_cache_groups = 2
+    worker.grouped_block_size = [16, 16]
+    worker.hash_block_size = 4
+    worker.cacheable_group_ids = [0, 1]
+    worker.kv_role = "kv_producer"
+    worker.backend_name = backend
+    worker.m_store = Mock()
+    worker._invalid_block_ids_lock = threading.Lock()
+    worker._invalid_block_ids = set()
+    worker._failed_requests = set()
+    worker.pmu_blocked_saves = set()
+    worker._release_layerwise_requests_for_retry = Mock()
+    worker._save_disabled = threading.Event()
+    worker._layer_load_aborted = threading.Event()
+    worker.kv_recv_thread = worker.kv_send_thread = None
+    worker._make_layerwise_full_key = lambda group, value: f"{group}-{value}"
+    worker._step_load_keys = set()
+    worker._uses_scheduler_lease = False
+    worker._scheduler_gva_read_lease = None
+    worker.block_key_hybrid = True
+    worker.group_num_layers = {0: 1, 1: 1}
+    worker._compute_reachable_load_masks = Mock(return_value=None)
+    worker._layerwise_session_tracker = Mock()
+    worker._release_failed_layerwise_get_attempts = Mock()
+    worker._put_started_keys_lock = threading.Lock()
+    worker._put_started_keys = {"prior"}
+    worker._queue_layerwise_revoke_keys = Mock()
+    worker._is_layerwise_save_owner = Mock(return_value=True)
+    worker._filter_pool_existing_keys = lambda keys: keys
+    worker._start_layerwise_put_keys = Mock(return_value=[0])
+    worker.group_block_len = {0: [64], 1: [64]}
+    worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(architectures=[]))
+    requests = [
+        metadata.ReqMeta(
+            name,
+            can_save=True,
+            block_ids_by_group=[[i], [i]],
+            ids_source=[[i], [i]],
+            block_hashes=[BlockHash(bytes([i])), BlockHash(bytes([i + 10]))],
+            load_spec=metadata.LoadSpec(0, 4, True, tail_key_boundaries=((0, 4), (1, 4))),
+        )
+        for i, name in enumerate(("lost", "ok"), 1)
+    ]
+
+    def statuses(keys, *args):
+        return [-3102 if key == "1-01" and failure == "missing" else 0 for key in keys]
+
+    worker.m_store.batch_get_start.side_effect = RuntimeError("GET failed") if failure == "exception" else statuses
+    if backend == "memcache":
+        # Never reuse the expired address, including when a fresh lease succeeds.
+        worker._scheduler_gva_read_lease = metadata.SchedulerGvaReadLease(1, {"1-01": 404, "1-02": 405}, 0)
+        if failure == "exception":
+            worker.m_store.batch_get_key_info.side_effect = RuntimeError("lookup failed")
+    worker.m_store.batch_add_lease.side_effect = statuses
+    if failure != "exception":
+        worker.m_store.batch_get_key_info.side_effect = lambda keys: [
+            None if status else SimpleNamespace(size=lambda: 64, gva_list=lambda: [123]) for status in statuses(keys)
+        ]
+    plane = GvaDataPlane(worker) if backend == "memcache" else BlockKeyDataPlane(worker)
+    # A detached checkpoint starts its PUT before Mooncake discovers the missing GET.
+    requests[0].boundary_puts = [metadata.BoundaryPut(1, 42, 8)]
+    requests = prepare_pmu_requests(requests, 2, 4)
+
+    def remote_miss(flags, **kwargs):
+        flags[0] = 1
+
+    with (
+        patch.object(torch.distributed, "all_reduce", side_effect=remote_miss) as reduce,
+        patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.get_tp_group"),
+    ):
+        views = plane.prepare_sessions(requests)
+        assert reduce.call_count == (failure == "remote")
+    worker._check_hybrid_load_errors()
+    connector = object.__new__(AscendStoreConnector)
+    connector.connector_worker = worker
+    connector.use_layerwise = True
+    connector.get_finished = Mock(return_value=(set(), set()))
+    result = connector.get_transfer_results(set())
+    expected = {"lost", "ok"} if failure == "exception" else {"lost"}
+    assert result.failed_sync_recving == expected
+    assert not requests[0].load_spec.can_load
+    if failure != "exception":
+        assert requests[1].load_spec.can_load
+        if backend == "memcache":
+            assert requests[1].transfer.load_block_gvas_by_group_np[1].tolist() == [123]
+            assert not worker._uses_scheduler_lease
+        else:
+            assert all(
+                not group[0].transfer.load_block_keys and group[1].transfer.load_block_keys for group in views.values()
+            )
+    assert not result.failed_recving and not connector.get_block_ids_with_load_errors()
+    assert not connector.get_transfer_results(set()).failed_sync_recving
+    if backend == "mooncake":
+        worker._queue_layerwise_revoke_keys.assert_called_once_with(["1-0b"])
+        worker._release_layerwise_requests_for_retry.assert_called_once_with(expected)
+    else:
+        assert not any(r.can_save for r in requests)
+    assert all(not r.can_save for group in views.values() for r in group)
+    assert worker._save_disabled.is_set()
+    assert worker.pmu_blocked_saves == expected
+
+
+@pytest.mark.parametrize("pool_first", [True, False])
+def test_pmu_failure_blocks_pd_send_until_preemption(pool_first):
+    multi = object.__new__(AscendMultiConnector)
+    multi._range_load = False
+    pool, push = Mock(), Mock()
+    worker = pool.connector_worker = object.__new__(LayerwiseKVPoolWorker)
+    worker.use_layerwise = worker.enable_partial_hash_hits = True
+    worker.use_block_key_layerwise = worker.use_kvpp = worker.layerwise_offload = False
+    worker.wait_for_previous_save = Mock()
+    worker._compute_reachable_store_masks = Mock(return_value=None)
+    worker._save_disabled = threading.Event()
+    worker.kv_recv_thread = None
+    worker.pmu_blocked_saves = set()
+    pool.bind_connector_metadata.side_effect = worker.prepare_layerwise_step
+    push.connector_worker = None
+    multi._connectors = [pool, push] if pool_first else [push, pool]
+    for step in ("missing", "inflight", "retry"):
+        worker.process_layer_data = Mock(
+            side_effect=((lambda *args, **kwargs: worker.pmu_blocked_saves.add("lost")) if step == "missing" else None)
+        )
+        store = metadata.AscendConnectorMetadata({"lost"} if step == "retry" else set())
+        store.add_request(metadata.ReqMeta("lost", can_save=True))
+        pd = SimpleNamespace(push_send_requests={"lost": 1, "ok": 2})
+        multi.bind_connector_metadata(MultiKVConnectorMetadata((store, pd) if pool_first else (pd, store)))
+        assert store.requests[0].can_save == (step != "inflight")
+        assert pd.push_send_requests == ({"ok": 2} if step != "retry" else {"lost": 1, "ok": 2})
+
+
+def test_layerwise_boundary_sources_preserve_live_table_and_hashes():
+    hashes = [BlockHash(bytes([i])) for i in range(8)]
+    req = metadata.ReqMeta(
+        "mixed",
+        can_save=True,
+        save_end_token=16,
+        block_ids_by_group=[[10, 13], [0, 20]],
+        block_hashes=hashes,
+        load_spec=metadata.LoadSpec(0, 16, True),
+        boundary_puts=[
+            metadata.BoundaryPut(0, 13, 24),
+            metadata.BoundaryPut(1, 25, 24),
+            metadata.BoundaryPut(1, 25, 24),
+            metadata.BoundaryPut(1, 26, 32),
+        ],
+    )
+    live, save = prepare_pmu_requests([req], 2, 4)
+    assert live is req and live.block_ids_by_group == [[10, 13], [0, 20]]
+    assert save.load_spec is None and save.block_ids_by_group == [[13], [25, 26]]
+    assert save.block_hashes is hashes
+    assert save_hashes(save, 0, 16, 4) == ([hashes[5]], 1)
+    assert save_hashes(save, 1, 32, 4) == ([hashes[5], hashes[7]], 2)
+
+
+@pytest.mark.parametrize("block_key", [False, True])
+@pytest.mark.parametrize("is_save", [True, False])
+def test_layerwise_pmu_transfer_bounds_and_exact_sources(block_key, is_save):
+    hashes = [BlockHash(bytes([i])) for i in range(1, 4)]
+    request = metadata.ReqMeta(
+        "tail",
+        block_hashes=hashes,
+        block_ids_by_group=[[2], [3]],
+        ids_source=[[2], [3]],
+        boundary_puts=[metadata.BoundaryPut(0, 2, 12), metadata.BoundaryPut(1, 9, 8)],
+    )
+    if is_save:
+        request.can_save = True
+        (request,) = prepare_pmu_requests([request], 2, 4)
+    else:
+        request.load_spec = metadata.LoadSpec(0, 8, True, tail_key_boundaries=((0, 12), (1, 8)))
+    transfer = request.transfer
+    transfer.load_block_keys = transfer.save_block_keys = ["key"]
+    transfer.block_gvas_by_group_np = transfer.load_block_gvas_by_group_np = [np.array([100]), np.array([200])]
+    db = metadata.ChunkedTokenDatabase([], [16, 16], None, hash_block_size=4)
+    db.cache_coordinator = SimpleNamespace(
+        enable_partial_hash_hits=True, mamba_group_ids={1}, group_effective_block_sizes=[16, 16]
+    )
+    db.set_group_buffers({0: [1000, 2000], 1: [3000]}, {0: [64, 32], 1: [128]})
+    for group in range(2):
+        builder = LayerBatchBuilder(db, 128, 1, group)
+        task = LayerTransferTask(0, [LayerBlockRange(request, 0, 1)], group_id=group, use_key_major_ranges=block_key)
+        plan = builder.build(task, is_save=is_save)
+        sizes = plan.all_sizes[0] if block_key else plan.size_array.tolist()
+        addresses = plan.all_buffers[0] if block_key else plan.addr_array.tolist()
+        if group == 0:
+            assert sizes == ([48, 24] if is_save else [32, 16])
+            assert addresses == [1128, 2064]
+            assert (plan.all_offsets[0] if block_key else plan.gvas_array.tolist()) == (
+                [0, 64] if block_key else [100, 164]
+            )
+        else:
+            assert sizes == [128]
+            assert addresses == [3000 + (9 if is_save else 3) * 128]
+
+
+@pytest.mark.parametrize("block_key", [False, True])
+def test_layerwise_tail_rows_follow_filtered_transfer_offsets(block_key):
+    request = metadata.ReqMeta(
+        "offset",
+        ids_source=[[1, 2, 3, 4]],
+        block_ids_by_group=[[1, 2, 3, 4]],
+        load_spec=metadata.LoadSpec(16, 56, True, tail_key_boundaries=((0, 64),)),
+    )
+    request.transfer.load_key_block_offset = request.transfer.load_gva_block_offset = 1
+    request.transfer.load_block_keys = [None, "full", "tail"]
+    request.transfer.load_block_gvas_by_group_np = [np.array([0, 200, 300])]
+    db = metadata.ChunkedTokenDatabase([], [16], None, hash_block_size=4)
+    db.cache_coordinator = SimpleNamespace(
+        enable_partial_hash_hits=True, mamba_group_ids=set(), group_effective_block_sizes=[16]
+    )
+    db.set_group_buffers({0: [1000]}, {0: [64]})
+    builder = LayerBatchBuilder(db, 64, 1)
+    ranges = [LayerBlockRange(request, 1, 4)]
+    if not block_key:
+        ranges.append(LayerBlockRange(request, 3, 4))
+    task = LayerTransferTask(0, ranges, group_id=0, use_key_major_ranges=block_key)
+    shared = builder.build_shared(task, is_save=False)
+    assert shared.block_ids_arr.tolist() == [3, 4]
+    assert shared.tail_rows == {1: 8}
+
+
+@pytest.mark.parametrize("block_key", [False, True])
+@pytest.mark.parametrize("tokens", [4, 12])
+def test_layerwise_hnd_tail_preserves_kernel_gaps(block_key, tokens):
+    worker = object.__new__(LayerwiseKVPoolWorker)
+    worker.enable_partial_hash_hits = worker.use_layerwise = True
+    worker.kv_cache_config = SimpleNamespace(kv_cache_layout="LBHNC")
+    worker.group_uses_align_state = [False]
+    worker.cacheable_group_ids = [0]
+    worker.grouped_block_size = [16]
+    worker.num_blocks = 4
+    worker._get_host_num_blocks = lambda _: None
+    worker._extract_physical_layer_index = lambda _: 0
+    worker._global_to_local_layer = {}
+    for attr in (
+        "group_kv_caches_base_addr",
+        "group_block_len",
+        "group_block_stride",
+        "group_layer_cache_entry_offsets",
+        "group_cache_entry_segments",
+        "group_num_layers",
+    ):
+        setattr(worker, attr, {})
+    # Two 8-token kernel pages with two heads, plus four bytes of padding per page.
+    cache = torch.empty_strided((8, 2, 8, 1), (20, 8, 1, 1), dtype=torch.uint8)
+    worker.kv_caches = {"attn": (cache,)}
+    worker._infer_cache_group_metadata(0, ["attn"])
+    db = metadata.ChunkedTokenDatabase([], [16], None, hash_block_size=4)
+    db.cache_coordinator = SimpleNamespace(enable_partial_hash_hits=True, mamba_group_ids=set())
+    db.set_group_buffers(
+        worker.group_kv_caches_base_addr,
+        worker.group_block_len,
+        worker.group_block_stride,
+        group_cache_entry_segments=worker.group_cache_entry_segments,
+    )
+    req = metadata.ReqMeta(
+        "tail",
+        can_save=True,
+        block_hashes=[bytes([i]) for i in range(3)],
+        boundary_puts=[metadata.BoundaryPut(0, 2, tokens)],
+    )
+    (view,) = prepare_pmu_requests([req], 1, 4)
+    view.transfer.save_block_keys = ["key"]
+    view.transfer.block_gvas_by_group_np = [np.array([100])]
+    task = LayerTransferTask(0, [LayerBlockRange(view, 0, 1)], group_id=0, use_key_major_ranges=block_key)
+    plan = LayerBatchBuilder(db, 32, 1, 0).build(task, is_save=True)
+    sizes = [4, 4] if tokens == 4 else [8, 8, 4, 4]
+    offsets = [80, 88, 100, 108]
+    if block_key:
+        assert plan.all_sizes[0] == (sizes + [0, 0] if tokens == 4 else sizes)
+        assert [a - cache.data_ptr() for a in plan.all_buffers[0]] == offsets
+    else:
+        addresses, bulk_sizes, _ = db.prepare_value(0, tokens, [2])
+        assert plan.size_array.tolist() == bulk_sizes == sizes
+        assert plan.addr_array.tolist() == addresses
+        assert [a - cache.data_ptr() for a in addresses] == offsets[: len(sizes)]
 
 
 @pytest.mark.parametrize("eagle", [False, True])
@@ -581,3 +1102,122 @@ def test_boundary_put_keeps_session_affinity():
     assert send._store_boundary_puts(req) is True
     _, _, _, session_ids = send.m_store.put.call_args.args
     assert session_ids == ["conversation-A", "conversation-A"]
+
+
+@pytest.mark.parametrize("core_entries", [[], [(1, 7, 32)]])
+def test_layerwise_aligned_chunk_only_saves_core_checkpoints(finishing_tail, core_entries):
+    base, request = finishing_tail
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler.__dict__.update(vars(base))
+    scheduler._unfinished_requests = {"tail": (request, None)}
+    scheduler.hash_block_size = 4
+    req = metadata.ReqMeta(
+        "tail",
+        token_len_chunk=32,
+        completed_token_len=32,
+        can_save=True,
+        num_prompt_tokens=49,
+        block_hashes=request.block_hashes,
+    )
+    meta = metadata.AscendConnectorMetadata(preempted_req_ids=set())
+    meta.add_request(req)
+    output = SimpleNamespace(
+        kv_connector_block_state=SimpleNamespace(get_block_ids=lambda _: ([1, 2], [0, 5, 9])),
+        scheduled_spec_decode_tokens={},
+    )
+    scheduler._handle_boundary_state_offloads({"tail": core_entries}, meta)
+    scheduler._apply_current_save_block_ids(meta, output)
+    scheduler.retain_blocks_for_save(req)
+    # The live state in block 5 must never substitute for a missing checkpoint.
+    assert req.block_ids_by_group[1] == [0, 5, 9]
+    assert (req.boundary_puts or []) == core_entries
+    if core_entries:
+        scheduler._block_pool.touch.assert_called_once_with([7])
+    else:
+        scheduler._block_pool.touch.assert_not_called()
+
+
+def test_layerwise_accepts_core_checkpoint_inside_a_page(finishing_tail):
+    base, request = finishing_tail
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler.__dict__.update(vars(base))
+    scheduler._request_trackers["tail"] = SimpleNamespace(token_len=36, num_prompt_tokens=49, prefill_end_tokens=49)
+    request.block_hashes = request.block_hashes[:11]
+    scheduler._unfinished_requests = {"tail": (request, None)}
+    meta = metadata.AscendConnectorMetadata(preempted_req_ids=set())
+
+    # Token 36 is inside a 16-token page and precedes the reusable prompt tail at 44.
+    entries = [
+        (1, 51, 36),
+        (0, 3, 36),  # Non-Mamba group
+        (1, 0, 36),  # Null block
+        (1, -1, 36),  # Invalid source
+        (1, 52, 0),  # Empty prefix
+        (1, 53, 35),  # Unaligned
+        (1, 54, 48),  # Missing hash
+    ]
+    scheduler._handle_boundary_state_offloads({"tail": entries}, meta)
+    (job,) = meta.requests
+    scheduler.retain_blocks_for_save(job)
+    assert job.boundary_puts == [(1, 51, 36)]
+    scheduler._block_pool.touch.assert_called_once_with([51])
+    (save,) = prepare_pmu_requests(meta.requests, 2, 4)
+    assert save.block_ids_by_group == [[], [51]]
+    assert save_hashes(save, 1, 16, 4) == ([request.block_hashes[8]], 1)
+
+
+def test_layerwise_skips_checkpoints_without_forward(finishing_tail):
+    base, request = finishing_tail
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler.__dict__.update(vars(base))
+    scheduler.use_scheduler_lookup = False
+    scheduler.use_block_key_layerwise = False
+    scheduler.kv_role = "kv_producer"
+    scheduler.hash_block_size = 4
+    scheduler.num_hash_lookahead_tokens = 5
+    tables = ([1, 2, 3, 4], [50])
+    assert scheduler.register_finished_partial_tail(request, tables, [(1, 50, 44)]) is False
+    assert not scheduler._finished_partial_tail_metas
+    scheduler._newly_allocated_req_ids = set()
+    scheduler._async_loading_req_ids = set()
+    scheduler._unfinished_requests = {"tail": (request, tables)}
+    scheduler._process_async_load_request = Mock(return_value=None)
+    output = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+        num_scheduled_tokens={},
+        kv_connector_block_state=SimpleNamespace(boundary_state_offloads={"tail": [(1, 50, 44)]}),
+    )
+    assert not scheduler.build_connector_meta(output).requests
+    scheduler._block_pool.touch.assert_not_called()
+    assert not scheduler.has_pending_push_work()
+
+
+def test_layerwise_forward_save_separates_read_events(finishing_tail):
+    base, request = finishing_tail
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler.__dict__.update(vars(base))
+    scheduler.use_scheduler_lookup = False
+    req = metadata.ReqMeta(
+        "tail",
+        can_save=True,
+        token_len_chunk=49,
+        num_prompt_tokens=49,
+        completed_token_len=49,
+        block_hashes=request.block_hashes,
+        block_ids_by_group=[[1, 2, 3, 4], [50]],
+        boundary_puts=[metadata.BoundaryPut(1, 50, 44)],
+    )
+    scheduler.retain_blocks_for_save(req)
+    event = req.event_id
+    assert scheduler.has_pending_push_work()
+    completion = metadata.AscendStoreKVConnectorWorkerMetadata({event: 1}, {event: 1})
+    assert completion.aggregate(completion).completed_save_events == {event: 2}
+    output = SimpleNamespace(finished_recving=None, kv_connector_worker_meta=completion)
+    scheduler.update_connector_output(output)
+    scheduler._block_pool.free_blocks.assert_not_called()
+    scheduler.update_connector_output(output)
+    scheduler._block_pool.free_blocks.assert_called_once_with([50, 3])
+    assert not scheduler.has_pending_push_work()

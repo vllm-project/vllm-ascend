@@ -11,11 +11,12 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList, KVCacheBlock, is_mamba_group
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheGroup, prefix_lookup_groups
+from vllm.v1.kv_cache_interface import KVCacheGroup, get_reusable_prefix_length, prefix_lookup_groups
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     infer_cacheable_group_ids,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_bytes,
     get_block_hashes,
@@ -27,6 +28,7 @@ _REACHABLE_MASK_CACHE_SIZE = 32
 # subset of ``group_block_hashes`` present in the pool (all replicas valid).
 # A None ``lookup_mask`` means the group has no reachability limits.
 GroupHitQuery = Callable[[int, Sequence[BlockHash | str], Sequence[bool] | None], Iterable[BlockHash | str]]
+PartialHitQuery = Callable[[list[tuple[int, BlockHash]]], Iterable[int]]
 
 
 class _HBMBlockHash(bytes):
@@ -188,6 +190,102 @@ class AscendStoreCoordinator:
         )
         masks = tuple([block is not cached_block_pool.null_block for block in blocks] for blocks in blocks_per_group)
         return masks, hit_length
+
+    def _probe_layerwise_prefix(
+        self, hashes: Sequence[BlockHash], start: int, stop: int, query: PartialHitQuery
+    ) -> set[tuple[int, bytes]] | None:
+        """Probe the longest recoverable prefix first. Positions are in hash units."""
+        if stop <= start:
+            return set()
+        groups = self.cacheable_group_ids
+        pages = {
+            g: self.group_effective_block_sizes[g] // self.hash_block_size
+            for g in groups
+            if g not in self.mamba_group_ids
+        }
+        if not pages:
+            return None
+        first = next(iter(pages))
+        first_end = (start // pages[first] + 1) * pages[first]
+        if stop <= first_end:
+            # A short suffix already fits in one page. Use the single exhaustive query.
+            return None
+
+        # Full attention needs all preceding page ends. Mamba needs only the exact state.
+        full_pages = [
+            (group, end) for group, step in pages.items() for end in range((start // step + 1) * step, stop, step)
+        ]
+        required = full_pages + [(group, stop) for group in groups]
+        # Include the first nonlocal page's interior keys so cold misses need no retry.
+        probes = required + [(first, end) for end in range(start + 1, first_end)]
+        hits = {probes[i] for i in query([(g, hashes[end - 1]) for g, end in probes])}
+        present = {(g, block_hash_to_bytes(hashes[end - 1])) for g, end in hits}
+        if hits.issuperset(required) or not any(g == first and end <= first_end for g, end in hits):
+            return present
+
+        # A missing full page rules out every later prefix. An attention key
+        # in a larger page may still cover a shorter Mamba checkpoint.
+        limit = min((end for g, end in full_pages if (g, end) not in hits), default=len(hashes))
+        checked = set(probes)
+        remaining = []
+        for group in groups:
+            step = pages.get(group, 1)
+            bound = min(cdiv(limit, step) * step, len(hashes))
+            remaining.extend(
+                (group, hashes[end - 1]) for end in range(start + 1, bound + 1) if (group, end) not in checked
+            )
+        if remaining:
+            present.update((remaining[i][0], block_hash_to_bytes(remaining[i][1])) for i in query(remaining))
+        return present
+
+    def lookup_partial_hit(
+        self,
+        block_hashes: Sequence[BlockHash],
+        prompt_tokens: int,
+        local_tokens: int,
+        apply_eagle: bool,
+        query: PartialHitQuery,
+        *,
+        probe_longest_first: bool = False,
+    ) -> StoreLookupResult:
+        """Probe nonlocal candidates and resolve each group's tail key.
+
+        Sparse checkpoints need not be contiguous. The backend returns the
+        indices of present (group, hash) candidates.
+        """
+        unit = self.hash_block_size
+        limit = prompt_tokens // unit
+        hashes = block_hashes if len(block_hashes) <= limit else block_hashes[:limit]
+        if not hashes:
+            return StoreLookupResult(0)
+        start = local_tokens // unit
+        present = None
+        if probe_longest_first:
+            stop = get_reusable_prefix_length(prompt_tokens, self.num_hash_lookahead_tokens, unit) // unit
+            present = self._probe_layerwise_prefix(hashes, start, min(stop, len(hashes)), query)
+        if present is None:
+            candidates = [(group, hashes[i]) for group in self.cacheable_group_ids for i in range(start, len(hashes))]
+            present = {(candidates[i][0], block_hash_to_bytes(candidates[i][1])) for i in query(candidates)}
+        pool = ExternalCachedBlockPool(unit, present, num_hash_lookahead_tokens=self.num_hash_lookahead_tokens)
+        hit = self.find_partial_hit_tokens(
+            hashes, prompt_tokens, pool, hbm_hit_tokens=local_tokens, apply_eagle=apply_eagle
+        )
+        if hit <= local_tokens:
+            return StoreLookupResult(hit)
+
+        boundaries = []
+        for group in self.cacheable_group_ids:
+            page = self.group_effective_block_sizes[group]
+            # A later attention key in the same page can supply a shorter prefix.
+            # Recurrent state must be the exact checkpoint accepted by Core.
+            end = hit if group in self.mamba_group_ids else cdiv(hit, page) * page
+            for index in range(hit // unit - 1, min(end // unit, len(hashes))):
+                if pool.contains(group, hashes[index]):
+                    boundaries.append(TailKeyBoundary(group, (index + 1) * unit))
+                    break
+            else:
+                raise ValueError(f"No recoverable tail value for group {group} at {hit}")
+        return StoreLookupResult(hit, tuple(boundaries))
 
     def find_partial_hit_tokens(
         self,

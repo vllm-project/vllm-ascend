@@ -28,7 +28,7 @@ KV Cache supports the following three external storage backends, choose the stor
 | :--- | :--- |
 | Hardware | Supported hardware A2/A3/950PR&950DT Products. |
 | Software Dependencies | For HDK/CANN requirements of each series, see the [HDK and CANN Version Compatibility Reference](#hdk-and-cann-version-compatibility-reference). |
-| Model | `kv_load_failure_policy=recompute` does not yet support hybrid attention models (e.g., DeepSeek-V4, Qwen 3.5). |
+| Model | For hybrid models, `kv_load_failure_policy=recompute` is limited to [layerwise prefix reuse](#reuse-a-partial-page-with-layerwise-pooling) when a required key becomes unavailable before loading. |
 | Feature Dependencies | On Mooncake and Memcache, `use_layerwise` on Decode requires `save_decode_cache=true`; otherwise, `use_layerwise` is supported only on Prefill. |
 
 **Backend-specific**
@@ -63,6 +63,23 @@ Pool objects written by the older contiguous-range implementation are incompatib
 For non-layerwise whole-block transfers, adjacent MLA components sharing one backing storage are coalesced into one descriptor per physical page, or one descriptor per logical block when the pages have no gaps. Padding is never copied. Layerwise transfers, partial-chunk configurations, align-state groups, decode-cache saving, TP mismatch, DCP and KVPP retain the component-segment fallback. Registration logs report each coalesced layer and its descriptor count.
 
 This bulk fast path uses physical-page-major object contents instead of the previous component-major segmented contents. A fresh namespace is required even when upgrading from the earlier segmented version of this fix. Writers and readers must agree on transfer mode and cache layout; do not share these objects with layerwise readers or workers using a different component layout.
+
+### Reuse a partial page with layerwise pooling
+
+For hybrid models with full attention and aligned Mamba state, enable prefix caching and set `use_layerwise` to `true` on the Memcache or Mooncake store connector.
+Layerwise pooling uses the hit alignment that vLLM resolves for the cache groups. To request a specific alignment, set `--prefix-match-unit` to a supported divisor of the cache page sizes.
+For example, with 896-token pages and `--prefix-match-unit 128`, a request can reuse 6400 tokens when the pool has the required attention data and a Mamba checkpoint at token 6400.
+Without that checkpoint, the pool can only restore an earlier valid boundary.
+
+Keep the layer caches resident, use matching tensor parallel layouts, and set pipeline, prefill context and decode context parallel sizes to 1.
+Use the same prefix match unit and MTP settings across instances sharing a pool.
+This path supports MTP or no speculative decoding.
+If you omit `--prefix-match-unit`, vLLM can still select a finer alignment when cache groups have different page sizes.
+The connector saves only the Mamba checkpoints supplied by vLLM during a forward step. A prefill chunk ending on a page boundary does not guarantee a reusable checkpoint.
+
+If a required key disappears after lookup, the default `fail` policy fails the affected request.
+To retry from a valid local prefix, set `"kv_load_failure_policy": "recompute"` in the top-level `--kv-transfer-config`, including when you use `MultiConnector`.
+This requires vLLM support for request-level synchronous load failures. It covers failures during read preparation. Errors during the data copy can still abort the transfer.
 
 ### Prefix Cache Retention
 
@@ -1700,7 +1717,7 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 
 | `Parameter` | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` rolls back and recomputes (does not yet support hybrid attention models like DeepSeek-V4, Qwen 3.5), `fail` terminates the request. When using MultiConnector, configure on the top-level `kv-transfer-config`. |
+| `kv_load_failure_policy` | str | fail | No | recompute / fail | `recompute` rolls back and recomputes. `fail` terminates the request. For hybrid models, see [layerwise prefix reuse](#reuse-a-partial-page-with-layerwise-pooling). When using MultiConnector, configure on the top-level `kv-transfer-config`. |
 | `lookup_rpc_port` | str | No default | Yes | Distinct service identifier (e.g., "0", "1") | Local IPC identifier between pooling scheduler and worker processes. DP replicas within a service are isolated automatically; independently launched services sharing the RPC base directory need unique values. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
 | `load_async` | bool | false | No | true / false | Whether to enable asynchronous loading. |
 | `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |

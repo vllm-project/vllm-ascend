@@ -23,6 +23,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LAYERWISE_READ_LEASE_TTL_MS,
     MEMCACHE_SSD_HIT_GVA,
+    load_hashes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
@@ -32,15 +33,14 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     SchedulerGvaReadLease,
     StoreLookupResult,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
-    block_hash_to_str,
-    get_block_hashes,
-)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import block_hash_to_str
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import RequestTracker
 
 
 class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
+    use_layerwise = True
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -152,14 +152,16 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 continue
             load_masks_by_group = (
                 self.cache_coordinator.load_mask(request.block_hashes, pool_hit_tokens)
-                if self.cache_coordinator is not None and pool_hit_tokens % self.cache_transfer_granularity == 0
+                if self.cache_coordinator is not None
+                and (self.enable_partial_hash_hits or pool_hit_tokens % self.cache_transfer_granularity == 0)
                 else None
             )
             for group_id in self.cacheable_group_ids:
                 block_size = self.grouped_block_size[group_id]
                 first_block = 0 if self.layerwise_offload else load_spec.vllm_cached_tokens // block_size
-                block_hashes = get_block_hashes(request.block_hashes, block_size, self.hash_block_size)
-                end_block = min(pool_hit_tokens // block_size, len(block_hashes))
+                block_hashes, end_block = load_hashes(
+                    request, group_id, block_size, self.hash_block_size, pool_hit_tokens
+                )
                 load_mask = load_masks_by_group[group_id] if load_masks_by_group is not None else None
                 for block_index in range(first_block, end_block):
                     if load_mask is not None and block_index < len(load_mask) and not load_mask[block_index]:
@@ -170,6 +172,19 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                     seen_hashes_by_group[group_id].add(block_hash)
                     public_keys.update(self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash)))
         return list(public_keys)
+
+    def _scheduler_read_gvas(self, keys: list[str]) -> dict[str, int]:
+        key_info_results = self.store_scheduler.batch_get_key_info(keys)
+        if key_info_results is None or len(key_info_results) != len(keys):
+            return {}
+        key_gva_map: dict[str, int] = {}
+        for key, key_info in zip(keys, key_info_results, strict=True):
+            if key_info is None or key_info.size() <= 0:
+                continue
+            gva = next((addr for addr in key_info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
+            if gva:
+                key_gva_map[key] = gva
+        return key_gva_map
 
     def _prepare_scheduler_read_lease(self, metadata: AscendConnectorMetadata) -> SchedulerGvaReadLease | None:
         prepare_start_monotonic = time.monotonic()
@@ -188,31 +203,33 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if not lookup_keys:
             return None
 
+        leased_keys: list[str] = []
         try:
-            key_info_results = self.store_scheduler.batch_get_key_info(lookup_keys)
-            if key_info_results is None or len(key_info_results) != len(lookup_keys):
+            # PMU must resolve the current address under the lease. Reusing an
+            # address from before acquisition could read a reallocated page.
+            key_gva_map = {} if self.enable_partial_hash_hits else self._scheduler_read_gvas(lookup_keys)
+            keys_to_lease = lookup_keys if self.enable_partial_hash_hits else list(key_gva_map)
+            if not keys_to_lease:
                 return None
-            key_gva_map: dict[str, int] = {}
-            for key, key_info in zip(lookup_keys, key_info_results, strict=True):
-                if key_info is None or key_info.size() <= 0:
-                    continue
-                gva = next((addr for addr in key_info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
-                if gva:
-                    key_gva_map[key] = gva
-            if not key_gva_map:
-                return None
-            keys_to_lease = list(key_gva_map)
             lease_start_wall_time = time.time()
             lease_statuses = self.store_scheduler.batch_add_lease(keys_to_lease, LAYERWISE_READ_LEASE_TTL_MS)
             if lease_statuses is None or len(lease_statuses) != len(keys_to_lease):
                 # We cannot tell which adds succeeded. Removing a key here could release
                 # a lease an earlier step still needs. Let any successful adds expire.
                 return None
-            # The queried address must stay valid until the key's lease is acquired.
-            leased_gva_map = {
-                key: key_gva_map[key] for key, status in zip(keys_to_lease, lease_statuses, strict=True) if status == 0
-            }
+            leased_keys = [key for key, status in zip(keys_to_lease, lease_statuses, strict=True) if status == 0]
+            if not leased_keys:
+                return None
+            if self.enable_partial_hash_hits:
+                leased_gva_map = self._scheduler_read_gvas(leased_keys)
+                unused = [key for key in leased_keys if key not in leased_gva_map]
+                if unused:
+                    self._release_scheduler_read_keys(unused)
+            else:
+                leased_gva_map = {key: key_gva_map[key] for key in leased_keys}
         except Exception:
+            if leased_keys:
+                self._release_scheduler_read_keys(leased_keys)
             logger.warning("Scheduler GVA read preparation failed; using worker lookup", exc_info=True)
             return None
         if not leased_gva_map:
@@ -268,7 +285,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 )
 
     def _process_hit_without_alloc(self, hit_tokens: int) -> bool:
-        return hit_tokens > 0
+        return not self.enable_partial_hash_hits and hit_tokens > 0
 
     def _build_req_meta(
         self,
@@ -332,14 +349,34 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             if getattr(request, "skip_reading_external_kv", False):
                 return None
         num_prompt_tokens = len(request.prompt_token_ids)
-        prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, reuse_limit)
         params = getattr(request, "kv_transfer_params", None)
         if isinstance(params, dict) and params.get("do_remote_decode"):
             limit = params.get("retained_window_start")
             if type(limit) is int and limit >= 0:
-                prompt_token_len = min(prompt_token_len, limit)
-                if num_computed_tokens >= prompt_token_len:
+                reuse_limit = limit if reuse_limit is None else min(reuse_limit, limit)
+                if num_computed_tokens >= reuse_limit:
                     return None
+        if self.enable_partial_hash_hits:
+            assert self.cache_coordinator is not None
+
+            def query(candidates):
+                keys = [
+                    self._make_layerwise_hit_check_keys(group, block_hash_to_str(value)) for group, value in candidates
+                ]
+                return (i for i, hit in enumerate(self._query_layerwise_block_hits(keys)) if hit)
+
+            hashes = request.block_hashes
+            if reuse_limit is not None:
+                hashes = hashes[: reuse_limit // self.hash_block_size]
+            return self.cache_coordinator.lookup_partial_hit(
+                hashes,
+                num_prompt_tokens,
+                num_computed_tokens,
+                self.kv_role != "kv_producer",
+                query,
+                probe_longest_first=True,
+            )
+        prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, reuse_limit)
         if self.use_block_key_layerwise:
             # Layerwise KDA needs a checkpoint before the final prompt token.
             if self.layerwise_offload or (

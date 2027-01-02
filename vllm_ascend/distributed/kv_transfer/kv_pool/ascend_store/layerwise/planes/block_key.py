@@ -9,8 +9,8 @@ Two session protocols live here, both ending in the same worker store I/O:
   object per block plus a request-scoped trailing partial-block key. The
   requests themselves carry the session slots.
 * Hybrid (multi-group): per-group request views isolate each group's key
-  slots while preserving real request ownership; only complete blocks are
-  published, and reachability masks gate both load and save entries.
+  slots while preserving real request ownership. Reachability masks select
+  full pages and Core supplies standalone checkpoint sources.
 """
 
 from __future__ import annotations
@@ -25,6 +25,11 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, RSWA
 
 from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    load_hashes,
+    save_hashes,
+    select_block_indices,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
 )
@@ -271,24 +276,37 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         worker._layer_load_aborted.clear()
         with worker._put_started_keys_lock:
             previously_started = worker._put_started_keys.copy()
+
+        def revoke_new_puts() -> None:
+            with worker._put_started_keys_lock:
+                keys = list(worker._put_started_keys - previously_started)
+            worker._queue_layerwise_revoke_keys(keys)
+
         try:
-            return self._prepare_group_sessions(requests)
+            views = self._prepare_group_sessions(requests)
+            if worker.enable_partial_hash_hits and (failed := worker._sync_pmu_load_failures(requests)):
+                worker._release_layerwise_requests_for_retry(failed)
+                # PUT sessions opened before GET. Revoke only this step's new
+                # sessions, including detached checkpoints, before any copy.
+                revoke_new_puts()
+                for group_views in views.values():
+                    for view in group_views:
+                        view.can_save = False
+                        if view.req_id in failed:
+                            view.transfer.load_block_keys = []
+            return views
         except Exception:
             # Preparation has not submitted payload transfers yet. Roll back other
             # groups too if a later group's session allocation fails.
             worker._layer_load_aborted.set()
-            with worker._put_started_keys_lock:
-                keys = list(worker._put_started_keys - previously_started)
-            worker._queue_layerwise_revoke_keys(keys)
+            revoke_new_puts()
             self.finish_sessions()
             raise
 
     def _prepare_group_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:
         """Views isolate per-group key slots while preserving real request ownership.
 
-        Hybrid pooling publishes only complete blocks. Partial compressor/SWA state
-        is not a portable snapshot: the shared coordinator supplies aligned extents
-        and masks for the reachable state at each boundary.
+        Boundary views carry explicit source rows independent of live block tables.
         """
         worker = self._worker
         result: dict[int, list[ReqMeta]] = {group: [] for group in range(worker.num_kv_cache_groups)}
@@ -329,38 +347,46 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 result[group].append(view)
                 view.transfer.load_key_block_offset = 0
                 ids = request.block_ids_by_group[group]
-                hashes = get_block_hashes(request.block_hashes, block_size, worker.hash_block_size)
+                hashes, save_end = save_hashes(request, group, block_size, worker.hash_block_size)
                 load_mask = load_masks[group] if load_masks is not None else None
                 store_mask = request.transfer.store_masks[group] if request.transfer.store_masks is not None else None
 
                 def key(index, group=group, hashes=hashes):
                     return worker._make_layerwise_full_key(group, block_hash_to_str(hashes[index]))
 
-                if not resident_prefix:
-                    start = request.load_spec.vllm_cached_tokens // block_size if request.load_spec is not None else 0
-                    load_end = min(len(ids), cached_tokens // block_size)
-                    entries = (
-                        [
-                            (key(index), index)
-                            for index in range(start, min(load_end, len(hashes)))
-                            if selected(load_mask, index)
+                if not resident_prefix and request.transfer.boundary_tokens is None:
+                    spec = request.load_spec
+                    start = spec.vllm_cached_tokens // block_size if spec is not None else 0
+                    if spec is not None and spec.can_load and spec.tail_key_boundaries:
+                        load_values, load_end = load_hashes(
+                            request, group, block_size, worker.hash_block_size, cached_tokens
+                        )
+                        indices = select_block_indices(start, load_end, load_mask, required_ids=ids)
+                        entries = [(key(index, hashes=load_values), index) for index in indices]
+                    else:
+                        load_end = min(len(ids), cached_tokens // block_size)
+                        entries = []
+                        if spec is not None and spec.can_load:
+                            entries = [
+                                (key(index), index)
+                                for index in range(start, min(load_end, len(hashes)))
+                                if selected(load_mask, index)
+                            ]
+                        if not worker.enable_partial_hash_hits:
+                            entries = tracker.prepare_load_entries(request.req_id, entries, group_id=group)
+                        # The session tracker may add entries outside this step's load range.
+                        entries = [
+                            (name, index)
+                            for name, index in entries
+                            if start <= index < load_end and selected(load_mask, index) and ids[index] != NULL_BLOCK_ID
                         ]
-                        if request.load_spec is not None and request.load_spec.can_load
-                        else []
-                    )
-                    entries = tracker.prepare_load_entries(request.req_id, entries, group_id=group)
-                    entries = [
-                        (name, index)
-                        for name, index in entries
-                        if start <= index < load_end and selected(load_mask, index) and ids[index] != NULL_BLOCK_ID
-                    ]
                     view.transfer.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
                     for name, index in entries:
                         view.transfer.load_block_keys[index] = name
                         get_slots.append((view, name, ids[index], index))
 
                 start = request.save_start_token // block_size
-                end = min(request.save_end_token // block_size, len(hashes), len(ids))
+                end = min(save_end, len(hashes), len(ids))
                 if request.load_spec is not None:
                     start = request.load_spec.clamp_save_start(start, block_size)
                 view.save_end_token = end * block_size
@@ -435,8 +461,11 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 for name, index in key_indices:
                     if name in started:
                         view.transfer.save_block_keys[index - start] = name
-                tracker.register_put_keys(
-                    request.req_id, ((name, index) for name, index in key_indices if name in started), group_id=group
-                )
+                if not worker.enable_partial_hash_hits:
+                    tracker.register_put_keys(
+                        request.req_id,
+                        ((name, index) for name, index in key_indices if name in started),
+                        group_id=group,
+                    )
         worker._open_layerwise_get_sessions(get_slots)
         return result

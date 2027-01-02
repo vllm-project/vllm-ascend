@@ -19,12 +19,9 @@ from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
-    AscendStoreCoordinator,
-    ExternalCachedBlockPool,
-)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import block_hash_to_bytes, block_hash_to_str
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import block_hash_to_str
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
@@ -63,52 +60,18 @@ def lookup_partial_hashes(
     kv_role: str,
 ) -> StoreLookupResult:
     """Resolve a recoverable prefix and its page keys for local and RPC lookups."""
-    hash_block_size = coordinator.hash_block_size
-    hashes = hashes[: token_len // hash_block_size]
-    if not hashes:
-        return StoreLookupResult(0)
-    # Keep absolute hash positions for Core and tail keys. Core marks
-    # the local prefix as present even when no external keys remain.
-    num_hbm_hashes = hbm_hit_tokens // hash_block_size
-    keys: list[str] = []
-    candidates, counts = [], []
-    for group in coordinator.cacheable_group_ids:
-        for index in range(num_hbm_hashes, len(hashes)):
-            value = hashes[index]
+
+    def query(candidates: list[tuple[int, BlockHash]]) -> Iterator[int]:
+        keys: list[str] = []
+        counts: list[int] = []
+        for group, value in candidates:
             digest = block_hash_to_str(value)
             keys.extend(prefix + digest for prefix in prefixes[group])
-            candidates.append((group, block_hash_to_bytes(value)))
             counts.append(len(prefixes[group]))
-    present = {candidates[i] for i in iter_present_lookup_candidates(store, keys, counts)}
-    pool = ExternalCachedBlockPool(
-        hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
-    )
-    # Match _skips_eagle_block_drop for dedicated Prefill so the GDN
-    # checkpoint stays recoverable. Under MultiConnector, HBM/GDN use
-    # the process-wide roles and this worker sees the AscendStore child role.
-    hit = coordinator.find_partial_hit_tokens(
-        hashes,
-        token_len,
-        pool,
-        hbm_hit_tokens=hbm_hit_tokens,
-        apply_eagle=kv_role != "kv_producer",
-    )
-    if hit <= hbm_hit_tokens:
-        return StoreLookupResult(hit)
-    boundaries = []
-    hit_index = hit // hash_block_size - 1
-    for group in coordinator.cacheable_group_ids:
-        page = coordinator.group_effective_block_sizes[group]
-        # A later key in this page can contain all Attention bytes
-        # needed at hit. Mamba managers require an exact state key.
-        page_end = min(((hit - 1) // page + 1) * page // hash_block_size, len(hashes))
-        for index in range(hit_index, page_end):
-            if pool.contains(group, hashes[index]):
-                boundaries.append(TailKeyBoundary(group, (index + 1) * hash_block_size))
-                break
-        else:
-            raise ValueError(f"No recoverable tail value for group {group} at {hit}")
-    return StoreLookupResult(hit, tuple(boundaries))
+        return iter_present_lookup_candidates(store, keys, counts)
+
+    # Dedicated prefill keeps the GDN checkpoint without the EAGLE block drop.
+    return coordinator.lookup_partial_hit(hashes, token_len, hbm_hit_tokens, kv_role != "kv_producer", query)
 
 
 def validate_shared_groups(description, group_count):

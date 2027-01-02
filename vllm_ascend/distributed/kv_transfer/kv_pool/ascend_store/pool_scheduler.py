@@ -156,6 +156,9 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         self._async_loading_req_ids: set[str] = set()
 
         self._block_pool: BlockPool | None = None
+        self._in_flight_save_blocks = InFlightSaveBlockTracker(
+            vllm_config.parallel_config.world_size, self.swa_group_ids
+        )
         self._kv_cache_manager: KVCacheManager | None = None
 
         model_config = vllm_config.model_config
@@ -387,7 +390,9 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
                     num_external_hit_tokens = max(num_computed_tokens, num_external_hit_tokens - self.lcm_block_size)
             if num_external_hit_tokens == request.num_tokens:
                 num_external_hit_tokens -= 1
-            if len(self.cacheable_group_ids) != len(self.original_block_size):
+            if not (self.use_layerwise and self.enable_partial_hash_hits) and len(self.cacheable_group_ids) != len(
+                self.original_block_size
+            ):
                 num_external_hit_tokens = self._floor_to_cache_transfer_granularity(num_external_hit_tokens)
 
         need_to_allocate = max(0, num_external_hit_tokens - num_computed_tokens)
@@ -441,15 +446,6 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         self, request: "Request", num_computed_tokens: int, reuse_limit: int | None = None
     ) -> StoreLookupResult | None:
         """Return the external cache hit using the selected transfer mode."""
-
-    def register_finished_partial_tail(
-        self,
-        request: Request,
-        block_ids: tuple[list[int], ...],
-        partial_tail_offloads: list[tuple[int, int, int]],
-    ) -> bool:
-        """Decline finish-time tails unless the transfer mode supports them."""
-        return False
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         """
@@ -862,9 +858,8 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
                     if req_meta is not None:
                         meta.add_request(req_meta)
 
-        # Layerwise transfer uses the request tracker's block tables. Only
-        # bulk transfer can consume and pin Core's standalone checkpoints.
-        if self.use_layerwise:
+        # Layerwise saves are submitted only by the model's forward hooks.
+        if self.use_layerwise and (not self.enable_partial_hash_hits or not scheduler_output.num_scheduled_tokens):
             return meta
 
         state = getattr(scheduler_output, "kv_connector_block_state", None)
@@ -892,12 +887,20 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             request = self._unfinished_requests.get(req_id)
             if tracker is None or request is None or not self.can_put:
                 continue
+            # Core selects checkpoint positions. Layerwise needs an exact hash for each source.
             accepted = [
                 BoundaryPut(group, block, boundary)
                 for group, block, boundary in entries
                 if group in coord.mamba_group_ids
-                and block != NULL_BLOCK_ID
+                and block > NULL_BLOCK_ID
                 and boundary <= (tracker.prefill_end_tokens or tracker.num_prompt_tokens or 0)
+                and (
+                    not self.use_layerwise
+                    or (
+                        0 < boundary <= len(request[0].block_hashes) * coord.hash_block_size
+                        and boundary % coord.hash_block_size == 0
+                    )
+                )
             ]
             if not accepted:
                 continue
@@ -929,21 +932,25 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             block_ids = state.get_block_ids(req_meta.req_id)
             assert block_ids is not None, f"Missing Core save block table: {req_meta.req_id}"
             req_meta.block_ids_by_group = [list(group) for group in block_ids]
-
-    def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:
-        """Bulk transfers override this hook to retain their save sources."""
-        return None
+            if self.use_layerwise:
+                # Transfer arrays must see the same post-CoW table as the boundary planner.
+                req_meta.transfer.ids_source = req_meta.block_ids_by_group
 
     def has_pending_push_work(self) -> bool:
-        return False
+        return self._in_flight_save_blocks.has_pending_work()
 
     def has_pending_block_frees(self) -> bool:
-        return False
+        return self._block_pool is not None and self._in_flight_save_blocks.has_pending_block_frees(self._block_pool)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """Update requests whose external loads have finished."""
         if connector_output.finished_recving:
             self._async_loading_req_ids.difference_update(connector_output.finished_recving)
+        meta = connector_output.kv_connector_worker_meta
+        if isinstance(meta, AscendStoreKVConnectorWorkerMetadata) and self._block_pool is not None:
+            events = meta.completed_save_events if self.use_layerwise else meta.completed_events
+            if events:
+                self._in_flight_save_blocks.complete(events, self._block_pool)
 
     def request_finished(
         self,
@@ -969,6 +976,14 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
 
     def reset_store(self) -> bool:
         """Drain the send queue and ``remove_all`` when no in-flight blocks are held."""
+        tracker = self._in_flight_save_blocks
+        if tracker.has_tracked_blocks():
+            logger.error(
+                "AscendStore reset_store refused; in-flight saves still track sending_events=%s sending_blocks=%s",
+                list(tracker.sending_events),
+                list(tracker.sending_blocks),
+            )
+            return False
         stale_ids = bool(self._async_loading_req_ids)
         # True when any block besides the null block is still held.
         if self._block_pool is None:
@@ -998,58 +1013,8 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             logger.error("AscendStore reset_store RPC failed: %s", e)
             return False
 
-
-class KVPoolScheduler(BaseKVPoolScheduler):
-    """Scheduler for whole-block KV pool transfers."""
-
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        use_layerwise: bool,
-        kv_cache_config: KVCacheConfig,
-    ) -> None:
-        super().__init__(vllm_config, use_layerwise, kv_cache_config)
-        self._failed_external_load_req_ids: set[str] = set()
-        self._in_flight_save_blocks = InFlightSaveBlockTracker(
-            vllm_config.parallel_config.world_size, self.swa_group_ids
-        )
-
-    def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
-        if connector_output.failed_recving and has_hisparse_cache_layout(self.kv_cache_config):
-            for request_id in self._async_loading_req_ids & connector_output.failed_recving:
-                request_and_blocks = self._unfinished_requests.get(request_id)
-                if request_and_blocks is not None and not request_and_blocks[0].is_finished():
-                    self._failed_external_load_req_ids.add(request_id)
-        super().update_connector_output(connector_output)
-        meta = connector_output.kv_connector_worker_meta
-        if isinstance(meta, AscendStoreKVConnectorWorkerMetadata) and self._block_pool is not None:
-            self._in_flight_save_blocks.complete(meta.completed_events, self._block_pool)
-
-    def request_finished_all_groups(
-        self, request: Request, block_ids: tuple[list[int], ...]
-    ) -> tuple[bool, dict[str, Any] | None]:
-        self._failed_external_load_req_ids.discard(request.request_id)
-        return super().request_finished_all_groups(request, block_ids)
-
-    def has_pending_push_work(self) -> bool:
-        return self._in_flight_save_blocks.has_pending_work()
-
-    def has_pending_block_frees(self) -> bool:
-        return self._block_pool is not None and self._in_flight_save_blocks.has_pending_block_frees(self._block_pool)
-
-    def reset_store(self) -> bool:
-        tracker = self._in_flight_save_blocks
-        if tracker.has_tracked_blocks():
-            logger.error(
-                "AscendStore reset_store refused; in-flight saves still track sending_events=%s sending_blocks=%s",
-                list(tracker.sending_events),
-                list(tracker.sending_blocks),
-            )
-            return False
-        return super().reset_store()
-
     def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:
-        """Retain checkpoint sources and live SWA blocks for the bulk save."""
+        """Retain checkpoint sources and live SWA blocks until the final worker finishes reading them."""
         if req_meta.can_save and req_meta.event_id is None and self.cache_coordinator is not None:
             if tail := self._partial_tail_non_mamba_puts(req_meta):
                 req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
@@ -1133,6 +1098,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
         """Queue and pin a finish-time tail for the next connector step."""
+        if self.use_layerwise:
+            return False
         if not self.can_put or not partial_tail_offloads:
             return False
         tracker = self._request_trackers.get(request.request_id)
@@ -1174,6 +1141,33 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         self._finished_partial_tail_metas[request.request_id] = req_meta
         # The store job owns exact block refs, so request cleanup need not wait.
         return False
+
+
+class KVPoolScheduler(BaseKVPoolScheduler):
+    """Scheduler for whole-block KV pool transfers."""
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        use_layerwise: bool,
+        kv_cache_config: KVCacheConfig,
+    ) -> None:
+        super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        self._failed_external_load_req_ids: set[str] = set()
+
+    def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
+        if connector_output.failed_recving and has_hisparse_cache_layout(self.kv_cache_config):
+            for request_id in self._async_loading_req_ids & connector_output.failed_recving:
+                request_and_blocks = self._unfinished_requests.get(request_id)
+                if request_and_blocks is not None and not request_and_blocks[0].is_finished():
+                    self._failed_external_load_req_ids.add(request_id)
+        super().update_connector_output(connector_output)
+
+    def request_finished_all_groups(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        self._failed_external_load_req_ids.discard(request.request_id)
+        return super().request_finished_all_groups(request, block_ids)
 
     @cached_property
     def _lookup_prefixes(self) -> dict[int, list[str]] | None:

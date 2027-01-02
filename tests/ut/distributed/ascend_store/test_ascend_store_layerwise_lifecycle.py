@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Raw-token lifecycle with real scheduling, connectors, threads and CPU bytes.
 
-Only device operations, model computation and the external Mooncake service are
+Only device operations, model computation and the external store services are
 simulated. Keys, hit lengths, masks, block IDs and transfer addresses are produced
 by the same constructors and request entry points used in serving.
 """
@@ -168,13 +168,34 @@ def memory_store(monkeypatch, tmp_path, single_rank_pool_worker):
 
 
 @pytest.mark.parametrize(
-    "recurrent_type",
-    [MambaAttentionBackendEnum.MAMBA2, MambaAttentionBackendEnum.GDN_ATTN, MambaAttentionBackendEnum.LINEAR, None],
+    ("recurrent_type", "pmu_backend"),
+    [
+        (MambaAttentionBackendEnum.MAMBA2, None),
+        (MambaAttentionBackendEnum.GDN_ATTN, None),
+        (MambaAttentionBackendEnum.LINEAR, None),
+        (None, None),
+        (MambaAttentionBackendEnum.GDN_ATTN, "mooncake"),
+        (MambaAttentionBackendEnum.GDN_ATTN, "memcache"),
+    ],
 )
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
+def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped, pmu_backend, monkeypatch):
     # The fixture installs the external client leaf before importing its backend.
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
+
+    explicit_pmu = pmu_backend is not None
+    gva = pmu_backend == "memcache"
+    if gva:
+        from tests.ut.distributed.ascend_store.test_shared_source_layerwise import MemoryGVAStore
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import ascend_store_connector
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
+
+        # The in-memory test backend has no standalone MMC service or hardware config.
+        monkeypatch.setattr(ascend_store_connector, "validate_standalone_memcache_worker_config", lambda: None)
+        gva_store = MemoryGVAStore()
+        monkeypatch.setattr(MemcacheBackend, "create_scheduler_client", lambda *_: gva_store)
+        monkeypatch.setattr(BaseKVPoolWorker, "_init_backend", lambda w, *_: setattr(w, "m_store", gva_store))
 
     full = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
     recurrent = (
@@ -220,6 +241,8 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
     config.scheduler_config.max_model_len = 512
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.cache_config.mamba_cache_mode = "align"
+    if explicit_pmu:
+        config.cache_config.prefix_match_unit = 8
     # Retain every prefix boundary for the round-trip assertions below.
     config.cache_config.prefix_cache_retention_interval = None
     config.cache_config.num_gpu_blocks = plan.num_blocks
@@ -227,7 +250,7 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
         kv_connector="AscendStoreConnector",
         kv_connector_module_path="vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector",
         kv_role="kv_both",
-        kv_connector_extra_config={"backend": "mooncake", "use_layerwise": True},
+        kv_connector_extra_config={"backend": pmu_backend or "mooncake", "use_layerwise": True},
     )
     block_size, hash_size = resolve_kv_cache_block_sizes(plan, config)
     plan = make_resolved_cache_config(config, plan)
@@ -249,16 +272,18 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
         block_size=block_size,
         hash_block_size=hash_size,
     )
-    assert isinstance(pool.m_store, MooncakeBackend)
+    assert pool.m_store is gva_store if gva else isinstance(pool.m_store, MooncakeBackend)
     assert isinstance(pool.kv_send_thread, KVCacheStoreLayerSendingThread)
     assert isinstance(pool.kv_recv_thread, KVCacheStoreLayerRecvingThread)
     assert isinstance(pool.cache_coordinator, AscendStoreCoordinator)
-    assert pool.block_key_hybrid
+    assert pool.block_key_hybrid is not gva
     assert pool.grouped_block_size == [16, 32]
-    assert pool.hash_block_size == hash_size == 16
+    assert pool.hash_block_size == hash_size == (8 if explicit_pmu else 16)
     assert pool.cache_transfer_granularity == 32
-    assert not pool.enable_partial_hash_hits
-    assert not scheduler.connector.connector_scheduler.enable_partial_hash_hits
+    # With 16/32-token pages Core infers a 16-token unit even without an explicit PMU.
+    partial_hits = recurrent_type is not None
+    assert pool.enable_partial_hash_hits is partial_hits
+    assert scheduler.connector.connector_scheduler.enable_partial_hash_hits is partial_hits
     assert pool.kv_recv_thread.group_builders[1].group_id == 1
     assert pool.kv_send_thread.token_database is pool.token_database
 
@@ -279,6 +304,8 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
             spec = specs[name]
             for index, bid in enumerate(block_ids):
                 boundary = (index + 1) * spec.block_size
+                if explicit_pmu and not isinstance(spec, MambaSpec):
+                    boundary = min(boundary, expected_tail)
                 if bid and start < boundary <= end:
                     for plane, cache in enumerate(caches[name]):
                         cache[bid].fill_(payload(request.all_token_ids, boundary, layer, plane))
@@ -286,9 +313,21 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
         for _ in range(12):
             output = scheduler.schedule()
             meta = output.kv_connector_metadata
+            # Simulate the model's write to the actual detached GDN checkpoint,
+            # which can differ from the live decode slot in the block table.
+            if partial_hits:
+                for item in meta.requests:
+                    for group, bid, boundary in item.boundary_puts or ():
+                        if group == 1:
+                            for layer in (1, 3):
+                                for plane, cache in enumerate(caches[f"model.layers.{layer}.attn"]):
+                                    cache[bid].fill_(payload(tokens, boundary, layer, plane))
             worker.handle_preemptions(meta)
             worker.bind_connector_metadata(meta)
             scheduled = output.num_scheduled_tokens.get(req_id, 0)
+            save_events = {item.event_id: 1 for item in meta.requests if item.event_id is not None}
+            if not scheduled:
+                assert not save_events
             worker.start_load_kv(SimpleNamespace() if scheduled else None)
             if scheduled:
                 end = request.num_computed_tokens
@@ -299,8 +338,9 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                 if load_meta is not None and len(starts) == 1:
                     assert load_meta.load_spec.kvpool_cached_tokens == expected_hit
                     if req_id == "complete-hit":
-                        # Sparse groups may still need to publish earlier recomputed pages.
-                        assert load_meta.load_spec.clamp_save_start(0, hash_size) == 0
+                        # Only the partial-hit path skips the exact restored prefix.
+                        skip_blocks = expected_hit // hash_size if partial_hits else 0
+                        assert load_meta.load_spec.clamp_save_start(0, hash_size) == skip_blocks
                     loaded = True
                 for layer in range(4):
                     name = f"model.layers.{layer}.attn"
@@ -314,11 +354,14 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                     if load_meta is not None:
                         restored_prefix = load_meta.load_spec.kvpool_cached_tokens
                         for index, bid in enumerate(blocks[group_id]):
-                            if bid and (index + 1) * spec.block_size <= restored_prefix:
-                                for plane, cache in enumerate(caches[name]):
-                                    assert torch.all(
-                                        cache[bid] == payload(tokens, (index + 1) * spec.block_size, layer, plane)
-                                    )
+                            if not bid or index * spec.block_size >= restored_prefix:
+                                continue
+                            boundary = min((index + 1) * spec.block_size, restored_prefix)
+                            for plane, cache in enumerate(caches[name]):
+                                restored = cache[bid]
+                                if not isinstance(spec, MambaSpec):
+                                    restored = restored[: boundary - index * spec.block_size]
+                                assert torch.all(restored == payload(tokens, boundary, layer, plane))
 
                     if isinstance(spec, MambaSpec):
                         # Conv/SSM updates happen inside recurrent attention.
@@ -330,16 +373,23 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                             assert layer not in pool._attention_saved_layers
                     worker.save_kv_layer(name, caches[name], None)
                     assert layer in pool._attention_saved_layers
-                pool.wait_for_previous_save()
-                assert pool.kv_send_thread.request_queue.unfinished_tasks == 0
+                worker.wait_for_save()
+                if not save_events:
+                    pool.wait_for_previous_save()
             sending, recving = worker.get_finished(output.finished_req_ids)
+            worker_meta = worker.build_connector_worker_meta()
+            assert pool.kv_send_thread.request_queue.unfinished_tasks == 0
+            if save_events:
+                assert worker_meta.completed_save_events == save_events
+                worker.get_finished(output.finished_req_ids)
+                assert worker.build_connector_worker_meta() is None
             result = create_model_runner_output([request] if scheduled else [])
             if scheduled and request.num_computed_tokens < len(tokens):
                 result.sampled_token_ids = [[]]
             result.kv_connector_output = KVConnectorOutput(
                 finished_sending=sending,
                 finished_recving=recving,
-                kv_connector_worker_meta=worker.build_connector_worker_meta(),
+                kv_connector_worker_meta=worker_meta,
             )
             scheduler.update_from_output(output, result)
             worker.clear_connector_metadata()
@@ -359,10 +409,30 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
         assert all(block.ref_cnt == 0 for block in block_pool.blocks if not block.is_null)
         assert all(not manager.req_to_blocks for manager in scheduler.kv_cache_manager.coordinator.single_type_managers)
         assert not scheduler.connector.connector_scheduler.load_specs
-        assert not memory_store.open_reads and not memory_store.open_puts
+        if gva:
+            assert not gva_store.leases
+        else:
+            assert not memory_store.open_reads and not memory_store.open_puts
         assert not pool._put_started_keys
         assert not pool.get_block_ids_with_load_errors()
+        if req_id == "short":
+            # Both complete pages and interior checkpoints use the original backend key format.
+            objects = gva_store.objects if gva else memory_store.objects
+            for group, end in ((0, 16), (0, 24), (1, 24)):
+                digest = request.block_hashes[end // hash_size - 1].hex()
+                assert pool._make_layerwise_full_key(group, digest) in objects
         return expected_hit
+
+    if explicit_pmu:
+        expected_tail = 24
+        tokens = list(range(25))
+        run_request("short", tokens, 0)
+        assert scheduler.reset_prefix_cache()
+        for values in caches.values():
+            for cache in values:
+                cache.fill_(-1)
+        run_request("replay", tokens, expected_tail)
+        return
 
     producer = list(range(128))
     assert run_request("cold", producer, 0) == 0
@@ -374,13 +444,14 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
             cache.fill_(-1)
     assert run_request("warm", producer + [128], 128) == 128
     assert scheduler.reset_prefix_cache()
-    # A 127-token upper bound can resume only at the last joint 32-token boundary.
+    # With a 127-token upper bound, only the Mamba layout can resume at 112.
+    last_hit = 112 if partial_hits else 96
     for values in caches.values():
         for cache in values:
             cache.fill_(-1)
-    assert run_request("complete-hit", producer, 96) == 96
+    assert run_request("complete-hit", producer, last_hit) == last_hit
     assert scheduler.reset_prefix_cache()
-    assert run_request("boundary", producer[:-1], 96) == 96
+    assert run_request("boundary", producer[:-1], last_hit) == last_hit
     assert scheduler.reset_prefix_cache()
     forked = producer.copy()
     forked[64] += 1000
