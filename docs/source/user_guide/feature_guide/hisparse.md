@@ -278,6 +278,24 @@ auto-assembled `MultiConnector` as
 `[HiSparseConnector, OffloadingConnector, MooncakeConnectorV2]` so Decode
 checks its local CPU offload cache before requesting a remote prefill transfer.
 
+#### Fused C8 Decode
+
+For colocated Prefill and Decode with the V2 model runner, the A3 INT8 or A5
+FP8 C8 command above takes the fused path by default; there is no flag to set.
+It uses the direct `HiSparseConnector` with `kv_role=kv_both` and PP, PCP and
+DCP set to 1, needs an index TopK of 2,048 and supports up to 13 speculative
+tokens. Each instance of a deployment is checked on its own, and one outside
+this list keeps the default HiSparse decode. The log line `[hisparse] fused
+decode on` or `[hisparse] fused decode off` says which one it took.
+
+The fused operators come from flashinfer, and the vllm-ascend extension
+supplies the host pool view. Update both together when updating a source
+installation.
+
+With `n` speculative tokens, `device_buffer_size` must hold at least
+`(n + 1) * 2048` Hot rows per request. The default is `(n + 2) * 2048`, for
+example 10,240 for MTP3, and the maximum is 32,768.
+
 #### Experimental direct Mooncake Store transfers over HIXL
 
 On Ascend 950, enable prefix caching and use the colocated configuration
@@ -573,9 +591,16 @@ export MC_TENT_CONF='{"transports":{"memfabric":{"enable":true}},"policy":[{"nam
 | `eager_host_mirror` | Keep `true` for this foundation; Core maintains the Host KV mirror. |
 | `host_pool_gib` | Host pool size in GiB. With PCP > 1, budget this amount per worker for the planned context lengths and concurrency. |
 | `enable_hisparse_urma_prefetch` (`HiSparseConnector`) | Enables [A5 local URMA prefetch](#a5-local-urma-prefetch). Defaults to `false`. |
-| `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the resolver's on-chip UB budget. |
+| `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and, without the fused path, fit the resolver's on-chip UB budget. |
 | `kv_cache_dtype` / `indexer_kv_dtype` | Select Main and Indexer KV formats independently from model-weight quantization. |
 | `use_layerwise` (`MooncakeConnectorV2`) | Set in `kv_connector_extra_config` on both Prefill and Decode. With `false` (default), Decode pulls KV from Prefill. With `true`, Prefill pushes each layer's KV to Decode as it becomes ready. |
+
+The following fields belong to `--additional-config`.
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `hisparse_empty_slots` | `1536` | Target number of free Hot slots after eviction when not all offloaded rows fit. |
+| `hisparse_host_numa_nodes` | `[]` | Optional NUMA node IDs indexed by physical die ID for private pinned Host pools. Requires CPU binding. Shared MemFabric pools use their own allocator. |
 
 ### AscendStore settings
 

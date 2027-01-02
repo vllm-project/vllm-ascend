@@ -35,6 +35,8 @@ def local_pool(monkeypatch):
     monkeypatch.setattr(runtime, "allocate_pinned_host_pool", unwrap(runtime.allocate_pinned_host_pool))
     monkeypatch.setattr(core_backend, "get_hisparse_backend", AscendHiSparseBackend)
     monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: cfg)
+    # The default HiSparse decode; tests/ut/hisparse/test_fused_ops.py covers the fused one.
+    monkeypatch.setattr("vllm_ascend.hisparse.fused_ops.fused_ops_enabled", lambda config=None: False)
     monkeypatch.setattr(host_pool, "triton", NS(cdiv=lambda x, y: (x + y - 1) // y))
     monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 0), raising=False)
     arena = Mock()
