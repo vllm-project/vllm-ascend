@@ -47,6 +47,7 @@ The following model variants are available. It is recommended to download the mo
 | Qwen3-8B-W8A8SC | W8A8SC | Atlas 300I Duo (TP1) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3-8B-w8a8sc-310-vllm) |
 | Qwen3-14B-W8A8SC | W8A8SC | Atlas 300I Duo (TP1) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3-14B-w8a8sc-310-vllm) |
 | Qwen3-32B-W8A8SC | W8A8SC | Atlas 300I Duo (TP4) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3-32B-w8a8sc-310-vllm) |
+| Qwen3-32B-W8A8 (LLM-Compressor) | W8A8 compressed-tensors | Atlas 300I Duo (TP2) | [Hugging Face](https://huggingface.co/ramblingpolymath/Qwen3-32B-W8A8) |
 
 These are the recommended numbers of cards, which can be adjusted according to the actual situation.
 
@@ -236,6 +237,29 @@ Single-node deployment completes both Prefill and Decode within the same node, s
         With `VLLM_USE_MODELSCOPE=True`, the `vllm serve` path below is a ModelScope repository plus the
         TP-specific sub-directory, so it does not need to be replaced. If you downloaded the weights locally,
         replace it with your own absolute path (the directory recorded in Section 3.1 Model Weight).
+
+    Qwen3-32B-W8A8 (LLM-Compressor `compressed-tensors`):
+
+    For LLM-Compressor `compressed-tensors` checkpoints such as
+    `ramblingpolymath/Qwen3-32B-W8A8`, the quantization method is read from
+    `config.json`. Use `float16` on 310P (BF16 is not supported).
+
+    ```bash
+    export ASCEND_RT_VISIBLE_DEVICES=0,1
+
+    vllm serve ramblingpolymath/Qwen3-32B-W8A8 \
+        --host 127.0.0.1 \
+        --port 8080 \
+        --served-model-name qwen3-32b-w8a8-llmc \
+        --dtype float16 \
+        --tensor-parallel-size 2 \
+        --gpu-memory-utilization 0.90 \
+        --additional-config '{"ascend_compilation_config": {"enable_npugraph_ex":false}}' \
+        --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [16,32]}' \
+        --quantization compressed-tensors \
+        --max-model-len 20480 \
+        --no-enable-prefix-caching
+    ```
 
     Qwen3-8B-W8A8SC:
 
