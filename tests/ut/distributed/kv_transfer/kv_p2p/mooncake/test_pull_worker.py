@@ -163,6 +163,8 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.transfer_stats_lock = threading.Lock()
     thread.finished_requests = queue.SimpleQueue()
     thread.request_queue = queue.Queue()
+    thread._request_submit_lock = threading.Lock()
+    thread._stopping = False
     for name, value in overrides.items():
         setattr(thread, name, value)
     if "group_indices" not in overrides:
