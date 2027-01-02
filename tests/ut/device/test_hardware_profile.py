@@ -76,6 +76,7 @@ _EXPECTED_CAPABILITIES = {
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {
+        HardwareCapability.W4A8_SMALL_M_GMM2,
         HardwareCapability.GMM1_SITU_QUANT_MSD,
         HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW,
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
