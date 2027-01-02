@@ -29,7 +29,11 @@ except ImportError:
         "npugraph_ex._acl_concrete_graph.static_kernel"
     )
 
-from vllm_ascend.compilation.compiler_interface import _configure_backend, npugraph_ex_compile  # noqa: E402
+from vllm_ascend.compilation.compiler_interface import (  # noqa: E402
+    AscendCompiler,
+    _configure_backend,
+    npugraph_ex_compile,
+)
 
 for _name in _installed_stub_names:
     # Drop the temporary stubs again so importlib.util.find_spec() keeps
@@ -38,7 +42,7 @@ for _name in _installed_stub_names:
     sys.modules.pop(_name, None)
 
 
-def _run_configure_backend(mode, capture_sizes, enable_super_kernel=False):
+def _run_configure_backend(mode, capture_sizes, enable_super_kernel=False, warmup=False):
     vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(
             cudagraph_mode=mode,
@@ -48,6 +52,7 @@ def _run_configure_backend(mode, capture_sizes, enable_super_kernel=False):
     ascend_compilation_config = SimpleNamespace(
         enable_static_kernel=True,
         enable_super_kernel=enable_super_kernel,
+        static_kernel_compile_during_warmup=warmup,
     )
     options = {}
 
@@ -125,6 +130,33 @@ def test_super_kernel_options_enabled():
     options = _run_configure_backend(CUDAGraphMode.PIECEWISE, [16], enable_super_kernel=True)
 
     assert options["super_kernel_optimize"] is True
+
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE])
+def test_static_kernel_warmup_keeps_fx_backend_without_per_piece_compilation(mode):
+    options = _run_configure_backend(mode, [16, 32], enable_super_kernel=True, warmup=True)
+
+    assert options["force_eager"] is True
+    assert not options.get("static_kernel_compile")
+    assert "_vllm_aclnn_static_kernel_sym_range" not in options
+    assert not options.get("super_kernel_optimize")
+
+
+def test_static_kernel_warmup_uses_separate_fx_cache():
+    config = SimpleNamespace(
+        enable_npugraph_ex=True,
+        enable_static_kernel=True,
+        enable_super_kernel=False,
+        static_kernel_compile_during_warmup=False,
+    )
+    with patch(
+        "vllm_ascend.compilation.compiler_interface.get_ascend_config",
+        return_value=SimpleNamespace(ascend_compilation_config=config),
+    ):
+        legacy = AscendCompiler().compile_factors(SimpleNamespace())
+        config.static_kernel_compile_during_warmup = True
+        warmup = AscendCompiler().compile_factors(SimpleNamespace())
+    assert warmup == {**legacy, "static_kernel_compile_during_warmup": True}
 
 
 @pytest.mark.parametrize("cache_dir", ["cache", None])

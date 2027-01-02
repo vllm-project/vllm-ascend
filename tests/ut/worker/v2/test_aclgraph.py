@@ -84,23 +84,29 @@ def test_target_capture_orders_pcp_input_reuse(case):
 
 
 @pytest.mark.parametrize(
-    ("static_kernel", "npugraph_ex", "expect_prepare"),
-    [(True, False, True), (False, False, False), (True, True, False)],
+    ("static_kernel", "npugraph_ex", "warmup", "expect_prepare"),
+    [(True, False, False, True), (False, False, False, False), (True, True, False, False), (True, True, True, True)],
 )
-def test_full_capture_static_kernel_warmup(static_kernel, npugraph_ex, expect_prepare):
-    desc = cudagraph_utils.BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=1, num_reqs=1)
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
+def test_capture_static_kernel_warmup(static_kernel, npugraph_ex, warmup, expect_prepare, mode):
+    desc = cudagraph_utils.BatchExecutionDescriptor(cg_mode=mode, num_tokens=1, num_reqs=1)
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
     manager.device = torch.device("cpu")
-    manager._capture_descs = {CUDAGraphMode.FULL: [desc]}
+    manager._capture_descs = {mode: [desc]}
     manager._max_full_descs_to_capture = None
     manager._capture_mem_samples = None
     manager.ubatch_runner = None
+    manager.use_breakable_cg = False
     manager.graphs = {}
     manager.pool = None
     manager.vllm_config = MagicMock()
     manager.compilation_config = manager.vllm_config.compilation_config
     manager.max_num_reqs = 1
-    config = SimpleNamespace(enable_static_kernel=static_kernel, enable_npugraph_ex=npugraph_ex)
+    config = SimpleNamespace(
+        enable_static_kernel=static_kernel,
+        enable_npugraph_ex=npugraph_ex,
+        static_kernel_compile_during_warmup=warmup,
+    )
     warmup_forward, capture_forward = MagicMock(), MagicMock()
     factory = MagicMock(side_effect=[warmup_forward, capture_forward])
 
@@ -126,8 +132,34 @@ def test_full_capture_static_kernel_warmup(static_kernel, npugraph_ex, expect_pr
         prepare.assert_called_once_with(warmup_forward, config)
     else:
         prepare.assert_not_called()
-    warmup_forward.assert_called_once_with(CUDAGraphMode.NONE)
-    capture_forward.assert_called_once_with(CUDAGraphMode.FULL)
+    if mode == CUDAGraphMode.FULL:
+        warmup_forward.assert_called_once_with(CUDAGraphMode.NONE)
+        capture_forward.assert_called_once_with(CUDAGraphMode.FULL)
+    else:
+        assert [call.args for call in warmup_forward.call_args_list] == [
+            (CUDAGraphMode.NONE,),
+            (CUDAGraphMode.PIECEWISE,),
+        ]
+        capture_forward.assert_not_called()
+
+
+@pytest.mark.parametrize("capturing", [False, True])
+def test_static_kernel_collection_synchronizes_only_outside_capture(capturing):
+    compiler = MagicMock(side_effect=lambda collect, **_: collect())
+    static_kernel = SimpleNamespace(compile_static_kernel=compiler)
+    forward = MagicMock()
+    config = SimpleNamespace(enable_super_kernel=False)
+
+    with (
+        patch.dict("sys.modules", {"npugraph_ex._acl_concrete_graph.static_kernel": static_kernel}),
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=capturing),
+        patch.object(torch.npu, "synchronize") as synchronize,
+    ):
+        aclgraph_utils.prepare_static_kernels(forward, config)
+
+    compiler.assert_called_once()
+    forward.assert_called_once_with(CUDAGraphMode.NONE)
+    assert synchronize.call_count == int(not capturing)
 
 
 def _native_parent_init(self, config, device, mode, decode_query_lens, *, decode_request_sizes, **kwargs):
