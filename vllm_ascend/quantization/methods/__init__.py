@@ -56,6 +56,7 @@ from .w4a4 import (
 from .w4a8 import (
     AscendW4A8DynamicFusedMoEMethod,
     AscendW4A8DynamicLinearMethod,
+    AscendW4A8HIF4MXFP8DynamicLinearMethod,
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicLinearMethod,
@@ -94,6 +95,7 @@ def is_mx_quant_type(instance: Any) -> bool:
         AscendW4A4MXFP4FlatQuantDynamicLinearMethod,
         AscendW4A8MXFPDynamicLinearMethod,
         AscendW4A8MXFPDynamicFusedMoEMethod,
+        AscendW4A8HIF4MXFP8DynamicLinearMethod,
         AscendW4A16MXFP4FusedMoEMethod,
         AscendW4A16MXFP4LinearMethod,
     )
@@ -133,6 +135,7 @@ __all__ = [
     "AscendW8A16FP8FusedMoEMethod",
     "AscendW4A8DynamicFusedMoEMethod",
     "AscendW4A8DynamicLinearMethod",
+    "AscendW4A8HIF4MXFP8DynamicLinearMethod",
     "AscendW4A16FusedMoEMethod",
     "AscendW4A16MXFP4LinearMethod",
     "AscendW4A4FlatQuantDynamicLinearMethod",

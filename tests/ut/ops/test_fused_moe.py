@@ -1580,6 +1580,32 @@ def test_shared_expert_mlp_path_preserves_quant_and_lora_semantics(
     assert shared_experts._select_mlp_path() is expected_path
 
 
+def test_shared_expert_declared_hif4_quant_type_overrides_routed_mxfp(monkeypatch):
+    from vllm_ascend.quantization.methods.w4a8.w4a8_hif4_mxfp8 import (
+        AscendW4A8HIF4MXFP8DynamicLinearMethod,
+    )
+
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
+        scheme = AscendW4A8HIF4MXFP8DynamicLinearMethod()
+    shared_linear = SimpleNamespace(
+        weight_scale=torch.ones(1),
+        quant_method=SimpleNamespace(quant_method=scheme),
+    )
+    shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
+    shared_experts.enable_block_fp8_swiglu_mx = False
+    shared_experts.layer = SimpleNamespace(
+        gate_up_proj=shared_linear,
+        down_proj=shared_linear,
+    )
+    # DSpark draft routed experts use W4A8MXFP; the HiF4 shared linear must
+    # keep its own wrapper path instead of inheriting the routed MXFP path.
+    shared_experts.quant_type = QuantType.W4A8MXFP
+    shared_experts.lora_context = None
+    monkeypatch.setattr(shared_experts_module, "has_lora", lambda _: False)
+
+    assert shared_experts._select_mlp_path() is SharedExpertMLPPath.LINEAR_WRAPPER
+
+
 @pytest.mark.parametrize("quant_type", [QuantType.W8A8, QuantType.W4A8])
 @pytest.mark.parametrize(
     ("width", "use_situ", "expected_path"),

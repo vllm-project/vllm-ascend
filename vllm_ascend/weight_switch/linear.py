@@ -467,7 +467,11 @@ class WeightSwitchMixin:
             full_shape_list[dim] *= config.world_size
             full_shape = tuple(full_shape_list)
             if dim == 0:
-                gather_input = local_tensor
+                # A stored layer parameter can be a non-contiguous view (for
+                # example a packed K-major weight); HCCL all-gather requires a
+                # contiguous input buffer. Keep local_tensor as the original
+                # view so switch_weight can restore its storage.
+                gather_input = local_tensor if local_tensor.is_contiguous() else local_tensor.contiguous()
             else:
                 gather_input = torch.movedim(local_tensor, dim, 0).contiguous()
             gather_shape = (full_shape[dim], *full_shape[:dim], *full_shape[dim + 1 :])

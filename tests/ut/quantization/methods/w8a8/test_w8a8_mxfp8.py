@@ -72,6 +72,26 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
 
         self.assertEqual(scheme.group_size, 32)
 
+    def test_mixed_checkpoint_group_size_is_pinned_to_32(self):
+        # Mixed checkpoints may carry a 64-element block size for their W4A4
+        # HiF4 weights; the MXFP8 block must stay fixed at 32.
+        vllm_config = create_mock_vllm_config()
+        vllm_config.quant_config = SimpleNamespace(quant_description={"group_size": 64})
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
+                return_value=vllm_config,
+            ),
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_dynamic_mx_quant_scale_alg",
+                return_value=0,
+            ),
+            allow_mx_weight_format(),
+        ):
+            scheme = AscendW8A8MXFP8DynamicLinearMethod()
+
+        self.assertEqual(scheme.group_size, 32)
+
     def test_get_weight_various_input_sizes(self):
         sizes = [(128, 64), (512, 256), (1024, 512)]
         for input_size, output_size in sizes:
@@ -845,6 +865,30 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
             scheme = AscendW8A8MXFP8DynamicFusedMoEMethod()
 
         self.assertEqual(scheme.group_size, 32)
+
+    def test_mixed_checkpoint_group_size_is_pinned_to_32(self):
+        # See the linear-scheme test: the 64-element block belongs to the
+        # W4A4 HiF4 part of a mixed checkpoint, not to MXFP8.
+        vllm_config = create_mock_vllm_config()
+        vllm_config.quant_config = SimpleNamespace(quant_description={"group_size": 64})
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
+                return_value=vllm_config,
+            ),
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_dynamic_mx_quant_scale_alg",
+                return_value=0,
+            ),
+            allow_mx_weight_format(),
+        ):
+            scheme = AscendW8A8MXFP8DynamicFusedMoEMethod()
+
+        self.assertEqual(scheme.group_size, 32)
+        # The DeepGEMM preflight keeps the checkpoint-declared group_size
+        # guard, so the mixed-checkpoint description still disables the packed
+        # path while the MXFP8 scale block stays pinned to 32.
+        self.assertIsNone(scheme.deepgemm_packed_weights)
 
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config")
     def test_mega_moe_uses_non_transposed_per_expert_payload(self, mock_vllm):
