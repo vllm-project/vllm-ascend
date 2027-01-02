@@ -61,6 +61,7 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A2: _STANDARD_CAPABILITIES
     | {
         HardwareCapability.CANN_MEGAMOE,
+        HardwareCapability.DSV41_C2_BATCH_LENGTHS,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.NATIVE_INT8_SPARSE,
         HardwareCapability.ENGRAM_ROTATED_GATE,

@@ -2787,6 +2787,7 @@ class _PrefillStateBuilder:
 
 class _CaptureStateBuilder(_PrefillStateBuilder):
     batch_swa_slot_mapping = False
+    kv_cache_spec: AscendMLAAttentionSpec | None = None
 
     def build_for_cudagraph_capture(self, common_attn_metadata, **kwargs):
         self.extra_kwargs = kwargs
@@ -2819,6 +2820,35 @@ def test_v41_capture_keeps_compressed_indexer_branches(monkeypatch, capture, ful
     )
     assert builder.extra_kwargs is not None
     assert builder.extra_kwargs["full_graph_mode"] is (capture or full_graph)
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_v41_shared_c2_lengths_require_a_local_compressed_consumer(monkeypatch, ratio):
+    monkeypatch.setattr(attn_utils, "AscendDSAV41MetadataBuilder", _CaptureStateBuilder)
+    first, second = _CaptureStateBuilder(), _CaptureStateBuilder()
+    second.kv_cache_spec = _make_dsv4_mla_spec(128, ratio)
+    attn_utils.build_attn_metadata(
+        attn_groups=[
+            [_metadata_test_group(["layer.0"], first)],
+            [_metadata_test_group(["layer.1"], second)],
+        ],
+        num_reqs=1,
+        num_tokens=1,
+        query_start_loc_gpu=torch.tensor([0, 1], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 1], dtype=torch.int32),
+        max_query_len=1,
+        seq_lens=torch.tensor([1], dtype=torch.int32),
+        max_seq_len=1,
+        block_tables=(torch.zeros((1, 1), dtype=torch.int32),) * 2,
+        slot_mappings=(torch.zeros(1, dtype=torch.int64),) * 2,
+        kv_cache_config=_empty_kv_cache_config(2),
+        seq_lens_np=np.array([1], dtype=np.int32),
+    )
+    assert first.extra_kwargs is not None
+    shared = first.extra_kwargs["common_v41_batch_metadata"]
+    assert second.extra_kwargs is not None
+    assert shared is second.extra_kwargs["common_v41_batch_metadata"]
+    assert shared["prepare_c2_lengths"] is (ratio == 2)
 
 
 def test_build_attn_metadata_reuses_explicit_slot_mapping_rows():

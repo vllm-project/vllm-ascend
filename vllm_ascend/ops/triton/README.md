@@ -98,6 +98,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [batch_invariant/rmsnorm.py](batch_invariant/rmsnorm.py) | Batch-invariant operations |
 | [batch_invariant/softmax.py](batch_invariant/softmax.py) | Batch-invariant operations |
 | [build_window_indices.py](build_window_indices.py) | Model/attention primitive or shared utility |
+| [c2_batch_lengths.py](c2_batch_lengths.py) | V4.1 shared C2 request lengths; [operator documentation](docs/c2_batch_lengths.md) |
 | [c2_ring_metadata.py](c2_ring_metadata.py) | Model/attention primitive or shared utility |
 | [compressor/compressor_triton.py](compressor/compressor_triton.py) | Model compression |
 | [compressor/dsv4_compressor.py](compressor/dsv4_compressor.py) | Adapter-aware DeepSeek V4 C4/C128 compression; [operator documentation](docs/dsv4_compressor.md) |
