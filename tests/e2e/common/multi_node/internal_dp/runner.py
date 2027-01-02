@@ -17,6 +17,7 @@ from tests.e2e.common.multi_node.internal_dp.multi_node_config import (
     MultiNodeConfig,
     MultiNodeConfigLoader,
     ProxyLauncher,
+    colocated_startup,
 )
 from tests.e2e.common.spec_decode import (
     get_speculative_config,
@@ -332,6 +333,7 @@ async def run_internal_dp() -> None:
             subprocess.call(command)
 
     with (
+        colocated_startup(config),
         ProxyLauncher(
             nodes=config.nodes,
             disagg_cfg=config.disagg_cfg,

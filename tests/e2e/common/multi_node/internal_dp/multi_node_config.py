@@ -1,7 +1,12 @@
 import logging
 import os
+import socket
 import subprocess
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import regex as re
@@ -88,6 +93,8 @@ class DistEnvBuilder:
 
     def build(self) -> dict:
         envs = dict(self.base_envs)
+        if envs.get("NCCL_SOCKET_IFNAME") == "$IFACE_NAME":
+            envs["NCCL_SOCKET_IFNAME"] = self.nic_name
 
         envs.update(
             {
@@ -205,6 +212,9 @@ class MultiNodeConfig:
             cur_node=self.cur_node,
             master_ip=master_ip,
         ).build()
+        if _colocated_recipe_prefix(self):
+            # Keep JIT locks off the shared PVC.
+            self.envs["TORCH_EXTENSIONS_DIR"] = f"/tmp/torch_extensions/internal_dp_{self.cur_index}"
         logger.info("Node %d envs: %s", self.cur_index, self.envs)
 
         self.server_cmd = self._expand_env(self.cur_node.server_cmd)
@@ -247,6 +257,65 @@ class MultiNodeConfig:
         if self.disagg_cfg:
             return master_ip, self.proxy_port
         return master_ip, server_port
+
+
+def _colocated_recipe_prefix(config: MultiNodeConfig) -> str | None:
+    prefix = os.getenv("LOG_PREFIX")
+    if (
+        prefix
+        and os.getenv("CONFIG_BASE_PATH") == f"{prefix}/recipe"
+        and os.getenv("LWS_LEADER_ADDRESS")
+        and not config.disagg_cfg
+        and [node.headless for node in config.nodes] == [False, True]
+    ):
+        return prefix
+    return None
+
+
+@contextmanager
+def colocated_startup(config: MultiNodeConfig, timeout: float = 1800) -> Iterator[None]:
+    """Wait for both pods to finish setup, then gate the worker on the leader's DP RPC port."""
+    prefix = _colocated_recipe_prefix(config)
+    if not prefix:
+        yield
+        return
+
+    directory = Path(prefix) / "internal_dp_startup"
+    directory.mkdir(parents=True, exist_ok=True)
+    rank, peer = config.cur_index, 1 - config.cur_index
+    deadline = time.monotonic() + timeout
+
+    def waiting(stage: str) -> Iterator[None]:
+        while True:
+            if (directory / f"failed_{peer}").exists():
+                raise RuntimeError(f"Node {peer} failed while node {rank} waited for {stage}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Node {rank} timed out waiting for {stage} in {directory}")
+            yield
+            time.sleep(1)
+
+    try:
+        (directory / f"ready_{rank}").touch()
+        for _ in waiting(f"node {peer} preparation"):
+            if (directory / f"ready_{peer}").exists():
+                break
+        if not config.is_master:
+            # HTTP health depends on the worker joining first.
+            port = re.search(r"(?:^|\s)--data-parallel-rpc-port(?:=|\s+)(\d+)(?=\s|$)", config.server_cmd)
+            if not port:
+                raise ValueError("Missing or invalid internal DP RPC port")
+            address = (config.master_ip, int(port.group(1)))
+            for _ in waiting(f"leader DP RPC {address}"):
+                try:
+                    with socket.create_connection(address, timeout=2):
+                        break
+                except OSError:
+                    continue
+        logger.info("Node %d released from internal DP startup barrier", rank)
+        yield
+    except Exception:
+        (directory / f"failed_{rank}").touch()
+        raise
 
 
 class MultiNodeConfigLoader:
