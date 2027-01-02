@@ -1,0 +1,8 @@
+pr: 27026
+entries:
+  - category: bugfix
+    text: >-
+      Qwen3.5 QuaRot checkpoints now compensate for shared output head
+      scaling during MTP decoding to avoid incorrect draft logits. Keep
+      `mtp-boundary-manifest.json` and `optional/mtp-boundary.safetensors`
+      together in the local checkpoint directory.
