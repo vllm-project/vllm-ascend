@@ -1739,20 +1739,24 @@ def test_int_shared_expert_preserves_output_gate(monkeypatch, quant_type, gate_m
 
 
 @pytest.mark.parametrize(
-    ("device", "online_gate", "online_down", "limit", "alpha", "beta", "mode", "clamp"),
+    ("device", "online_gate", "online_down", "limit", "alpha", "beta", "mode", "clamp", "silu_and_mul"),
     [
-        (AscendDeviceType.A2, True, True, 0.0, 1.702, 1.0, 1, 0.0),
-        (AscendDeviceType.A3, True, True, None, None, None, 1, 0.0),
-        (AscendDeviceType.A5, True, True, None, None, None, 0, torch.finfo(torch.float32).max),
-        (AscendDeviceType.A5, True, True, 0.0, 1.702, 1.0, 1, torch.finfo(torch.float32).max),
-        (AscendDeviceType.A5, True, True, 7.0, None, None, 1, 7.0),
-        (AscendDeviceType.A5, True, False, 0.0, None, None, 1, 0.0),
-        (AscendDeviceType.A5, False, True, 0.0, None, None, 1, 0.0),
-        (AscendDeviceType.A5, False, False, 0.0, None, None, 1, 0.0),
+        (AscendDeviceType.A2, True, True, 0.0, 1.702, 1.0, 1, 0.0, False),
+        (AscendDeviceType.A3, True, True, None, None, None, 1, 0.0, False),
+        (AscendDeviceType.A5, True, True, None, None, None, 0, torch.finfo(torch.float32).max, False),
+        (AscendDeviceType.A5, True, True, 0.0, 1.702, 1.0, 1, torch.finfo(torch.float32).max, False),
+        (AscendDeviceType.A5, True, True, 7.0, None, None, 1, 7.0, False),
+        (AscendDeviceType.A5, True, False, 0.0, None, None, 1, 0.0, True),
+        (AscendDeviceType.A5, False, True, 0.0, None, None, 1, 0.0, True),
+        (AscendDeviceType.A5, False, False, 0.0, None, None, 1, 0.0, False),
+        (AscendDeviceType.A5, False, False, 0.0, None, None, 0, torch.finfo(torch.float32).max, True),
+        (AscendDeviceType.A5, False, False, 0.0, 1.702, 1.0, 1, 0.0, True),
+        (AscendDeviceType.A5, False, False, 7.0, None, None, 1, 7.0, True),
+        (AscendDeviceType.A3, False, False, 0.0, None, None, 1, 0.0, True),
     ],
 )
 def test_shared_int_swiglu_uses_both_shared_loaders(
-    monkeypatch, device, online_gate, online_down, limit, alpha, beta, mode, clamp
+    monkeypatch, device, online_gate, online_down, limit, alpha, beta, mode, clamp, silu_and_mul
 ):
     from vllm_ascend.quantization.method_adapters import AscendLinearMethod
     from vllm_ascend.quantization.methods.online.int8 import AscendInt8PerChannelOnlineLinearMethod
@@ -1773,7 +1777,11 @@ def test_shared_int_swiglu_uses_both_shared_loaders(
         swiglu_beta=beta,
     )
     with set_current_vllm_config(SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))):
-        layer = SimpleNamespace(gate_up_proj=linear(online_gate), down_proj=linear(online_down), act_fn=nn.SiLU())
+        layer = SimpleNamespace(
+            gate_up_proj=linear(online_gate),
+            down_proj=linear(online_down),
+            act_fn=MagicMock(spec=shared_experts_module.SiluAndMul) if silu_and_mul else nn.SiLU(),
+        )
     settings = SimpleNamespace(multistream_overlap_shared_expert=False, enable_shared_expert_dp=False)
     monkeypatch.setattr(shared_experts_module, "get_current_hardware_profile", lambda: get_hardware_profile(device))
     monkeypatch.setattr(shared_experts_module, "get_ascend_config", lambda: settings)
