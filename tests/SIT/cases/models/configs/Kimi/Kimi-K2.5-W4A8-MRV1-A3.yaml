@@ -40,9 +40,9 @@ dp_load_balancing: internal
 env_common: &env_common
   VLLM_USE_V2_MODEL_RUNNER: "0"
   VLLM_USE_V1: "1"
-  VLLM_USE_MODELSCOPE: true
-  OMP_PROC_BIND: false
-  OMP_NUM_THREADS: 1
+  VLLM_USE_MODELSCOPE: "true"
+  OMP_PROC_BIND: "false"
+  OMP_NUM_THREADS: "1"
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
   TASK_QUEUE_ENABLE: "1"
   VLLM_TORCH_PROFILER_WITH_STACK: "0"
