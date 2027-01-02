@@ -573,9 +573,66 @@ def test_mla_dcp_fia_v2_preserves_strided_cache_and_lse(monkeypatch, fia_v2_boun
         assert call.out is not None
         assert len(mla_fia_graph.tasks) == 1
         assert mla_fia_graph.tasks[0][1].layer_name == (impl.layer_name, CPKVScope.FULL)
+        assert mla_fia_graph.tasks[0][1].resolve({impl.layer_name: metadata}) == {"actual_seq_kvlen": decode.cp_seq_len}
     else:
         assert call.out is None
         assert not mla_fia_graph.tasks
+
+
+@pytest.mark.parametrize(
+    "replay_cp_seq_len,expected_kvlen",
+    [
+        ([9, 11], [9, 11]),
+        ([9], [9, 0]),
+        (torch.tensor([9], dtype=torch.int32), [9, 0]),
+    ],
+    ids=["full_batch", "padded_list", "padded_tensor"],
+)
+def test_mla_dcp_bsnd_capture_provider_pads_to_num_decodes(
+    monkeypatch, fia_v2_boundary, mla_fia_graph, replay_cp_seq_len, expected_kvlen
+):
+    impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
+    impl.layer_name = "model.layers.0.self_attn.attn"
+    impl.num_heads = 2
+    impl.num_kv_heads = 1
+    impl.kv_lora_rank = 4
+    impl.qk_rope_head_dim = 2
+    impl.scale = 0.5
+    impl.speculative_config = object()
+    impl._v_up_proj_batch_major = lambda output: output
+    impl._merge_dcp_attention_output = lambda output, lse: output
+
+    # Capture BSND decode graph for B=2 requests x Q=3 query tokens (num_tokens=6).
+    decode = AscendMLADCPDecodeMetadata(
+        input_positions=torch.arange(6),
+        block_table=torch.zeros((2, 2), dtype=torch.int32),
+        seq_lens=torch.tensor([5, 7]),
+        max_seq_lens=7,
+        seq_lens_list=[5, 7],
+        cp_seq_len=[5, 7],
+    )
+    metadata = SimpleNamespace(
+        external_flashmla=None,
+        causal=False,
+        decode=decode,
+        attn_state=AscendAttentionState.DecodeOnly,
+        num_decodes=2,
+        query_lens=[3, 3],
+    )
+    monkeypatch.setattr(
+        mla_cp,
+        "_EXTRA_CTX",
+        SimpleNamespace(capturing=True, is_draft_model=False, is_draft_model_prefill=False),
+    )
+    nope, rope = _make_page_strided_mla_cache()
+    q_nope = torch.randn(6, 2, 4)
+    q_pe = torch.randn(6, 2, 2)
+    impl._forward_decode(DecodeMLAPreprocessResult(q_nope, q_pe, nope, rope), 2, metadata)
+
+    assert len(mla_fia_graph.tasks) == 1
+    provider = mla_fia_graph.tasks[0][1]
+    replay_metadata = {impl.layer_name: SimpleNamespace(decode=SimpleNamespace(cp_seq_len=replay_cp_seq_len))}
+    assert provider.resolve(replay_metadata) == {"actual_seq_kvlen": expected_kvlen}
 
 
 @pytest.mark.parametrize("capturing", [False, True], ids=["eager", "capture"])

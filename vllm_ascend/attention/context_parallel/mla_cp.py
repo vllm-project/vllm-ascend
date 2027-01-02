@@ -904,6 +904,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             else:
                 softmax_lse = torch.empty((num_tokens, num_heads, 1), dtype=torch.float, device=q_nope.device)
 
+            kv_len_batch_size = attn_metadata.num_decodes if input_layout == "BSND" else num_tokens
             register_task(
                 torch_npu.npu_fused_infer_attention_score_v2.out,
                 {
@@ -914,7 +915,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                     "workspace": workspace,
                     "out": [attn_output, softmax_lse],
                 },
-                MLADCPParamProvider(self.layer_name, CPKVScope.FULL, num_tokens),
+                MLADCPParamProvider(self.layer_name, CPKVScope.FULL, kv_len_batch_size),
             )
         else:
             attn_output, softmax_lse = torch_npu.npu_fused_infer_attention_score_v2(
