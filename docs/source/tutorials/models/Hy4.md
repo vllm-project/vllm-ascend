@@ -128,6 +128,9 @@ Run the following commands inside the prepared containers. Replace paths beginni
         --served-model-name Hy4 \
         --enable-expert-parallel \
         --distributed-executor-backend mp \
+        --enable-auto-tool-choice \
+        --tool-call-parser hy_v4 \
+        --reasoning-parser hy_v4 \
         --quantization compressed-tensors \
         --safetensors-load-strategy prefetch \
         --max-num-seqs 4 \
@@ -206,6 +209,9 @@ Run the following commands inside the prepared containers. Replace paths beginni
         --enable-expert-parallel \
         --served-model-name Hy4 \
         --distributed-executor-backend mp \
+        --enable-auto-tool-choice \
+        --tool-call-parser hy_v4 \
+        --reasoning-parser hy_v4 \
         --quantization compressed-tensors \
         --safetensors-load-strategy prefetch \
         --max-num-seqs 256 \
@@ -291,6 +297,7 @@ Run the following commands inside the prepared containers. Replace paths beginni
         --data-parallel-size 2 --data-parallel-size-local 1
         --data-parallel-address "$MASTER_IP" --data-parallel-rpc-port "$DP_PORT"
         --tensor-parallel-size 8 --served-model-name Hy4 --enable-expert-parallel
+        --enable-auto-tool-choice --tool-call-parser hy_v4 --reasoning-parser hy_v4
         --distributed-executor-backend mp --quantization "$QUANTIZATION"
         --max-num-seqs 64 --max-model-len 147456 --max-num-batched-tokens 8192
         --gpu-memory-utilization 0.85 --enable-prefix-caching --async-scheduling --seed 0
@@ -428,6 +435,10 @@ EOF
 ```
 
 Check that `choices[0].message.content` answers the image question and is consistent with the image. Inspect `finish_reason` and `usage` for truncation and token consumption. This single-image request is a functional check; HallusionBench accuracy requires running the dataset with its matching evaluator.
+
+### 6.3 Tool Calling
+
+The startup commands already enable tool calling with `--enable-auto-tool-choice --tool-call-parser hy_v4`. The paired `--reasoning-parser hy_v4` flag separates Hy4 reasoning from the final answer. For PD deployment, keep the same parser flags on the Prefill and Decode roles. Add these flags only when requests use `tools` or need structured reasoning output. See the vLLM tool calling documentation (<https://docs.vllm.ai/en/latest/features/tool_calling/>) for a request example.
 
 ## 7 Accuracy Evaluation
 

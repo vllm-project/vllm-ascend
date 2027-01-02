@@ -34,10 +34,11 @@ The features below are the ones enabled by the verified deployment commands in [
 | W8A8 Quantization | Loads the W8A8 quantized weights (Ascend quantization). | `--quantization ascend` |
 | Automatic Prefix Caching | Reuses the KV cache for shared prompt prefixes. | `--enable-prefix-caching` |
 | Speculative Decoding (MTP) | Uses the native MTP layer for Multi-Token Prediction. | `--speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'` |
+| Tool Calling (optional) | Parses HY4 tool calls and separates reasoning from the final answer when the parsers are available. | Add `--enable-auto-tool-choice --tool-call-parser hy_v4 --reasoning-parser hy_v4` on a vLLM build that provides both `hy_v4` parsers; not available in vLLM v0.23.0. |
 | Decode Graph Capture | Captures the decode phase into a graph to reduce kernel launch overhead. | `--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'` |
 | NPUGraph EX | Ascend-specific graph execution optimization. | `--additional-config '{"ascend_compilation_config": {"enable_npugraph_ex": true}}'` |
 
-> **Note:** The features listed above are the ones enabled in the verified deployment commands in this document. Other features, such as LoRA, Pipeline Parallel, and Prefill-Decode Disaggregation, are not verified in this document.
+> **Note:** The features listed above are the ones enabled in the verified deployment commands in this document, except optional Tool Calling, which requires a vLLM build that provides both `hy_v4` parsers. Other features, such as LoRA, Pipeline Parallel, and Prefill-Decode Disaggregation, are not verified in this document.
 
 ## 3 Prerequisites
 
@@ -154,6 +155,8 @@ vllm serve /path/to/Hy4-preview-w8a8 \
   --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
   --additional-config '{"enable_mlapo": true, "enable_fused_mc2": 1, "ascend_compilation_config": {"enable_npugraph_ex": true}}'
 ```
+
+The baseline command above does not enable tool calling or a reasoning parser. The `hy_v4` tool and reasoning parsers are not registered in vLLM v0.23.0, which is the base version of the `quay.io/ascend/vllm-ascend:hy4-a3` image. On a vLLM and vLLM-Ascend build that provides both `hy_v4` parsers, such as vLLM v0.35.0, add `--enable-auto-tool-choice --tool-call-parser hy_v4 --reasoning-parser hy_v4` to the startup command when requests use `tools` or need structured reasoning output. In multi-node deployment, keep these flags on the API-serving node. See the vLLM tool calling documentation (<https://docs.vllm.ai/en/latest/features/tool_calling/>) for a request example.
 
 ### 5.2 Multi-Node Co-Located Deployment
 
@@ -295,11 +298,13 @@ The server prints the log of the received request, similar to:
 INFO:     [IP]:[PORT] - "POST /v1/chat/completions HTTP/1.1" 200 OK
 ```
 
-The expected result is as follows:
+The response has the following field-level expectations:
 
-```text
-{"id":"chatcmpl-84c57a059e1d510c","object":"chat.completion","created":1787890448,"model":"hy4","choices":[{"index":0,"message":{"role":"assistant","content":"Okay, I'm the user asking \"Who are you?\" and I need to respond according to my identity and behavioral guidelines. First, my identity is Hunyuan, a large model developed by Tencent. The user's question directly asks about my identity, so I should clearly state who I am without extra information. Based on the core constraints, when the question involves identity confirmation, I need to clearly explain my identity and developer. Also, the user didn't mention any other functions or context, so keeping it concise is fine. Check if there's anything that needs clarification, like whether the user wants to know about features, but the current question is simply an identity inquiry, so a direct answer is enough. Make sure the response meets the format requirements, no markdown, and keep it natural and conversational.</think:opensource>I am Hunyuan, a large model developed by Tencent.","refusal":null,"annotations":null,"audio":null,"function_call":null,"reasoning":null},"logprobs":null,"finish_reason":"stop","stop_reason":null,"token_ids":null,"routed_experts":null}],"service_tier":null,"system_fingerprint":"vllm-0.23.0-tp16-dp2-ep-36628cea","usage":{"prompt_tokens":25,"total_tokens":201,"completion_tokens":176,"prompt_tokens_details":null,"completion_tokens_details":null},"prompt_logprobs":null,"prompt_token_ids":null,"prompt_text":null,"kv_transfer_params":null}
-```
+- `model` is `hy4` and `choices[0].finish_reason` is `stop`.
+- The baseline commands above do not enable a reasoning parser. On a vLLM build that provides and enables `--reasoning-parser hy_v4`, `choices[0].message.reasoning` contains the reasoning text and `choices[0].message.content` contains only the final answer (for example, `I am Hunyuan, a large model developed by Tencent.`) without reasoning text or channel markers; without that parser, the raw reasoning text and channel markers may remain in `content`.
+- The exact reasoning and answer wording depends on the model and request; `usage` reports the prompt, completion, and total token counts.
+
+The baseline startup commands do not enable tool calling or a reasoning parser; see Section 5.1 for the version-gated `hy_v4` flags to add when requests use `tools` or need structured reasoning output. See the vLLM tool calling documentation (<https://docs.vllm.ai/en/latest/features/tool_calling/>) for a request example.
 
 ## 7 Accuracy Evaluation
 
