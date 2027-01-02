@@ -1,0 +1,4 @@
+pr: 27896
+entries:
+  - category: performance
+    text: DeepSeek V4.1 Flash can reuse the HBM Engram gate for large prefill batches with unrotated head-sharded FP8 tables, reducing gate execution time.
