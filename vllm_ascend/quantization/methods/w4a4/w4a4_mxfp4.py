@@ -23,6 +23,7 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.utils import replace_parameter
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
@@ -209,7 +210,7 @@ class AscendW4A4MXFP4DynamicLinearMethod(AscendLinearScheme):
         n_dim, k_dim = layer.weight_scale.data.shape
         # Shape should be padded if it cannot be divided by 2
         if k_dim % 2 != 0:
-            layer.weight_scale.data = F.pad(layer.weight_scale.data, (0, 1), mode="constant", value=0)
+            replace_parameter(layer, "weight_scale", F.pad(layer.weight_scale.data, (0, 1), mode="constant", value=0))
             layer.weight_scale.data = layer.weight_scale.data.reshape(n_dim, k_dim // 2 + 1, 2)
         else:
             layer.weight_scale.data = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
@@ -354,13 +355,17 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         # The NPU scale layout packs two adjacent MX scales together. Append
         # one neutral entry when a valid local shard contains an odd count.
         if k_size % 2 != 0:
-            layer.w13_weight_scale.data = F.pad(layer.w13_weight_scale.data, (0, 1), mode="constant", value=0)
+            replace_parameter(
+                layer, "w13_weight_scale", F.pad(layer.w13_weight_scale.data, (0, 1), mode="constant", value=0)
+            )
             k_size += 1
         layer.w13_weight_scale.data = layer.w13_weight_scale.data.reshape(g_num, n_size, k_size // 2, 2)
         g_num, n_size, k_size = layer.w2_weight_scale.shape
         # Apply the same pair-alignment rule independently to the down weight.
         if k_size % 2 != 0:
-            layer.w2_weight_scale.data = F.pad(layer.w2_weight_scale.data, (0, 1), mode="constant", value=0)
+            replace_parameter(
+                layer, "w2_weight_scale", F.pad(layer.w2_weight_scale.data, (0, 1), mode="constant", value=0)
+            )
             k_size += 1
         layer.w2_weight_scale.data = layer.w2_weight_scale.data.reshape(g_num, n_size, k_size // 2, 2)
         # MegaMoe (FUSED_MC2 on A5) expects the weights in their original

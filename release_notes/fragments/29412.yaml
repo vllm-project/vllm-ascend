@@ -1,0 +1,7 @@
+pr: 29412
+entries:
+  - category: bugfix
+    text: >-
+      Fixed stale W4A4 MXFP4 scales in linear and MoE layers after repeated
+      direct weight updates with `sparse_disk` when a local shard has an odd
+      number of scale groups.

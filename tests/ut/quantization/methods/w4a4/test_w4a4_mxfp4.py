@@ -6,11 +6,17 @@ import torch
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.model_loader.reload.direct import (
+    begin_direct_reload,
+    finish_direct_reload,
+    record_checkpoint_layout,
+)
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.base import AscendMoEScheme
 from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import (
     AscendW4A4MXFP4DynamicFusedMoEMethod,
@@ -61,6 +67,25 @@ class TestAscendW4A4MXFP4LinearMethod(TestBase):
             result = self.scheme.get_pergroup_param(256, 128, torch.bfloat16)
             self.assertEqual(result["weight_scale"].shape, (128, 256 // gs))
             self.assertEqual(result["weight_scale"].dtype, torch.uint8)
+
+    def test_odd_scale_groups_keep_reload_destination(self):
+        layer = nn.Module()
+        layer.weight = nn.Parameter(torch.zeros(4, 48, dtype=torch.uint8), requires_grad=False)
+        layer.weight_scale = nn.Parameter(torch.zeros(4, 3, dtype=torch.uint8), requires_grad=False)
+        layer.weight_scale._ckpt = True
+        self.scheme.process_weights_after_loading(layer)
+
+        destination = layer.weight_scale.detach().as_strided((4, 3), (3, 1))
+        for offset in (100, 130):
+            layer.weight.data = layer.weight.data.t()
+            layer.weight_scale.data = layer.weight_scale.data.as_strided((4, 3), (3, 1))
+            codes = torch.arange(12, dtype=torch.uint8).reshape(4, 3) + offset
+            destination.copy_(codes)
+            self.scheme.process_weights_after_loading(layer)
+
+            actual = layer.weight_scale.transpose(0, 1).reshape(4, 4)
+            torch.testing.assert_close(actual[:, :3], codes)
+            self.assertEqual(actual[:, 3].count_nonzero().item(), 0)
 
     def test_process_weights_after_loading_transposes(self):
         layer = nn.Module()
@@ -275,6 +300,39 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         self.scheme.process_weights_after_loading(layer)
         self.assertEqual(layer.w13_weight_scale.shape, (8, 6, 256, 2))
         self.assertEqual(layer.w2_weight_scale.shape, (8, 6, 128, 2))
+
+    @patch("vllm_ascend.utils._should_trans_nz", return_value=False)
+    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.use_cann_megamoe", return_value=False)
+    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
+    def test_scale_groups_keep_direct_reload_destinations(self, mock_vllm, _mock_mega, _mock_nz):
+        config = create_mock_vllm_config()
+        config.parallel_config.enable_eplb = False
+        config.model_config.word_embeddings_untied_by_checkpoint = False
+        mock_vllm.return_value = config
+        for hidden, intermediate in ((96, 128), (128, 96), (128, 128)):
+            with self.subTest(hidden=hidden, intermediate=intermediate):
+                layer = nn.Module()
+                layer.quant_method = AscendFusedMoEMethod(self.scheme, MagicMock())
+                layer.quant_method.create_weights(layer, 2, hidden, intermediate, torch.bfloat16)
+                for param in layer.parameters():
+                    param.zero_()
+                record_checkpoint_layout(layer)
+                layer.quant_method.process_weights_after_loading(layer)
+
+                # sparse_disk keeps the first update's destination views for later writes.
+                destinations: dict[str, torch.Tensor] = {}
+                for code in (100, 130):
+                    begin_direct_reload(layer)
+                    for name in ("w13_weight_scale", "w2_weight_scale"):
+                        destination = destinations.setdefault(name, getattr(layer, name).detach())
+                        destination.fill_(code)
+                    finish_direct_reload(layer, config.model_config, torch.device("cpu"))
+
+                    for name, destination in destinations.items():
+                        groups = destination.shape[-1]
+                        actual = getattr(layer, name).transpose(1, 2).flatten(2)
+                        torch.testing.assert_close(actual[..., :groups], torch.full_like(destination, code))
+                        self.assertEqual(actual[..., groups:].count_nonzero().item(), 0)
 
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.torch_npu")
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4._EXTRA_CTX")
