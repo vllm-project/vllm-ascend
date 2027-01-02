@@ -7,7 +7,7 @@
 - **Formula** (per output element, fp32 accumulator):
     - `c[m, n] = Σ_k x[m, k] · y[n, k]` — `y` is used in its natural `[N, K]` layout; the transpose happens in-register via `tl.trans`, so no transposed copy of the weight is materialized.
 - **Algorithm flow** (true persistent 1D grid):
-  1. `grid_size = num_vectorcore // 2` fixed programs; every program strides over all output tiles: `for block_index in range(pid, NUM_BLOCKS_M * NUM_BLOCKS_N, GRID_SIZE)`.
+  1. The grid has `num_vectorcore // 2` programs. Each program visits every `GRID_SIZE`-th output tile, starting at its program ID. The kernel computes the total tile count as `ceildiv(M, BLOCK_M) * NUM_BLOCKS_N` at runtime.
   2. Per output tile (`BLOCK_M × BLOCK_N`): loop `K` in `BLOCK_K` chunks; load the `a` block `[BLOCK_M, BLOCK_K]` and the `b` block `[BLOCK_N, BLOCK_K]` with boundary masks, transpose `b` in-register, accumulate `tl.dot` into an fp32 tile.
   3. Store the tile cast to the input dtype with `(m < M) & (n < N)` masks.
   4. Block sizes are selected host-side by shape heuristics: `BLOCK_K = 256` (halved for fp32), and `BLOCK_M`/`BLOCK_N` picked from `M`/`N` regimes (e.g. `M < 256` vs. `M ≥ 1024`, `grid_size`-proportional splits) so the tile count roughly saturates the fixed grid.
@@ -29,7 +29,7 @@
 - `x` and `y` must be 2D with matching `K` (`x.shape[1] == y.shape[1]`, asserted).
 - `M == 0 or N == 0` is legal (empty output; wrapper picks fixed `128/256/256` blocks).
 - Accumulation is fp32; the output dtype equals the input dtype; the output is zero-initialized by the wrapper.
-- Block sizes are compile-time `constexpr` including `NUM_BLOCKS_M/N` and `GRID_SIZE`, so each distinct heuristic configuration triggers its own Triton compilation.
+- Tile sizes, `NUM_BLOCKS_N` and `GRID_SIZE` remain compile-time constants. Different row counts can reuse a compiled kernel when the tile sizes and other specialization inputs stay the same.
 - Only for inference on NPU with batch-invariant mode enabled.
 
 ## Origin and Differences
@@ -42,6 +42,8 @@
 ## Test Cases
 
 The test guards the 1:1 wrapper against an fp32 CPU golden across fp16/bf16/fp32 and shapes exercising the small, medium, and large-`M` heuristic regimes (`(m, k, n) = (7, 63, 129)`, `(257, 257, 131)`, `(1025, 65, 257)`), with unified tolerances (`rtol=2e-3, atol=2e-2` for fp16; `2e-2, 5e-2` for bf16; `1e-4, 1e-4` for fp32). The sibling `test_linear_batch_invariant_nd_precision` covers the convenience wrapper on 2D/3D/4D activations.
+
+The cache reuse test varies `M` across 128, 1024 and 1040 with BF16 inputs, `N=4096` and `K=65`. It checks the output against an FP32 reference and verifies that moving from one row tile to eight and nine adds no in-process kernel variants.
 
 ```bash
 pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_batch_invariant_ops.py -k linear_persistent
