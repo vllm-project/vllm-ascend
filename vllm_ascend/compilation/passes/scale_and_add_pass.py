@@ -26,12 +26,12 @@ from vllm.logger import logger
 from vllm_ascend.compilation.passes.base_pattern import BasePattern
 
 
-class MulsAddPattern(BasePattern):
+class ScaleAndAddPattern(BasePattern):
     """
     Pattern that matches an element-wise mul + add sequence:
         tmp = x * scale
         out = tmp + y
-    and replaces it with a call to the muls_add_triton kernel.
+    and replaces it with a call to the scale_and_add_triton kernel.
     """
 
     def __init__(self, vllm_config: VllmConfig, scale: float = 1.0):
@@ -40,7 +40,7 @@ class MulsAddPattern(BasePattern):
 
     def get_inputs(self) -> list[torch.Tensor]:
         """
-        Generate example inputs for the MulsAddPattern.
+        Generate example inputs for the ScaleAndAddPattern.
 
         The exact shapes are not important for pattern matching; they only
         provide meta information for the pattern matcher.
@@ -65,15 +65,15 @@ class MulsAddPattern(BasePattern):
     def get_replacement(self):
         def replacement(x: torch.Tensor, y: torch.Tensor):
             """
-            Replacement that calls the muls_add_triton kernel using the
+            Replacement that calls the scale_and_add_triton kernel using the
             class-level scalar self.scale.
             """
-            return torch.ops.vllm.muls_add(x, y, self.scale)
+            return torch.ops.vllm.scale_and_add(x, y, self.scale)
 
         return replacement
 
 
-class MulsAddSharedFirstPattern(MulsAddPattern):
+class ScaleAndAddSharedFirstPattern(ScaleAndAddPattern):
     def get_pattern(self):
         def pattern(x: torch.Tensor, y: torch.Tensor):
             return y + x * self.scale
@@ -81,7 +81,7 @@ class MulsAddSharedFirstPattern(MulsAddPattern):
         return pattern
 
 
-class MulsForeachAddPattern(MulsAddPattern):
+class ScaleAndForeachAddPattern(ScaleAndAddPattern):
     def get_pattern(self):
         def pattern(x: torch.Tensor, y: torch.Tensor):
             return torch._foreach_add([x * self.scale], [y])[0]
@@ -89,7 +89,7 @@ class MulsForeachAddPattern(MulsAddPattern):
         return pattern
 
 
-class MulsForeachAddSharedFirstPattern(MulsAddPattern):
+class ScaleAndForeachAddSharedFirstPattern(ScaleAndAddPattern):
     def get_pattern(self):
         def pattern(x: torch.Tensor, y: torch.Tensor):
             return torch._foreach_add([y], [x * self.scale])[0]
@@ -97,45 +97,45 @@ class MulsForeachAddSharedFirstPattern(MulsAddPattern):
         return pattern
 
 
-class MulsAddFusionPass(VllmInductorPass):
+class ScaleAndAddFusionPass(VllmInductorPass):
     """
     Fuse out-of-place scalar mul followed by add or singleton foreach_add,
-    in either add operand order, with the Triton muls_add kernel on Ascend.
+    in either add operand order, with the Triton scale_and_add kernel on Ascend.
     """
 
     def __init__(self, vllm_config: VllmConfig):
         super().__init__(vllm_config)
-        self.pattern_match_passes: PatternMatcherPass = PatternMatcherPass(pass_name="muls_add_fusion_pass")
+        self.pattern_match_passes: PatternMatcherPass = PatternMatcherPass(pass_name="scale_and_add_fusion_pass")
 
         # For now we enable this pass for all floating-point dtypes that the
         # model is configured to use.
         dtype = vllm_config.model_config.dtype
         if dtype not in (torch.float16, torch.bfloat16, torch.float32):
-            logger.debug("MulsAdd fusion not enabled: unsupported dtype %s", dtype)
+            logger.debug("ScaleAndAdd fusion not enabled: unsupported dtype %s", dtype)
             return
 
         routed_scaling_factor = getattr(vllm_config.model_config.hf_text_config, "routed_scaling_factor", 1.0)
         # Match functionalized muls only. Replacing a raw mul_ would discard
         # the mutation observed by aliases of the routed output.
         for pattern_type in (
-            MulsAddPattern,
-            MulsAddSharedFirstPattern,
-            MulsForeachAddPattern,
-            MulsForeachAddSharedFirstPattern,
+            ScaleAndAddPattern,
+            ScaleAndAddSharedFirstPattern,
+            ScaleAndForeachAddPattern,
+            ScaleAndForeachAddSharedFirstPattern,
         ):
             pattern_type(vllm_config, scale=routed_scaling_factor).register(self.pattern_match_passes)
 
     def __call__(self, graph: torch.fx.Graph) -> None:  # type: ignore[override]
         self.begin()
         self.matched_count = self.pattern_match_passes.apply(graph)
-        logger.debug("Fused %s muls_add patterns", self.matched_count)
+        logger.debug("Fused %s scale_and_add patterns", self.matched_count)
         self.end_and_log()
 
     def is_applicable_for_range(self, compile_range: Range) -> bool:
         """
         Check if the pass is applicable for the current configuration.
 
-        For now, muls_add fusion is always allowed for the selected ranges.
+        For now, scale_and_add fusion is always allowed for the selected ranges.
         This hook exists so that we can add more fine-grained range control
         in the future if needed.
         """

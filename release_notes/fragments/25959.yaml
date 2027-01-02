@@ -1,0 +1,11 @@
+pr: 25959
+entries:
+  - category: bugfix
+    text: The consolidated scale-and-add Triton operator now raises `ValueError` on
+      non-contiguous inputs instead of silently computing on the wrong elements. The
+      previous `assert` guard also disappeared under `python -O`, leaving the kernel
+      to read non-contiguous tensors via linear pointer offsets and return numerically
+      wrong results. The two byte-identical twin files `mul_add.py` and `muls_add.py`
+      are merged into a single `scale_and_add.py`, the `vllm::muls_add` dispatcher
+      entry is removed in favor of `vllm::scale_and_add`, and all callers (DeepSeek
+      V4/V4.1, the MoE runner, and the graph fusion pass) are migrated.
