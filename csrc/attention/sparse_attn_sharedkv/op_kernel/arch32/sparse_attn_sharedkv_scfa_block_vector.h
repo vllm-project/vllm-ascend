@@ -610,11 +610,12 @@ __aicore__ inline void SASVectorBlock<SAST>::CopyInKv(int64_t &mte2Size, int64_t
         keySrcStride = ((keyOffset1 > keyOffset2 ? (keyOffset1 - keyOffset2) :
 	                    (keyOffset2 - keyOffset1)) - constInfo.sparseBlockSize) * constInfo.headDim * sizeof(KV_T);
     }
-    if (unlikely(keySrcStride >= INT32_MAX || keySrcStride < 0 ||
-        realS2Idx1 + constInfo.sparseBlockSize >= s2IdLimit ||
-        realS2Idx2 + constInfo.sparseBlockSize >= s2IdLimit)) {
-        // stride溢出、stride为负数、s2超长等异常场景，还原成2条搬运指令
-        // 因为需要拷贝两块
+    // Strided DMA reads the lower address first. Keep Top-K order independent of page placement at level 3.
+    const bool reversedPair = keyOffset2 >= 0 && keyOffset2 < keyOffset1;
+    const bool preserveOrder = KV_LAYOUT_T == SAS_LAYOUT::PA_ND && constInfo.batchInvariant && reversedPair;
+    if (preserveOrder || unlikely(keySrcStride >= INT32_MAX || keySrcStride < 0 ||
+                                  realS2Idx1 + constInfo.sparseBlockSize >= s2IdLimit ||
+                                  realS2Idx2 + constInfo.sparseBlockSize >= s2IdLimit)) {
         CopyInSingleKv(mte2Size, mte3Size, mergeMte3Idx, realS2Idx1, keyOffset1, s2IdLimit, runInfo);
         CopyInSingleKv(mte2Size, mte3Size, mergeMte3Idx, realS2Idx2, keyOffset2, s2IdLimit, runInfo);
     } else {
@@ -626,7 +627,7 @@ __aicore__ inline void SASVectorBlock<SAST>::CopyInKv(int64_t &mte2Size, int64_t
         DataCopyPadExtParams<KV_T> padParams;
 
         int64_t startGmOffset = keyOffset1 > -1 ? keyOffset1 : keyOffset2;
-        if (keyOffset2 > -1 && keyOffset2 < keyOffset1) {
+        if (reversedPair) {
             startGmOffset = keyOffset2;
         }
         if constexpr (KV_LAYOUT_T == SAS_LAYOUT::PA_ND) {

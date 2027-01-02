@@ -344,6 +344,7 @@ struct ConstInfo {
 
     // 是否返回SoftmaxLse
     bool returnSoftmaxLse = false;
+    bool batchInvariant = false;
 };
 
 struct MSplitInfo {

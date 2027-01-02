@@ -1,0 +1,7 @@
+pr: 28395
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a rounding difference in DeepSeek V4 sparse attention on Ascend A3
+      when batching changed the placement of compressed KV cache pages at
+      deterministic level 3.
