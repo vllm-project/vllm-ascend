@@ -199,6 +199,7 @@ class ACLGraphWrapper:
                 from vllm.model_executor.offloader.base import get_offloader
 
                 get_offloader().sync_prev_onload()
+                prev_capturing = forward_context.capturing
                 forward_context.capturing = True
                 try:
                     with torch.npu.graph(aclgraph, pool=self.graph_pool):
@@ -236,6 +237,8 @@ class ACLGraphWrapper:
                             f"Original error:\n{exc}"
                         ) from exc
                     raise
+                finally:
+                    forward_context.capturing = prev_capturing
 
             if self.enable_super_kernel:
                 aclgraph.super_kernel_optimize()
