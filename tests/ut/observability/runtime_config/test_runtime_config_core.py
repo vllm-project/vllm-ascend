@@ -207,6 +207,26 @@ def test_token_repeat_window_non_integer_float_rejected():
         validate_runtime_config(data)
 
 
+def test_report_token_id_limits_reject_non_integer_values():
+    from copy import deepcopy
+
+    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
+    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
+
+    for field in ("max_prompt_token_ids", "max_output_token_ids"):
+        for bad in (2.7, True, "4096", float("nan"), float("inf")):
+            data = deepcopy(_DEFAULTS)
+            data["report"][field] = bad
+            with pytest.raises(ValueError, match=f"report.{field}"):
+                validate_runtime_config(data)
+        for good in (0, 4096, 4096.0):
+            data = deepcopy(_DEFAULTS)
+            data["report"][field] = good
+            validate_runtime_config(data)
+            assert data["report"][field] == int(good)
+            assert isinstance(data["report"][field], int)
+
+
 def test_report_save_sensitive_wrong_type_rejected():
     from copy import deepcopy
 
