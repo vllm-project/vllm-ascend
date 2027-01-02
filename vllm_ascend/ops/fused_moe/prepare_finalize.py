@@ -579,13 +579,50 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         if self._use_ep_sequence_parallel():
             return self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
 
+        local_num_tokens = hidden_states.shape[0]
         output = self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
         ctx = self.lora_context
-        if ctx is not None and ctx.use_ep and self.moe_config.dp_size > 1:
+        if ctx is not None and ctx.use_ep and (self.moe_config.dp_size > 1 or self.moe_config.pcp_size > 1):
             # The fixed adapter occupies slot 0 on every expert owner. Match
-            # hidden-state padding and DP rank order, including base-only peers.
-            slots = local_token_slots(ctx, hidden_states.shape[0])
-            ctx.gathered_lora_indices = self._all_gather_token_metadata(slots, padding_value=-1)
+            # hidden-state padding and DP/PCP rank order, including base-only peers.
+            # Cache the gathered slots per forward step so all MoE layers reuse
+            # the first collective instead of repeating AllGather per layer.
+            cached_gathered = None
+            cache_key = None
+            cache_dict = None
+            if is_forward_context_available():
+                fwd_ctx = get_forward_context()
+                extra_kwargs = getattr(fwd_ctx, "additional_kwargs", None)
+                punica_wrapper = getattr(ctx, "punica_wrapper", None)
+                tok_idx = getattr(punica_wrapper, "token_lora_indices", None)
+                if isinstance(extra_kwargs, dict) and isinstance(tok_idx, torch.Tensor):
+                    cache_dict = extra_kwargs.setdefault("_ascend_dp_gathered_lora_indices", {})
+                    padding = getattr(fwd_ctx, "is_padding", None)
+                    cache_key = (
+                        tok_idx.data_ptr(),
+                        getattr(punica_wrapper, "_token_lora_indices_version", None),
+                        bool(getattr(punica_wrapper, "no_lora", False)),
+                        getattr(fwd_ctx, "capturing", False) is True,
+                        id(padding) if padding is not None else 0,
+                        local_num_tokens,
+                        getattr(self, "num_tokens", 0),
+                        getattr(self, "num_tokens_pcp", 0),
+                        getattr(fwd_ctx, "max_tokens_across_dp", extra_kwargs.get("max_tokens_across_dp", 0)),
+                        getattr(fwd_ctx, "max_tokens_across_pcp", extra_kwargs.get("max_tokens_across_pcp", 0)),
+                        self.moe_config.dp_size,
+                        self.moe_config.pcp_size,
+                        self.flat_ep,
+                        hidden_states.device,
+                    )
+                    cached_gathered = cache_dict.get(cache_key)
+            if cached_gathered is not None:
+                ctx.gathered_lora_indices = cached_gathered
+            else:
+                slots = local_token_slots(ctx, local_num_tokens)
+                gathered = self._all_gather_token_metadata(slots, padding_value=-1)
+                ctx.gathered_lora_indices = gathered
+                if cache_dict is not None and cache_key is not None:
+                    cache_dict[cache_key] = gathered
         return output
 
     def _prepare_with_ep_group(
