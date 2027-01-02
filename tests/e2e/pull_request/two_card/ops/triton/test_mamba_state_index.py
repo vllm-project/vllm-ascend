@@ -9,6 +9,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.mamba.state_index import (
     STATE_IO_BLOCK_SIZE,
+    STATE_IO_NARROW_ROW_SIZE,
     gather_ssm_states,
     scatter_ssm_states_,
 )
@@ -31,6 +32,8 @@ pytestmark = pytest.mark.skipif(
         (1, 1, STATE_IO_BLOCK_SIZE - 1),
         (1, 1, STATE_IO_BLOCK_SIZE),
         (1, 1, STATE_IO_BLOCK_SIZE + 1),
+        (1, 1, STATE_IO_NARROW_ROW_SIZE),
+        (1, 1, STATE_IO_NARROW_ROW_SIZE + 1),
         (8, 128, 128),
     ],
 )

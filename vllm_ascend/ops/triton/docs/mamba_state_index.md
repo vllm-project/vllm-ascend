@@ -11,8 +11,12 @@
   true, and a zero row otherwise. Scatter performs
   `S[I[b]] = cast(source[b], S.dtype)`.
 - **Algorithm flow**: Flatten the inner dimensions into a row of `R`
-  elements. Launch a two-dimensional grid
-  `[ceil(R / STATE_IO_BLOCK_SIZE), B]`, with `STATE_IO_BLOCK_SIZE = 8192`.
+  elements. Launch a two-dimensional grid `[ceil(R / T), B]`, where the tile
+  width `T` is `STATE_IO_NARROW_BLOCK_SIZE = 2048` for rows of at most
+  `STATE_IO_NARROW_ROW_SIZE = 2048` elements and `STATE_IO_BLOCK_SIZE = 8192`
+  otherwise. The wide tile keeps the program count low on the production row
+  (`16*128*128 = 262144` elements); the narrow tile avoids masking most lanes
+  on short rows.
   Each program copies one tile of one selected row. Address calculation uses
   the physical row stride, and a mask protects the final partial tile.
   Gather branches on the request flag before loading the state row. Cold
@@ -80,11 +84,13 @@ number of selected rows.
 
 ## Test Cases
 
-The single-card PR test covers 12 combinations of storage layout, index dtype,
+The single-card PR test covers 16 combinations of storage layout, index dtype,
 and state shape, plus two invalid-layout checks. The two-card PR test covers
-16 combinations and two invalid-layout checks. It exercises rows of
+24 combinations and two invalid-layout checks. They exercise rows of
+`STATE_IO_NARROW_ROW_SIZE`, `STATE_IO_NARROW_ROW_SIZE + 1`,
 `STATE_IO_BLOCK_SIZE - 1`, `STATE_IO_BLOCK_SIZE`, and
-`STATE_IO_BLOCK_SIZE + 1` elements and a GDN state shape of `[8, 128, 128]`.
+`STATE_IO_BLOCK_SIZE + 1` elements, so both tile widths and both sides of the
+boundaries are covered, and a GDN state shape of `[8, 128, 128]`.
 
 The PyTorch reference checks gathered rows, zero initialization, dtype
 conversion, selected scatter destinations, an unselected row, and padding.

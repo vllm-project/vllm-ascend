@@ -9,6 +9,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.mamba.state_index import (
     STATE_IO_BLOCK_SIZE,
+    STATE_IO_NARROW_ROW_SIZE,
     gather_ssm_states,
     scatter_ssm_states_,
 )
@@ -17,6 +18,11 @@ pytestmark = pytest.mark.skipif(
     not hasattr(torch, "npu") or not torch.npu.is_available(),
     reason="Mamba state index tests require an Ascend NPU",
 )
+
+# The shapes cover both tile widths chosen by ``_io_block_size``: rows up to
+# ``STATE_IO_NARROW_ROW_SIZE`` use the narrow tile, wider rows use the wide
+# tile, and both sides of the wide-tile boundary and of the padded stride are
+# exercised.
 
 
 @pytest.mark.skipif(
@@ -32,6 +38,8 @@ pytestmark = pytest.mark.skipif(
                 ((1, 1, STATE_IO_BLOCK_SIZE - 1), (13,)),
                 ((1, 1, STATE_IO_BLOCK_SIZE), (0,)),
                 ((1, 1, STATE_IO_BLOCK_SIZE + 1), (0, 13)),
+                ((1, 1, STATE_IO_NARROW_ROW_SIZE), (0,)),
+                ((1, 1, STATE_IO_NARROW_ROW_SIZE + 1), (0,)),
                 ((8, 128, 128), (0, 13)),
             ]
         )

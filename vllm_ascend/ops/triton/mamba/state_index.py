@@ -8,7 +8,23 @@ import math
 import torch
 from vllm.triton_utils import tl, triton
 
+# One program handles one fixed-width tile of a state row, so the tile width
+# trades wasted masked lanes against the number of programs. Wide tiles keep the
+# program count low on the production row (16*128*128 = 262144 elements), but a
+# row that fits in a single narrow tile is faster on a narrow tile: measured on
+# A3 with batch 4, a 128-2048 element row takes 1.48-1.54 us at 2048 elements per
+# tile versus 1.52-1.66 us at 8192, while rows above 2048 elements need the wide
+# tile (4096: 1.62 vs 1.84 us, 16384: 2.12 vs 3.26 us).
 STATE_IO_BLOCK_SIZE = 8192
+STATE_IO_NARROW_ROW_SIZE = 2048
+STATE_IO_NARROW_BLOCK_SIZE = 2048
+
+
+def _io_block_size(row_size: int) -> int:
+    """Return the tile width used to move one state row of ``row_size`` elements."""
+    if row_size <= STATE_IO_NARROW_ROW_SIZE:
+        return STATE_IO_NARROW_BLOCK_SIZE
+    return STATE_IO_BLOCK_SIZE
 
 
 @triton.jit
@@ -40,7 +56,8 @@ def _gather_ssm_states_kernel(
         )
         tl.store(output_ptr + batch_idx * row_size + offsets, values, mask=mask)
     else:
-        # The store casts zero to the output dtype exactly.
+        # The zero is materialised as fp32 and the store casts it, which is
+        # exact for every supported output dtype (fp32, bf16, fp16).
         tl.store(output_ptr + batch_idx * row_size + offsets, tl.full((BLOCK_SIZE,), 0, tl.float32), mask=mask)
 
 
@@ -152,7 +169,8 @@ def gather_ssm_states(
         return output
 
     row_size = math.prod(state.shape[1:])
-    grid = (triton.cdiv(row_size, STATE_IO_BLOCK_SIZE), indices.numel())
+    block_size = _io_block_size(row_size)
+    grid = (triton.cdiv(row_size, block_size), indices.numel())
     _gather_ssm_states_kernel[grid](
         state,
         indices,
@@ -162,7 +180,7 @@ def gather_ssm_states(
         indices.stride(0),
         has_initial_state.stride(0),
         row_size=row_size,
-        BLOCK_SIZE=STATE_IO_BLOCK_SIZE,
+        BLOCK_SIZE=block_size,
         num_warps=8,
     )
     return output
@@ -185,7 +203,8 @@ def scatter_ssm_states_(
         return
 
     row_size = math.prod(state.shape[1:])
-    grid = (triton.cdiv(row_size, STATE_IO_BLOCK_SIZE), indices.numel())
+    block_size = _io_block_size(row_size)
+    grid = (triton.cdiv(row_size, block_size), indices.numel())
     _scatter_ssm_states_kernel[grid](
         state,
         indices,
@@ -194,6 +213,6 @@ def scatter_ssm_states_(
         indices.stride(0),
         source.stride(0),
         row_size=row_size,
-        BLOCK_SIZE=STATE_IO_BLOCK_SIZE,
+        BLOCK_SIZE=block_size,
         num_warps=8,
     )
