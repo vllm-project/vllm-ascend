@@ -32,6 +32,41 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
 
 
+@pytest.mark.parametrize(
+    "hf_config,expected",
+    [
+        pytest.param(SimpleNamespace(model_type="deepseek_v4"), True, id="flat-object"),
+        pytest.param({"model_type": "deepseek_v4"}, True, id="flat-dict"),
+        pytest.param(
+            SimpleNamespace(model_type="vl_wrapper", text_config=SimpleNamespace(model_type="deepseek_v4")),
+            True,
+            id="nested-object",
+        ),
+        pytest.param(
+            {"model_type": "vl_wrapper", "text_config": {"model_type": "deepseek_v4"}}, True, id="nested-dict"
+        ),
+        pytest.param(SimpleNamespace(text_config={"model_type": "deepseek_v4"}), True, id="object-with-dict"),
+        pytest.param({"text_config": SimpleNamespace(model_type="deepseek_v4")}, True, id="dict-with-object"),
+        pytest.param(SimpleNamespace(model_type="qwen3"), False, id="other-model"),
+        pytest.param({"text_config": {"model_type": "deepseek_v41"}}, False, id="v41-is-not-v4"),
+        pytest.param(SimpleNamespace(model_type="deepseek_v4_other"), False, id="no-prefix-match"),
+        pytest.param(SimpleNamespace(), False, id="missing-object-type"),
+        pytest.param({}, False, id="missing-dict-type"),
+        pytest.param(None, False, id="none"),
+    ],
+)
+def test_is_deepseek_v4_config_representations(hf_config, expected):
+    assert utils.is_deepseek_v4(hf_config) is expected
+
+
+@pytest.mark.parametrize("model_type,expected", [("deepseek_v4", True), ("deepseek_v41", False), ("qwen3", False)])
+def test_is_deepseek_v4_preserves_class_identity_after_draft_override(model_type, expected):
+    config_cls = type("CheckpointConfig", (), {"model_type": model_type})
+    hf_config = config_cls()
+    hf_config.model_type = "deepseek_mtp"
+    assert utils.is_deepseek_v4(hf_config) is expected
+
+
 def test_use_updatable_graph_does_not_require_current_vllm_config():
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
     from vllm_ascend.attention.mla_v1 import AscendMLABackend
