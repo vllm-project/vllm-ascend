@@ -72,7 +72,6 @@ def test_initialization_requires_speculative_decoding():
     [
         ("mamba_config", "enable_stochastic_rounding", True, "stochastic rounding"),
         ("parallel_config", "pipeline_parallel_size", 2, "PP=1"),
-        ("parallel_config", "prefill_context_parallel_size", 2, "requires a KV producer"),
         ("parallel_config", "decode_context_parallel_size", 2, "DCP=1"),
     ],
 )
@@ -105,17 +104,28 @@ def test_pcp_prefill_producer_and_dp_decode_consumer(connector, prefix_caching, 
 
 
 @pytest.mark.parametrize(("tp_size", "pcp_size"), [(1, 8), (2, 4), (4, 2)])
-@pytest.mark.parametrize("kv_role", [None, "kv_consumer", "kv_both"])
-def test_pcp_rejects_unsupported_execution(tp_size, pcp_size, kv_role):
+@pytest.mark.parametrize(
+    ("connector", "kv_role"), [("MooncakeConnectorV2", "kv_consumer"), ("AscendStoreConnector", "kv_both")]
+)
+def test_glm_recoverssm_leaves_pcp_role_validation_to_connector(tp_size, pcp_size, connector, kv_role):
     config = make_config()
     config.parallel_config.tensor_parallel_size = tp_size
     config.parallel_config.prefill_context_parallel_size = pcp_size
-    config.model_config.enforce_eager = True
-    if kv_role is not None:
-        config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2", kv_role=kv_role)
-    with pytest.raises(ValueError, match="PCP requires a KV producer"):
-        patch_replayssm_config.validate_mamba_cached_kernel(config)
-    assert not config.cache_config.use_kda_recoverssm
+    config.kv_transfer_config = SimpleNamespace(kv_connector=connector, kv_role=kv_role)
+    assert patch_replayssm_config.validate_mamba_cached_kernel(config) is config
+    assert config.cache_config.use_kda_recoverssm
+
+
+@pytest.mark.parametrize(("tp_size", "pcp_size"), [(1, 8), (2, 2), (2, 4), (4, 2)])
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_colocated_pcp_enables_recoverssm(tp_size, pcp_size, prefix_caching):
+    config = make_config()
+    config.parallel_config.tensor_parallel_size = tp_size
+    config.parallel_config.prefill_context_parallel_size = pcp_size
+    config.cache_config.enable_prefix_caching = prefix_caching
+    config.cache_config.mamba_cache_mode = "align" if prefix_caching else "none"
+    assert patch_replayssm_config.validate_mamba_cached_kernel(config) is config
+    assert config.cache_config.use_kda_recoverssm
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])

@@ -33,8 +33,8 @@ Model Runner V2: configure `"method": "dflash"` and use a matching
 the [speculative decoding guide](../../user_guide/feature_guide/speculative_decoding.md)
 for details.
 
-A3 PD deployments use TP1/PCP16 on Prefill.
-PD deployments on 950DT&950PR products and A2 series use TP1/PCP8 on Prefill. Decode uses PCP1.
+In the PD examples, Prefill uses TP1/PCP16 on A3 and TP1/PCP8 on
+950DT&950PR products and A2 series. Decode uses PCP1.
 
 The [A3 series PD example](#glm53-flash-5-3-a3) uses Prefill Context
 Parallelism (PCP) and BF16 SSM state (`--mamba-ssm-cache-dtype bfloat16`).
@@ -42,6 +42,11 @@ Parallelism (PCP) and BF16 SSM state (`--mamba-ssm-cache-dtype bfloat16`).
 With native KDA, enabling PCP shards the KDA attention heads and recurrent
 state across the product of tensor parallel size and prefill context parallel
 size. The KDA head count must be divisible by that product.
+
+To use [RecoverSSM](../../user_guide/feature_guide/speculative_decoding.md#recoverssm)
+with speculative decoding, add `--use-replayssm` and keep PP=1 and DCP=1.
+For colocated PCP, you can omit `--kv-transfer-config`. If you use a KV
+connector, follow its PCP requirements for each role.
 
 ### INT8 KPool indexer cache on A3
 
