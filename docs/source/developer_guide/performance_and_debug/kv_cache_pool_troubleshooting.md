@@ -216,6 +216,8 @@ Every error belongs to a specific process and log file. Use the first table to l
 | `hccn_tool` / `urma_admin show` / `urma_perftest` | HDK / UB | Check RoCE, HCCS, or UB links, TLS, PFC, and EIDs | Links `UP` or `ACTIVE`; matching TLS and PFC across nodes |
 | `/proc/buddyinfo`, `/proc/meminfo`, `ss -tulpn`, `ldd` | Linux OS | Check 2 MB buddy blocks, huge pages, ports, `.so` paths | Enough 2 MB blocks; no port conflicts; active `.so` paths match |
 
+`POST /reset_prefix_cache` clears the local HBM cache only. With `reset_external=true` it also deletes every object on the Mooncake master, including entries written by other engines that share it. See [Mooncake reset scope](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#mooncake-reset-scope) before using it on a shared master.
+
 #### Initial Evidence Collection
 
 Run these commands right after a failure to capture host and service state:
