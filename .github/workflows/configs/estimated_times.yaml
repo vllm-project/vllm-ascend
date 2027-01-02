@@ -98,6 +98,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_trace_replay.py: 30
   tests/e2e/pull_request/one_card/test_guided_decoding.py: 270
   tests/e2e/pull_request/one_card/test_minicpm.py: 210
+  tests/e2e/pull_request/one_card/test_min_p_vector_reduction.py: 40
   tests/e2e/pull_request/one_card/test_minimax_m3_sparse_attn.py: 440
   tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache.py: 170
   tests/e2e/pull_request/one_card/test_multi_instance.py: 180

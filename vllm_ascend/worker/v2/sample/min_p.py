@@ -20,7 +20,10 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+
+_USE_VECTOR_MIN_P_REDUCTION = get_current_hardware_profile().supports(HardwareCapability.MIN_P_VECTOR_REDUCTION)
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
@@ -33,6 +36,7 @@ def _min_p_kernel(
     vocab_size,
     num_tokens,
     BLOCK_SIZE: tl.constexpr,
+    VECTOR_REDUCTION: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     core_num = tl.num_programs(0)
@@ -45,7 +49,10 @@ def _min_p_kernel(
         req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
         min_p = tl.load(min_p_ptr + req_state_idx).to(tl.float32)
         if min_p != 0.0:
-            max_val = float("-inf")
+            if VECTOR_REDUCTION:
+                max_val = tl.full((BLOCK_SIZE,), float("-inf"), tl.float32)
+            else:
+                max_val = float("-inf")
             for i in range(0, vocab_size, BLOCK_SIZE):
                 block = i + tl.arange(0, BLOCK_SIZE)
                 mask = block < vocab_size
@@ -54,7 +61,12 @@ def _min_p_kernel(
                     mask=mask,
                     other=float("-inf"),
                 )
-                max_val = tl.max(tl.maximum(logits, max_val))
+                if VECTOR_REDUCTION:
+                    max_val = tl.maximum(logits, max_val)
+                else:
+                    max_val = tl.max(tl.maximum(logits, max_val))
+            if VECTOR_REDUCTION:
+                max_val = tl.max(max_val, axis=0)
             max_val = max_val.to(tl.float32)  # type: ignore
 
             threshold = max_val + tl.log(min_p)
@@ -77,6 +89,7 @@ def apply_min_p(logits: torch.Tensor, expanded_idx_mapping: torch.Tensor, min_p:
     core_nums = min(num_tokens, vec_core)
 
     BLOCK_SIZE = min(triton.next_power_of_2(vocab_size), 8192)
+    vector_reduction = vocab_size > BLOCK_SIZE and logits.dtype == torch.float32 and _USE_VECTOR_MIN_P_REDUCTION
 
     _min_p_kernel[(core_nums,)](
         logits,
@@ -87,5 +100,6 @@ def apply_min_p(logits: torch.Tensor, expanded_idx_mapping: torch.Tensor, min_p:
         vocab_size,
         num_tokens,
         BLOCK_SIZE=BLOCK_SIZE,
+        VECTOR_REDUCTION=vector_reduction,
         multibuffer=False,
     )
