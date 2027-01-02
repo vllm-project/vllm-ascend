@@ -45,6 +45,16 @@ strategy_hardware:
     ascend_910c: supported
     ascend_950dt: supported
 
+strategy_overrides:
+  single_node_tp:
+    hardware_overrides:
+      ascend_910c:
+        extra_args:
+          - '--data-parallel-size'
+          - '1'
+        extra_env:
+          ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+
 features:
   tool_calling:
     hardware_overrides:
@@ -86,7 +96,9 @@ variants:
     precision: int4
     vram_minimum_gb: 234
     description: >-
-      Quantized W4A8C8 checkpoint for 910C. https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8c8
+      Quantized W4A8C8 checkpoint for 910C. For 1 node Colocated 140K (TP8, DP1 on NPUs 0-7),
+      select Tensor Parallel and Baseline. For single-host 1P1D, select 1 node PD 140K.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8c8
     supported_hardware:
       - ascend_910c
     supported_frontends:
@@ -410,39 +422,8 @@ presets:
 
       Prefill: 1 host, topo TP4 × PP2; Decode: 1 host, topo TP2. `--max-model-len` is 141312. `--speculative-config` runs `qwen3_5_mtp` with 3 draft tokens.
 
-  a3_single_node:
-    label: 1 node Colocated 140K
-    description: >-
-      One 910C host (64GB × 16 NPUs), colocated Prefill and Decode; qwen3_5_mtp speculative decoding with 3 draft
-      tokens.
-    hardware: ascend_910c
-    strategy: single_node_tp
-    variants: [ascend_w4a8c8]
-    default: true
-    select:
-      frontend: python
-      features:
-        reasoning: true
-        tool_calling: true
-        spec_decoding: true
-    args:
-      - '--data-parallel-size'
-      - '1'
-    env:
-      ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
-
   # shared_node splits the full host in half. Use explicit, disjoint device
   # lists and point both role endpoints at the same host instead.
-    runbook: |
-      ## Deployment
-
-      Container image: `quay.io/ascend/vllm-ascend:nightly-main-a3`.
-
-      Start the service on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8088. Wait for the HTTP health check to answer before sending requests.
-
-      ## Config rationale
-
-      Prefill and decode share one node: TP8 x DP1. `--max-model-len` is 143360. `--speculative-config` runs `qwen3_5_mtp` with 3 draft tokens.
   ascend_910c_pd:
     label: 1 node PD 140K
     description: >-
