@@ -41,7 +41,9 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.dsa_v41_dcp import DCPReadLayout
 from vllm_ascend.attention.dsa_v1 import (
     AscendDSABackend,
+    aligned_dspark_index_width,
     build_dspark_swa_indices,
+    dspark_swa_indices_uses_triton,
     dsv4_dsa_overlap_stream,
     get_dspark_num_query_per_req,
 )
@@ -1154,11 +1156,12 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._c2_token_replay_views = DecodeReplayPrefixViews()
         self._c2_ring_replay_views = DecodeReplayPrefixViews()
         self._window_replay_views = DecodeReplayPrefixViews()
+        self._dspark_swa_replay_views = DecodeReplayPrefixViews()
         self._empty_slot_mapping = self._slot_mapping_2d[:0]
         self._seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._max_tokens = max_tokens
-        self._dspark_swa_indices = None
-        self._dspark_swa_lengths = None
+        self._dspark_swa_indices: torch.Tensor | None = None
+        self._dspark_swa_lengths: torch.Tensor | None = None
         self._cache_seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._cmp_residual = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._smla_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
@@ -1582,6 +1585,113 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 self.common_v41_batch_metadata["rope"] = rope
             req.cos, req.sin = rope
 
+    def _build_noncausal_dspark_swa_indices(
+        self,
+        common,
+        req: AscendDSAV41Metadata,
+        window_size: int,
+    ) -> None:
+        """Build DSpark non-causal SWA indices directly into persistent buffers."""
+        assert self.vllm_config.speculative_config is not None
+        num_speculative_tokens = self.vllm_config.speculative_config.num_speculative_tokens
+        query_width = (
+            num_speculative_tokens + 1 if self._dspark_num_query_per_req is None else self._dspark_num_query_per_req
+        )
+        index_width = aligned_dspark_index_width(window_size, query_width)
+        query_start_loc = common.query_start_loc[: req.num_reqs + 1]
+        # Triton writes 2D [T, 1] lengths; the PyTorch fallback returns 1D [T].
+        expected_lengths_tail = (1,) if dspark_swa_indices_uses_triton(query_start_loc.device) else ()
+        indices_buf = self._dspark_swa_indices
+        lengths_buf = self._dspark_swa_lengths
+        buffers_match_contract = (
+            indices_buf is not None
+            and lengths_buf is not None
+            and indices_buf.shape[1:] == (1, index_width)
+            and indices_buf.dtype == torch.int32
+            and indices_buf.device == query_start_loc.device
+            and lengths_buf.shape[1:] == expected_lengths_tail
+            and lengths_buf.dtype == torch.int32
+            and lengths_buf.device == query_start_loc.device
+        )
+        # Full draft graphs retain these addresses from capture. Preallocate
+        # (and grow if needed) persistent buffers matching the active path's
+        # output contract so build_dspark_swa_indices writes directly into
+        # stable prefix views without per-step temporary allocations or copies.
+        if (
+            indices_buf is None
+            or lengths_buf is None
+            or (
+                buffers_match_contract
+                and (req.num_actual_tokens > indices_buf.shape[0] or req.num_actual_tokens > lengths_buf.shape[0])
+            )
+        ):
+            capacity = max(self._max_tokens, req.num_actual_tokens)
+            indices_buf = torch.empty(
+                (capacity, 1, index_width),
+                dtype=torch.int32,
+                device=query_start_loc.device,
+            )
+            lengths_buf = torch.empty(
+                (capacity, *expected_lengths_tail),
+                dtype=torch.int32,
+                device=query_start_loc.device,
+            )
+            self._dspark_swa_indices = indices_buf
+            self._dspark_swa_lengths = lengths_buf
+            buffers_match_contract = True
+        indices_view: torch.Tensor | None = None
+        lengths_view: torch.Tensor | None = None
+        if buffers_match_contract:
+            indices_view, lengths_view = self._dspark_swa_replay_views.get(
+                (indices_buf, lengths_buf),
+                req.num_actual_tokens,
+            )
+        built_indices, built_lengths = build_dspark_swa_indices(
+            common.block_table_tensor[: req.num_reqs],
+            num_speculative_tokens,
+            window_size,
+            req.storage_block_size,
+            query_start_loc,
+            req.seq_lens,
+            req.num_actual_tokens,
+            index_width=index_width,
+            indices_output=indices_view,
+            use_logical_indices=True,
+            num_query_per_req=self._dspark_num_query_per_req,
+            lengths_output=lengths_view,
+        )
+        if indices_view is None or built_indices is not indices_view or built_lengths is not lengths_view:
+            # Keep persistent addresses even if a fallback/test double returns
+            # fresh tensors or a batch changes shape/device/capacity.
+            if (
+                indices_buf.shape[0] < built_indices.shape[0]
+                or indices_buf.shape[1:] != built_indices.shape[1:]
+                or indices_buf.dtype != built_indices.dtype
+                or indices_buf.device != built_indices.device
+                or lengths_buf.shape[0] < built_lengths.shape[0]
+                or lengths_buf.shape[1:] != built_lengths.shape[1:]
+                or lengths_buf.dtype != built_lengths.dtype
+                or lengths_buf.device != built_lengths.device
+            ):
+                capacity = max(
+                    self._max_tokens,
+                    indices_buf.shape[0],
+                    lengths_buf.shape[0],
+                    built_indices.shape[0],
+                    built_lengths.shape[0],
+                )
+                indices_buf = built_indices.new_empty((capacity, *built_indices.shape[1:]))
+                lengths_buf = built_lengths.new_empty((capacity, *built_lengths.shape[1:]))
+                self._dspark_swa_indices = indices_buf
+                self._dspark_swa_lengths = lengths_buf
+            indices_view, lengths_view = self._dspark_swa_replay_views.get(
+                (indices_buf, lengths_buf),
+                req.num_actual_tokens,
+            )
+            indices_view.copy_(built_indices)
+            lengths_view.copy_(built_lengths)
+        req.ori_sparse_indices, req.ori_topk_length = indices_view, lengths_view
+
     def _prepare_query_inputs(self, common, req: AscendDSAV41Metadata, **kwargs) -> int:
         window_size = self._window_size
         req.ori_sparse_indices = kwargs.get("ori_sparse_indices")
@@ -1608,33 +1718,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 ).view(req.num_reqs, blocks_per_req)
         noncausal = not bool(getattr(common, "causal", True))
         if noncausal and req.ori_sparse_indices is None:
-            req.ori_sparse_indices, req.ori_topk_length = build_dspark_swa_indices(
-                common.block_table_tensor[: req.num_reqs],
-                self.vllm_config.speculative_config.num_speculative_tokens,
-                window_size,
-                req.storage_block_size,
-                common.query_start_loc[: req.num_reqs + 1],
-                req.seq_lens,
-                req.num_actual_tokens,
-                use_logical_indices=True,
-                num_query_per_req=self._dspark_num_query_per_req,
-            )
-            # Full draft graphs retain these addresses from capture. Rebuild
-            # the values in persistent buffers rather than returning temporary
-            # tensors whose capture-time contents never advance with decoding.
-            if self._dspark_swa_indices is None:
-                self._dspark_swa_indices = req.ori_sparse_indices.new_empty(
-                    (self._max_tokens, *req.ori_sparse_indices.shape[1:])
-                )
-                self._dspark_swa_lengths = req.ori_topk_length.new_empty(
-                    (self._max_tokens, *req.ori_topk_length.shape[1:])
-                )
-            indices_view = self._dspark_swa_indices[: req.num_actual_tokens]
-            assert self._dspark_swa_lengths is not None
-            lengths_view = self._dspark_swa_lengths[: req.num_actual_tokens]
-            indices_view.copy_(req.ori_sparse_indices)
-            lengths_view.copy_(req.ori_topk_length)
-            req.ori_sparse_indices, req.ori_topk_length = indices_view, lengths_view
+            self._build_noncausal_dspark_swa_indices(common, req, window_size)
         replay_start = getattr(common, "replay_start", None)
         replay_visible_lens = None
         if replay_start is not None and req.cache_kind == "swa":

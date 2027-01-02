@@ -574,9 +574,17 @@ def get_dspark_sparse_sas_window(vllm_config: Any) -> tuple[int, int]:
     return window_size + block_size - 1, 0
 
 
-def _aligned_dspark_index_width(window_size: int, block_size: int, alignment: int = 128) -> int:
+def aligned_dspark_index_width(window_size: int, block_size: int, alignment: int = 128) -> int:
     min_width = int(window_size) + int(block_size)
     return ((min_width + alignment - 1) // alignment) * alignment
+
+
+_aligned_dspark_index_width = aligned_dspark_index_width
+
+
+def dspark_swa_indices_uses_triton(device: torch.device) -> bool:
+    """Whether logical-index DSpark SWA building takes the 2D Triton fast path."""
+    return build_dspark_swa_indices_triton is not None and device.type == "npu"
 
 
 def build_dspark_swa_indices(
@@ -593,6 +601,7 @@ def build_dspark_swa_indices(
     *,
     use_logical_indices: bool = False,
     num_query_per_req: int | None = None,
+    lengths_output: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build DSpark non-causal visible slot ids for a paged SWA cache.
 
@@ -621,18 +630,24 @@ def build_dspark_swa_indices(
 
     if (
         use_logical_indices
-        and build_dspark_swa_indices_triton is not None
-        and query_start_loc.device.type == "npu"
+        and dspark_swa_indices_uses_triton(query_start_loc.device)
         and num_decode_tokens is not None
-        and indices_output is None
-        and buffer is None
+        and not (indices_output is not None and buffer is not None)
     ):
+        triton_indices_output = indices_output
+        if buffer is not None:
+            assert num_decode_tokens <= buffer.shape[0], (
+                f"dspark_swa_indices needs {num_decode_tokens} rows but `buffer` only has {buffer.shape[0]}"
+            )
+            triton_indices_output = buffer[:num_decode_tokens]
         return build_dspark_swa_indices_triton(
             query_start_loc,
             seq_lens,
             num_decode_tokens,
             index_width,
             window_size,
+            indices_output=triton_indices_output,
+            lengths_output=lengths_output,
         )
 
     query_lens = query_start_loc[1:] - query_start_loc[:-1]
@@ -658,7 +673,11 @@ def build_dspark_swa_indices(
 
     repeats = query_lens
     active_rows = None
-    if (indices_output is not None or buffer is not None) and num_decode_tokens is not None and query_lens.numel() > 0:
+    if (
+        (indices_output is not None or lengths_output is not None or buffer is not None)
+        and num_decode_tokens is not None
+        and query_lens.numel() > 0
+    ):
         # Match the fixed graph row count without reading device lengths on CPU.
         active_rows = query_start_loc[-1]
         repeats = query_lens.clone()
@@ -681,6 +700,20 @@ def build_dspark_swa_indices(
             )
         indices_output.copy_(per_token_slots)
         per_token_slots = indices_output
+
+    if lengths_output is not None:
+        expected_1d = per_token_lens.shape
+        expected_2d = (*per_token_lens.shape, 1)
+        if lengths_output.shape == expected_2d:
+            lengths_output.copy_(per_token_lens.unsqueeze(-1))
+        elif lengths_output.shape == expected_1d:
+            lengths_output.copy_(per_token_lens)
+        else:
+            raise ValueError(
+                "DSpark SWA lengths output shape does not match active metadata: "
+                f"output={tuple(lengths_output.shape)}, active={tuple(expected_1d)} or {tuple(expected_2d)}"
+            )
+        per_token_lens = lengths_output
 
     if buffer is not None:
         # Copy the freshly built indices into the caller-provided buffer and hand
