@@ -18,7 +18,15 @@ def _apply_top_k_top_p_npu(  # type: ignore[misc]
     # it is absent on 310P.
     if k is None and p is None:
         return logits
-    return torch_npu.npu_top_k_top_p(logits, k=k, p=p)
+    filtered = torch_npu.npu_top_k_top_p(logits, k=k, p=p)
+    if k is not None or p is None:
+        return filtered
+
+    # Keep the fused top-p boundary, including all tokens tied at the
+    # cutoff. A positional cut can split equal logits and bias sampling
+    # toward a subset of vocabulary IDs. Preserve any existing masks.
+    cutoff = filtered.masked_fill(filtered == -torch.inf, torch.inf).amin(dim=-1, keepdim=True)
+    return logits.masked_fill(logits < cutoff, -torch.inf)
 
 
 def _apply_top_k_top_p_pytorch(
